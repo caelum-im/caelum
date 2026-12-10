@@ -58,6 +58,7 @@ pub fn set_appearance(appearance: gpui::WindowAppearance, cx: &mut App) {
 pub fn init(cx: &mut App) {
     gpui_base::init(cx);
     theme::apply(cx.window_appearance(), cx);
+    theme::apply_ui_font(cx);
 }
 
 /// Opens the main window. `fullscreen` is for phones, where the system owns
@@ -91,14 +92,14 @@ pub fn open_main_window(
         }
     };
     let shutdown_chat = chat.clone();
-    cx.on_app_quit(move |cx| {
-        shutdown_chat.update(cx, |chat, _| chat.shutdown());
-        async {}
-    })
-    .detach();
+    // GPUI waits up to its SHUTDOWN_TIMEOUT (200 ms) for this.
+    cx.on_app_quit(move |cx| shutdown_chat.update(cx, |chat, _| chat.shutdown()))
+        .detach();
+    // Everything in the window, overlays included, inherits the root's font.
+    let font = gpui_base::Theme::global(cx).tokens.typography.sans;
     cx.open_window(options, |window, cx| {
         let view = cx.new(|cx| ConfluxApp::new(chat, hooks, window, cx));
-        cx.new(|cx| gpui_base::Root::new(view, window, cx))
+        cx.new(|cx| gpui::Styled::font_family(gpui_base::Root::new(view, window, cx), font))
     })?;
     cx.activate(true);
     Ok(())

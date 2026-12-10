@@ -3,8 +3,9 @@
 
 use async_channel::Sender;
 use conflux_core::{
-    AccountHandle, AccountId, BackendCommand, BackendEvent, ConversationId, ConversationList,
-    LoginRequest, Protocol, Runtime, StartMode, Storage, Timeline, Timelines, account_channels,
+    AccountHandle, AccountId, BackendCommand, BackendEvent, BackendTask, ConversationId,
+    ConversationList, LoginRequest, Protocol, Runtime, StartMode, Storage, Timeline, Timelines,
+    account_channels,
 };
 use gpui::{Context, EventEmitter, Task};
 
@@ -28,6 +29,8 @@ pub struct Account {
     pub conversations: ConversationList,
     pub timelines: Timelines,
     handle: AccountHandle,
+    /// The backend task; `None` for demo accounts, or once shutdown took it.
+    task: Option<BackendTask>,
 }
 
 impl Account {
@@ -115,10 +118,10 @@ impl ChatState {
         let signing_in = matches!(mode, StartMode::Login(_));
         let (handle, ctx) =
             account_channels(id.clone(), mode, self.events.clone(), self.storage.clone());
-        match protocol {
+        let task = match protocol {
             Protocol::Matrix => self.runtime.spawn(conflux_matrix::run(ctx)),
             Protocol::Xmpp => self.runtime.spawn(conflux_xmpp::run(ctx)),
-        }
+        };
         self.accounts.push(Account {
             id,
             protocol,
@@ -129,6 +132,7 @@ impl ChatState {
             conversations: ConversationList::default(),
             timelines: Timelines::default(),
             handle,
+            task: Some(task),
         });
     }
 
@@ -247,10 +251,22 @@ impl ChatState {
         cx.notify();
     }
 
-    /// Stops all backends but keeps their sessions, for app exit.
-    pub fn shutdown(&mut self) {
-        for account in &self.accounts {
-            account.send(BackendCommand::Shutdown);
+    /// Stops all backends but keeps their sessions, for app exit. The future
+    /// resolves once every backend has finished stopping.
+    pub fn shutdown(&mut self) -> impl Future<Output = ()> + use<> {
+        let tasks: Vec<BackendTask> = self
+            .accounts
+            .iter_mut()
+            .filter_map(|account| {
+                account.send(BackendCommand::Shutdown);
+                account.task.take()
+            })
+            .collect();
+        // The tasks stop concurrently; this only waits for the slowest.
+        async move {
+            for task in tasks {
+                task.finished().await;
+            }
         }
     }
 
@@ -280,6 +296,7 @@ impl ChatState {
             conversations: ConversationList::default(),
             timelines: Timelines::default(),
             handle,
+            task: None,
         });
         for event in events {
             self.apply(id.clone(), event, cx);

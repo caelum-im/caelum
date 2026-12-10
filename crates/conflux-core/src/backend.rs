@@ -126,15 +126,30 @@ impl Runtime {
         Ok(Self { runtime })
     }
 
-    pub fn spawn<F>(&self, future: F)
+    pub fn spawn<F>(&self, future: F) -> BackendTask
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        self.runtime.spawn(future);
+        BackendTask(self.runtime.spawn(future))
     }
 
     pub fn handle(&self) -> tokio::runtime::Handle {
         self.runtime.handle().clone()
+    }
+}
+
+/// A task running on the [`Runtime`]. Dropping it leaves the task running.
+pub struct BackendTask(tokio::task::JoinHandle<()>);
+
+impl BackendTask {
+    /// Resolves once the task has ended, by returning or by panicking. Any
+    /// executor can await it.
+    pub async fn finished(self) {
+        if let Err(e) = self.0.await
+            && e.is_panic()
+        {
+            log::error!("backend task panicked");
+        }
     }
 }
 

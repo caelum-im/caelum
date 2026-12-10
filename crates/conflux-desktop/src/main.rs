@@ -8,7 +8,7 @@ use conflux_core::Storage;
 
 fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(
-        "warn,conflux_core=info,conflux_matrix=info,conflux_xmpp=info,conflux_ui=info",
+        "warn,tracing::span=error,conflux_core=info,conflux_matrix=info,conflux_xmpp=info,conflux_ui=info",
     ))
     .init();
 

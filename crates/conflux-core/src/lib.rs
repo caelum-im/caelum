@@ -9,8 +9,8 @@ pub mod storage;
 pub mod store;
 
 pub use backend::{
-    AccountHandle, BackendCommand, BackendContext, BackendEvent, EventSink, Runtime, StartMode,
-    account_channels,
+    AccountHandle, BackendCommand, BackendContext, BackendEvent, BackendTask, EventSink, Runtime,
+    StartMode, account_channels,
 };
 pub use model::*;
 pub use storage::{Storage, StoredAccount, secret_keys};

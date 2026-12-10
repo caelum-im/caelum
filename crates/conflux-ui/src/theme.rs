@@ -1,6 +1,6 @@
 //! Colors and the light/dark switch, built on gpui-base's semantic tokens.
 
-use gpui::{App, Hsla, WindowAppearance, hsla};
+use gpui::{App, Hsla, SharedString, WindowAppearance, hsla};
 use gpui_base::{ColorTokens, Theme, ThemeAppearance};
 
 /// Follows the system appearance.
@@ -21,6 +21,42 @@ pub fn apply(appearance: WindowAppearance, cx: &mut App) {
         ColorTokens::light()
     };
     cx.refresh_windows();
+}
+
+/// Points the theme's sans-serif font at one the system has, and returns it.
+///
+/// GPUI renders its ".SystemUIFont" name as IBM Plex Sans on Linux, which Zed
+/// ships with but most desktops lack. When it is missing, use the desktop's
+/// fontconfig `sans-serif` font instead. Other platforms resolve the name
+/// themselves.
+pub fn apply_ui_font(cx: &mut App) -> SharedString {
+    if let Some(family) = ui_font_family(cx) {
+        log::info!("UI font: {family}");
+        Theme::global_mut(cx).tokens.typography.sans = family;
+    }
+    Theme::global(cx).tokens.typography.sans
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn ui_font_family(cx: &App) -> Option<SharedString> {
+    let installed = cx.text_system().all_font_names();
+    let has = |family: &str| installed.iter().any(|name| name == family);
+    if has("IBM Plex Sans") {
+        return None;
+    }
+    let desktop = fontconfig::Fontconfig::new()
+        .and_then(|fc| fc.find("sans-serif", None))
+        .map(|font| font.name);
+    desktop
+        .into_iter()
+        .chain(["Noto Sans", "Cantarell", "DejaVu Sans", "Liberation Sans"].map(String::from))
+        .find(|family| has(family))
+        .map(SharedString::from)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+fn ui_font_family(_: &App) -> Option<SharedString> {
+    None
 }
 
 /// The colors views use, read once per render.
