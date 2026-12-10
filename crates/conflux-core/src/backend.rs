@@ -1,0 +1,177 @@
+//! The bridge between the UI thread and protocol backends.
+//!
+//! GPUI drives its own executor on the UI thread, while matrix-sdk and
+//! tokio-xmpp need a tokio runtime. Each account runs as one task on a shared
+//! multi-thread tokio [`Runtime`]. The UI sends [`BackendCommand`]s over a
+//! per-account channel and reads [`BackendEvent`]s, tagged with the account,
+//! from a single shared channel.
+
+use std::future::Future;
+
+use async_channel::{Receiver, Sender};
+
+use crate::model::{AccountId, Conversation, ConversationId, Message};
+use crate::storage::Storage;
+
+/// Something a backend reports to the UI.
+#[derive(Debug, Clone)]
+pub enum BackendEvent {
+    /// Connecting or syncing; `status` is a short human-readable line.
+    Status(String),
+    /// Logged in. `user_id` is the protocol-level id (MXID or bare JID).
+    LoggedIn {
+        user_id: String,
+    },
+    /// Login failed; the backend task has ended.
+    LoginFailed(String),
+    /// The connection dropped; the backend keeps retrying.
+    Disconnected(String),
+    /// Replace the whole conversation list.
+    ConversationsReset(Vec<Conversation>),
+    /// Insert or update one conversation.
+    ConversationUpserted(Conversation),
+    ConversationRemoved(ConversationId),
+    /// Replace a conversation's timeline, already in display order.
+    TimelineReset {
+        conversation: ConversationId,
+        messages: Vec<Message>,
+    },
+    /// Insert or update messages by id.
+    MessagesUpserted {
+        conversation: ConversationId,
+        messages: Vec<Message>,
+    },
+    /// No older history exists for this conversation.
+    HistoryExhausted(ConversationId),
+    /// A non-fatal error worth showing to the user.
+    Error(String),
+    /// The account logged out; the backend task has ended.
+    LoggedOut,
+}
+
+/// Something the UI asks a backend to do.
+#[derive(Debug, Clone)]
+pub enum BackendCommand {
+    /// Start live updates of a conversation's timeline.
+    OpenConversation(ConversationId),
+    /// Stop live updates; the backend may free resources.
+    CloseConversation(ConversationId),
+    SendText {
+        conversation: ConversationId,
+        body: String,
+    },
+    LoadOlder(ConversationId),
+    MarkRead(ConversationId),
+    /// Join a Matrix room (id or alias) or an XMPP MUC (bare JID).
+    Join(String),
+    /// Log out on the server and delete local data and secrets.
+    Logout,
+    /// Stop the task but keep the session for the next start.
+    Shutdown,
+}
+
+/// How a backend task should start.
+#[derive(Debug, Clone)]
+pub enum StartMode {
+    /// Fresh login with credentials.
+    Login(crate::model::LoginRequest),
+    /// Restore the stored session of an existing account.
+    Restore,
+}
+
+/// Sends events for one account into the shared UI channel.
+#[derive(Clone)]
+pub struct EventSink {
+    account: AccountId,
+    tx: Sender<(AccountId, BackendEvent)>,
+}
+
+impl EventSink {
+    pub fn new(account: AccountId, tx: Sender<(AccountId, BackendEvent)>) -> Self {
+        Self { account, tx }
+    }
+
+    /// Sends an event. Returns `false` if the UI side has gone away, which
+    /// means the backend should stop.
+    pub fn send(&self, event: BackendEvent) -> bool {
+        self.tx.try_send((self.account.clone(), event)).is_ok()
+    }
+
+    pub fn error(&self, message: impl std::fmt::Display) -> bool {
+        self.send(BackendEvent::Error(message.to_string()))
+    }
+}
+
+/// Everything a backend task receives when it starts.
+pub struct BackendContext {
+    pub account: AccountId,
+    pub mode: StartMode,
+    pub commands: Receiver<BackendCommand>,
+    pub events: EventSink,
+    pub storage: Storage,
+}
+
+/// Owns the tokio runtime all backends run on.
+pub struct Runtime {
+    runtime: tokio::runtime::Runtime,
+}
+
+impl Runtime {
+    pub fn new() -> std::io::Result<Self> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("conflux-net")
+            .enable_all()
+            .build()?;
+        Ok(Self { runtime })
+    }
+
+    pub fn spawn<F>(&self, future: F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        self.runtime.spawn(future);
+    }
+
+    pub fn handle(&self) -> tokio::runtime::Handle {
+        self.runtime.handle().clone()
+    }
+}
+
+/// The UI side of one running account.
+#[derive(Clone)]
+pub struct AccountHandle {
+    pub account: AccountId,
+    commands: Sender<BackendCommand>,
+}
+
+impl AccountHandle {
+    pub fn send(&self, command: BackendCommand) {
+        if self.commands.try_send(command).is_err() {
+            log::warn!("account {} backend is not running", self.account);
+        }
+    }
+}
+
+/// Creates the channels for one account and returns the UI handle plus the
+/// context to pass to the backend task.
+pub fn account_channels(
+    account: AccountId,
+    mode: StartMode,
+    events: Sender<(AccountId, BackendEvent)>,
+    storage: Storage,
+) -> (AccountHandle, BackendContext) {
+    let (cmd_tx, cmd_rx) = async_channel::unbounded();
+    let handle = AccountHandle {
+        account: account.clone(),
+        commands: cmd_tx,
+    };
+    let ctx = BackendContext {
+        events: EventSink::new(account.clone(), events),
+        account,
+        mode,
+        commands: cmd_rx,
+        storage,
+    };
+    (handle, ctx)
+}

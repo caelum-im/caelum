@@ -1,0 +1,61 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+default-members = ["crates/conflux-core", "crates/conflux-matrix", "crates/conflux-xmpp", "crates/conflux-ui", "crates/conflux-desktop"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+rust-version = "1.90"
+
+[workspace.dependencies]
+conflux-core = { path = "crates/conflux-core" }
+conflux-matrix = { path = "crates/conflux-matrix" }
+conflux-xmpp = { path = "crates/conflux-xmpp" }
+conflux-ui = { path = "crates/conflux-ui" }
+
+# UI. These three pins must move together: gpui-mobile and gpui-base 0.10.0
+# both require gpui-pre =0.3.12. See README "Dependency pins".
+gpui = { package = "gpui-pre", version = "=0.3.12", default-features = false }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.12" }
+gpui-base = { version = "=0.10.0" }
+gpui-mobile = { git = "https://github.com/itsbalamurali/gpui-mobile", rev = "eb213cfacd95458f2a40a2b1562f4051a69ce7ad" }
+
+# Protocols
+matrix-sdk = { version = "0.20", default-features = false }
+matrix-sdk-ui = { version = "0.20", default-features = false }
+tokio-xmpp = { version = "6", default-features = false }
+
+anyhow = "1"
+async-channel = "2"
+futures-util = "0.3"
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+# Debug-mode wgpu labels every GPU object (vkSetDebugUtilsObjectNameEXT),
+# which crashes the Android emulator's Vulkan driver, and its validation makes
+# debug builds slow. Build the graphics stack without debug assertions.
+[profile.dev.package.wgpu-types]
+debug-assertions = false
+[profile.dev.package.wgpu-core]
+debug-assertions = false
+opt-level = 2
+[profile.dev.package.wgpu-hal]
+debug-assertions = false
+opt-level = 2
+[profile.dev.package.wgpu]
+debug-assertions = false
+
+# Debug builds for devices: no DWARF (it makes the APK gigabytes large), but
+# symbols stay so tombstones and panics show function names.
+[profile.android-dev]
+inherits = "dev"
+debug = false

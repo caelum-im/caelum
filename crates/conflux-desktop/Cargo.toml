@@ -1,0 +1,22 @@
+[package]
+name = "conflux-desktop"
+description = "Conflux for Linux and Windows"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "conflux"
+path = "src/main.rs"
+
+[dependencies]
+conflux-ui.workspace = true
+conflux-core.workspace = true
+anyhow.workspace = true
+log.workspace = true
+env_logger = "0.11"
+gpui.workspace = true
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+gpui_platform.workspace = true

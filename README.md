@@ -1,0 +1,181 @@
+# Conflux
+
+A chat client for **Matrix** and **XMPP**, in one window, on Linux, Windows
+and Android. Written in Rust with [GPUI](https://www.gpui.rs/),
+[gpui-base](https://crates.io/crates/gpui-base) and
+[gpui-mobile](https://github.com/itsbalamurali/gpui-mobile).
+
+| Desktop | Phone |
+| --- | --- |
+| ![Desktop, light](docs/screenshots/desktop-light.png) | ![Phone, chat](docs/screenshots/phone-chat.png) |
+| ![Desktop, dark](docs/screenshots/desktop-dark.png) | ![Phone, conversations](docs/screenshots/phone-list.png) |
+
+> **Status: early MVP.** Text chat works on both networks. Media, calls,
+> device verification and OMEMO are not there yet. See the compatibility
+> lists below.
+
+## Features
+
+- Several accounts at once, from either network, with one conversation list
+  per account.
+- **Matrix:**
+  - Password login.
+  - Simplified Sliding Sync (MSC4186) room list.
+  - Timelines with scroll-back and read receipts.
+  - Markdown sending.
+  - End-to-end encrypted rooms through matrix-sdk, with an encrypted SQLite
+    store.
+- **XMPP:**
+  - Roster.
+  - One-to-one chat.
+  - Group chats (MUC).
+  - Message Carbons, so messages sent from other clients show up too.
+  - History from the server archive (MAM).
+  - Stream Management.
+- Sessions persist. Passwords, tokens and store keys go in the OS keyring:
+  Secret Service on Linux, Credential Manager on Windows.
+- Adaptive layout: three panes on wide windows, a stacked list/chat view on
+  phones and narrow windows. Light and dark follow the system.
+
+### Protocol compatibility
+
+- [docs/MSC-COMPATIBILITY.md](docs/MSC-COMPATIBILITY.md): Matrix spec
+  features and MSCs.
+- [docs/XEP-COMPATIBILITY.md](docs/XEP-COMPATIBILITY.md): XMPP RFCs and
+  XEPs. Also published as [`conflux.doap`](conflux.doap) (XEP-0453).
+
+Both lists are kept true to the code. A change in protocol behaviour updates
+them in the same commit.
+
+## Building
+
+You need Rust 1.90 or newer (`rustup`), a C compiler, CMake and pkg-config.
+matrix-sdk bundles SQLite, and the TLS stack (aws-lc-rs) compiles C.
+
+### Linux
+
+```sh
+# Arch:          sudo pacman -S --needed base-devel cmake pkgconf dbus libxkbcommon wayland vulkan-icd-loader
+# Debian/Ubuntu: sudo apt install build-essential cmake pkg-config libdbus-1-dev libxkbcommon-x11-dev libwayland-dev libvulkan1
+cargo run --release
+```
+
+The binary is `target/release/conflux`. It runs on Wayland and X11 and needs
+a Vulkan driver.
+
+### Windows
+
+Install the Visual Studio Build Tools (the "Desktop development with C++"
+workload) and CMake, then run:
+
+```sh
+cargo run --release
+```
+
+Release builds use the GUI subsystem, so no console window opens. To
+cross-check from Linux, run
+`cargo xwin check --target x86_64-pc-windows-msvc -p conflux-desktop`.
+
+### Android
+
+You need:
+
+- The Android SDK with an NDK (r27 or newer).
+- JDK 17 or newer.
+- [cargo-ndk](https://github.com/bbqsrc/cargo-ndk).
+- The Rust targets:
+
+```sh
+rustup target add aarch64-linux-android x86_64-linux-android
+cargo install cargo-ndk
+scripts/build-android.sh            # debug APK for arm64 phones and x86_64 emulators
+scripts/build-android.sh --release  # release APK (unsigned)
+adb install -r android/app/build/outputs/apk/debug/app-debug.apk
+```
+
+The script finds the SDK at `$ANDROID_HOME`, or `~/Android/Sdk` if that is
+unset. It uses the newest NDK unless `ANDROID_NDK_HOME` is set. The debug
+APK is large (about 500 MB) because it is unoptimised and keeps symbols. To
+make a release APK installable, sign it with `apksigner`.
+
+The Android app is a `NativeActivity` (`im.conflux.app.ConfluxActivity`).
+It extends gpui-mobile's `GpuiInputActivity`, which is vendored under
+`android/app/src/main/java/dev/gpui/mobile/`, and adds soft-keyboard height
+reporting.
+
+## Running
+
+- Data lives in the platform data directory:
+  - Linux: `~/.local/share/conflux`
+  - Windows: `%APPDATA%\conflux`
+  - Android: app-private storage
+- Set `CONFLUX_DATA_DIR` to use another directory. This is handy for a
+  second profile or for testing.
+- Set `RUST_LOG=info` (or `debug`) for logs on desktop. On Android, run
+  `adb logcat -s conflux`.
+- For Matrix, enter a full ID like `@you:matrix.org`, or a username plus a
+  homeserver. The homeserver must support Simplified Sliding Sync.
+  Servers that only allow OIDC (MSC3861) logins are not supported yet.
+- For XMPP, enter a JID like `you@example.org`. Set the server field only if
+  SRV records are missing, as `host` or `host:port`.
+
+## Project layout
+
+```
+crates/
+  conflux-core/     protocol-neutral model, backend bridge, storage and secrets
+  conflux-matrix/   Matrix backend (matrix-sdk + matrix-sdk-ui)
+  conflux-xmpp/     XMPP backend (tokio-xmpp + xmpp-parsers)
+  conflux-ui/       GPUI views and app state; `--features demo` adds sample data
+  conflux-desktop/  the `conflux` binary for Linux and Windows
+  conflux-android/  the Android cdylib (android_main)
+android/            Gradle project that packages the APK
+docs/               compatibility lists and screenshots
+```
+
+Each account's backend runs on a shared tokio runtime and talks to the UI
+over channels: commands go in and events come out. GPUI never blocks on the
+network.
+
+### Why the GPUI versions are pinned
+
+gpui-mobile (pinned to a git revision) depends on `gpui-pre =0.3.12`.
+gpui-base **0.10.0** is the last release built against that exact GPUI, so
+both are pinned with `=`. Moving to a newer gpui-base means moving
+gpui-mobile, `gpui-pre`, `gpui-pre-platform` and `gpui-pre-wgpu` together.
+`cargo tree -i gpui-pre` must show a single version.
+
+## Development
+
+```sh
+cargo fmt --all
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+# Regenerate docs/screenshots (renders offscreen with demo data; needs Vulkan):
+cargo run -p conflux-ui --features demo --example screenshots -- docs/screenshots
+```
+
+## Known limitations
+
+- **Matrix:** no device verification, cross-signing or key backup yet. A new
+  login cannot read encrypted history sent before it existed.
+- **XMPP:** no OMEMO, so messages are not end-to-end encrypted. No contact
+  presence or subscription requests yet. Room bookmarks are stored locally.
+- **No media:** images, files and voice messages show as a placeholder line.
+- **Android secrets:** Android has no keyring here, so secrets are stored in
+  the app's private storage, unencrypted. Android Keystore support is
+  planned.
+- **Android TLS:** certificates are checked against the bundled Mozilla
+  roots (webpki), not the system trust store. User-installed CAs are
+  ignored.
+- **Android Enter key:** the soft keyboard's Enter key does not submit
+  single-line fields. Use the Sign in, Join and Send buttons.
+- **Android debug builds:** wgpu's debug object labels are switched off
+  (see `Cargo.toml`), because they crash the emulator's Vulkan driver.
+
+## License
+
+Conflux is licensed under the [GNU General Public License v3.0 or later](LICENSE).
+The vendored `GpuiInputActivity.java` comes from gpui-mobile, which offers
+GPL-3.0-or-later among its licences. Conflux uses it under that licence; see
+the header of that file.

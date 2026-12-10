@@ -1,0 +1,177 @@
+//! Canned accounts and conversations for screenshots and offline UI work.
+
+use conflux_core::{
+    BackendEvent, Conversation, ConversationId, ConversationKind, Message, MessageKind,
+    MessageState, Protocol, now_ms,
+};
+use gpui::{App, Entity};
+
+use crate::state::ChatState;
+
+const MIN: i64 = 60_000;
+
+fn conversation(
+    id: &str,
+    name: &str,
+    kind: ConversationKind,
+    unread: u64,
+    last: &str,
+    ago_min: i64,
+) -> Conversation {
+    let mut c = Conversation::new(id, name, kind);
+    c.unread = unread;
+    c.last_message = Some(last.to_owned());
+    c.last_activity_ms = Some(now_ms() - ago_min * MIN);
+    c
+}
+
+fn message(id: &str, sender: &str, name: &str, body: &str, ago_min: i64, own: bool) -> Message {
+    let mut m = Message::text(id, sender, body, now_ms() - ago_min * MIN);
+    m.sender_name = name.to_owned();
+    m.own = own;
+    m.encrypted = true;
+    m
+}
+
+/// Adds a Matrix and an XMPP account. Returns the conversation to open.
+pub fn populate(chat: &Entity<ChatState>, cx: &mut App) -> ConversationId {
+    let room = ConversationId("!design:example.org".into());
+    let mut timeline = vec![
+        message(
+            "1",
+            "@ana:example.org",
+            "Ana",
+            "Morning! Did the new build land?",
+            190,
+            false,
+        ),
+        message(
+            "2",
+            "@ana:example.org",
+            "Ana",
+            "The room list felt much faster on my phone.",
+            189,
+            false,
+        ),
+        message(
+            "3",
+            "@me:example.org",
+            "Me",
+            "Yes, sliding sync is on now. Initial load is under a second here.",
+            150,
+            true,
+        ),
+        message(
+            "4",
+            "@kofi:example.org",
+            "Kofi",
+            "Nice. Are encrypted rooms decrypting on first open?",
+            42,
+            false,
+        ),
+        message(
+            "5",
+            "@me:example.org",
+            "Me",
+            "Yes, as soon as the room keys arrive.",
+            40,
+            true,
+        ),
+    ];
+    let mut utd = message(
+        "6",
+        "@lee:example.org",
+        "Lee",
+        "Unable to decrypt this message yet",
+        12,
+        false,
+    );
+    utd.kind = MessageKind::Undecryptable;
+    timeline.push(utd);
+    let mut sending = message(
+        "7",
+        "@me:example.org",
+        "Me",
+        "I'll write up the XEP list next.",
+        1,
+        true,
+    );
+    sending.state = MessageState::Sending;
+    timeline.push(sending);
+
+    let mut design = conversation(
+        "!design:example.org",
+        "Design review",
+        ConversationKind::Group,
+        0,
+        "Ana: The room list felt much faster",
+        1,
+    );
+    design.encrypted = true;
+
+    let matrix_events = vec![
+        BackendEvent::LoggedIn {
+            user_id: "@me:example.org".into(),
+        },
+        BackendEvent::ConversationsReset(vec![
+            design,
+            conversation(
+                "!ana:example.org",
+                "Ana",
+                ConversationKind::Direct,
+                2,
+                "See you at 3?",
+                25,
+            ),
+            conversation(
+                "!rust:example.org",
+                "Rust GUI",
+                ConversationKind::Group,
+                14,
+                "Kofi: gpui 0.3 is out",
+                60,
+            ),
+            conversation(
+                "!home:example.org",
+                "Home",
+                ConversationKind::Group,
+                0,
+                "Groceries list updated",
+                400,
+            ),
+        ]),
+        BackendEvent::TimelineReset {
+            conversation: room.clone(),
+            messages: timeline,
+        },
+        BackendEvent::HistoryExhausted(room.clone()),
+    ];
+    let xmpp_events = vec![
+        BackendEvent::LoggedIn {
+            user_id: "me@example.net".into(),
+        },
+        BackendEvent::ConversationsReset(vec![
+            conversation(
+                "juliet@example.net",
+                "Juliet",
+                ConversationKind::Direct,
+                1,
+                "Are you coming tonight?",
+                5,
+            ),
+            conversation(
+                "devs@conference.example.net",
+                "devs",
+                ConversationKind::Group,
+                0,
+                "romeo: MAM works on the new server",
+                90,
+            ),
+        ]),
+    ];
+    chat.update(cx, |chat, cx| {
+        chat.add_demo_account(Protocol::Matrix, "@me:example.org", matrix_events, cx);
+        chat.add_demo_account(Protocol::Xmpp, "me@example.net", xmpp_events, cx);
+    });
+    room
+}

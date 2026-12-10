@@ -1,0 +1,105 @@
+//! The Conflux user interface, shared by the desktop and Android builds.
+//!
+//! The platform entry points create the GPUI application, then call
+//! [`init`] and [`open_main_window`]. Platform-specific facts the UI needs
+//! (safe-area insets, on-screen keyboard height) come in through
+//! [`PlatformHooks`], so this crate does not depend on gpui-mobile.
+
+mod app;
+mod login;
+mod state;
+mod theme;
+mod widgets;
+
+use std::sync::Arc;
+
+use conflux_core::Storage;
+use gpui::{App, AppContext as _, Bounds, WindowBounds, WindowOptions, px, size};
+
+pub use app::ConfluxApp;
+pub use state::ChatState;
+
+#[cfg(feature = "demo")]
+pub mod demo;
+
+/// Insets in logical pixels that content must avoid (status bar, notch,
+/// navigation bar).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Insets {
+    pub top: f32,
+    pub bottom: f32,
+    pub left: f32,
+    pub right: f32,
+}
+
+/// Callbacks into the platform layer. Desktop leaves them unset.
+#[derive(Clone, Default)]
+pub struct PlatformHooks {
+    pub safe_area: Option<Arc<dyn Fn() -> Insets>>,
+    pub keyboard_height: Option<Arc<dyn Fn() -> f32>>,
+}
+
+impl PlatformHooks {
+    pub fn safe_area(&self) -> Insets {
+        self.safe_area.as_ref().map(|f| f()).unwrap_or_default()
+    }
+
+    pub fn keyboard_height(&self) -> f32 {
+        self.keyboard_height.as_ref().map(|f| f()).unwrap_or(0.)
+    }
+}
+
+/// Switches between the light and dark theme.
+pub fn set_appearance(appearance: gpui::WindowAppearance, cx: &mut App) {
+    theme::apply(appearance, cx);
+}
+
+/// Global setup; call once before opening windows.
+pub fn init(cx: &mut App) {
+    gpui_base::init(cx);
+    theme::apply(cx.window_appearance(), cx);
+}
+
+/// Opens the main window. `fullscreen` is for phones, where the system owns
+/// the window size.
+pub fn open_main_window(
+    storage: Storage,
+    hooks: PlatformHooks,
+    fullscreen: bool,
+    cx: &mut App,
+) -> anyhow::Result<()> {
+    let chat = cx.new(|cx| ChatState::new(storage, cx));
+    let options = if fullscreen {
+        WindowOptions {
+            window_bounds: None,
+            ..Default::default()
+        }
+    } else {
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(1100.), px(720.)),
+                cx,
+            ))),
+            window_min_size: Some(size(px(360.), px(480.))),
+            app_id: Some("im.conflux.Conflux".into()),
+            titlebar: Some(gpui::TitlebarOptions {
+                title: Some("Conflux".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    };
+    let shutdown_chat = chat.clone();
+    cx.on_app_quit(move |cx| {
+        shutdown_chat.update(cx, |chat, _| chat.shutdown());
+        async {}
+    })
+    .detach();
+    cx.open_window(options, |window, cx| {
+        let view = cx.new(|cx| ConfluxApp::new(chat, hooks, window, cx));
+        cx.new(|cx| gpui_base::Root::new(view, window, cx))
+    })?;
+    cx.activate(true);
+    Ok(())
+}
