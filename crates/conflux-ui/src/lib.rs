@@ -7,6 +7,7 @@
 
 mod app;
 mod login;
+mod security;
 mod state;
 mod theme;
 mod widgets;

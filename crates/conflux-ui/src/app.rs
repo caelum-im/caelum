@@ -16,6 +16,7 @@ use gpui_base::{Button, v_virtual_list};
 
 use crate::PlatformHooks;
 use crate::login::LoginView;
+use crate::security::SecurityPanel;
 use crate::state::{ChatEvent, ChatState, Connection};
 use crate::theme::Palette;
 use crate::widgets::{ButtonKind, avatar, badge, button, composer_field, icon_button, text_field};
@@ -32,6 +33,7 @@ pub struct ConfluxApp {
     chat: Entity<ChatState>,
     hooks: PlatformHooks,
     login: Entity<LoginView>,
+    security: Entity<SecurityPanel>,
     adding_account: bool,
     composer: Entity<TextareaState>,
     join_input: Entity<InputState>,
@@ -51,6 +53,7 @@ impl ConfluxApp {
         cx: &mut Context<Self>,
     ) -> Self {
         let login = cx.new(|cx| LoginView::new(chat.clone(), window, cx));
+        let security = cx.new(|cx| SecurityPanel::new(chat.clone(), hooks.clone(), window, cx));
         let composer = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 6)
@@ -124,6 +127,7 @@ impl ConfluxApp {
             chat,
             hooks,
             login,
+            security,
             adding_account: false,
             composer,
             join_input,
@@ -156,6 +160,15 @@ impl ConfluxApp {
     #[cfg(feature = "demo")]
     pub fn demo_open(&mut self, id: conflux_core::ConversationId, cx: &mut Context<Self>) {
         self.open_conversation(id, cx);
+    }
+
+    /// Opens the "verify this device" dialog for the active account.
+    #[cfg(feature = "demo")]
+    pub fn demo_verify(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.chat.read(cx).active_account.clone() {
+            self.security
+                .update(cx, |panel, cx| panel.demo_open(id, cx));
+        }
     }
 
     fn open_conversation(&mut self, id: conflux_core::ConversationId, cx: &mut Context<Self>) {
@@ -304,6 +317,7 @@ impl ConfluxApp {
         let protocol = account.protocol;
         let user_id = account.user_id.clone();
         let entity = cx.entity();
+        let security = SecurityPanel::banner(&self.security, account, palette, cx);
 
         div()
             .flex()
@@ -392,6 +406,7 @@ impl ConfluxApp {
                             )),
                     )
                     .children(strip)
+                    .children(security)
                     .when(self.confirm_sign_out, |d| {
                         d.child(
                             div()
@@ -986,6 +1001,7 @@ impl Render for ConfluxApp {
             .pl(px(insets.left))
             .pr(px(insets.right))
             .child(div().flex_1().min_h_0().child(content))
+            .when(has_accounts, |d| d.child(self.security.clone()))
             .children(self.render_error(&palette, cx))
     }
 }

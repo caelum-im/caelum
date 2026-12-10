@@ -598,6 +598,13 @@ impl Session {
                 );
                 self.join_presence(&room, &nick).await?;
             }
+            // Matrix device verification and recovery; OMEMO is not supported yet.
+            BackendCommand::Recover(_)
+            | BackendCommand::EnableRecovery
+            | BackendCommand::StartVerification
+            | BackendCommand::AcceptVerification
+            | BackendCommand::ConfirmVerification(_)
+            | BackendCommand::CancelVerification => {}
             BackendCommand::Logout | BackendCommand::Shutdown => unreachable!(),
         }
         Ok(())

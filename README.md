@@ -9,10 +9,11 @@ and Android. Written in Rust with [GPUI](https://www.gpui.rs/),
 | --- | --- |
 | ![Desktop, light](docs/screenshots/desktop-light.png) | ![Phone, chat](docs/screenshots/phone-chat.png) |
 | ![Desktop, dark](docs/screenshots/desktop-dark.png) | ![Phone, conversations](docs/screenshots/phone-list.png) |
+| ![Verifying a device](docs/screenshots/verify-device.png) | ![Comparing emojis](docs/screenshots/phone-emojis.png) |
 
-> **Status: early MVP.** Text chat works on both networks. Media, calls,
-> device verification and OMEMO are not there yet. See the compatibility
-> lists below.
+> **Status: early MVP.** Text chat works on both networks, and Matrix
+> encryption includes device verification and recovery. Media, calls and
+> OMEMO are not there yet. See the compatibility lists below.
 
 ## Features
 
@@ -25,6 +26,9 @@ and Android. Written in Rust with [GPUI](https://www.gpui.rs/),
   - Markdown sending.
   - End-to-end encrypted rooms through matrix-sdk, with an encrypted SQLite
     store.
+  - Device verification by comparing emojis with another of your devices,
+    or with your recovery key. Recovery setup and server-side key backup,
+    so a new device can read your earlier encrypted messages.
 - **XMPP:**
   - Roster.
   - One-to-one chat.
@@ -151,14 +155,18 @@ gpui-mobile, `gpui-pre`, `gpui-pre-platform` and `gpui-pre-wgpu` together.
 cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+# Matrix encryption tests need a homeserver with open registration, such as a
+# local Synapse with enable_registration_without_verification:
+CONFLUX_TEST_HOMESERVER=http://localhost:8008 cargo test -p conflux-matrix --test e2ee -- --ignored
 # Regenerate docs/screenshots (renders offscreen with demo data; needs Vulkan):
 cargo run -p conflux-ui --features demo --example screenshots -- docs/screenshots
 ```
 
 ## Known limitations
 
-- **Matrix:** no device verification, cross-signing or key backup yet. A new
-  login cannot read encrypted history sent before it existed.
+- **Matrix encryption:** you can verify your own devices, but not other
+  people's, and not by QR code. A lost recovery key cannot be reset from
+  Conflux yet; use another client.
 - **XMPP:** no OMEMO, so messages are not end-to-end encrypted. No contact
   presence or subscription requests yet. Room bookmarks are stored locally.
 - **No media:** images, files and voice messages show as a placeholder line.

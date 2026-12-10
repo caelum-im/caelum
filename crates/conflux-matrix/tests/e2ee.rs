@@ -1,0 +1,505 @@
+//! Recovery and device verification against a real homeserver.
+//!
+//! These tests need a homeserver with open registration, so they are ignored
+//! by default. Run them against one with
+//! `CONFLUX_TEST_HOMESERVER=http://localhost:8008 cargo test -p conflux-matrix --test e2ee -- --ignored`.
+//! A plain matrix-sdk client plays the user's other device.
+
+// matrix-sdk's nested futures exceed the default limit.
+#![recursion_limit = "256"]
+
+use std::time::Duration;
+
+use async_channel::Receiver;
+use conflux_core::{
+    AccountId, BackendCommand, BackendEvent, DeviceTrust, LoginRequest, Protocol, RecoveryStatus,
+    StartMode, Storage, VerificationStage, account_channels,
+};
+use futures_util::StreamExt as _;
+use matrix_sdk::Client;
+use matrix_sdk::config::SyncSettings;
+use matrix_sdk::encryption::EncryptionSettings;
+use matrix_sdk::encryption::verification::{
+    SasState, SasVerification, VerificationRequest, VerificationRequestState,
+};
+use matrix_sdk::ruma::api::client::account::register;
+use matrix_sdk::ruma::api::client::uiaa::{AuthData, Dummy};
+use matrix_sdk::ruma::events::key::verification::request::ToDeviceKeyVerificationRequestEvent;
+use tokio::sync::mpsc;
+
+const STEP: Duration = Duration::from_secs(60);
+const PASSWORD: &str = "conflux-test-password";
+
+fn homeserver() -> String {
+    let _ = env_logger::builder().is_test(true).try_init();
+    std::env::var("CONFLUX_TEST_HOMESERVER")
+        .expect("set CONFLUX_TEST_HOMESERVER to a homeserver with open registration")
+}
+
+fn unique(prefix: &str) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    format!("{prefix}{nanos:x}")
+}
+
+async fn register(hs: &str, user: &str) {
+    let client = Client::builder().homeserver_url(hs).build().await.unwrap();
+    let mut request = register::v3::Request::new();
+    request.username = Some(user.into());
+    request.password = Some(PASSWORD.into());
+    request.auth = Some(AuthData::Dummy(Dummy::new()));
+    request.inhibit_login = true;
+    client.matrix_auth().register(request).await.unwrap();
+}
+
+/// The user's other client: signed in, syncing, and forwarding the
+/// verification requests it receives.
+struct OtherDevice {
+    client: Client,
+    requests: mpsc::UnboundedReceiver<VerificationRequest>,
+}
+
+impl OtherDevice {
+    async fn sign_in(hs: &str, user: &str) -> Self {
+        let client = Client::builder()
+            .homeserver_url(hs)
+            .with_encryption_settings(EncryptionSettings {
+                auto_enable_cross_signing: true,
+                ..Default::default()
+            })
+            .build()
+            .await
+            .unwrap();
+        client
+            .matrix_auth()
+            .login_username(user, PASSWORD)
+            .initial_device_display_name("Other device")
+            .await
+            .unwrap();
+        client
+            .encryption()
+            .wait_for_e2ee_initialization_tasks()
+            .await;
+        let (tx, requests) = mpsc::unbounded_channel();
+        client.add_event_handler(
+            move |event: ToDeviceKeyVerificationRequestEvent, client: Client| {
+                let tx = tx.clone();
+                async move {
+                    if let Some(request) = client
+                        .encryption()
+                        .get_verification_request(&event.sender, &event.content.transaction_id)
+                        .await
+                    {
+                        let _ = tx.send(request);
+                    }
+                }
+            },
+        );
+        let syncing = client.clone();
+        tokio::spawn(async move {
+            let _ = syncing.sync(SyncSettings::default()).await;
+        });
+        Self { client, requests }
+    }
+}
+
+/// Plays the other device's side of an emoji verification and returns the
+/// emojis it showed. With `starts` it starts the emoji exchange as soon as the
+/// request is ready, whichever side sent it; without, it waits for Conflux
+/// to start, like a client waiting for its user to pick a method.
+async fn other_side(request: VerificationRequest, starts: bool) -> Vec<String> {
+    // The request can report `Done` before the emoji loop sees it, so the
+    // emojis are kept outside that loop.
+    let emojis = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut changes = request.changes();
+    let mut state = request.state();
+    loop {
+        log::debug!("other device request: {state:?}");
+        match state {
+            VerificationRequestState::Requested { .. } => request.accept().await.unwrap(),
+            VerificationRequestState::Ready { .. } if starts => {
+                request.start_sas().await.unwrap();
+            }
+            VerificationRequestState::Transitioned { verification, .. } => {
+                let sas = verification.sas().expect("emoji verification");
+                // A simultaneous start replaces the exchange; follow the new one.
+                tokio::select! {
+                    () = other_side_sas(sas, emojis.clone()) => return emojis.lock().unwrap().clone(),
+                    next = changes.next() => {
+                        state = next.expect("request changes");
+                        continue;
+                    }
+                }
+            }
+            VerificationRequestState::Done if !emojis.lock().unwrap().is_empty() => {
+                return emojis.lock().unwrap().clone();
+            }
+            VerificationRequestState::Done | VerificationRequestState::Cancelled(_) => {
+                panic!("request ended early: {state:?}")
+            }
+            _ => {}
+        }
+        state = changes.next().await.expect("request changes");
+    }
+}
+
+async fn other_side_sas(
+    sas: SasVerification,
+    emojis: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    let mut changes = sas.changes();
+    let mut state = sas.state();
+    loop {
+        log::debug!("other device sas: {state:?}");
+        match state {
+            SasState::Started { .. } => sas.accept().await.unwrap(),
+            SasState::KeysExchanged { .. } => {
+                *emojis.lock().unwrap() = sas
+                    .emoji()
+                    .expect("emojis")
+                    .iter()
+                    .map(|e| e.symbol.to_owned())
+                    .collect();
+                sas.confirm().await.unwrap();
+            }
+            SasState::Done { .. } => return,
+            SasState::Cancelled(info) => panic!("emoji verification cancelled: {info:?}"),
+            _ => {}
+        }
+        state = changes.next().await.expect("sas changes");
+    }
+}
+
+/// A Conflux Matrix backend running one account in a temporary data dir.
+struct Conflux {
+    events: Receiver<(AccountId, BackendEvent)>,
+    handle: conflux_core::AccountHandle,
+    task: tokio::task::JoinHandle<()>,
+    _dir: tempfile::TempDir,
+}
+
+impl Conflux {
+    fn sign_in(hs: &str, user: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path(), false).unwrap();
+        let (tx, events) = async_channel::unbounded();
+        let mode = StartMode::Login(LoginRequest {
+            protocol: Protocol::Matrix,
+            user: user.into(),
+            server: hs.into(),
+            password: PASSWORD.into(),
+        });
+        let (handle, ctx) =
+            account_channels(AccountId::generate(Protocol::Matrix), mode, tx, storage);
+        let task = tokio::spawn(conflux_matrix::run(ctx));
+        Self {
+            events,
+            handle,
+            task,
+            _dir: dir,
+        }
+    }
+
+    /// Waits for the first event `want` accepts and returns its value.
+    async fn expect<T>(&self, what: &str, mut want: impl FnMut(&BackendEvent) -> Option<T>) -> T {
+        let mut seen = Vec::new();
+        let found = tokio::time::timeout(STEP, async {
+            loop {
+                let (_, event) = self.events.recv().await.expect("backend ended");
+                if let BackendEvent::LoginFailed(reason) | BackendEvent::Error(reason) = &event {
+                    panic!("{what}: backend reported {reason:?}");
+                }
+                if let Some(value) = want(&event) {
+                    return value;
+                }
+                seen.push(format!("{event:?}").chars().take(120).collect::<String>());
+            }
+        })
+        .await;
+        match found {
+            Ok(value) => value,
+            Err(_) => panic!("timed out waiting for {what}; saw {seen:#?}"),
+        }
+    }
+
+    async fn expect_trust(&self, device: DeviceTrust, recovery: RecoveryStatus) {
+        self.expect(&format!("{device:?} / {recovery:?}"), |e| match e {
+            BackendEvent::Encryption(s) if s.device == device && s.recovery == recovery => Some(()),
+            _ => None,
+        })
+        .await
+    }
+
+    async fn stage(
+        &self,
+        what: &str,
+        want: impl Fn(&VerificationStage) -> bool,
+    ) -> VerificationStage {
+        self.expect(what, |e| match e {
+            BackendEvent::Verification(stage) if want(stage) => Some(stage.clone()),
+            BackendEvent::Verification(VerificationStage::Cancelled(reason)) => {
+                panic!("{what}: verification cancelled: {reason}")
+            }
+            _ => None,
+        })
+        .await
+    }
+
+    async fn stop(self) {
+        self.handle.send(BackendCommand::Shutdown);
+        tokio::time::timeout(STEP, self.task)
+            .await
+            .expect("backend did not stop")
+            .unwrap();
+    }
+}
+
+fn emoji_symbols(stage: &VerificationStage) -> Vec<String> {
+    match stage {
+        VerificationStage::Compare { emojis, .. } => {
+            emojis.iter().map(|e| e.symbol.clone()).collect()
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs CONFLUX_TEST_HOMESERVER"]
+async fn recovery_key_verifies_a_new_device() {
+    let hs = homeserver();
+    let user = unique("recover");
+    register(&hs, &user).await;
+    let other = OtherDevice::sign_in(&hs, &user).await;
+    let key = other.client.encryption().recovery().enable().await.unwrap();
+
+    let conflux = Conflux::sign_in(&hs, &user);
+    conflux
+        .expect_trust(DeviceTrust::Unverified, RecoveryStatus::Incomplete)
+        .await;
+
+    conflux
+        .handle
+        .send(BackendCommand::Recover("not the key".into()));
+    let failure = conflux
+        .expect("wrong key rejected", |e| match e {
+            BackendEvent::RecoveryFailed(reason) => Some(reason.clone()),
+            BackendEvent::RecoveryUnlocked => panic!("a wrong key unlocked recovery"),
+            _ => None,
+        })
+        .await;
+    assert!(failure.contains("not correct"), "{failure}");
+
+    conflux.handle.send(BackendCommand::Recover(key));
+    conflux
+        .expect("recovery unlocked", |e| {
+            matches!(e, BackendEvent::RecoveryUnlocked).then_some(())
+        })
+        .await;
+    conflux
+        .expect_trust(DeviceTrust::Verified, RecoveryStatus::Enabled)
+        .await;
+    conflux.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs CONFLUX_TEST_HOMESERVER"]
+async fn this_device_asks_another_to_verify_it() {
+    outgoing_verification(false).await;
+}
+
+/// Both devices start the emoji exchange at once; the protocol picks one.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs CONFLUX_TEST_HOMESERVER"]
+async fn this_device_asks_and_both_start() {
+    outgoing_verification(true).await;
+}
+
+async fn outgoing_verification(other_starts: bool) {
+    let hs = homeserver();
+    let user = unique("outgoing");
+    register(&hs, &user).await;
+    let mut other = OtherDevice::sign_in(&hs, &user).await;
+
+    let conflux = Conflux::sign_in(&hs, &user);
+    conflux
+        .expect_trust(DeviceTrust::Unverified, RecoveryStatus::Disabled)
+        .await;
+    conflux.handle.send(BackendCommand::StartVerification);
+    conflux
+        .stage("waiting", |s| *s == VerificationStage::Waiting)
+        .await;
+
+    let request = tokio::time::timeout(STEP, other.requests.recv())
+        .await
+        .expect("no request reached the other device")
+        .unwrap();
+    let other_side = tokio::spawn(other_side(request, other_starts));
+
+    let compare = conflux
+        .stage("emojis", |s| matches!(s, VerificationStage::Compare { .. }))
+        .await;
+    conflux
+        .handle
+        .send(BackendCommand::ConfirmVerification(true));
+    conflux
+        .stage("done", |s| *s == VerificationStage::Done)
+        .await;
+    let theirs = tokio::time::timeout(STEP, other_side)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(emoji_symbols(&compare), theirs);
+    assert_eq!(theirs.len(), 7);
+    conflux
+        .expect_trust(DeviceTrust::Verified, RecoveryStatus::Disabled)
+        .await;
+    conflux.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs CONFLUX_TEST_HOMESERVER"]
+async fn another_device_asks_to_verify_this_one() {
+    incoming_verification(true).await;
+}
+
+/// The requesting device waits after the request is accepted, so Conflux
+/// starts the emoji exchange itself.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs CONFLUX_TEST_HOMESERVER"]
+async fn another_device_asks_but_leaves_the_start_to_this_one() {
+    incoming_verification(false).await;
+}
+
+async fn incoming_verification(other_starts: bool) {
+    let hs = homeserver();
+    let user = unique("incoming");
+    register(&hs, &user).await;
+    let other = OtherDevice::sign_in(&hs, &user).await;
+
+    let conflux = Conflux::sign_in(&hs, &user);
+    conflux
+        .expect_trust(DeviceTrust::Unverified, RecoveryStatus::Disabled)
+        .await;
+
+    let own = other.client.user_id().unwrap().to_owned();
+    let identity = other
+        .client
+        .encryption()
+        .get_user_identity(&own)
+        .await
+        .unwrap()
+        .expect("own identity");
+    let request = identity.request_verification().await.unwrap();
+    let other_side = tokio::spawn(other_side(request, other_starts));
+
+    let incoming = conflux
+        .stage("incoming request", |s| {
+            matches!(s, VerificationStage::Incoming { .. })
+        })
+        .await;
+    assert_eq!(
+        incoming,
+        VerificationStage::Incoming {
+            device: "Other device".into()
+        }
+    );
+    conflux.handle.send(BackendCommand::AcceptVerification);
+    let compare = conflux
+        .stage("emojis", |s| matches!(s, VerificationStage::Compare { .. }))
+        .await;
+    conflux
+        .handle
+        .send(BackendCommand::ConfirmVerification(true));
+    conflux
+        .stage("done", |s| *s == VerificationStage::Done)
+        .await;
+    let theirs = tokio::time::timeout(STEP, other_side)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(emoji_symbols(&compare), theirs);
+    conflux
+        .expect_trust(DeviceTrust::Verified, RecoveryStatus::Disabled)
+        .await;
+    conflux.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs CONFLUX_TEST_HOMESERVER"]
+async fn recovery_set_up_here_unlocks_a_second_device() {
+    let hs = homeserver();
+    let user = unique("setup");
+    register(&hs, &user).await;
+
+    // The first sign-in creates the cross-signing identity, so this device
+    // starts verified, with recovery not yet set up.
+    let first = Conflux::sign_in(&hs, &user);
+    first
+        .expect_trust(DeviceTrust::Verified, RecoveryStatus::Disabled)
+        .await;
+    first.handle.send(BackendCommand::EnableRecovery);
+    let key = first
+        .expect("new recovery key", |e| match e {
+            BackendEvent::RecoveryKey(key) => Some(key.clone()),
+            BackendEvent::RecoveryFailed(reason) => panic!("enabling recovery: {reason}"),
+            _ => None,
+        })
+        .await;
+    first
+        .expect_trust(DeviceTrust::Verified, RecoveryStatus::Enabled)
+        .await;
+    first.stop().await;
+
+    let second = Conflux::sign_in(&hs, &user);
+    second
+        .expect_trust(DeviceTrust::Unverified, RecoveryStatus::Incomplete)
+        .await;
+    second.handle.send(BackendCommand::Recover(key));
+    second
+        .expect_trust(DeviceTrust::Verified, RecoveryStatus::Enabled)
+        .await;
+    second.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs CONFLUX_TEST_HOMESERVER"]
+async fn mismatched_emojis_cancel_the_verification() {
+    let hs = homeserver();
+    let user = unique("mismatch");
+    register(&hs, &user).await;
+    let mut other = OtherDevice::sign_in(&hs, &user).await;
+
+    let conflux = Conflux::sign_in(&hs, &user);
+    conflux
+        .expect_trust(DeviceTrust::Unverified, RecoveryStatus::Disabled)
+        .await;
+    conflux.handle.send(BackendCommand::StartVerification);
+    let request = tokio::time::timeout(STEP, other.requests.recv())
+        .await
+        .expect("no request reached the other device")
+        .unwrap();
+    // The other side panics when the flow is cancelled; that is expected.
+    let _other_side = tokio::spawn(other_side(request, false));
+
+    conflux
+        .stage("emojis", |s| matches!(s, VerificationStage::Compare { .. }))
+        .await;
+    conflux
+        .handle
+        .send(BackendCommand::ConfirmVerification(false));
+    let reason = conflux
+        .expect("cancellation", |e| match e {
+            BackendEvent::Verification(VerificationStage::Cancelled(reason)) => {
+                Some(reason.clone())
+            }
+            BackendEvent::Verification(VerificationStage::Done) => {
+                panic!("mismatched emojis verified the device")
+            }
+            _ => None,
+        })
+        .await;
+    assert!(reason.contains("did not match"), "{reason}");
+    conflux.stop().await;
+}

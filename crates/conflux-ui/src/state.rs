@@ -4,8 +4,8 @@
 use async_channel::Sender;
 use conflux_core::{
     AccountHandle, AccountId, BackendCommand, BackendEvent, BackendTask, ConversationId,
-    ConversationList, LoginRequest, Protocol, Runtime, StartMode, Storage, Timeline, Timelines,
-    account_channels,
+    ConversationList, EncryptionStatus, LoginRequest, Protocol, Runtime, StartMode, Storage,
+    Timeline, Timelines, VerificationStage, account_channels,
 };
 use gpui::{Context, EventEmitter, Task};
 
@@ -14,6 +14,19 @@ pub enum Connection {
     Connecting,
     Online,
     Offline(String),
+}
+
+/// Progress of a recovery step started from the UI.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum RecoveryTask {
+    #[default]
+    Idle,
+    Unlocking,
+    Enabling,
+    Unlocked,
+    /// Recovery was set up; the key is shown once.
+    NewKey(String),
+    Failed(String),
 }
 
 pub struct Account {
@@ -28,6 +41,11 @@ pub struct Account {
     pub signing_in: bool,
     pub conversations: ConversationList,
     pub timelines: Timelines,
+    /// `None` until the backend reports it; XMPP never does yet.
+    pub encryption: Option<EncryptionStatus>,
+    /// The device verification being shown, if any.
+    pub verification: Option<VerificationStage>,
+    pub recovery: RecoveryTask,
     handle: AccountHandle,
     /// The backend task; `None` for demo accounts, or once shutdown took it.
     task: Option<BackendTask>,
@@ -131,6 +149,9 @@ impl ChatState {
             signing_in,
             conversations: ConversationList::default(),
             timelines: Timelines::default(),
+            encryption: None,
+            verification: None,
+            recovery: RecoveryTask::Idle,
             handle,
             task: Some(task),
         });
@@ -246,6 +267,93 @@ impl ChatState {
         cx.notify();
     }
 
+    /// Sends a command to one account and applies `local` to it at once,
+    /// so the UI reflects the request before the backend answers.
+    fn command(
+        &mut self,
+        account: &AccountId,
+        command: Option<BackendCommand>,
+        local: impl FnOnce(&mut Account),
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(account) = self.account_mut(account) {
+            if let Some(command) = command {
+                account.send(command);
+            }
+            local(account);
+            cx.notify();
+        }
+    }
+
+    pub fn recover(&mut self, account: &AccountId, key: String, cx: &mut Context<Self>) {
+        self.command(
+            account,
+            Some(BackendCommand::Recover(key)),
+            |a| a.recovery = RecoveryTask::Unlocking,
+            cx,
+        );
+    }
+
+    pub fn enable_recovery(&mut self, account: &AccountId, cx: &mut Context<Self>) {
+        self.command(
+            account,
+            Some(BackendCommand::EnableRecovery),
+            |a| a.recovery = RecoveryTask::Enabling,
+            cx,
+        );
+    }
+
+    pub fn clear_recovery(&mut self, account: &AccountId, cx: &mut Context<Self>) {
+        self.command(account, None, |a| a.recovery = RecoveryTask::Idle, cx);
+    }
+
+    pub fn start_verification(&mut self, account: &AccountId, cx: &mut Context<Self>) {
+        self.command(
+            account,
+            Some(BackendCommand::StartVerification),
+            |a| a.verification = Some(VerificationStage::Waiting),
+            cx,
+        );
+    }
+
+    pub fn accept_verification(&mut self, account: &AccountId, cx: &mut Context<Self>) {
+        self.command(
+            account,
+            Some(BackendCommand::AcceptVerification),
+            |a| a.verification = Some(VerificationStage::Starting),
+            cx,
+        );
+    }
+
+    pub fn confirm_verification(
+        &mut self,
+        account: &AccountId,
+        matches: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.command(
+            account,
+            Some(BackendCommand::ConfirmVerification(matches)),
+            |_| {},
+            cx,
+        );
+    }
+
+    /// Closes the verification dialog, cancelling the flow if it is still
+    /// running.
+    pub fn close_verification(&mut self, account: &AccountId, cx: &mut Context<Self>) {
+        let running = self
+            .account(account)
+            .and_then(|a| a.verification.as_ref())
+            .is_some_and(|stage| !stage.is_finished());
+        self.command(
+            account,
+            running.then_some(BackendCommand::CancelVerification),
+            |a| a.verification = None,
+            cx,
+        );
+    }
+
     pub fn dismiss_error(&mut self, cx: &mut Context<Self>) {
         self.error = None;
         cx.notify();
@@ -271,7 +379,21 @@ impl ChatState {
     }
 
     /// Adds an account with no backend and feeds it canned events.
+    /// Feeds one canned event to the first account of `protocol`.
     #[cfg(feature = "demo")]
+    pub fn demo_event(&mut self, protocol: Protocol, event: BackendEvent, cx: &mut Context<Self>) {
+        if let Some(id) = self
+            .accounts
+            .iter()
+            .find(|a| a.protocol == protocol)
+            .map(|a| a.id.clone())
+        {
+            self.apply(id, event, cx);
+            cx.notify();
+        }
+    }
+
+    #[cfg(any(test, feature = "demo"))]
     pub fn add_demo_account(
         &mut self,
         protocol: Protocol,
@@ -295,6 +417,9 @@ impl ChatState {
             signing_in: false,
             conversations: ConversationList::default(),
             timelines: Timelines::default(),
+            encryption: None,
+            verification: None,
+            recovery: RecoveryTask::Idle,
             handle,
             task: None,
         });
@@ -387,8 +512,111 @@ impl ChatState {
                 timeline.loading_older = false;
                 cx.emit(ChatEvent::TimelineChanged(id, conversation));
             }
-            BackendEvent::Error(message) => self.error = Some(message),
+            BackendEvent::Error(message) => {
+                // A failed verification start leaves its dialog waiting.
+                if account.verification == Some(VerificationStage::Waiting) {
+                    account.verification = None;
+                }
+                self.error = Some(message);
+            }
+            BackendEvent::Encryption(status) => account.encryption = Some(status),
+            BackendEvent::Verification(stage) => {
+                // The end of a flow the user already closed needs no dialog.
+                if !(stage.is_finished() && account.verification.is_none()) {
+                    account.verification = Some(stage);
+                }
+            }
+            BackendEvent::RecoveryKey(key) => account.recovery = RecoveryTask::NewKey(key),
+            BackendEvent::RecoveryUnlocked => account.recovery = RecoveryTask::Unlocked,
+            BackendEvent::RecoveryFailed(reason) => account.recovery = RecoveryTask::Failed(reason),
             BackendEvent::LoggedOut => self.remove_account(&id),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use conflux_core::{DeviceTrust, EncryptionStatus, RecoveryStatus};
+    use gpui::{AppContext as _, TestAppContext};
+
+    fn stage(chat: &ChatState, id: &AccountId) -> Option<VerificationStage> {
+        chat.account(id).unwrap().verification.clone()
+    }
+
+    #[gpui::test]
+    fn verification_dialog_follows_backend_and_user(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path(), false).unwrap();
+        let chat = cx.new(|cx| ChatState::new(storage, cx));
+        chat.update(cx, |chat, cx| {
+            let id = chat.add_demo_account(Protocol::Matrix, "@me:example.org", vec![], cx);
+            assert_eq!(chat.account(&id).unwrap().encryption, None);
+            let status = EncryptionStatus {
+                device: DeviceTrust::Unverified,
+                recovery: RecoveryStatus::Incomplete,
+            };
+            chat.apply(id.clone(), BackendEvent::Encryption(status), cx);
+            assert_eq!(chat.account(&id).unwrap().encryption, Some(status));
+
+            let incoming = VerificationStage::Incoming {
+                device: "Phone".into(),
+            };
+            chat.apply(id.clone(), BackendEvent::Verification(incoming.clone()), cx);
+            assert_eq!(stage(chat, &id), Some(incoming));
+
+            // Declining closes the dialog, and the cancellation the backend
+            // then reports does not reopen it.
+            chat.close_verification(&id, cx);
+            assert_eq!(stage(chat, &id), None);
+            let cancelled = VerificationStage::Cancelled("Verification cancelled.".into());
+            chat.apply(
+                id.clone(),
+                BackendEvent::Verification(cancelled.clone()),
+                cx,
+            );
+            assert_eq!(stage(chat, &id), None);
+
+            // A cancellation from the other side while the dialog is open shows.
+            chat.start_verification(&id, cx);
+            assert_eq!(stage(chat, &id), Some(VerificationStage::Waiting));
+            chat.apply(
+                id.clone(),
+                BackendEvent::Verification(cancelled.clone()),
+                cx,
+            );
+            assert_eq!(stage(chat, &id), Some(cancelled));
+            chat.close_verification(&id, cx);
+
+            // A failed start closes the waiting dialog and shows the error.
+            chat.start_verification(&id, cx);
+            chat.apply(id.clone(), BackendEvent::Error("no identity".into()), cx);
+            assert_eq!(stage(chat, &id), None);
+            assert_eq!(chat.error.as_deref(), Some("no identity"));
+        });
+    }
+
+    #[gpui::test]
+    fn recovery_progress_is_tracked(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path(), false).unwrap();
+        let chat = cx.new(|cx| ChatState::new(storage, cx));
+        chat.update(cx, |chat, cx| {
+            let id = chat.add_demo_account(Protocol::Matrix, "@me:example.org", vec![], cx);
+            let recovery = |chat: &ChatState| chat.account(&id).unwrap().recovery.clone();
+            chat.recover(&id, "key".into(), cx);
+            assert_eq!(recovery(chat), RecoveryTask::Unlocking);
+            chat.apply(id.clone(), BackendEvent::RecoveryFailed("wrong".into()), cx);
+            assert_eq!(recovery(chat), RecoveryTask::Failed("wrong".into()));
+            chat.recover(&id, "key".into(), cx);
+            chat.apply(id.clone(), BackendEvent::RecoveryUnlocked, cx);
+            assert_eq!(recovery(chat), RecoveryTask::Unlocked);
+            chat.enable_recovery(&id, cx);
+            assert_eq!(recovery(chat), RecoveryTask::Enabling);
+            chat.apply(id.clone(), BackendEvent::RecoveryKey("EsT".into()), cx);
+            assert_eq!(recovery(chat), RecoveryTask::NewKey("EsT".into()));
+            chat.clear_recovery(&id, cx);
+            assert_eq!(recovery(chat), RecoveryTask::Idle);
+        });
     }
 }

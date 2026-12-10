@@ -7,7 +7,10 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use conflux_core::Storage;
+use conflux_core::{
+    BackendEvent, DeviceTrust, EncryptionStatus, Protocol, RecoveryStatus, SasEmoji, Storage,
+    VerificationStage,
+};
 use conflux_ui::{ChatState, ConfluxApp, PlatformHooks};
 use gpui::{AppContext as _, HeadlessAppContext, WindowAppearance, px, size};
 
@@ -18,6 +21,19 @@ struct Shot {
     dark: bool,
     demo: bool,
     open: bool,
+    security: Security,
+}
+
+/// Which encryption prompt a shot shows.
+#[derive(Clone, Copy, PartialEq)]
+enum Security {
+    None,
+    /// The "verify this device" banner and dialog, with a wrong key entered.
+    Unlock,
+    /// Comparing emojis with another device.
+    Emojis,
+    /// A newly created recovery key.
+    NewKey,
 }
 
 const SHOTS: &[Shot] = &[
@@ -28,6 +44,7 @@ const SHOTS: &[Shot] = &[
         dark: false,
         demo: true,
         open: true,
+        security: Security::None,
     },
     Shot {
         name: "desktop-dark",
@@ -36,6 +53,7 @@ const SHOTS: &[Shot] = &[
         dark: true,
         demo: true,
         open: true,
+        security: Security::None,
     },
     Shot {
         name: "phone-list",
@@ -44,6 +62,7 @@ const SHOTS: &[Shot] = &[
         dark: false,
         demo: true,
         open: false,
+        security: Security::None,
     },
     Shot {
         name: "phone-chat",
@@ -52,6 +71,7 @@ const SHOTS: &[Shot] = &[
         dark: true,
         demo: true,
         open: true,
+        security: Security::None,
     },
     Shot {
         name: "login",
@@ -60,8 +80,75 @@ const SHOTS: &[Shot] = &[
         dark: false,
         demo: false,
         open: false,
+        security: Security::None,
+    },
+    Shot {
+        name: "verify-device",
+        width: 1100.,
+        height: 700.,
+        dark: false,
+        demo: true,
+        open: true,
+        security: Security::Unlock,
+    },
+    Shot {
+        name: "phone-emojis",
+        width: 390.,
+        height: 800.,
+        dark: true,
+        demo: true,
+        open: false,
+        security: Security::Emojis,
+    },
+    Shot {
+        name: "recovery-key",
+        width: 900.,
+        height: 640.,
+        dark: true,
+        demo: true,
+        open: false,
+        security: Security::NewKey,
     },
 ];
+
+/// Canned events for a shot's encryption prompt.
+fn security_events(security: Security) -> Vec<BackendEvent> {
+    let status = |device, recovery| BackendEvent::Encryption(EncryptionStatus { device, recovery });
+    match security {
+        Security::None => vec![],
+        Security::Unlock => vec![
+            status(DeviceTrust::Unverified, RecoveryStatus::Incomplete),
+            BackendEvent::RecoveryFailed("That recovery key or passphrase is not correct.".into()),
+        ],
+        Security::Emojis => {
+            let emoji = |symbol: &str, name: &str| SasEmoji {
+                symbol: symbol.into(),
+                name: name.into(),
+            };
+            vec![
+                status(DeviceTrust::Unverified, RecoveryStatus::Disabled),
+                BackendEvent::Verification(VerificationStage::Compare {
+                    emojis: vec![
+                        emoji("🐶", "Dog"),
+                        emoji("🔑", "Key"),
+                        emoji("🌵", "Cactus"),
+                        emoji("🚀", "Rocket"),
+                        emoji("🎸", "Guitar"),
+                        emoji("☂️", "Umbrella"),
+                        emoji("🍌", "Banana"),
+                    ],
+                    decimals: [1234, 5678, 9012],
+                }),
+            ]
+        }
+        Security::NewKey => vec![
+            status(DeviceTrust::Verified, RecoveryStatus::Enabled),
+            BackendEvent::RecoveryKey(
+                "EsTc 4Mkf Ra8e Gk2Q P1gr L6dY h9Wn Vb3x Jq5T u7Zs Ae2K m4Cy".into(),
+            ),
+        ],
+    }
+}
 
 fn main() -> anyhow::Result<()> {
     let out = PathBuf::from(
@@ -91,9 +178,15 @@ fn main() -> anyhow::Result<()> {
         let window = cx.open_window(size(px(shot.width), px(shot.height)), |window, cx| {
             let chat = cx.new(|cx| ChatState::new(storage, cx));
             let room = shot.demo.then(|| conflux_ui::demo::populate(&chat, cx));
+            for event in security_events(shot.security) {
+                chat.update(cx, |chat, cx| chat.demo_event(Protocol::Matrix, event, cx));
+            }
             let view = cx.new(|cx| ConfluxApp::new(chat, PlatformHooks::default(), window, cx));
             if let Some(room) = room.filter(|_| shot.open) {
                 view.update(cx, |view, cx| view.demo_open(room, cx));
+            }
+            if shot.security == Security::Unlock {
+                view.update(cx, |view, cx| view.demo_verify(cx));
             }
             cx.new(|cx| gpui_base::Root::new(view, window, cx))
         })?;

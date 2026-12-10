@@ -170,3 +170,70 @@ pub fn now_ms() -> i64 {
         .map(|d| d.as_millis() as i64)
         .unwrap_or_default()
 }
+
+/// Whether the account's own cross-signing identity vouches for this device.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DeviceTrust {
+    #[default]
+    Unknown,
+    Verified,
+    Unverified,
+}
+
+/// Whether the account keeps its encryption secrets in server-side storage,
+/// unlocked by a recovery key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RecoveryStatus {
+    #[default]
+    Unknown,
+    /// Set up, and this device holds every secret.
+    Enabled,
+    /// Not set up for this account.
+    Disabled,
+    /// Set up, but this device lacks some secrets: enter the recovery key.
+    Incomplete,
+}
+
+/// End-to-end encryption state of one account on this device.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EncryptionStatus {
+    pub device: DeviceTrust,
+    pub recovery: RecoveryStatus,
+}
+
+/// One emoji of a short authentication string.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SasEmoji {
+    pub symbol: String,
+    pub name: String,
+}
+
+/// One step of verifying this device with another of the user's devices.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VerificationStage {
+    /// Another device asked to verify this one; accept or decline.
+    Incoming {
+        device: String,
+    },
+    /// This device asked; waiting for another device to accept.
+    Waiting,
+    /// Both sides agreed; the emoji exchange is starting.
+    Starting,
+    /// Compare these with the other device. `emojis` is empty when the other
+    /// device only supports numbers.
+    Compare {
+        emojis: Vec<SasEmoji>,
+        decimals: [u16; 3],
+    },
+    /// This side confirmed a match; waiting for the other device.
+    Confirmed,
+    Done,
+    Cancelled(String),
+}
+
+impl VerificationStage {
+    /// `true` once the flow has ended either way.
+    pub fn is_finished(&self) -> bool {
+        matches!(self, Self::Done | Self::Cancelled(_))
+    }
+}

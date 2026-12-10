@@ -10,7 +10,9 @@ use std::future::Future;
 
 use async_channel::{Receiver, Sender};
 
-use crate::model::{AccountId, Conversation, ConversationId, Message};
+use crate::model::{
+    AccountId, Conversation, ConversationId, EncryptionStatus, Message, VerificationStage,
+};
 use crate::storage::Storage;
 
 /// Something a backend reports to the UI.
@@ -45,6 +47,16 @@ pub enum BackendEvent {
     HistoryExhausted(ConversationId),
     /// A non-fatal error worth showing to the user.
     Error(String),
+    /// This device's encryption state changed (Matrix).
+    Encryption(EncryptionStatus),
+    /// A device verification started, moved on, or ended (Matrix).
+    Verification(VerificationStage),
+    /// Recovery was set up. Show this key once so the user can save it.
+    RecoveryKey(String),
+    /// The recovery key unlocked secret storage.
+    RecoveryUnlocked,
+    /// Unlocking with a recovery key, or setting up recovery, failed.
+    RecoveryFailed(String),
     /// The account logged out; the backend task has ended.
     LoggedOut,
 }
@@ -64,6 +76,19 @@ pub enum BackendCommand {
     MarkRead(ConversationId),
     /// Join a Matrix room (id or alias) or an XMPP MUC (bare JID).
     Join(String),
+    /// Unlock secret storage with a recovery key or passphrase, which also
+    /// verifies this device (Matrix).
+    Recover(String),
+    /// Set up recovery; answered by `RecoveryKey` or `RecoveryFailed` (Matrix).
+    EnableRecovery,
+    /// Ask the user's other devices to verify this one (Matrix).
+    StartVerification,
+    /// Accept an incoming verification request (Matrix).
+    AcceptVerification,
+    /// The user compared the emojis: `true` if they match (Matrix).
+    ConfirmVerification(bool),
+    /// Decline or abandon the current verification (Matrix).
+    CancelVerification,
     /// Log out on the server and delete local data and secrets.
     Logout,
     /// Stop the task but keep the session for the next start.

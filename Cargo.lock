@@ -1456,6 +1456,7 @@ dependencies = [
  "anyhow",
  "async-channel",
  "conflux-core",
+ "env_logger",
  "eyeball-im",
  "futures-util",
  "getrandom 0.3.4",
@@ -1464,6 +1465,7 @@ dependencies = [
  "matrix-sdk-ui",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "webpki-root-certs",
 ]

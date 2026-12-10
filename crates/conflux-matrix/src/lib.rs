@@ -5,6 +5,7 @@
 //! list, and keeps one [`Timeline`] per open conversation.
 
 mod convert;
+mod crypto;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -13,19 +14,26 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result, anyhow};
 use conflux_core::{
-    BackendCommand, BackendContext, BackendEvent, ConversationId, EventSink, LoginRequest,
-    Protocol, StartMode, Storage, StoredAccount, secret_keys,
+    BackendCommand, BackendContext, BackendEvent, ConversationId, EncryptionStatus, EventSink,
+    LoginRequest, Protocol, StartMode, Storage, StoredAccount, VerificationStage, secret_keys,
 };
 use eyeball_im::Vector;
 use futures_util::StreamExt as _;
 use matrix_sdk::authentication::matrix::MatrixSession;
+use matrix_sdk::encryption::recovery::RecoveryError;
+use matrix_sdk::encryption::secret_storage::SecretStorageError;
+use matrix_sdk::encryption::verification::{VerificationRequest, VerificationRequestState};
+use matrix_sdk::encryption::{BackupDownloadStrategy, EncryptionSettings};
+use matrix_sdk::event_handler::EventHandlerHandle;
 use matrix_sdk::ruma::api::client::receipt::create_receipt::v3::ReceiptType;
+use matrix_sdk::ruma::events::key::verification::request::ToDeviceKeyVerificationRequestEvent;
 use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
 use matrix_sdk::ruma::{OwnedRoomId, RoomOrAliasId, UserId};
 use matrix_sdk::{Client, Room};
 use matrix_sdk_ui::room_list_service::filters::new_filter_non_left;
 use matrix_sdk_ui::sync_service::{self, SyncService};
 use matrix_sdk_ui::timeline::{RoomExt as _, Timeline, TimelineItem};
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 /// Rooms loaded per page of the room list.
@@ -137,6 +145,13 @@ async fn build_client(server: &str, store_dir: &Path, passphrase: &str) -> Resul
         .server_name_or_homeserver_url(server)
         .sqlite_store(store_dir, Some(passphrase))
         .handle_refresh_tokens()
+        // Set up cross-signing and key backup for accounts that lack them,
+        // and fetch keys from the backup for messages that fail to decrypt.
+        .with_encryption_settings(EncryptionSettings {
+            auto_enable_cross_signing: true,
+            auto_enable_backups: true,
+            backup_download_strategy: BackupDownloadStrategy::AfterDecryptionFailure,
+        })
         .build()
         .await
         .with_context(|| format!("cannot reach homeserver {server}"))
@@ -163,11 +178,22 @@ struct OpenTimeline {
     task: JoinHandle<()>,
 }
 
+/// A device verification in progress and the task reporting its stages.
+struct Flow {
+    request: VerificationRequest,
+    task: JoinHandle<()>,
+}
+
 struct Session {
     client: Client,
     ctx: BackendContext,
     sync: Arc<SyncService>,
     timelines: HashMap<ConversationId, OpenTimeline>,
+    encryption: EncryptionStatus,
+    verification: Option<Flow>,
+    /// Verification requests other devices sent to this one.
+    incoming: mpsc::UnboundedReceiver<VerificationRequest>,
+    incoming_handler: EventHandlerHandle,
 }
 
 impl Session {
@@ -179,11 +205,30 @@ impl Session {
             .build()
             .await
             .context("starting sync")?;
+        let (incoming_tx, incoming) = mpsc::unbounded_channel();
+        let incoming_handler = client.add_event_handler(
+            move |event: ToDeviceKeyVerificationRequestEvent, client: Client| {
+                let incoming = incoming_tx.clone();
+                async move {
+                    let request = client
+                        .encryption()
+                        .get_verification_request(&event.sender, &event.content.transaction_id)
+                        .await;
+                    if let Some(request) = request {
+                        let _ = incoming.send(request);
+                    }
+                }
+            },
+        );
         Ok(Self {
             client,
             ctx,
             sync: Arc::new(sync),
             timelines: HashMap::new(),
+            encryption: EncryptionStatus::default(),
+            verification: None,
+            incoming,
+            incoming_handler,
         })
     }
 
@@ -200,6 +245,12 @@ impl Session {
         self.sync.start().await;
         let mut sync_state = self.sync.state();
         let mut session_changes = self.client.subscribe_to_session_changes();
+        let encryption = self.client.encryption();
+        let mut device_trust = encryption.verification_state();
+        let mut recovery_state = pin!(encryption.recovery().state_stream());
+        self.encryption.device = crypto::device_trust(device_trust.get());
+        self.encryption.recovery = crypto::recovery_status(encryption.recovery().state());
+        events.send(BackendEvent::Encryption(self.encryption));
 
         let room_list_service = self.sync.room_list_service();
         let all_rooms = room_list_service.all_rooms().await?;
@@ -249,6 +300,22 @@ impl Session {
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => self.save_session(),
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => {}
+                    }
+                }
+                Some(trust) = device_trust.next() => {
+                    self.encryption.device = crypto::device_trust(trust);
+                    events.send(BackendEvent::Encryption(self.encryption));
+                }
+                Some(state) = recovery_state.next() => {
+                    self.encryption.recovery = crypto::recovery_status(state);
+                    events.send(BackendEvent::Encryption(self.encryption));
+                }
+                Some(request) = self.incoming.recv() => {
+                    if request.is_self_verification() {
+                        self.follow(request);
+                    } else {
+                        // Verifying other users is not supported yet.
+                        log::info!("ignoring verification request from {}", request.other_user_id());
                     }
                 }
                 command = self.ctx.commands.recv() => {
@@ -314,9 +381,109 @@ impl Session {
                     .map_err(|_| anyhow!("not a room ID or alias: {target}"))?;
                 self.client.join_room_by_id_or_alias(target, &[]).await?;
             }
+            BackendCommand::Recover(key) => {
+                let client = self.client.clone();
+                let events = self.ctx.events.clone();
+                tokio::spawn(async move {
+                    match client.encryption().recovery().recover(key.trim()).await {
+                        Ok(()) => events.send(BackendEvent::RecoveryUnlocked),
+                        Err(e) => {
+                            log::warn!("recovery failed: {e:#}");
+                            events.send(BackendEvent::RecoveryFailed(recovery_error(&e)))
+                        }
+                    };
+                });
+            }
+            BackendCommand::EnableRecovery => {
+                let client = self.client.clone();
+                let events = self.ctx.events.clone();
+                tokio::spawn(async move {
+                    match client.encryption().recovery().enable().await {
+                        Ok(key) => events.send(BackendEvent::RecoveryKey(key)),
+                        Err(e) => {
+                            log::warn!("enabling recovery failed: {e:#}");
+                            events.send(BackendEvent::RecoveryFailed(recovery_error(&e)))
+                        }
+                    };
+                });
+            }
+            BackendCommand::StartVerification => {
+                let encryption = self.client.encryption();
+                let own = self
+                    .client
+                    .user_id()
+                    .ok_or_else(|| anyhow!("not signed in"))?;
+                let identity = encryption.get_user_identity(own).await?.ok_or_else(|| {
+                    anyhow!("this account has no cross-signing identity yet; set up recovery first")
+                })?;
+                let request = identity.request_verification().await?;
+                self.follow(request);
+            }
+            BackendCommand::AcceptVerification => {
+                if let Some(flow) = &self.verification {
+                    flow.request.accept().await?;
+                }
+            }
+            BackendCommand::ConfirmVerification(matches) => {
+                let sas = self
+                    .verification
+                    .as_ref()
+                    .and_then(|flow| match flow.request.state() {
+                        VerificationRequestState::Transitioned { verification, .. } => {
+                            verification.sas()
+                        }
+                        _ => None,
+                    });
+                let sas = sas.ok_or_else(|| anyhow!("no emoji verification in progress"))?;
+                if matches {
+                    sas.confirm().await?;
+                } else {
+                    sas.mismatch().await?;
+                }
+            }
+            BackendCommand::CancelVerification => self.cancel_verification().await,
             BackendCommand::Logout | BackendCommand::Shutdown => unreachable!(),
         }
         Ok(())
+    }
+
+    /// Makes `request` the current verification, replacing any earlier one.
+    fn follow(&mut self, request: VerificationRequest) {
+        if let Some(old) = self.verification.take() {
+            old.task.abort();
+            if !old.request.is_done() && !old.request.is_cancelled() {
+                let old = old.request;
+                tokio::spawn(async move {
+                    let _ = old.cancel().await;
+                });
+            }
+        }
+        let task = tokio::spawn(crypto::drive(request.clone(), self.ctx.events.clone()));
+        self.verification = Some(Flow { request, task });
+    }
+
+    async fn cancel_verification(&mut self) {
+        let Some(flow) = self.verification.take() else {
+            return;
+        };
+        flow.task.abort();
+        let result = match flow.request.state() {
+            VerificationRequestState::Transitioned { verification, .. } => match verification.sas()
+            {
+                Some(sas) => sas.cancel().await,
+                None => flow.request.cancel().await,
+            },
+            VerificationRequestState::Done | VerificationRequestState::Cancelled(_) => Ok(()),
+            _ => flow.request.cancel().await,
+        };
+        if let Err(e) = result {
+            log::warn!("cancelling verification: {e}");
+        }
+        self.ctx
+            .events
+            .send(BackendEvent::Verification(VerificationStage::Cancelled(
+                "Verification cancelled.".into(),
+            )));
     }
 
     /// Stores the current tokens so a restart can restore the session.
@@ -379,6 +546,9 @@ impl Session {
     }
 
     async fn logout(mut self) {
+        self.cancel_verification().await;
+        self.client
+            .remove_event_handler(self.incoming_handler.clone());
         self.close_timelines();
         self.sync.stop().await;
         if let Err(e) = self.client.matrix_auth().logout().await {
@@ -391,6 +561,11 @@ impl Session {
     }
 
     async fn shutdown(mut self) {
+        if let Some(flow) = self.verification.take() {
+            flow.task.abort();
+        }
+        self.client
+            .remove_event_handler(self.incoming_handler.clone());
         self.close_timelines();
         self.sync.stop().await;
     }
@@ -399,6 +574,20 @@ impl Session {
         for (_, open) in self.timelines.drain() {
             open.task.abort();
         }
+    }
+}
+
+/// A user-facing explanation of a failed recovery step.
+fn recovery_error(error: &RecoveryError) -> String {
+    match error {
+        RecoveryError::SecretStorage(SecretStorageError::SecretStorageKey(_)) => {
+            "That recovery key or passphrase is not correct.".into()
+        }
+        RecoveryError::BackupExistsOnServer => "This account already has a key backup that \
+            this device cannot open. Enter its recovery key instead, or reset it from \
+            another client."
+            .into(),
+        other => other.to_string(),
     }
 }
 
