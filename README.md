@@ -55,7 +55,7 @@ matrix-sdk bundles SQLite, and the TLS stack (aws-lc-rs) compiles C.
 ### Linux
 
 ```sh
-# Arch:          sudo pacman -S --needed base-devel cmake pkgconf dbus libxkbcommon wayland vulkan-icd-loader
+# Arch:          sudo pacman -S --needed base-devel cmake pkgconf dbus libxkbcommon libxkbcommon-x11 libxcb wayland vulkan-icd-loader
 # Debian/Ubuntu: sudo apt install build-essential cmake pkg-config libdbus-1-dev libxkbcommon-x11-dev libwayland-dev libvulkan1
 cargo run --release
 ```
