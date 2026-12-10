@@ -1414,6 +1414,7 @@ version = "0.1.0"
 dependencies = [
  "android-activity",
  "android_logger",
+ "async-channel",
  "conflux-core",
  "conflux-ui",
  "gpui-mobile",

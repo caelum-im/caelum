@@ -4,6 +4,11 @@
 // gpui-mobile is licensed GPL-3.0-or-later OR AGPL-3.0-or-later OR Apache-2.0;
 // Conflux uses it under GPL-3.0-or-later.
 //
+// Conflux changes: after the newline Enter commits has been sent, the activity
+// hears of it through onSoftEnter(), overridden by ConfluxActivity. Enter from a
+// key event or an editor action first ends the composition, so the newline
+// cannot replace the word being composed.
+//
 // The package and class name must stay as they are: gpui-mobile's Rust side
 // exports JNI functions named Java_dev_gpui_mobile_GpuiInputActivity_*.
 package dev.gpui.mobile;
@@ -74,6 +79,18 @@ public class GpuiInputActivity extends NativeActivity {
         return view;
     }
 
+    /**
+     * Whether to call {@link #onSoftEnter}. Enter reaches the native side as a
+     * typed newline, which a single-line field drops; this lets the app press
+     * Enter there.
+     */
+    protected boolean handlesSoftEnter() {
+        return false;
+    }
+
+    /** The keyboard pressed Enter; its newline has been sent to the native side. */
+    protected void onSoftEnter() {}
+
     public void gpuiShowKeyboard(int keyboardType, long session) {
         runOnUiThread(() -> {
             if (input == null) {
@@ -122,6 +139,8 @@ public class GpuiInputActivity extends NativeActivity {
         private long session;
         private int depth;
         private boolean marked;
+        /** Enter whose newline waits for the edit around it to be sent. */
+        private boolean enterPending;
 
         InputProxy() {
             super(GpuiInputActivity.this);
@@ -148,6 +167,7 @@ public class GpuiInputActivity extends NativeActivity {
             depth++;
             getText().clear();
             marked = false;
+            enterPending = false;
             session = nextSession;
             depth = 0;
         }
@@ -166,6 +186,10 @@ public class GpuiInputActivity extends NativeActivity {
                     text.clear();
                     depth--;
                 }
+            }
+            if (enterPending) {
+                enterPending = false;
+                onSoftEnter();
             }
         }
 
@@ -213,6 +237,10 @@ public class GpuiInputActivity extends NativeActivity {
                 @Override public boolean commitText(CharSequence text, int cursor) {
                     if (connectionSession != session) return false;
                     depth++;
+                    // Keyboards send Enter in a multi-line field as a lone newline.
+                    // A text area takes it as typed; after it is sent, the activity
+                    // hears of it too, for fields that submit on Enter.
+                    if ("\n".contentEquals(text) && handlesSoftEnter()) enterPending = true;
                     try { return super.commitText(text, cursor); }
                     finally { endEdit(); }
                 }
@@ -249,7 +277,10 @@ public class GpuiInputActivity extends NativeActivity {
                         return true;
                     }
                     if (event.getKeyCode() == KeyEvent.KEYCODE_ENTER) {
-                        if (event.getAction() == KeyEvent.ACTION_DOWN) commitText("\n", 1);
+                        if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                            finishComposingText();
+                            commitText("\n", 1);
+                        }
                         return true;
                     }
                     return super.sendKeyEvent(event);
@@ -261,6 +292,7 @@ public class GpuiInputActivity extends NativeActivity {
                         nativeIme(session, 4, "", 0, 0);
                         return true;
                     }
+                    finishComposingText();
                     return commitText("\n", 1);
                 }
             };

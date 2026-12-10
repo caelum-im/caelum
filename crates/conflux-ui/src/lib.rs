@@ -6,6 +6,7 @@
 //! [`PlatformHooks`], so this crate does not depend on gpui-mobile.
 
 mod app;
+mod keys;
 mod login;
 mod security;
 mod state;
@@ -38,6 +39,8 @@ pub struct Insets {
 pub struct PlatformHooks {
     pub safe_area: Option<Arc<dyn Fn() -> Insets>>,
     pub keyboard_height: Option<Arc<dyn Fn() -> f32>>,
+    /// Enter pressed on the soft keyboard, which reaches GPUI only as text.
+    pub soft_enter: Option<async_channel::Receiver<()>>,
 }
 
 impl PlatformHooks {
@@ -98,10 +101,12 @@ pub fn open_main_window(
         .detach();
     // Everything in the window, overlays included, inherits the root's font.
     let font = gpui_base::Theme::global(cx).tokens.typography.sans;
-    cx.open_window(options, |window, cx| {
+    let soft_enter = hooks.soft_enter.clone();
+    let window = cx.open_window(options, |window, cx| {
         let view = cx.new(|cx| ConfluxApp::new(chat, hooks, window, cx));
         cx.new(|cx| gpui::Styled::font_family(gpui_base::Root::new(view, window, cx), font))
     })?;
+    keys::install(window.into(), soft_enter, cx);
     cx.activate(true);
     Ok(())
 }

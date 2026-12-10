@@ -6,7 +6,7 @@
 
 #[cfg(target_os = "android")]
 mod android {
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use conflux_core::Storage;
     use conflux_ui::{Insets, PlatformHooks};
@@ -63,7 +63,29 @@ mod android {
         gpui_mobile::set_keyboard_height(height.max(0.));
     }
 
+    /// Enter presses from the soft keyboard, for the current window.
+    static SOFT_ENTER: Mutex<Option<async_channel::Sender<()>>> = Mutex::new(None);
+
+    /// Called by `im.conflux.app.ConfluxActivity` on the UI thread when the
+    /// soft keyboard sends Enter, after the text before it was handed over.
+    #[unsafe(no_mangle)]
+    extern "system" fn Java_im_conflux_app_ConfluxActivity_nativeSoftEnter(
+        _env: *mut std::ffi::c_void,
+        _class: *mut std::ffi::c_void,
+    ) {
+        if let Some(sender) = SOFT_ENTER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            sender.try_send(()).ok();
+        }
+    }
+
     fn hooks() -> PlatformHooks {
+        let (sender, soft_enter) = async_channel::unbounded();
+        // A recreated activity runs android_main again and replaces this.
+        *SOFT_ENTER.lock().unwrap_or_else(|e| e.into_inner()) = Some(sender);
         PlatformHooks {
             safe_area: Some(Arc::new(|| {
                 jni::platform()
@@ -80,6 +102,7 @@ mod android {
                     .unwrap_or_default()
             })),
             keyboard_height: Some(Arc::new(gpui_mobile::keyboard_height)),
+            soft_enter: Some(soft_enter),
         }
     }
 }

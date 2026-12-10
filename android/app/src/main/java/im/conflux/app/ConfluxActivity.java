@@ -10,7 +10,7 @@ import dev.gpui.mobile.GpuiInputActivity;
 
 /**
  * The Conflux activity: gpui-mobile's input activity plus soft-keyboard
- * height reporting. gpui-mobile reports the keyboard height on iOS only, so
+ * height reporting and Enter handling. gpui-mobile reports the keyboard height on iOS only, so
  * this listens for IME insets and hands the height, above the navigation bar
  * and in density-independent pixels, to the Rust side.
  */
@@ -43,5 +43,16 @@ public class ConfluxActivity extends GpuiInputActivity {
         }
     }
 
+    /** Enter also becomes a key press in the UI, so single-line fields can submit. */
+    @Override protected boolean handlesSoftEnter() {
+        return true;
+    }
+
+    @Override protected void onSoftEnter() {
+        nativeSoftEnter();
+    }
+
     private static native void nativeKeyboardHeight(float height);
+
+    private static native void nativeSoftEnter();
 }

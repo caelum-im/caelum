@@ -176,8 +176,8 @@ cargo run -p conflux-ui --features demo --example screenshots -- docs/screenshot
 - **Android TLS:** certificates are checked against the bundled Mozilla
   roots (webpki), not the system trust store. User-installed CAs are
   ignored.
-- **Android Enter key:** the soft keyboard's Enter key does not submit
-  single-line fields. Use the Sign in, Join and Send buttons.
+- **Android composer:** Enter starts a new line, as in most phone chat
+  apps; use the Send button to send.
 - **Android debug builds:** wgpu's debug object labels are switched off
   (see `Cargo.toml`), because they crash the emulator's Vulkan driver.
 
@@ -185,5 +185,5 @@ cargo run -p conflux-ui --features demo --example screenshots -- docs/screenshot
 
 Conflux is licensed under the [GNU General Public License v3.0 or later](LICENSE).
 The vendored `GpuiInputActivity.java` comes from gpui-mobile, which offers
-GPL-3.0-or-later among its licences. Conflux uses it under that licence; see
-the header of that file.
+GPL-3.0-or-later among its licences. Conflux uses it under that licence, with
+the changes listed in the header of that file.

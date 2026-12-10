@@ -14,6 +14,7 @@ crate-type = ["cdylib", "rlib"]
 [target.'cfg(target_os = "android")'.dependencies]
 conflux-ui.workspace = true
 conflux-core.workspace = true
+async-channel.workspace = true
 log.workspace = true
 gpui.workspace = true
 gpui-mobile = { workspace = true, default-features = false }

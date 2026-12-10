@@ -26,6 +26,9 @@ const WIDE_LAYOUT: f32 = 720.;
 const RAIL_WIDTH: f32 = 64.;
 const SIDEBAR_WIDTH: f32 = 300.;
 const CONVERSATION_ROW: f32 = 64.;
+/// Whether Enter sends in the composer. Phones follow the mobile convention:
+/// Enter starts a new line and the Send button sends.
+const ENTER_SENDS: bool = !cfg!(target_os = "android");
 /// Consecutive messages from one sender within this window share a header.
 const GROUP_WINDOW_MS: i64 = 5 * 60 * 1000;
 
@@ -57,7 +60,7 @@ impl ConfluxApp {
         let composer = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 6)
-                .submit_on_enter(true)
+                .submit_on_enter(ENTER_SENDS)
                 .placeholder("Message")
         });
         let join_input = cx.new(|cx| {
@@ -104,7 +107,10 @@ impl ConfluxApp {
                 &composer,
                 window,
                 |this, _, event: &InputEvent, window, cx| {
-                    if let InputEvent::PressEnter { shift: false, .. } = event {
+                    // gpui-base also reports the Enter that inserted a newline.
+                    if let InputEvent::PressEnter { shift: false, .. } = event
+                        && ENTER_SENDS
+                    {
                         this.send(window, cx);
                     }
                 },

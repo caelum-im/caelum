@@ -153,7 +153,13 @@ pub fn composer_field(
         .bg(palette.background)
         .text_color(palette.foreground)
         .styles(move |s| s.focused(move |f| f.border_color(ring)))
-        .child(Textarea::new(state))
+        .child(
+            div()
+                .key_context(crate::keys::MULTI_LINE)
+                .flex_1()
+                .min_w_0()
+                .child(Textarea::new(state)),
+        )
 }
 
 /// A round avatar with initials.
