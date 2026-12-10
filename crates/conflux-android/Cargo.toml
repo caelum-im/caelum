@@ -20,3 +20,6 @@ gpui.workspace = true
 gpui-mobile = { workspace = true, default-features = false }
 android-activity = { version = "0.6.1", features = ["native-activity"] }
 android_logger = "0.15"
+anyhow.workspace = true
+# The version gpui-mobile uses, for its JNI helpers.
+jni = "0.22"

@@ -5,6 +5,9 @@
 //! Android platform; the window opens once the native surface exists.
 
 #[cfg(target_os = "android")]
+mod keystore;
+
+#[cfg(target_os = "android")]
 mod android {
     use std::sync::{Arc, Mutex};
 
@@ -26,8 +29,10 @@ mod android {
             log::error!("no internal data path");
             return;
         };
-        // App-private storage; there is no OS keyring to use here.
-        let storage = match Storage::new(data_dir.join("conflux"), false) {
+        let _platform = jni::init_platform(&app);
+        // Secrets are sealed with a key in the Android Keystore.
+        let sealer = Arc::new(crate::keystore::KeystoreSealer);
+        let storage = match Storage::sealed(data_dir.join("conflux"), sealer) {
             Ok(storage) => storage,
             Err(e) => {
                 log::error!("cannot open storage: {e:#}");
@@ -35,7 +40,6 @@ mod android {
             }
         };
 
-        let _platform = jni::init_platform(&app);
         let Some(shared) = jni::shared_platform() else {
             log::error!("gpui-mobile platform unavailable");
             return;

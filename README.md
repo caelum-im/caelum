@@ -37,7 +37,8 @@ and Android. Written in Rust with [GPUI](https://www.gpui.rs/),
   - History from the server archive (MAM).
   - Stream Management.
 - Sessions persist. Passwords, tokens and store keys go in the OS keyring:
-  Secret Service on Linux, Credential Manager on Windows.
+  Secret Service on Linux, Credential Manager on Windows. On Android they are
+  encrypted with a key held in the Android Keystore.
 - Adaptive layout: three panes on wide windows, a stacked list/chat view on
   phones and narrow windows. Light and dark follow the system.
 
@@ -170,9 +171,8 @@ cargo run -p conflux-ui --features demo --example screenshots -- docs/screenshot
 - **XMPP:** no OMEMO, so messages are not end-to-end encrypted. No contact
   presence or subscription requests yet. Room bookmarks are stored locally.
 - **No media:** images, files and voice messages show as a placeholder line.
-- **Android secrets:** Android has no keyring here, so secrets are stored in
-  the app's private storage, unencrypted. Android Keystore support is
-  planned.
+- **Android secrets:** the Keystore key does not leave the device. If the
+  app's data is moved to another device, its accounts must sign in again.
 - **Android TLS:** certificates are checked against the bundled Mozilla
   roots (webpki), not the system trust store. User-installed CAs are
   ignored.

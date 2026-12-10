@@ -13,5 +13,5 @@ pub use backend::{
     StartMode, account_channels,
 };
 pub use model::*;
-pub use storage::{Storage, StoredAccount, secret_keys};
+pub use storage::{SecretSealer, Storage, StoredAccount, secret_keys};
 pub use store::{ConversationList, Timeline, Timelines};

@@ -2,9 +2,10 @@
 //!
 //! Non-secret account metadata lives in `accounts.json` under the data
 //! directory. Secrets (Matrix session tokens, store passphrases, XMPP
-//! passwords) go to the OS credential store on desktop. On Android, and on
-//! desktop when no credential store is reachable, they go to `secrets.json`
-//! in the app-private data directory with owner-only permissions.
+//! passwords) go to the OS credential store on desktop. On Android they go to
+//! `secrets.sealed`, encrypted by a [`SecretSealer`] whose key the Android
+//! Keystore holds. On desktop when no credential store is reachable, they go
+//! to `secrets.json` in the data directory with owner-only permissions.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -17,6 +18,15 @@ use serde::{Deserialize, Serialize};
 use crate::model::{AccountId, Protocol};
 
 const SERVICE: &str = "im.conflux.Conflux";
+const PLAIN_SECRETS: &str = "secrets.json";
+const SEALED_SECRETS: &str = "secrets.sealed";
+
+/// Encrypts the secrets file with a key the platform keeps out of reach of
+/// the app's files, such as a key in the Android Keystore.
+pub trait SecretSealer: Send + Sync {
+    fn seal(&self, plain: &[u8]) -> Result<Vec<u8>>;
+    fn open(&self, sealed: &[u8]) -> Result<Vec<u8>>;
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct StoredAccount {
@@ -37,6 +47,7 @@ pub struct Storage {
 struct Inner {
     root: PathBuf,
     use_keyring: bool,
+    sealer: Option<Arc<dyn SecretSealer>>,
     lock: std::sync::Mutex<()>,
 }
 
@@ -50,9 +61,35 @@ impl Storage {
             inner: Arc::new(Inner {
                 root,
                 use_keyring,
+                sealer: None,
                 lock: std::sync::Mutex::new(()),
             }),
         })
+    }
+
+    /// Storage rooted at `root` whose secrets file `sealer` encrypts. A
+    /// plaintext `secrets.json` left by an earlier version is moved into the
+    /// sealed file.
+    pub fn sealed(root: impl Into<PathBuf>, sealer: Arc<dyn SecretSealer>) -> Result<Self> {
+        let root = root.into();
+        fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
+        let storage = Self {
+            inner: Arc::new(Inner {
+                root,
+                use_keyring: false,
+                sealer: Some(sealer),
+                lock: std::sync::Mutex::new(()),
+            }),
+        };
+        if storage.inner.root.join(PLAIN_SECRETS).exists() {
+            let _guard = storage.inner.lock.lock().unwrap_or_else(|e| e.into_inner());
+            let secrets = storage.load_file_secrets();
+            match storage.store_file_secrets(&secrets) {
+                Ok(()) => log::info!("moved secrets into {SEALED_SECRETS}"),
+                Err(e) => log::error!("could not seal {PLAIN_SECRETS}, keeping it: {e:#}"),
+            }
+        }
+        Ok(storage)
     }
 
     /// The per-user data directory on desktop (`$XDG_DATA_HOME/conflux`,
@@ -126,7 +163,7 @@ impl Storage {
         let _guard = self.inner.lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut secrets = self.load_file_secrets();
         secrets.insert(secret_name(id, key), value.to_owned());
-        self.write_json("secrets.json", &secrets, true)
+        self.store_file_secrets(&secrets)
     }
 
     pub fn secret(&self, id: &AccountId, key: &str) -> Option<String> {
@@ -145,17 +182,53 @@ impl Storage {
         let _guard = self.inner.lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut secrets = self.load_file_secrets();
         if secrets.remove(&secret_name(id, key)).is_some()
-            && let Err(e) = self.write_json("secrets.json", &secrets, true)
+            && let Err(e) = self.store_file_secrets(&secrets)
         {
-            log::error!("could not update secrets.json: {e}");
+            log::error!("could not update the secrets file: {e:#}");
         }
     }
 
+    /// The secrets in the secrets file. With a sealer, a plaintext file not
+    /// yet moved into the sealed one is read as well.
     fn load_file_secrets(&self) -> BTreeMap<String, String> {
-        fs::read(self.inner.root.join("secrets.json"))
+        let plain = fs::read(self.inner.root.join(PLAIN_SECRETS))
             .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+            .and_then(|b| serde_json::from_slice(&b).ok());
+        let Some(sealer) = &self.inner.sealer else {
+            return plain.unwrap_or_default();
+        };
+        let mut secrets = plain.unwrap_or_default();
+        let path = self.inner.root.join(SEALED_SECRETS);
+        match fs::read(&path) {
+            Ok(sealed) => match sealer
+                .open(&sealed)
+                .and_then(|b| Ok(serde_json::from_slice::<BTreeMap<String, String>>(&b)?))
+            {
+                Ok(opened) => secrets.extend(opened),
+                // The key is gone, say after a restore to another device.
+                // The accounts sign in again; the next write replaces the file.
+                Err(e) => log::error!("cannot open {}: {e:#}", path.display()),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => log::error!("cannot read {}: {e}", path.display()),
+        }
+        secrets
+    }
+
+    fn store_file_secrets(&self, secrets: &BTreeMap<String, String>) -> Result<()> {
+        let Some(sealer) = &self.inner.sealer else {
+            return self.write_json(PLAIN_SECRETS, secrets, true);
+        };
+        let sealed = sealer.seal(&serde_json::to_vec(secrets)?)?;
+        let path = self.inner.root.join(SEALED_SECRETS);
+        let tmp = path.with_extension("sealed.tmp");
+        write_file(&tmp, &sealed, true)?;
+        fs::rename(&tmp, &path)?;
+        let plain = self.inner.root.join(PLAIN_SECRETS);
+        if plain.exists() {
+            fs::remove_file(&plain).with_context(|| format!("removing {}", plain.display()))?;
+        }
+        Ok(())
     }
 
     fn write_json<T: Serialize>(&self, name: &str, value: &T, private: bool) -> Result<()> {
@@ -303,5 +376,150 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    /// Reverses the bytes and adds a marker; fails while `broken` is set.
+    #[derive(Default)]
+    struct FakeSealer {
+        broken: std::sync::atomic::AtomicBool,
+    }
+
+    impl FakeSealer {
+        fn check(&self) -> Result<()> {
+            if self.broken.load(std::sync::atomic::Ordering::Relaxed) {
+                anyhow::bail!("key unavailable");
+            }
+            Ok(())
+        }
+    }
+
+    impl SecretSealer for FakeSealer {
+        fn seal(&self, plain: &[u8]) -> Result<Vec<u8>> {
+            self.check()?;
+            let mut out = b"sealed:".to_vec();
+            out.extend(plain.iter().rev());
+            Ok(out)
+        }
+
+        fn open(&self, sealed: &[u8]) -> Result<Vec<u8>> {
+            self.check()?;
+            let body = sealed.strip_prefix(b"sealed:").context("not sealed")?;
+            Ok(body.iter().rev().copied().collect())
+        }
+    }
+
+    fn sealed_file(dir: &Path) -> Vec<u8> {
+        fs::read(dir.join(SEALED_SECRETS)).unwrap()
+    }
+
+    #[test]
+    fn sealed_secrets_never_reach_disk_in_plaintext() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::sealed(dir.path(), Arc::new(FakeSealer::default())).unwrap();
+        let id = AccountId("one".into());
+        storage
+            .set_secret(&id, secret_keys::XMPP_PASSWORD, "hunter2")
+            .unwrap();
+        assert_eq!(
+            storage.secret(&id, secret_keys::XMPP_PASSWORD).as_deref(),
+            Some("hunter2")
+        );
+        assert!(!dir.path().join(PLAIN_SECRETS).exists());
+        let sealed = sealed_file(dir.path());
+        assert!(sealed.starts_with(b"sealed:"));
+        assert!(!String::from_utf8_lossy(&sealed).contains("hunter2"));
+
+        storage.delete_secret(&id, secret_keys::XMPP_PASSWORD);
+        assert!(storage.secret(&id, secret_keys::XMPP_PASSWORD).is_none());
+    }
+
+    #[test]
+    fn plaintext_secrets_move_into_the_sealed_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = AccountId("one".into());
+        Storage::new(dir.path(), false)
+            .unwrap()
+            .set_secret(&id, secret_keys::MATRIX_SESSION, "token")
+            .unwrap();
+        assert!(dir.path().join(PLAIN_SECRETS).exists());
+
+        let storage = Storage::sealed(dir.path(), Arc::new(FakeSealer::default())).unwrap();
+        assert!(!dir.path().join(PLAIN_SECRETS).exists());
+        assert!(sealed_file(dir.path()).starts_with(b"sealed:"));
+        assert_eq!(
+            storage.secret(&id, secret_keys::MATRIX_SESSION).as_deref(),
+            Some("token")
+        );
+    }
+
+    #[test]
+    fn a_failed_move_keeps_the_plaintext_until_sealing_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = AccountId("one".into());
+        Storage::new(dir.path(), false)
+            .unwrap()
+            .set_secret(&id, secret_keys::MATRIX_SESSION, "token")
+            .unwrap();
+
+        let sealer = Arc::new(FakeSealer::default());
+        sealer
+            .broken
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let storage = Storage::sealed(dir.path(), sealer.clone()).unwrap();
+        assert!(dir.path().join(PLAIN_SECRETS).exists());
+        assert_eq!(
+            storage.secret(&id, secret_keys::MATRIX_SESSION).as_deref(),
+            Some("token")
+        );
+        assert!(
+            storage
+                .set_secret(&id, secret_keys::XMPP_PASSWORD, "pw")
+                .is_err()
+        );
+
+        sealer
+            .broken
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        storage
+            .set_secret(&id, secret_keys::XMPP_PASSWORD, "pw")
+            .unwrap();
+        assert!(!dir.path().join(PLAIN_SECRETS).exists());
+        assert_eq!(
+            storage.secret(&id, secret_keys::MATRIX_SESSION).as_deref(),
+            Some("token")
+        );
+        assert_eq!(
+            storage.secret(&id, secret_keys::XMPP_PASSWORD).as_deref(),
+            Some("pw")
+        );
+    }
+
+    #[test]
+    fn a_lost_key_means_signing_in_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = AccountId("one".into());
+        let sealer = Arc::new(FakeSealer::default());
+        let storage = Storage::sealed(dir.path(), sealer.clone()).unwrap();
+        storage
+            .set_secret(&id, secret_keys::MATRIX_SESSION, "token")
+            .unwrap();
+
+        sealer
+            .broken
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(storage.secret(&id, secret_keys::MATRIX_SESSION).is_none());
+
+        // A new key replaces the unreadable file on the next write.
+        fs::write(dir.path().join(SEALED_SECRETS), b"garbage").unwrap();
+        sealer
+            .broken
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        storage
+            .set_secret(&id, secret_keys::MATRIX_SESSION, "new")
+            .unwrap();
+        assert_eq!(
+            storage.secret(&id, secret_keys::MATRIX_SESSION).as_deref(),
+            Some("new")
+        );
     }
 }

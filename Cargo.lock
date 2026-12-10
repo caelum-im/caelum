@@ -1414,11 +1414,13 @@ version = "0.1.0"
 dependencies = [
  "android-activity",
  "android_logger",
+ "anyhow",
  "async-channel",
  "conflux-core",
  "conflux-ui",
  "gpui-mobile",
  "gpui-pre",
+ "jni 0.22.4",
  "log",
 ]
 
