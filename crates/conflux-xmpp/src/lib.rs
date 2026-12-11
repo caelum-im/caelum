@@ -4,10 +4,12 @@
 //! client handles STARTTLS, SASL, resource binding, reconnection and Stream
 //! Management (XEP-0198); this module implements the IM layer: roster and
 //! presence, one-to-one chat, Message Carbons, MAM history, MUC, chat
-//! states, delivery receipts and displayed markers.
+//! states, delivery receipts and displayed markers, corrections,
+//! retractions, reactions and replies.
 
 mod connector;
 mod parse;
+mod timeline;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -23,6 +25,7 @@ use tokio::sync::mpsc;
 use tokio_xmpp::connect::DnsConfig;
 use tokio_xmpp::jid::{BareJid, Jid};
 use tokio_xmpp::minidom::Element;
+use tokio_xmpp::minidom::rxml::xml_ncname;
 use tokio_xmpp::parsers::carbons;
 use tokio_xmpp::parsers::chatstates::ChatState;
 use tokio_xmpp::parsers::data_forms::{DataForm, DataFormType, Field};
@@ -31,10 +34,12 @@ use tokio_xmpp::parsers::displayed_markers::{Displayed, Markable};
 use tokio_xmpp::parsers::iq::Iq;
 use tokio_xmpp::parsers::mam;
 use tokio_xmpp::parsers::message::{Id as MessageId, Lang, Message as XmppMessage, MessageType};
+use tokio_xmpp::parsers::message_correct::Replace;
 use tokio_xmpp::parsers::muc::muc::{History, Muc};
 use tokio_xmpp::parsers::muc::user::{MucUser, Status as MucStatus};
 use tokio_xmpp::parsers::ns;
 use tokio_xmpp::parsers::presence::{Presence, Show, Type as PresenceType};
+use tokio_xmpp::parsers::reactions::{Reaction as XmppReaction, Reactions};
 use tokio_xmpp::parsers::receipts;
 use tokio_xmpp::parsers::roster::{Roster, Subscription};
 use tokio_xmpp::parsers::rsm::SetQuery;
@@ -43,7 +48,10 @@ use tokio_xmpp::parsers::stanza_id::OriginId;
 use tokio_xmpp::{Client, Event, Stanza};
 
 use crate::connector::{Attempt, ReportingConnector};
-use crate::parse::{Envelope, ParseContext};
+use crate::parse::{
+    Action, Envelope, NS_FALLBACK, NS_REPLY, NS_RETRACT, ParseContext, Parsed, ReplyRef,
+};
+use crate::timeline::Timelines;
 
 /// Messages requested per MAM page.
 const MAM_PAGE: usize = 30;
@@ -54,6 +62,13 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 const TYPING_EXPIRY: Duration = Duration::from_secs(40);
 /// Message Processing Hints (XEP-0334).
 const NS_HINTS: &str = "urn:xmpp:hints";
+/// Message Reactions (XEP-0444).
+const NS_REACTIONS: &str = "urn:xmpp:reactions:0";
+/// Last Message Correction (XEP-0308).
+const NS_CORRECT: &str = "urn:xmpp:message-correct:0";
+/// The body a retraction carries for clients without XEP-0424.
+const RETRACT_FALLBACK: &str =
+    "This person attempted to retract a previous message, but it's unsupported by your client.";
 
 /// Runs one XMPP account until it logs out, shuts down or the UI goes away.
 pub async fn run(ctx: BackendContext) {
@@ -114,7 +129,9 @@ struct Session {
     /// Query id by IQ id, to match the final `<fin/>` result.
     mam_iqs: HashMap<String, String>,
     /// Sent messages not yet confirmed, for error reporting.
-    pending: HashMap<String, (BareJid, Message)>,
+    pending: HashMap<String, BareJid>,
+    /// Messages seen this session, for corrections, reactions and replies.
+    timelines: Timelines,
     /// Roster subscription of each contact.
     subscriptions: HashMap<BareJid, Subscription>,
     /// The available resources of each contact, with their availability.
@@ -174,6 +191,7 @@ impl Session {
             mam_queries: HashMap::new(),
             mam_iqs: HashMap::new(),
             pending: HashMap::new(),
+            timelines: Timelines::default(),
             subscriptions: HashMap::new(),
             resources: HashMap::new(),
             typing: HashMap::new(),
@@ -406,14 +424,161 @@ impl Session {
             return Ok(());
         }
         self.pending.remove(&parsed.message.id);
-        let id = ConversationId(parsed.conversation.to_string());
-        if archive_query.is_none() {
+        if archive_query.is_none() && parsed.action == Action::New {
             self.touch_conversation(&parsed.conversation, parsed.group, &parsed.message, live);
         }
-        self.ctx.events.send(BackendEvent::MessagesUpserted {
-            conversation: id,
-            messages: vec![parsed.message],
+        self.apply(parsed);
+        Ok(())
+    }
+
+    /// Records a message or an action on one, and shows what changed.
+    fn apply(&mut self, parsed: Parsed) {
+        let conversation = parsed.conversation.clone();
+        let own_sender = self.own_sender(&conversation);
+        let messages = self.timelines.apply(parsed, &own_sender);
+        if !messages.is_empty() {
+            self.ctx.events.send(BackendEvent::MessagesUpserted {
+                conversation: ConversationId(conversation.to_string()),
+                messages,
+            });
+        }
+    }
+
+    /// Our sender id in a conversation: our occupant JID in a room, our
+    /// bare JID elsewhere.
+    fn own_sender(&self, conversation: &BareJid) -> String {
+        match self.rooms.get(conversation) {
+            Some(room) => format!("{conversation}/{}", room.nick),
+            None => self.own.to_string(),
+        }
+    }
+
+    /// Applies one of our own actions locally, as the server will not echo
+    /// it outside rooms.
+    fn apply_own(&mut self, conversation: &BareJid, action: Action, body: String) {
+        let own_sender = self.own_sender(conversation);
+        let mut message = Message::text(self.next_id("local"), own_sender, body, now_ms());
+        message.own = true;
+        self.apply(Parsed {
+            conversation: conversation.clone(),
+            group: self.rooms.contains_key(conversation),
+            message,
+            action,
+            stanza_id: None,
+            room_id: None,
+            reply: None,
         });
+    }
+
+    /// A message of ours that an edit or deletion may change.
+    fn own_message(&self, conversation: &BareJid, id: &str) -> Result<Message> {
+        let message = self
+            .timelines
+            .get(conversation, id)
+            .ok_or_else(|| anyhow!("that message is no longer loaded"))?;
+        if message.sender_id != self.own_sender(conversation) {
+            anyhow::bail!("only your own messages can be changed");
+        }
+        Ok(message.clone())
+    }
+
+    /// The id other clients know a message by, for reactions, replies and
+    /// retractions.
+    fn reference(&self, conversation: &BareJid, id: &str) -> Result<String> {
+        let group = self.rooms.contains_key(conversation);
+        self.timelines
+            .reference(conversation, id, group)
+            .ok_or_else(|| {
+                if group {
+                    anyhow!("the room has not confirmed that message yet; try again in a moment")
+                } else {
+                    anyhow!("that message is no longer loaded")
+                }
+            })
+    }
+
+    /// A message stanza to a conversation with a fresh id and origin-id.
+    fn stanza_to(&mut self, to: &BareJid) -> (String, XmppMessage) {
+        let id = self.next_id("msg");
+        let mut stanza = if self.rooms.contains_key(to) {
+            XmppMessage::groupchat(Some(Jid::from(to.clone())))
+        } else {
+            XmppMessage::chat(Some(Jid::from(to.clone())))
+        };
+        stanza.id = Some(MessageId(id.clone()));
+        stanza.payloads.push(OriginId { id: id.clone() }.into());
+        (id, stanza)
+    }
+
+    async fn toggle_reaction(&mut self, to: BareJid, id: String, key: String) -> Result<()> {
+        let target = self.reference(&to, &id)?;
+        let own_sender = self.own_sender(&to);
+        let mut keys = self.timelines.reactions_of(&to, &id, &own_sender);
+        match keys.iter().position(|k| *k == key) {
+            Some(i) => {
+                keys.remove(i);
+            }
+            None => keys.push(key),
+        }
+        let (_, mut stanza) = self.stanza_to(&to);
+        stanza.payloads.push(
+            Reactions {
+                id: target.clone(),
+                reactions: keys
+                    .iter()
+                    .map(|k| XmppReaction { emoji: k.clone() })
+                    .collect(),
+            }
+            .into(),
+        );
+        stanza.payloads.push(hint("store"));
+        self.send(stanza.into()).await?;
+        self.apply_own(&to, Action::Reactions { target, keys }, String::new());
+        Ok(())
+    }
+
+    async fn edit_message(&mut self, to: BareJid, id: String, body: String) -> Result<()> {
+        let original = self.own_message(&to, &id)?;
+        if original.kind == conflux_core::MessageKind::Redacted {
+            anyhow::bail!("that message was deleted");
+        }
+        let target = self
+            .timelines
+            .correction_reference(&to, &id)
+            .ok_or_else(|| anyhow!("that message is no longer loaded"))?;
+        let (_, mut stanza) = self.stanza_to(&to);
+        stanza.bodies.insert(Lang(String::new()), body.clone());
+        stanza.payloads.push(
+            Replace {
+                id: MessageId(target.clone()),
+            }
+            .into(),
+        );
+        self.send(stanza.into()).await?;
+        self.apply_own(&to, Action::Correction { target }, body);
+        Ok(())
+    }
+
+    async fn delete_message(&mut self, to: BareJid, id: String) -> Result<()> {
+        self.own_message(&to, &id)?;
+        let target = self.reference(&to, &id)?;
+        let (_, mut stanza) = self.stanza_to(&to);
+        stanza
+            .bodies
+            .insert(Lang(String::new()), RETRACT_FALLBACK.to_owned());
+        stanza.payloads.push(
+            Element::builder("retract", NS_RETRACT)
+                .attr(xml_ncname!("id").into(), target.as_str())
+                .build(),
+        );
+        stanza.payloads.push(
+            Element::builder("fallback", NS_FALLBACK)
+                .attr(xml_ncname!("for").into(), NS_RETRACT)
+                .build(),
+        );
+        stanza.payloads.push(hint("store"));
+        self.send(stanza.into()).await?;
+        self.apply_own(&to, Action::Retraction { target }, String::new());
         Ok(())
     }
 
@@ -575,12 +740,17 @@ impl Session {
         let Some(id) = message.id.as_ref().map(|i| i.0.clone()) else {
             return;
         };
-        if let Some((conversation, mut failed)) = self.pending.remove(&id) {
-            failed.state = MessageState::Failed;
-            self.ctx.events.send(BackendEvent::MessagesUpserted {
-                conversation: ConversationId(conversation.to_string()),
-                messages: vec![failed],
-            });
+        if let Some(conversation) = self.pending.remove(&id) {
+            let own_sender = self.own_sender(&conversation);
+            if let Some(failed) =
+                self.timelines
+                    .set_state(&conversation, &id, MessageState::Failed, &own_sender)
+            {
+                self.ctx.events.send(BackendEvent::MessagesUpserted {
+                    conversation: ConversationId(conversation.to_string()),
+                    messages: vec![failed],
+                });
+            }
         }
     }
 
@@ -811,11 +981,36 @@ impl Session {
                     self.query_archive(jid).await?;
                 }
             }
-            // Replies (XEP-0461) are not supported yet; the UI does not offer them.
             BackendCommand::SendText {
-                conversation, body, ..
+                conversation,
+                body,
+                reply_to,
             } => {
-                self.send_text(BareJid::new(&conversation.0)?, body).await?;
+                self.send_text(BareJid::new(&conversation.0)?, body, reply_to)
+                    .await?;
+            }
+            BackendCommand::ToggleReaction {
+                conversation,
+                message_id,
+                key,
+            } => {
+                self.toggle_reaction(BareJid::new(&conversation.0)?, message_id, key)
+                    .await?
+            }
+            BackendCommand::EditMessage {
+                conversation,
+                message_id,
+                body,
+            } => {
+                self.edit_message(BareJid::new(&conversation.0)?, message_id, body)
+                    .await?
+            }
+            BackendCommand::DeleteMessage {
+                conversation,
+                message_id,
+            } => {
+                self.delete_message(BareJid::new(&conversation.0)?, message_id)
+                    .await?
             }
             BackendCommand::SetTyping {
                 conversation,
@@ -855,8 +1050,6 @@ impl Session {
                 );
                 self.join_presence(&room, &nick).await?;
             }
-            // Reactions (XEP-0444) are not supported yet; the UI does not offer them.
-            BackendCommand::ToggleReaction { .. } => {}
             // Matrix device verification and recovery; OMEMO is not supported yet.
             BackendCommand::Recover(_)
             | BackendCommand::EnableRecovery
@@ -869,17 +1062,52 @@ impl Session {
         Ok(())
     }
 
-    async fn send_text(&mut self, to: BareJid, body: String) -> Result<()> {
+    async fn send_text(
+        &mut self,
+        to: BareJid,
+        body: String,
+        reply_to: Option<String>,
+    ) -> Result<()> {
         let group = self.rooms.contains_key(&to);
-        let id = self.next_id("msg");
-        let mut stanza = if group {
-            XmppMessage::groupchat(Some(Jid::from(to.clone())))
-        } else {
-            XmppMessage::chat(Some(Jid::from(to.clone())))
+        // A reply names its original and quotes it for clients without
+        // XEP-0461, marking the quote as fallback (XEP-0428).
+        let reply = match reply_to {
+            Some(original) => {
+                let target = self.reference(&to, &original)?;
+                let quoted = self
+                    .timelines
+                    .get(&to, &original)
+                    .cloned()
+                    .ok_or_else(|| anyhow!("that message is no longer loaded"))?;
+                Some((target, quoted))
+            }
+            None => None,
         };
-        stanza.id = Some(MessageId(id.clone()));
-        stanza.bodies.insert(Lang(String::new()), body.clone());
-        stanza.payloads.push(OriginId { id: id.clone() }.into());
+        let (id, mut stanza) = self.stanza_to(&to);
+        let mut wire_body = body.clone();
+        if let Some((target, quoted)) = &reply {
+            let quote = quote_fallback(&quoted.body);
+            let end = quote.chars().count();
+            wire_body = format!("{quote}{body}");
+            stanza.payloads.push(
+                Element::builder("reply", NS_REPLY)
+                    .attr(xml_ncname!("to").into(), quoted.sender_id.as_str())
+                    .attr(xml_ncname!("id").into(), target.as_str())
+                    .build(),
+            );
+            stanza.payloads.push(
+                Element::builder("fallback", NS_FALLBACK)
+                    .attr(xml_ncname!("for").into(), NS_REPLY)
+                    .append(
+                        Element::builder("body", NS_FALLBACK)
+                            .attr(xml_ncname!("start").into(), "0")
+                            .attr(xml_ncname!("end").into(), end.to_string())
+                            .build(),
+                    )
+                    .build(),
+            );
+        }
+        stanza.bodies.insert(Lang(String::new()), wire_body);
         stanza.payloads.push(ChatState::Active.into());
         self.sent_states.insert(to.clone(), ChatState::Active);
         if !group {
@@ -887,36 +1115,47 @@ impl Session {
             stanza.payloads.push(Markable.into());
         }
 
-        let mut echo = Message::text(id.clone(), self.own.as_str(), body, now_ms());
+        let own_sender = self.own_sender(&to);
+        let mut echo = Message::text(id.clone(), own_sender.as_str(), body, now_ms());
         echo.own = true;
         echo.state = MessageState::Sending;
         if group {
             echo.sender_name = self.rooms[&to].nick.clone();
         }
-        let conversation = ConversationId(to.to_string());
-        self.ctx.events.send(BackendEvent::MessagesUpserted {
-            conversation: conversation.clone(),
-            messages: vec![echo.clone()],
-        });
         if !group {
             self.touch_conversation(&to, false, &echo, false);
         }
+        self.apply(Parsed {
+            conversation: to.clone(),
+            group,
+            message: echo,
+            action: Action::New,
+            stanza_id: Some(id.clone()),
+            room_id: None,
+            reply: reply.map(|(target, quoted)| ReplyRef {
+                id: target,
+                quote: Some(quoted.body),
+            }),
+        });
 
         let sent = tokio::time::timeout(SEND_TIMEOUT, self.client.send_stanza(stanza.into())).await;
-        match sent {
+        let state = match sent {
             Ok(Ok(_)) => {
+                self.pending.insert(id.clone(), to.clone());
                 // Group messages stay "sending" until the room reflects them.
-                if !group {
-                    echo.state = MessageState::Sent;
+                if group {
+                    return Ok(());
                 }
-                self.pending.insert(id, (to, echo.clone()));
+                MessageState::Sent
             }
-            Ok(Err(_)) | Err(_) => echo.state = MessageState::Failed,
+            Ok(Err(_)) | Err(_) => MessageState::Failed,
+        };
+        if let Some(echo) = self.timelines.set_state(&to, &id, state, &own_sender) {
+            self.ctx.events.send(BackendEvent::MessagesUpserted {
+                conversation: ConversationId(to.to_string()),
+                messages: vec![echo],
+            });
         }
-        self.ctx.events.send(BackendEvent::MessagesUpserted {
-            conversation,
-            messages: vec![echo],
-        });
         Ok(())
     }
 
@@ -1130,6 +1369,16 @@ fn availability(show: Option<&Show>) -> Availability {
     }
 }
 
+/// The quote in front of a reply's body for clients without XEP-0461:
+/// each line of the original prefixed with `> `.
+fn quote_fallback(original: &str) -> String {
+    let mut quote: String = original.lines().map(|line| format!("> {line}\n")).collect();
+    if quote.is_empty() {
+        quote.push_str(">\n");
+    }
+    quote
+}
+
 /// A Message Processing Hint (XEP-0334) such as `store` or `no-store`.
 fn hint(name: &str) -> Element {
     Element::builder(name, NS_HINTS).build()
@@ -1186,6 +1435,10 @@ fn disco_info(node: Option<String>) -> DiscoInfoResult {
             ns::CHATSTATES,
             ns::RECEIPTS,
             ns::DISPLAYED_MARKERS,
+            NS_CORRECT,
+            NS_RETRACT,
+            NS_REACTIONS,
+            NS_REPLY,
         ]
         .into_iter()
         .map(String::from)

@@ -259,6 +259,21 @@ impl ChatState {
         });
     }
 
+    pub fn edit_message(&mut self, message_id: String, body: String) {
+        self.send_to_open(|conversation| BackendCommand::EditMessage {
+            conversation,
+            message_id,
+            body,
+        });
+    }
+
+    pub fn delete_message(&mut self, message_id: String) {
+        self.send_to_open(|conversation| BackendCommand::DeleteMessage {
+            conversation,
+            message_id,
+        });
+    }
+
     /// Tells the open conversation whether the user is typing. Backends
     /// drop repeats.
     pub fn set_typing(&mut self, typing: bool) {

@@ -7,9 +7,15 @@
 //! collapse into a single timeline entry. Also reads the notifications a
 //! message can carry besides a body: chat states (XEP-0085), delivery
 //! receipts (XEP-0184) and displayed markers (XEP-0333).
+//!
+//! Some messages change an earlier one instead of adding to the timeline:
+//! corrections (XEP-0308), retractions (XEP-0424) and reactions (XEP-0444).
+//! Replies (XEP-0461) refer to their original and carry a quote as
+//! fallback (XEP-0428), which is cut from the body.
 
 use conflux_core::{Message, MessageKind, MessageState, now_ms};
 use tokio_xmpp::jid::BareJid;
+use tokio_xmpp::minidom::Element;
 use tokio_xmpp::parsers::carbons;
 use tokio_xmpp::parsers::chatstates::ChatState;
 use tokio_xmpp::parsers::delay::Delay;
@@ -17,6 +23,8 @@ use tokio_xmpp::parsers::displayed_markers::{Displayed, Markable};
 use tokio_xmpp::parsers::forwarding::Forwarded;
 use tokio_xmpp::parsers::mam;
 use tokio_xmpp::parsers::message::{Message as XmppMessage, MessageType};
+use tokio_xmpp::parsers::message_correct::Replace;
+use tokio_xmpp::parsers::reactions::Reactions;
 use tokio_xmpp::parsers::receipts;
 use tokio_xmpp::parsers::stanza_id::{OriginId, StanzaId};
 
@@ -87,12 +95,55 @@ fn forwarded(envelope: Envelope, forwarded: Forwarded) -> Unwrapped {
     }
 }
 
-/// A message ready for the timeline, with the conversation it belongs to.
-#[derive(Debug, PartialEq)]
+/// Message Retraction (XEP-0424).
+pub const NS_RETRACT: &str = "urn:xmpp:message-retract:1";
+/// The retraction namespace before version 0.4 of XEP-0424, wrapped in a
+/// Message Fastening `<apply-to/>`.
+const NS_RETRACT_0: &str = "urn:xmpp:message-retract:0";
+const NS_FASTEN: &str = "urn:xmpp:fasten:0";
+/// Message Replies (XEP-0461).
+pub const NS_REPLY: &str = "urn:xmpp:reply:0";
+/// Fallback Indication (XEP-0428).
+pub const NS_FALLBACK: &str = "urn:xmpp:fallback:0";
+
+/// A message with the conversation it belongs to and what it does there.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Parsed {
     pub conversation: BareJid,
     pub group: bool,
+    /// The message itself. For an action on another message, its sender
+    /// and time are those of the action, and its body is the new text of a
+    /// correction.
     pub message: Message,
+    pub action: Action,
+    /// The stanza's `id` attribute: one-to-one chats and corrections refer
+    /// to messages by it.
+    pub stanza_id: Option<String>,
+    /// The id the room's archive assigned (XEP-0359): group chat reactions,
+    /// replies and retractions refer to messages by it.
+    pub room_id: Option<String>,
+    pub reply: Option<ReplyRef>,
+}
+
+/// What a message does.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Action {
+    /// Adds a message to the timeline.
+    New,
+    /// Replaces the text of the sender's message `target` (XEP-0308).
+    Correction { target: String },
+    /// Deletes the sender's message `target` (XEP-0424).
+    Retraction { target: String },
+    /// The sender's complete set of reactions to `target` (XEP-0444).
+    Reactions { target: String, keys: Vec<String> },
+}
+
+/// The message a reply answers (XEP-0461).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReplyRef {
+    pub id: String,
+    /// The quote the sender put in front of the reply, without `> `.
+    pub quote: Option<String>,
 }
 
 /// What the parser needs to know about the session.
@@ -104,16 +155,30 @@ pub struct ParseContext<'a> {
     pub contact_name: &'a dyn Fn(&BareJid) -> Option<String>,
 }
 
-/// Converts an unwrapped stanza to a timeline message. Returns `None` for
-/// stanzas without a body (chat states, receipts, subjects) and for kinds
-/// Conflux does not show yet (MUC private messages, headlines, errors).
+/// Converts an unwrapped stanza to a timeline message or an action on one.
+/// Returns `None` for stanzas that are neither (chat states, receipts,
+/// subjects) and for kinds Conflux does not show yet (MUC private messages,
+/// headlines, errors).
 pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
     let Unwrapped {
         envelope,
         mut message,
         forwarded_delay,
     } = unwrapped;
-    let (_, body) = message.get_best_body_cloned(vec![])?;
+    let body = message.get_best_body_cloned(vec![]).map(|(_, b)| b);
+    let action = action(&message.payloads);
+    let body = match (&action, body) {
+        (Action::Retraction { .. } | Action::Reactions { .. }, _) => String::new(),
+        (_, Some(body)) => body,
+        (_, None) => return None,
+    };
+    let (body, reply) = match reply(&message.payloads) {
+        Some((id, ranges)) if action == Action::New => {
+            let (body, quote) = cut_fallback(&body, &ranges);
+            (body, Some(ReplyRef { id, quote }))
+        }
+        _ => (body, None),
+    };
     let from = message.from.clone();
     let to = message.to.clone();
 
@@ -176,15 +241,25 @@ pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
         .into_iter()
         .find(|sid| sid.by.to_bare() == *archive_jid)
         .map(|sid| sid.id);
+    let room_id = if group {
+        stanza_id.clone().or(archive_result_id.clone())
+    } else {
+        None
+    };
+    let attribute_id = message.id.as_ref().map(|i| i.0.clone());
     let id = origin_id
         .or(stanza_id)
         .or(archive_result_id)
-        .or_else(|| message.id.as_ref().map(|i| i.0.clone()))
+        .or_else(|| attribute_id.clone())
         .unwrap_or_else(|| format!("local-{timestamp_ms}-{sender_id}"));
 
     Some(Parsed {
         conversation,
         group,
+        action,
+        stanza_id: attribute_id,
+        room_id,
+        reply,
         message: Message {
             id,
             sender_id,
@@ -200,6 +275,105 @@ pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
             reply_to: None,
         },
     })
+}
+
+fn action(payloads: &[Element]) -> Action {
+    let mut action = Action::New;
+    for payload in payloads {
+        if payload.is("retract", NS_RETRACT)
+            && let Some(id) = payload.attr("id")
+        {
+            // A retraction outranks anything else in the stanza.
+            return Action::Retraction {
+                target: id.to_owned(),
+            };
+        }
+        if payload.is("apply-to", NS_FASTEN)
+            && payload.has_child("retract", NS_RETRACT_0)
+            && let Some(id) = payload.attr("id")
+        {
+            return Action::Retraction {
+                target: id.to_owned(),
+            };
+        }
+        if let Ok(reactions) = Reactions::try_from(payload.clone()) {
+            action = Action::Reactions {
+                target: reactions.id,
+                keys: dedup(reactions.reactions.into_iter().map(|r| r.emoji)),
+            };
+        } else if let Ok(replace) = Replace::try_from(payload.clone())
+            && action == Action::New
+        {
+            action = Action::Correction {
+                target: replace.id.0,
+            };
+        }
+    }
+    action
+}
+
+/// Keeps the first of each repeated reaction (XEP-0444 §4.1).
+fn dedup(keys: impl Iterator<Item = String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for key in keys {
+        let key = key.trim().to_owned();
+        if !key.is_empty() && !out.contains(&key) {
+            out.push(key);
+        }
+    }
+    out
+}
+
+/// The id a reply answers, and the body ranges (in code points) of its
+/// quote fallback.
+fn reply(payloads: &[Element]) -> Option<(String, Vec<(usize, usize)>)> {
+    let id = payloads
+        .iter()
+        .find(|p| p.is("reply", NS_REPLY))?
+        .attr("id")?
+        .to_owned();
+    let ranges = payloads
+        .iter()
+        .filter(|p| p.is("fallback", NS_FALLBACK) && p.attr("for") == Some(NS_REPLY))
+        .flat_map(|p| p.children().filter(|c| c.name() == "body"))
+        .filter_map(|b| {
+            let start = b.attr("start")?.parse().ok()?;
+            let end = b.attr("end")?.parse().ok()?;
+            (start < end).then_some((start, end))
+        })
+        .collect();
+    Some((id, ranges))
+}
+
+/// Removes the fallback ranges from a body. Returns the rest, trimmed, and
+/// the removed quote without its `> ` markers.
+pub fn cut_fallback(body: &str, ranges: &[(usize, usize)]) -> (String, Option<String>) {
+    if ranges.is_empty() {
+        return (body.to_owned(), None);
+    }
+    let mut kept = String::new();
+    let mut cut = String::new();
+    for (i, c) in body.chars().enumerate() {
+        if ranges.iter().any(|&(start, end)| i >= start && i < end) {
+            cut.push(c);
+        } else {
+            kept.push(c);
+        }
+    }
+    let quote = cut
+        .lines()
+        .map(|line| {
+            line.strip_prefix("> ")
+                .or_else(|| line.strip_prefix('>'))
+                .unwrap_or(line)
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let quote = quote.trim();
+    (
+        kept.trim().to_owned(),
+        (!quote.is_empty()).then(|| quote.to_owned()),
+    )
 }
 
 /// What a message says besides its body.
@@ -429,6 +603,92 @@ mod tests {
         assert_eq!(found.received.as_deref(), Some("out-1"));
         assert_eq!(found.displayed.as_deref(), Some("out-2"));
         assert_eq!(found.chat_state, None);
+    }
+
+    #[test]
+    fn corrections_retractions_and_reactions_are_actions() {
+        let correction = run(
+            "<message xmlns='jabber:client' type='chat' from='friend@example.org/a' id='m2'>
+               <body>fixed</body>
+               <replace xmlns='urn:xmpp:message-correct:0' id='m1'/>
+             </message>",
+        )
+        .unwrap();
+        assert_eq!(
+            correction.action,
+            Action::Correction {
+                target: "m1".into()
+            }
+        );
+        assert_eq!(correction.message.body, "fixed");
+
+        let retraction = run(
+            "<message xmlns='jabber:client' type='chat' from='friend@example.org/a' id='m3'>
+               <body>This person attempted to retract a previous message</body>
+               <retract xmlns='urn:xmpp:message-retract:1' id='m1'/>
+               <fallback xmlns='urn:xmpp:fallback:0' for='urn:xmpp:message-retract:1'/>
+             </message>",
+        )
+        .unwrap();
+        assert_eq!(
+            retraction.action,
+            Action::Retraction {
+                target: "m1".into()
+            }
+        );
+
+        let reactions = run(
+            "<message xmlns='jabber:client' type='groupchat' from='room@muc.example.org/alice' id='m4'>
+               <reactions xmlns='urn:xmpp:reactions:0' id='sid-1'>
+                 <reaction>👍</reaction><reaction>👍</reaction><reaction>🎉</reaction>
+               </reactions>
+             </message>",
+        )
+        .unwrap();
+        assert_eq!(
+            reactions.action,
+            Action::Reactions {
+                target: "sid-1".into(),
+                keys: vec!["👍".into(), "🎉".into()],
+            }
+        );
+        assert_eq!(reactions.message.sender_id, "room@muc.example.org/alice");
+    }
+
+    #[test]
+    fn reply_fallback_is_cut_from_the_body() {
+        let parsed = run(
+            "<message xmlns='jabber:client' type='chat' from='friend@example.org/a' id='m2'>
+               <body>> Anna wrote:\n> lunch? 🍜\nsure</body>
+               <reply xmlns='urn:xmpp:reply:0' to='me@example.org' id='m1'/>
+               <fallback xmlns='urn:xmpp:fallback:0' for='urn:xmpp:reply:0'>
+                 <body start='0' end='25'/>
+               </fallback>
+             </message>",
+        )
+        .unwrap();
+        assert_eq!(parsed.message.body, "sure");
+        assert_eq!(
+            parsed.reply,
+            Some(ReplyRef {
+                id: "m1".into(),
+                quote: Some("Anna wrote:\nlunch? 🍜".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn group_messages_keep_the_room_id() {
+        let parsed = run(
+            "<message xmlns='jabber:client' type='groupchat' from='room@muc.example.org/alice' id='a1'>
+               <body>hi</body>
+               <stanza-id xmlns='urn:xmpp:sid:0' id='sid-7' by='room@muc.example.org'/>
+             </message>",
+        )
+        .unwrap();
+        assert_eq!(parsed.room_id.as_deref(), Some("sid-7"));
+        assert_eq!(parsed.stanza_id.as_deref(), Some("a1"));
+        assert_eq!(parsed.message.id, "sid-7");
     }
 
     #[test]

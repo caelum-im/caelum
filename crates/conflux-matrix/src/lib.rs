@@ -25,6 +25,7 @@ use matrix_sdk::encryption::secret_storage::SecretStorageError;
 use matrix_sdk::encryption::verification::{VerificationRequest, VerificationRequestState};
 use matrix_sdk::encryption::{BackupDownloadStrategy, EncryptionSettings};
 use matrix_sdk::event_handler::EventHandlerHandle;
+use matrix_sdk::room::edit::EditedContent;
 use matrix_sdk::ruma::api::client::receipt::create_receipt::v3::ReceiptType;
 use matrix_sdk::ruma::events::key::verification::request::ToDeviceKeyVerificationRequestEvent;
 use matrix_sdk::ruma::events::room::message::{
@@ -383,6 +384,27 @@ impl Session {
                 let timeline = self.timeline(&conversation).await?;
                 let event = find_event(&timeline, &message_id).await?;
                 timeline.toggle_reaction(&event.identifier(), &key).await?;
+            }
+            BackendCommand::EditMessage {
+                conversation,
+                message_id,
+                body,
+            } => {
+                let timeline = self.timeline(&conversation).await?;
+                let event = find_event(&timeline, &message_id).await?;
+                let content =
+                    RoomMessageEventContentWithoutRelation::new(MessageType::text_markdown(body));
+                timeline
+                    .edit(&event.identifier(), EditedContent::RoomMessage(content))
+                    .await?;
+            }
+            BackendCommand::DeleteMessage {
+                conversation,
+                message_id,
+            } => {
+                let timeline = self.timeline(&conversation).await?;
+                let event = find_event(&timeline, &message_id).await?;
+                timeline.redact(&event.identifier(), None).await?;
             }
             BackendCommand::SetTyping {
                 conversation,

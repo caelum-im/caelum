@@ -94,6 +94,17 @@ pub enum BackendCommand {
         message_id: String,
         key: String,
     },
+    /// Replace the text of an own message.
+    EditMessage {
+        conversation: ConversationId,
+        message_id: String,
+        body: String,
+    },
+    /// Delete an own message for everyone.
+    DeleteMessage {
+        conversation: ConversationId,
+        message_id: String,
+    },
     /// Tell the conversation the user started or stopped typing.
     SetTyping {
         conversation: ConversationId,

@@ -14,8 +14,8 @@ use std::time::Duration;
 use async_channel::Receiver;
 use conflux_core::{
     AccountId, BackendCommand, BackendEvent, ConversationId, DeviceTrust, LoginRequest, Message,
-    MessageState, Protocol, Reaction, RecoveryStatus, StartMode, Storage, VerificationStage,
-    account_channels,
+    MessageKind, MessageState, Protocol, Reaction, RecoveryStatus, StartMode, Storage,
+    VerificationStage, account_channels,
 };
 use futures_util::StreamExt as _;
 use matrix_sdk::Client;
@@ -692,4 +692,127 @@ async fn reactions_replies_typing_and_read_receipts() {
     })
     .await;
     conflux.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs CONFLUX_TEST_HOMESERVER"]
+async fn edit_and_delete_own_messages() {
+    let hs = homeserver();
+    let me = unique("me");
+    let friend = unique("friend");
+    register(&hs, &me).await;
+    register(&hs, &friend).await;
+    let other = OtherDevice::sign_in(&hs, &friend).await;
+    let my_id = format!("@{me}:{}", other.client.user_id().unwrap().server_name());
+    let mut create = create_room::v3::Request::new();
+    create.invite = vec![my_id.as_str().try_into().unwrap()];
+    let room = other.client.create_room(create).await.unwrap();
+    let id = ConversationId(room.room_id().to_string());
+
+    let conflux = Conflux::sign_in(&hs, &me);
+    conflux.handle.send(BackendCommand::Join(id.0.clone()));
+    conflux
+        .expect("the joined room", |e| match e {
+            BackendEvent::ConversationsReset(list) if list.iter().any(|c| c.id == id) => Some(()),
+            _ => None,
+        })
+        .await;
+    conflux
+        .handle
+        .send(BackendCommand::OpenConversation(id.clone()));
+    conflux.handle.send(BackendCommand::SendText {
+        conversation: id.clone(),
+        body: "teh typo".into(),
+        reply_to: None,
+    });
+    let typo = expect_timeline(&conflux, "the message, sent", &id, |messages| {
+        let m = messages.iter().find(|m| m.body == "teh typo")?;
+        (m.state == MessageState::Sent).then(|| m.id.clone())
+    })
+    .await;
+
+    conflux.handle.send(BackendCommand::EditMessage {
+        conversation: id.clone(),
+        message_id: typo.clone(),
+        body: "the typo, fixed".into(),
+    });
+    expect_timeline(&conflux, "the edit", &id, |messages| {
+        let m = messages.iter().find(|m| m.id == typo)?;
+        (m.body == "the typo, fixed" && m.edited).then_some(())
+    })
+    .await;
+
+    // The friend receives a replacement event.
+    find_in_room(&room, "the friend never saw the edit", |message| {
+        matches!(message.content.relates_to, Some(Relation::Replacement(_)))
+    })
+    .await;
+
+    conflux.handle.send(BackendCommand::DeleteMessage {
+        conversation: id.clone(),
+        message_id: typo.clone(),
+    });
+    expect_timeline(&conflux, "the deletion", &id, |messages| {
+        let m = messages.iter().find(|m| m.id == typo)?;
+        (m.kind == MessageKind::Redacted).then_some(())
+    })
+    .await;
+
+    // On the server the original is now redacted.
+    tokio::time::timeout(STEP, async {
+        loop {
+            let chunk = room
+                .messages(MessagesOptions::backward())
+                .await
+                .unwrap()
+                .chunk;
+            let redacted = chunk.iter().any(|event| {
+                matches!(
+                    event.raw().deserialize(),
+                    Ok(AnySyncTimelineEvent::MessageLike(
+                        AnySyncMessageLikeEvent::RoomMessage(SyncMessageLikeEvent::Redacted(_))
+                    ))
+                )
+            });
+            if redacted {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .expect("the message was never redacted on the server");
+}
+
+/// Waits until a message in the room's recent history matches.
+async fn find_in_room(
+    room: &matrix_sdk::Room,
+    what: &str,
+    want: impl Fn(
+        &matrix_sdk::ruma::events::OriginalSyncMessageLikeEvent<RoomMessageEventContent>,
+    ) -> bool,
+) {
+    tokio::time::timeout(STEP, async {
+        loop {
+            let chunk = room
+                .messages(MessagesOptions::backward())
+                .await
+                .unwrap()
+                .chunk;
+            let found = chunk.iter().any(|event| {
+                matches!(
+                    event.raw().deserialize(),
+                    Ok(AnySyncTimelineEvent::MessageLike(
+                        AnySyncMessageLikeEvent::RoomMessage(SyncMessageLikeEvent::Original(m))
+                    )) if want(&m)
+                )
+            });
+            if found {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}"));
 }

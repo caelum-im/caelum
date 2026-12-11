@@ -23,14 +23,7 @@ impl Protocol {
     /// What the UI may offer for this protocol's messages.
     pub fn features(self) -> Features {
         match self {
-            Protocol::Matrix => Features {
-                reactions: true,
-                replies: true,
-            },
-            Protocol::Xmpp => Features {
-                reactions: false,
-                replies: false,
-            },
+            Protocol::Matrix | Protocol::Xmpp => Features::ALL,
         }
     }
 }
@@ -38,10 +31,36 @@ impl Protocol {
 /// Message actions a backend implements.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Features {
-    /// Reacting with an emoji: Matrix annotations (MSC2677).
+    /// Reacting with an emoji: Matrix annotations (MSC2677), XMPP
+    /// reactions (XEP-0444).
     pub reactions: bool,
     /// Replying to a message.
     pub replies: bool,
+    /// Correcting the text of an own message.
+    pub edits: bool,
+    /// Deleting an own message for everyone: Matrix redaction, XMPP
+    /// retraction (XEP-0424).
+    pub deletes: bool,
+}
+
+impl Features {
+    pub const NONE: Features = Features {
+        reactions: false,
+        replies: false,
+        edits: false,
+        deletes: false,
+    };
+    pub const ALL: Features = Features {
+        reactions: true,
+        replies: true,
+        edits: true,
+        deletes: true,
+    };
+
+    /// Whether a message has any action to offer.
+    pub fn any(self) -> bool {
+        self != Features::NONE
+    }
 }
 
 /// Local identifier of an account. It is assigned when the account is added

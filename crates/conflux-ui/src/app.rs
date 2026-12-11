@@ -53,10 +53,14 @@ pub struct ConfluxApp {
     join_input: Entity<InputState>,
     joining: bool,
     confirm_sign_out: bool,
-    /// The message whose actions (react, reply) are showing.
+    /// The message whose actions (react, reply, edit, delete) are showing.
     selected: Option<String>,
+    /// The selected message's actions ask to confirm deleting it.
+    confirm_delete: bool,
     /// The message the composer replies to.
     replying_to: Option<(String, ReplyPreview)>,
+    /// The own message whose text the composer is editing.
+    editing: Option<String>,
     /// Ends "typing" after a pause in keystrokes.
     typing_idle: Option<Task<()>>,
     /// Ids of the messages the list currently shows, to compute splices.
@@ -157,7 +161,9 @@ impl ConfluxApp {
             joining: false,
             confirm_sign_out: false,
             selected: None,
+            confirm_delete: false,
             replying_to: None,
+            editing: None,
             typing_idle: None,
             shown: Vec::new(),
             timeline,
@@ -209,7 +215,9 @@ impl ConfluxApp {
     /// Forgets what belonged to the previous conversation.
     fn clear_conversation_ui(&mut self) {
         self.selected = None;
+        self.confirm_delete = false;
         self.replying_to = None;
+        self.editing = None;
         self.typing_idle = None;
     }
 
@@ -226,12 +234,53 @@ impl ConfluxApp {
         if body.is_empty() {
             return;
         }
+        if let Some(id) = self.editing.take() {
+            let unchanged = self.shown.iter().any(|m| m.id == id && m.body == body);
+            if !unchanged {
+                self.chat.update(cx, |chat, _| chat.edit_message(id, body));
+            }
+            self.chat.update(cx, |chat, _| chat.set_typing(false));
+            self.composer
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            cx.notify();
+            return;
+        }
         let reply_to = self.replying_to.take().map(|(id, _)| id);
         self.chat
             .update(cx, |chat, _| chat.send_text(body, reply_to));
         self.composer
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.timeline.scroll_to_end();
+    }
+
+    /// Puts an own message's text in the composer to correct it.
+    fn start_editing(&mut self, message: &Message, window: &mut Window, cx: &mut Context<Self>) {
+        self.replying_to = None;
+        self.editing = Some(message.id.clone());
+        let body = message.body.clone();
+        self.composer
+            .update(cx, |s, cx| s.set_value(body, window, cx));
+        self.toggle_selected(message.id.clone(), cx);
+        self.composer.update(cx, |s, cx| s.focus(window, cx));
+    }
+
+    fn cancel_editing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing.take().is_some() {
+            self.composer
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        cx.notify();
+    }
+
+    fn delete(&mut self, id: String, cx: &mut Context<Self>) {
+        self.chat
+            .update(cx, |chat, _| chat.delete_message(id.clone()));
+        if self.editing.as_ref() == Some(&id) {
+            self.editing = None;
+        }
+        if self.selected.as_ref() == Some(&id) {
+            self.toggle_selected(id, cx);
+        }
     }
 
     /// Reports typing while the composer has text, until a pause.
@@ -251,6 +300,7 @@ impl ConfluxApp {
     /// Shows or hides the actions of a message.
     fn toggle_selected(&mut self, id: String, cx: &mut Context<Self>) {
         let previous = self.selected.take();
+        self.confirm_delete = false;
         if previous.as_ref() != Some(&id) {
             self.selected = Some(id);
         }
@@ -271,6 +321,9 @@ impl ConfluxApp {
     }
 
     fn reply_to(&mut self, message: &Message, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing.is_some() {
+            self.cancel_editing(window, cx);
+        }
         self.replying_to = Some((
             message.id.clone(),
             ReplyPreview {
@@ -822,6 +875,34 @@ impl ConfluxApp {
                 ))
         });
 
+        let edit_bar = self.editing.as_ref().map(|_| {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .pl_3()
+                .border_l_2()
+                .border_color(palette.primary)
+                .child(icon(Icon::Pencil, 14., palette.primary))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.foreground)
+                        .child("Editing message"),
+                )
+                .child(icon_button_in(
+                    "cancel-edit",
+                    Icon::X,
+                    16.,
+                    palette.muted_foreground,
+                    "Cancel editing",
+                    palette,
+                    cx.listener(|this, _, window, cx| this.cancel_editing(window, cx)),
+                ))
+        });
+
         div()
             .flex()
             .flex_col()
@@ -947,6 +1028,7 @@ impl ConfluxApp {
                     .border_t_1()
                     .border_color(palette.border)
                     .children(reply_bar)
+                    .children(edit_bar)
                     .child(
                         div()
                             .flex()
@@ -1020,11 +1102,8 @@ impl ConfluxApp {
             .read(cx)
             .active()
             .map(|a| a.protocol.features())
-            .unwrap_or(Features {
-                reactions: false,
-                replies: false,
-            });
-        let actionable = (features.reactions || features.replies)
+            .unwrap_or(Features::NONE);
+        let actionable = features.any()
             && matches!(
                 message.kind,
                 MessageKind::Text | MessageKind::Notice | MessageKind::Emote
@@ -1190,7 +1269,8 @@ impl ConfluxApp {
         Some(row.into_any_element())
     }
 
-    /// Quick reactions and Reply for the selected message.
+    /// Quick reactions, Reply, and Edit and Delete on own messages, for the
+    /// selected message.
     fn render_actions(
         &self,
         message: &Message,
@@ -1207,6 +1287,49 @@ impl ConfluxApp {
             .pt_1()
             .w_full()
             .when(message.own, |d| d.justify_end());
+        if self.confirm_delete {
+            let id = message.id.clone();
+            let destructive_hover = palette.destructive.opacity(0.85);
+            return row
+                .child(
+                    div()
+                        .px_1()
+                        .text_sm()
+                        .text_color(palette.foreground)
+                        .child("Delete for everyone?"),
+                )
+                .child(
+                    action_chip(
+                        format!("confirm-delete-{}", message.id),
+                        "Delete",
+                        Some(icon(Icon::Trash2, 14., palette.destructive_foreground)),
+                        palette,
+                    )
+                    .bg(palette.destructive)
+                    .text_color(palette.destructive_foreground)
+                    .hover(move |s| s.bg(destructive_hover))
+                    .on_click(cx.listener(move |this, _, _, cx| this.delete(id.clone(), cx))),
+                )
+                .child(
+                    action_chip(
+                        format!("cancel-delete-{}", message.id),
+                        "Cancel",
+                        None,
+                        palette,
+                    )
+                    .hover(move |s| s.bg(hover))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.confirm_delete = false;
+                        if let Some(id) = this.selected.clone()
+                            && let Some(ix) = this.shown.iter().position(|m| m.id == id)
+                        {
+                            this.timeline.splice(ix..ix + 1, 1);
+                        }
+                        cx.notify();
+                    })),
+                )
+                .into_any_element();
+        }
         if features.reactions {
             for key in QUICK_REACTIONS {
                 let id = message.id.clone();
@@ -1254,6 +1377,44 @@ impl ConfluxApp {
                 )
                 .child(icon(Icon::Reply, 14., palette.foreground))
                 .child("Reply"),
+            );
+        }
+        let editable = matches!(message.kind, MessageKind::Text | MessageKind::Emote)
+            && message.state != MessageState::Sending;
+        if message.own && features.edits && editable {
+            let message = message.clone();
+            row =
+                row.child(
+                    action_chip(
+                        format!("edit-{}", message.id),
+                        "Edit",
+                        Some(icon(Icon::Pencil, 14., palette.foreground)),
+                        palette,
+                    )
+                    .hover(move |s| s.bg(hover))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.start_editing(&message, window, cx)
+                    })),
+                );
+        }
+        if message.own && features.deletes && message.state != MessageState::Sending {
+            let id = message.id.clone();
+            row = row.child(
+                action_chip(
+                    format!("delete-{}", message.id),
+                    "Delete",
+                    Some(icon(Icon::Trash2, 14., palette.destructive)),
+                    palette,
+                )
+                .text_color(palette.destructive)
+                .hover(move |s| s.bg(hover))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.confirm_delete = true;
+                    if let Some(ix) = this.shown.iter().position(|m| m.id == id) {
+                        this.timeline.splice(ix..ix + 1, 1);
+                    }
+                    cx.notify();
+                })),
             );
         }
         row.into_any_element()
@@ -1391,6 +1552,29 @@ pub fn changed_range(old: &[Message], new: &[Message]) -> (usize, usize, usize) 
 }
 
 /// "Ana is typing…" for the people typing, or `None` when nobody is.
+/// A rounded text button in a message's action row.
+fn action_chip(
+    id: String,
+    label: &'static str,
+    leading: Option<gpui::Svg>,
+    palette: &Palette,
+) -> Button {
+    Button::new(gpui::ElementId::Name(id.into()))
+        .accessibility_label(label)
+        .flex()
+        .items_center()
+        .gap_1()
+        .px_3()
+        .h(px(34.))
+        .rounded_full()
+        .bg(palette.muted)
+        .text_sm()
+        .text_color(palette.foreground)
+        .cursor_pointer()
+        .children(leading)
+        .child(label)
+}
+
 fn typing_line(users: &[String]) -> Option<String> {
     Some(match users {
         [] => return None,

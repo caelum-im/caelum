@@ -24,7 +24,8 @@ and Android. Written in Rust with [GPUI](https://www.gpui.rs/),
   - Simplified Sliding Sync (MSC4186) room list.
   - Timelines with scroll-back.
   - Markdown sending.
-  - Reactions (MSC2677) and replies: tap or click a message for its actions.
+  - Reactions (MSC2677), replies, and editing and deleting your own
+    messages: tap or click a message for its actions.
   - Read receipts, shown as ticks on your messages, and typing
     notifications.
   - End-to-end encrypted rooms through matrix-sdk, with an encrypted SQLite
@@ -37,6 +38,8 @@ and Android. Written in Rust with [GPUI](https://www.gpui.rs/),
   - One-to-one chat, with typing notifications (XEP-0085), delivery
     receipts (XEP-0184) and read markers (XEP-0333).
   - Group chats (MUC).
+  - Reactions (XEP-0444), replies (XEP-0461), corrections (XEP-0308) and
+    retractions (XEP-0424), from a message's actions.
   - Message Carbons, so messages sent from other clients show up too.
   - History from the server archive (MAM).
   - Stream Management.
@@ -179,7 +182,7 @@ cargo run -p conflux-ui --features demo --example screenshots -- docs/screenshot
   people's, and not by QR code. A lost recovery key cannot be reset from
   Conflux yet; use another client.
 - **XMPP:** no OMEMO, so messages are not end-to-end encrypted. No
-  subscription requests, reactions or replies yet. Room bookmarks are stored
+  subscription requests yet. Room bookmarks are stored
   locally.
 - **Read state:** messages are marked read whenever their conversation is
   open, even if the window is in the background.

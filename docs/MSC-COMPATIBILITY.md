@@ -30,7 +30,7 @@ because the SDK could.
 | Server-side key backup (`m.megolm_backup.v1.curve25519-aes-sha2`) | ✅ | 0.1.0 | Turned on automatically when the account has no backup. Keys are downloaded for messages that fail to decrypt. |
 | Room key requests (`m.room_key_request`) | ✅ | 0.1.0 | SDK `automatic-room-key-forwarding`, between the account's own verified devices. |
 | Text messages (`m.text`, `m.notice`, `m.emote`) | ✅ | 0.1.0 | Shown. Sent messages are Markdown, with an `org.matrix.custom.html` formatted body. |
-| Redactions | 🟡 | 0.1.0 | Redacted events show as "Message deleted". Conflux cannot redact. |
+| Redactions | ✅ | 0.1.0 | Redacted events show as "Message deleted". Conflux can delete (redact) the user's own messages, after a confirmation. It does not offer redacting other people's messages as a moderator. |
 | Read receipts (`m.read`) | ✅ | 0.1.0 | Sent when a room is opened, and again when someone else's message arrives while it is open. Once another member's receipt reaches an own message, that message and the ones before it show a blue double tick. |
 | Typing notifications (`m.typing`) | ✅ | 0.1.0 | Shows who is typing in the open room. Sends typing while the composer has text, and stops after 5 s without a keystroke, on send, or when the room closes. |
 | Rich replies (`m.in_reply_to`) | ✅ | 0.1.0 | Shows the quoted sender and text above a reply, and fetches the original when it is not loaded. Reply from a message's actions (tap or click the message). |
@@ -42,7 +42,7 @@ because the SDK could.
 | MSC | Name | Status | Since | Notes |
 | --- | --- | --- | --- | --- |
 | [MSC4186](https://github.com/matrix-org/matrix-spec-proposals/pull/4186) | Simplified Sliding Sync | ✅ | 0.1.0 | `SyncService` and `RoomListService` in matrix-sdk-ui. Needs a homeserver with native support, such as current Synapse or the Conduit family. |
-| [MSC2676](https://github.com/matrix-org/matrix-spec-proposals/pull/2676) | Message editing | 🟡 | 0.1.0 | Edits are applied and the message is marked "edited". Conflux cannot send edits. |
+| [MSC2676](https://github.com/matrix-org/matrix-spec-proposals/pull/2676) | Message editing | ✅ | 0.1.0 | Edits are applied and the message is marked "edited". Own text messages can be edited from their actions; the new text is sent as Markdown. |
 | [MSC3575](https://github.com/matrix-org/matrix-spec-proposals/pull/3575) | Sliding Sync (proxy) | ❌ | | Replaced by MSC4186. |
 | [MSC3967](https://github.com/matrix-org/matrix-spec-proposals/pull/3967) | No password prompt for the first cross-signing key upload | ✅ | 0.1.0 | Automatic cross-signing setup relies on it. On servers without it, set up cross-signing in another client first. |
 | [MSC3916](https://github.com/matrix-org/matrix-spec-proposals/pull/3916) | Authenticated media | 📅 | | Comes with media support. The SDK already uses the authenticated endpoints. |
