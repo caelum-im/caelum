@@ -7,6 +7,7 @@
 //! states, delivery receipts and displayed markers, corrections,
 //! retractions, reactions and replies.
 
+mod connection;
 mod connector;
 mod media;
 mod omemo;
@@ -55,8 +56,9 @@ use tokio_xmpp::parsers::roster::{Roster, Subscription};
 use tokio_xmpp::parsers::rsm::SetQuery;
 use tokio_xmpp::parsers::stanza_error::{DefinedCondition, ErrorType, StanzaError};
 use tokio_xmpp::parsers::stanza_id::OriginId;
-use tokio_xmpp::{Client, Event, Stanza};
+use tokio_xmpp::{Event, Stanza};
 
+use crate::connection::Connection;
 use crate::connector::{Attempt, ReportingConnector};
 use crate::omemo::{Incoming, OmemoSession, QueuedSend};
 use crate::parse::{
@@ -170,7 +172,7 @@ enum Internal {
 
 struct Session {
     ctx: BackendContext,
-    client: Client,
+    client: Connection,
     own: BareJid,
     server: String,
     password: String,
@@ -342,7 +344,7 @@ impl Session {
             }
         }
         self.save_omemo_history();
-        let _ = self.client.send_end().await;
+        self.client.send_end().await;
     }
 
     /// Turns connection attempts into sign-in failures or status text, since
@@ -1856,7 +1858,7 @@ impl Session {
     }
 
     async fn logout(self) {
-        let _ = self.client.send_end().await;
+        self.client.send_end().await;
         if let Err(e) = self.ctx.storage.remove_account(&self.ctx.account) {
             log::error!("removing account data: {e:#}");
         }
@@ -1913,7 +1915,7 @@ fn connect(
     own: &BareJid,
     server: &str,
     password: &str,
-) -> (Client, mpsc::UnboundedReceiver<Attempt>) {
+) -> (Connection, mpsc::UnboundedReceiver<Attempt>) {
     let dns = if server.is_empty() {
         DnsConfig::srv_default_client(own.domain().as_str())
     } else {
@@ -1927,12 +1929,7 @@ fn connect(
         DnsConfig::no_srv(host, port)
     };
     let (connector, attempts) = ReportingConnector::new(dns);
-    let client = Client::new_with_connector(
-        own.clone(),
-        password.to_owned(),
-        connector,
-        Default::default(),
-    );
+    let client = Connection::new(own.clone(), password.to_owned(), connector);
     (client, attempts)
 }
 

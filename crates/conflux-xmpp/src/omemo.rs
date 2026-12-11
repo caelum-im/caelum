@@ -31,7 +31,9 @@ const KEY_WAIT: Duration = Duration::from_secs(15);
 
 /// An OMEMO-related IQ in flight.
 pub enum OmemoIq {
-    DeviceList(BareJid),
+    /// A device list fetch, with the number of pushed lists of that JID
+    /// seen when it was sent.
+    DeviceList(BareJid, u64),
     Bundle(BareJid, u32),
     Publish {
         node: String,
@@ -41,8 +43,16 @@ pub enum OmemoIq {
 }
 
 impl OmemoIq {
+    fn describe(&self) -> String {
+        match self {
+            OmemoIq::DeviceList(jid, _) => format!("device list of {jid}"),
+            OmemoIq::Bundle(jid, device) => format!("bundle of {jid}/{device}"),
+            OmemoIq::Publish { node, .. } => format!("publish {node}"),
+        }
+    }
+
     fn waits_for(&self, jid: &BareJid) -> bool {
-        matches!(self, OmemoIq::DeviceList(j) | OmemoIq::Bundle(j, _) if j == jid)
+        matches!(self, OmemoIq::DeviceList(j, _) | OmemoIq::Bundle(j, _) if j == jid)
     }
 }
 
@@ -77,6 +87,9 @@ pub struct OmemoSession {
     pub queue: Vec<QueuedSend>,
     /// Device lists fetched since the stream started.
     fetched_lists: HashSet<BareJid>,
+    /// How many device lists of each JID arrived by push, so a fetch
+    /// answered after a newer push does not overwrite it.
+    pushed_lists: std::collections::HashMap<BareJid, u64>,
     /// Bundles fetched since the stream started, so a missing one is not
     /// asked for with every message.
     fetched_bundles: HashSet<(BareJid, u32)>,
@@ -230,6 +243,7 @@ impl Session {
     pub(crate) async fn omemo_stream_started(&mut self) -> Result<()> {
         self.e2e.fetched_lists.clear();
         self.e2e.fetched_bundles.clear();
+        self.e2e.pushed_lists.clear();
         if self.e2e.omemo.is_none() {
             return Ok(());
         }
@@ -269,6 +283,7 @@ impl Session {
 
     async fn fetch_device_list(&mut self, jid: &BareJid) -> Result<()> {
         self.e2e.fetched_lists.insert(jid.clone());
+        let pushes = self.e2e.pushed_lists.get(jid).copied().unwrap_or(0);
         let id = self.next_id("omemo-list");
         let iq = Iq::Get {
             from: None,
@@ -276,7 +291,8 @@ impl Session {
             id: id.clone(),
             payload: items_request(oxml::DEVICE_LIST_NODE),
         };
-        self.send_iq(id, iq, OmemoIq::DeviceList(jid.clone())).await
+        self.send_iq(id, iq, OmemoIq::DeviceList(jid.clone(), pushes))
+            .await
     }
 
     async fn fetch_bundle(&mut self, jid: &BareJid, device: u32) -> Result<()> {
@@ -293,6 +309,7 @@ impl Session {
     }
 
     async fn publish(&mut self, node: String, item: Element, with_options: bool) -> Result<()> {
+        log::debug!("{}: publishing {node}", self.own);
         let id = self.next_id("omemo-publish");
         let iq = Iq::Set {
             from: None,
@@ -359,6 +376,14 @@ impl Session {
     pub(crate) async fn queue_encrypted(&mut self, send: QueuedSend) -> Result<()> {
         let to = send.to.clone();
         self.e2e.queue.push(send);
+        // A contact without known devices may have published some since;
+        // ask again rather than fail on a missed push.
+        let no_devices = self
+            .omemo()
+            .is_some_and(|o| o.device_list(to.as_str()).is_none_or(|l| l.is_empty()));
+        if no_devices && !self.e2e.iqs.values().any(|iq| iq.waits_for(&to)) {
+            self.fetch_device_list(&to).await?;
+        }
         self.prepare_keys(&to).await?;
         let own = self.own.clone();
         self.prepare_keys(&own).await?;
@@ -453,8 +478,14 @@ impl Session {
         kind: OmemoIq,
         result: Result<Option<Element>, StanzaError>,
     ) -> Result<()> {
+        log::debug!("{}: OMEMO IQ answered: {}", self.own, kind.describe());
         match kind {
-            OmemoIq::DeviceList(jid) => {
+            OmemoIq::DeviceList(jid, pushes) => {
+                if self.e2e.pushed_lists.get(&jid).copied().unwrap_or(0) != pushes {
+                    // A push since the fetch was sent is newer than its answer.
+                    log::debug!("dropping a stale OMEMO device list of {jid}");
+                    return self.pump_queue().await;
+                }
                 // Only a missing node or item means "no devices". Anything
                 // else keeps the list known before, so a passing error can
                 // neither drop our other devices from our own list when we
@@ -542,6 +573,7 @@ impl Session {
 
     /// A device list arrived, fetched or pushed.
     async fn on_device_list(&mut self, jid: BareJid, list: Vec<u32>) -> Result<()> {
+        log::debug!("{}: device list of {jid}: {list:?}", self.own);
         let Some(omemo) = self.e2e.omemo.as_mut() else {
             return Ok(());
         };
@@ -609,6 +641,7 @@ impl Session {
             };
             if let Some(list) = list {
                 self.e2e.fetched_lists.insert(from.clone());
+                *self.e2e.pushed_lists.entry(from.clone()).or_default() += 1;
                 self.on_device_list(from, list).await?;
             } else {
                 log::warn!("ignoring a malformed OMEMO device list from {from}");

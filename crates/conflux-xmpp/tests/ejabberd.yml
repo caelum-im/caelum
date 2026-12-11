@@ -1,0 +1,82 @@
+# Test server for Conflux: loopback only, throwaway users.
+hosts:
+  - localhost
+loglevel: info
+certfiles:
+  - /home/ejabberd/conf/server.pem
+listen:
+  -
+    port: 5222
+    ip: "127.0.0.1"
+    module: ejabberd_c2s
+    max_stanza_size: 262144
+    access: c2s
+    starttls_required: true
+  -
+    port: 5443
+    ip: "127.0.0.1"
+    module: ejabberd_http
+    tls: true
+    request_handlers:
+      /api: mod_http_api
+      /upload: mod_http_upload
+acl:
+  local:
+    user_regexp: ""
+  loopback:
+    ip:
+      - 127.0.0.0/8
+      - ::1/128
+access_rules:
+  local:
+    allow: local
+  c2s:
+    allow: all
+  pubsub_createnode:
+    allow: local
+  muc_create:
+    allow: local
+api_permissions:
+  "console commands":
+    from: ejabberd_ctl
+    who: all
+    what: "*"
+  "loopback api":
+    from: mod_http_api
+    who:
+      ip: 127.0.0.1/8
+    what:
+      - register
+      - add_rosteritem
+modules:
+  mod_admin_extra: {}
+  mod_caps: {}
+  mod_carboncopy: {}
+  mod_client_state: {}
+  mod_disco: {}
+  mod_http_api: {}
+  mod_http_upload:
+    put_url: https://localhost:5443/upload
+    max_size: 104857600
+  mod_mam:
+    assume_mam_usage: true
+    default: always
+  mod_muc:
+    access:
+      - allow
+    access_create: muc_create
+    access_persistent: muc_create
+    default_room_options:
+      mam: true
+  mod_offline: {}
+  mod_ping: {}
+  mod_private: {}
+  mod_pubsub:
+    access_createnode: pubsub_createnode
+    plugins:
+      - flat
+      - pep
+  mod_roster:
+    versioning: true
+  mod_stream_mgmt: {}
+  mod_vcard: {}

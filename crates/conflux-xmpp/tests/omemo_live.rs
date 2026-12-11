@@ -1,0 +1,635 @@
+//! OMEMO through a real XMPP server. Between Conflux sessions: sessions,
+//! replies, corrections, encrypted files, history after a restart, several
+//! devices, carbons, and blind trust before verification. And with another
+//! implementation, slixmpp-omemo (python-omemo), through the echo bot in
+//! `tests/omemo_echo_bot.py`.
+//!
+//! These tests need a server where they can register users, so they are
+//! ignored by default. They expect ejabberd with `mod_http_api` allowing
+//! `register` and `add_rosteritem` from loopback, as in
+//! `tests/ejabberd.yml`:
+//!
+//! ```text
+//! SSL_CERT_FILE=/path/to/test-ca.pem CONFLUX_TEST_XMPP=127.0.0.1:5222 \
+//!   cargo test -p conflux-xmpp --test omemo_live -- --ignored
+//! ```
+//!
+//! `CONFLUX_TEST_XMPP` is the server's address. The XMPP domain is
+//! `CONFLUX_TEST_XMPP_DOMAIN` (default `localhost`), and the HTTP API is at
+//! `CONFLUX_TEST_XMPP_API` (default `https://localhost:5443/api`). The
+//! slixmpp-omemo test also needs `CONFLUX_OMEMO_PYTHON`, a Python with
+//! `slixmpp-omemo` 2 installed.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use async_channel::Receiver;
+use conflux_core::{
+    AccountHandle, AccountId, BackendCommand, BackendEvent, ConversationId, ConversationSecurity,
+    KeyTrust, LoginRequest, Message, MessageKind, MessageState, Protocol, StartMode, Storage,
+    account_channels,
+};
+
+const STEP: Duration = Duration::from_secs(60);
+const PASSWORD: &str = "conflux-test-password";
+
+struct Server {
+    address: String,
+    domain: String,
+    api: String,
+}
+
+fn server() -> Server {
+    let _ = env_logger::builder().is_test(true).try_init();
+    let address = std::env::var("CONFLUX_TEST_XMPP")
+        .expect("set CONFLUX_TEST_XMPP to the address of a test XMPP server");
+    let domain = std::env::var("CONFLUX_TEST_XMPP_DOMAIN").unwrap_or_else(|_| "localhost".into());
+    let api = std::env::var("CONFLUX_TEST_XMPP_API")
+        .unwrap_or_else(|_| format!("https://{domain}:5443/api"));
+    Server {
+        address,
+        domain,
+        api,
+    }
+}
+
+impl Server {
+    async fn api(&self, command: &str, body: serde_json::Value) {
+        let response = reqwest::Client::new()
+            .post(format!("{}/{command}", self.api))
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let text = response.text().await.unwrap();
+        assert!(status.is_success(), "{command}: {status} {text}");
+    }
+
+    /// Registers a new user and returns their JID.
+    async fn register(&self, prefix: &str) -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let user = format!("{prefix}{nanos:x}");
+        self.api(
+            "register",
+            serde_json::json!({"user": user, "host": self.domain, "password": PASSWORD}),
+        )
+        .await;
+        format!("{user}@{}", self.domain)
+    }
+
+    /// Makes `a` and `b` each other's contacts, with presence both ways.
+    async fn befriend(&self, a: &str, b: &str) {
+        for (local, other) in [(a, b), (b, a)] {
+            let (lu, lh) = local.split_once('@').unwrap();
+            let (ou, oh) = other.split_once('@').unwrap();
+            self.api(
+                "add_rosteritem",
+                serde_json::json!({
+                    "localuser": lu, "localhost": lh, "user": ou, "host": oh,
+                    "nick": ou, "groups": [], "subs": "both",
+                }),
+            )
+            .await;
+        }
+    }
+}
+
+/// One Conflux account, driven through its backend's commands and events.
+struct Conflux {
+    jid: String,
+    id: AccountId,
+    events: Receiver<(AccountId, BackendEvent)>,
+    handle: AccountHandle,
+    task: tokio::task::JoinHandle<()>,
+    dir: tempfile::TempDir,
+    /// The latest security view of each conversation, also from events
+    /// that `expect` passed over.
+    security: Mutex<HashMap<String, ConversationSecurity>>,
+}
+
+impl Conflux {
+    fn sign_in(server: &Server, jid: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let id = AccountId::generate(Protocol::Xmpp);
+        let mode = StartMode::Login(LoginRequest {
+            protocol: Protocol::Xmpp,
+            user: jid.into(),
+            server: server.address.clone(),
+            password: PASSWORD.into(),
+        });
+        Self::start(jid, id, mode, dir)
+    }
+
+    fn start(jid: &str, id: AccountId, mode: StartMode, dir: tempfile::TempDir) -> Self {
+        let storage = Storage::new(dir.path(), false).unwrap();
+        let (tx, events) = async_channel::unbounded();
+        let (handle, ctx) = account_channels(id.clone(), mode, tx, storage);
+        let task = tokio::spawn(conflux_xmpp::run(ctx));
+        Self {
+            jid: jid.into(),
+            id,
+            events,
+            handle,
+            task,
+            dir,
+            security: Mutex::default(),
+        }
+    }
+
+    /// Ends the session, keeping its stored state.
+    async fn shutdown(self) -> (String, AccountId, tempfile::TempDir) {
+        self.send(BackendCommand::Shutdown);
+        tokio::time::timeout(STEP, self.task)
+            .await
+            .expect("shutdown")
+            .unwrap();
+        (self.jid, self.id, self.dir)
+    }
+
+    /// Stops the session and starts it again from its stored state.
+    async fn restart(self) -> Self {
+        let (jid, id, dir) = self.shutdown().await;
+        let restarted = Self::start(&jid, id, StartMode::Restore, dir);
+        restarted.online().await;
+        restarted
+    }
+
+    fn send(&self, command: BackendCommand) {
+        self.handle.send(command);
+    }
+
+    /// Waits for the first event `want` accepts and returns its value.
+    async fn expect<T>(&self, what: &str, mut want: impl FnMut(&BackendEvent) -> Option<T>) -> T {
+        let mut seen = Vec::new();
+        let found = tokio::time::timeout(STEP, async {
+            loop {
+                let (_, event) = self.events.recv().await.expect("backend ended");
+                if let BackendEvent::Security(s) = &event {
+                    self.security
+                        .lock()
+                        .unwrap()
+                        .insert(s.conversation.0.clone(), s.clone());
+                }
+                if let BackendEvent::LoginFailed(reason) | BackendEvent::Error(reason) = &event {
+                    panic!("{}: {what}: backend reported {reason:?}", self.jid);
+                }
+                if let Some(value) = want(&event) {
+                    return value;
+                }
+                seen.push(format!("{event:?}").chars().take(400).collect::<String>());
+            }
+        })
+        .await;
+        match found {
+            Ok(value) => value,
+            Err(_) => panic!("{}: timed out waiting for {what}; saw {seen:#?}", self.jid),
+        }
+    }
+
+    async fn online(&self) {
+        self.expect("sign-in", |e| {
+            matches!(e, BackendEvent::LoggedIn { .. }).then_some(())
+        })
+        .await;
+    }
+
+    /// Waits for a message in `conversation` that `want` accepts.
+    async fn message(
+        &self,
+        what: &str,
+        conversation: &str,
+        mut want: impl FnMut(&Message) -> bool,
+    ) -> Message {
+        self.expect(what, |e| match e {
+            BackendEvent::MessagesUpserted {
+                conversation: c,
+                messages,
+            }
+            | BackendEvent::TimelineReset {
+                conversation: c,
+                messages,
+            } if c.0 == conversation => messages.iter().find(|m| want(m)).cloned(),
+            _ => None,
+        })
+        .await
+    }
+
+    /// Waits for this account's view of its conversation with `peer`.
+    async fn security(
+        &self,
+        what: &str,
+        peer: &str,
+        mut want: impl FnMut(&ConversationSecurity) -> bool,
+    ) -> ConversationSecurity {
+        let latest = self.security.lock().unwrap().get(peer).cloned();
+        if let Some(latest) = latest.filter(|s| want(s)) {
+            return latest;
+        }
+        self.expect(what, |e| match e {
+            BackendEvent::Security(s) if s.conversation.0 == peer && want(s) => Some(s.clone()),
+            _ => None,
+        })
+        .await
+    }
+
+    fn open(&self, peer: &str) {
+        self.send(BackendCommand::OpenConversation(conversation(peer)));
+    }
+
+    fn say(&self, peer: &str, body: &str) {
+        self.send(BackendCommand::SendText {
+            conversation: conversation(peer),
+            body: body.into(),
+            reply_to: None,
+        });
+    }
+
+    /// Sends `body` to `peer` and waits until the server has it.
+    async fn say_sent(&self, peer: &str, body: &str) -> Message {
+        self.say(peer, body);
+        let echo = self
+            .message("own echo", peer, |m| m.own && m.body == body)
+            .await;
+        assert!(echo.encrypted, "{body:?} was not shown as encrypted");
+        let id = echo.id.clone();
+        self.message("sent", peer, |m| {
+            assert_ne!(
+                (m.id == id).then_some(m.state),
+                Some(MessageState::Failed),
+                "{body:?} failed"
+            );
+            m.id == id
+                && matches!(
+                    m.state,
+                    MessageState::Sent | MessageState::Delivered | MessageState::Read
+                )
+        })
+        .await
+    }
+
+    /// The device ids of `owner` in a security view.
+    fn devices(security: &ConversationSecurity, owner: &str) -> Vec<String> {
+        security
+            .devices
+            .iter()
+            .filter(|d| d.owner == owner && d.active)
+            .map(|d| d.device.clone())
+            .collect()
+    }
+}
+
+fn conversation(jid: &str) -> ConversationId {
+    ConversationId(jid.into())
+}
+
+/// A received message that decrypted.
+fn readable(m: &Message, body: &str) -> bool {
+    !m.own && m.body == body && m.encrypted && m.kind != MessageKind::Undecryptable
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a test XMPP server; see the module docs"]
+async fn omemo_between_conflux_users() {
+    let server = server();
+    let alice_jid = server.register("alice").await;
+    let bob_jid = server.register("bob").await;
+    server.befriend(&alice_jid, &bob_jid).await;
+
+    let alice = Conflux::sign_in(&server, &alice_jid);
+    let bob = Conflux::sign_in(&server, &bob_jid);
+    alice.online().await;
+    bob.online().await;
+
+    // Encryption turns on by itself once Bob's device list is known.
+    alice.open(&bob_jid);
+    bob.open(&alice_jid);
+    let view = alice
+        .security("Bob's devices", &bob_jid, |s| s.available && s.enabled)
+        .await;
+    let bob_device = Conflux::devices(&view, &bob_jid);
+    assert_eq!(bob_device.len(), 1, "{view:?}");
+
+    // Alice starts the session with a prekey message; Bob answers on it.
+    let sent = alice.say_sent(&bob_jid, "hello bob").await;
+    let first = bob
+        .message("Alice's first message", &alice_jid, |m| {
+            readable(m, "hello bob")
+        })
+        .await;
+    bob.say_sent(&alice_jid, "hi alice").await;
+    alice
+        .message("Bob's reply", &bob_jid, |m| readable(m, "hi alice"))
+        .await;
+
+    // A correction is encrypted like the message.
+    alice.send(BackendCommand::EditMessage {
+        conversation: conversation(&bob_jid),
+        message_id: sent.id.clone(),
+        body: "hello, bob".into(),
+    });
+    bob.message("the correction", &alice_jid, |m| {
+        m.id == first.id && m.body == "hello, bob" && m.edited
+    })
+    .await;
+
+    // Files are encrypted before upload and shared as aesgcm:// links,
+    // under a random name that keeps only the extension.
+    let file = alice.dir.path().join("notes.txt");
+    let contents = b"OMEMO media sharing works\n".repeat(100);
+    std::fs::write(&file, &contents).unwrap();
+    alice.send(BackendCommand::SendFile {
+        conversation: conversation(&bob_jid),
+        path: file,
+    });
+    let shared = bob
+        .message("the shared file", &alice_jid, |m| {
+            !m.own
+                && m.attachment
+                    .as_ref()
+                    .is_some_and(|a| a.name.ends_with(".txt"))
+        })
+        .await;
+    assert!(shared.encrypted);
+    bob.send(BackendCommand::FetchMedia {
+        conversation: conversation(&alice_jid),
+        message_id: shared.id.clone(),
+        thumbnail: false,
+    });
+    let bytes = bob
+        .expect("the file's contents", |e| match e {
+            BackendEvent::Media {
+                message_id, result, ..
+            } if *message_id == shared.id => Some(result.clone()),
+            _ => None,
+        })
+        .await
+        .expect("download");
+    assert_eq!(*bytes, contents);
+
+    // After a restart, history from the archive is still readable: Alice's
+    // own messages and Bob's alike.
+    let alice = alice.restart().await;
+    alice.open(&bob_jid);
+    let mut want = vec!["hello, bob", "hi alice"];
+    alice
+        .expect("readable history", |e| {
+            if let BackendEvent::TimelineReset {
+                conversation: c,
+                messages,
+            }
+            | BackendEvent::MessagesUpserted {
+                conversation: c,
+                messages,
+            } = e
+                && c.0 == bob_jid
+            {
+                for m in messages {
+                    assert_ne!(m.kind, MessageKind::Undecryptable, "{m:?}");
+                    want.retain(|w| *w != m.body);
+                }
+            }
+            want.is_empty().then_some(())
+        })
+        .await;
+
+    // Alice verifies Bob's device. Bob's new device is then not trusted
+    // until she verifies it too (blind trust before verification).
+    alice.send(BackendCommand::SetKeyTrust {
+        conversation: conversation(&bob_jid),
+        owner: bob_jid.clone(),
+        device: bob_device[0].clone(),
+        trust: KeyTrust::Verified,
+    });
+    alice
+        .security("Bob's device verified", &bob_jid, |s| {
+            s.devices
+                .iter()
+                .any(|d| d.device == bob_device[0] && d.trust == KeyTrust::Verified)
+        })
+        .await;
+    let bob2 = Conflux::sign_in(&server, &bob_jid);
+    bob2.online().await;
+    bob2.open(&alice_jid);
+    let view = alice
+        .security("Bob's second device", &bob_jid, |s| {
+            Conflux::devices(s, &bob_jid).len() == 2
+        })
+        .await;
+    let bob2_device = Conflux::devices(&view, &bob_jid)
+        .into_iter()
+        .find(|d| *d != bob_device[0])
+        .unwrap();
+    let new = view
+        .devices
+        .iter()
+        .find(|d| d.device == bob2_device)
+        .unwrap();
+    assert_eq!(new.trust, KeyTrust::Undecided, "{view:?}");
+
+    alice.say_sent(&bob_jid, "only for verified devices").await;
+    bob.message("a message for the verified device", &alice_jid, |m| {
+        readable(m, "only for verified devices")
+    })
+    .await;
+    bob2.message("a message not encrypted for it", &alice_jid, |m| {
+        !m.own && m.kind == MessageKind::Undecryptable
+    })
+    .await;
+
+    // Once verified, the new device is encrypted for too.
+    alice.send(BackendCommand::SetKeyTrust {
+        conversation: conversation(&bob_jid),
+        owner: bob_jid.clone(),
+        device: bob2_device.clone(),
+        trust: KeyTrust::Verified,
+    });
+    alice.say_sent(&bob_jid, "for both of you").await;
+    bob.message("a message for both devices", &alice_jid, |m| {
+        readable(m, "for both of you")
+    })
+    .await;
+    bob2.message("a message for both devices", &alice_jid, |m| {
+        readable(m, "for both of you")
+    })
+    .await;
+
+    // Bob's own devices read each other's messages, through carbons. A
+    // device lists only the user's other devices.
+    bob.security("Bob's other device", &alice_jid, |s| {
+        Conflux::devices(s, &bob_jid) == [bob2_device.clone()]
+    })
+    .await;
+    bob.say_sent(&alice_jid, "sent from my first device").await;
+    bob2.message("a carbon of Bob's own message", &alice_jid, |m| {
+        m.own && m.body == "sent from my first device" && m.encrypted
+    })
+    .await;
+    alice
+        .message("Bob's message", &bob_jid, |m| {
+            readable(m, "sent from my first device")
+        })
+        .await;
+
+    // Turned off, messages go unencrypted.
+    alice.send(BackendCommand::SetEncryption {
+        conversation: conversation(&bob_jid),
+        enabled: false,
+    });
+    alice
+        .security("encryption off", &bob_jid, |s| !s.enabled)
+        .await;
+    alice.say(&bob_jid, "in the clear");
+    let plain = bob
+        .message("an unencrypted message", &alice_jid, |m| {
+            !m.own && m.body == "in the clear"
+        })
+        .await;
+    assert!(!plain.encrypted);
+
+    for session in [alice, bob, bob2] {
+        session.shutdown().await;
+    }
+}
+
+/// The echo bot in `omemo_echo_bot.py`, on slixmpp-omemo.
+struct EchoBot {
+    child: tokio::process::Child,
+    lines: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
+}
+
+impl EchoBot {
+    async fn start(server: &Server, python: &str, jid: &str) -> Self {
+        let (host, port) = server.address.rsplit_once(':').unwrap();
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/omemo_echo_bot.py");
+        let mut command = tokio::process::Command::new(python);
+        command
+            .arg("-I")
+            .arg(script)
+            .args([jid, PASSWORD, host, port])
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        if let Ok(ca) = std::env::var("SSL_CERT_FILE") {
+            command.arg(ca);
+        }
+        let mut child = command.spawn().expect("start the echo bot");
+        let stdout = child.stdout.take().unwrap();
+        let mut bot = Self {
+            child,
+            lines: tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(stdout)),
+        };
+        bot.expect("READY").await;
+        bot
+    }
+
+    /// Waits for a line of the bot's output that starts with `prefix`.
+    async fn expect(&mut self, prefix: &str) -> String {
+        let mut seen = Vec::new();
+        let found = tokio::time::timeout(STEP, async {
+            while let Some(line) = self.lines.next_line().await.unwrap() {
+                assert!(!line.starts_with("DECRYPT-FAILED"), "the bot: {line}");
+                if line.starts_with(prefix) {
+                    return Some(line);
+                }
+                seen.push(line);
+            }
+            None
+        })
+        .await;
+        match found {
+            Ok(Some(line)) => line,
+            _ => panic!("the bot never said {prefix:?}; it said {seen:#?}"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a test XMPP server and slixmpp-omemo; see the module docs"]
+async fn omemo_with_slixmpp_omemo() {
+    let server = server();
+    let python = std::env::var("CONFLUX_OMEMO_PYTHON")
+        .expect("set CONFLUX_OMEMO_PYTHON to a Python with slixmpp-omemo");
+    let me_jid = server.register("me").await;
+    let bot_jid = server.register("bot").await;
+    server.befriend(&me_jid, &bot_jid).await;
+
+    let mut bot = EchoBot::start(&server, &python, &bot_jid).await;
+    let me = Conflux::sign_in(&server, &me_jid);
+    me.online().await;
+    me.open(&bot_jid);
+    me.security("the bot's devices", &bot_jid, |s| s.available && s.enabled)
+        .await;
+
+    // Conflux starts the session; the bot answers on it.
+    me.say_sent(&bot_jid, "ping 1").await;
+    bot.expect("GOT").await;
+    me.message("the bot's echo", &bot_jid, |m| readable(m, "echo: ping 1"))
+        .await;
+    me.say_sent(&bot_jid, "ping 2").await;
+    me.message("the second echo", &bot_jid, |m| readable(m, "echo: ping 2"))
+        .await;
+
+    // A file Conflux shares comes back as the bot's own aesgcm:// share,
+    // which Conflux downloads and decrypts.
+    let file = me.dir.path().join("picture.png");
+    let contents: Vec<u8> = (0..5000u32).map(|i| (i * 7 % 251) as u8).collect();
+    std::fs::write(&file, &contents).unwrap();
+    me.send(BackendCommand::SendFile {
+        conversation: conversation(&bot_jid),
+        path: file,
+    });
+    bot.expect("SENT aesgcm://").await;
+    let shared = me
+        .message("the bot's file", &bot_jid, |m| {
+            !m.own
+                && m.attachment
+                    .as_ref()
+                    .is_some_and(|a| a.name.ends_with(".png"))
+        })
+        .await;
+    me.send(BackendCommand::FetchMedia {
+        conversation: conversation(&bot_jid),
+        message_id: shared.id.clone(),
+        thumbnail: false,
+    });
+    let bytes = me
+        .expect("the file's contents", |e| match e {
+            BackendEvent::Media {
+                message_id, result, ..
+            } if *message_id == shared.id => Some(result.clone()),
+            _ => None,
+        })
+        .await
+        .expect("download");
+    assert_eq!(*bytes, contents);
+
+    // On a second device of mine, the bot starts the session: its next
+    // echo reaches it as a prekey message from python-omemo. My message
+    // reaches it too, as a carbon.
+    let me2 = Conflux::sign_in(&server, &me_jid);
+    me2.online().await;
+    me2.open(&bot_jid);
+    me.security("my other device", &bot_jid, |s| {
+        Conflux::devices(s, &me_jid).len() == 1
+    })
+    .await;
+    me.say_sent(&bot_jid, "ping 3").await;
+    me2.message("my message, by carbon", &bot_jid, |m| {
+        m.own && m.body == "ping 3" && m.encrypted
+    })
+    .await;
+    me2.message("an echo on a session the bot started", &bot_jid, |m| {
+        readable(m, "echo: ping 3")
+    })
+    .await;
+
+    for session in [me, me2] {
+        session.shutdown().await;
+    }
+    let _ = bot.child.kill().await;
+}

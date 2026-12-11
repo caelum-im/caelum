@@ -33,5 +33,6 @@ tokio-xmpp = { workspace = true, features = ["aws_lc_rs", "starttls", "webpki-ro
 webpki-root-certs = "1"
 
 [dev-dependencies]
+env_logger = "0.11"
 tempfile = "3"
-tokio = { workspace = true, features = ["net"] }
+tokio = { workspace = true, features = ["net", "process", "io-util"] }

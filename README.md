@@ -190,6 +190,29 @@ CONFLUX_OMEMO_PYTHON=/path/to/venv/bin/python cargo test -p conflux-omemo --test
 cargo run -p conflux-ui --features demo --example screenshots -- docs/screenshots
 ```
 
+### Live XMPP tests
+
+`crates/conflux-xmpp/tests/omemo_live.rs` runs OMEMO through a real server:
+between Conflux sessions (several devices, carbons, corrections, encrypted
+files, trust), and with [slixmpp-omemo](https://github.com/Syndace/slixmpp-omemo)
+through `tests/omemo_echo_bot.py`. They need a local ejabberd that lets them
+register throwaway users. With Podman, and a test CA whose `server.pem`
+(certificate and key) is valid for `localhost`:
+
+```sh
+podman run -d --name conflux-ejabberd --network host \
+  -v $PWD/crates/conflux-xmpp/tests/ejabberd.yml:/home/ejabberd/conf/ejabberd.yml:ro \
+  -v /path/to/server.pem:/home/ejabberd/conf/server.pem:ro \
+  docker.io/ejabberd/ecs:26.09
+# The second test also needs `pip install slixmpp-omemo`.
+SSL_CERT_FILE=/path/to/test-ca.pem CONFLUX_TEST_XMPP=127.0.0.1:5222 \
+  CONFLUX_OMEMO_PYTHON=/path/to/venv/bin/python \
+  cargo test -p conflux-xmpp --test omemo_live -- --ignored
+```
+
+The server listens on loopback only (5222 for XMPP, 5443 for its HTTP API
+and uploads).
+
 ## Known limitations
 
 - **Matrix encryption:** you can verify your own devices, but not other
