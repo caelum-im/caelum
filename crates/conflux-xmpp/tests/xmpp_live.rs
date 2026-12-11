@@ -734,13 +734,25 @@ struct EchoBot {
     lines: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
 }
 
-impl EchoBot {
-    async fn start(server: &Server, python: &str, jid: &str) -> Self {
-        Self::start_in(server, python, jid, None).await
+/// The namespace the bot names in its output for each OMEMO version.
+fn bot_namespace(legacy_only: bool) -> &'static str {
+    if legacy_only {
+        "eu.siacs.conversations.axolotl"
+    } else {
+        "urn:xmpp:omemo:2"
     }
+}
 
-    /// Starts the bot, in `room` if given.
-    async fn start_in(server: &Server, python: &str, jid: &str, room: Option<&str>) -> Self {
+impl EchoBot {
+    /// Starts the bot, in `room` if given, with legacy OMEMO only or with
+    /// both versions (so Conflux picks OMEMO 2).
+    async fn start(
+        server: &Server,
+        python: &str,
+        jid: &str,
+        room: Option<&str>,
+        legacy_only: bool,
+    ) -> Self {
         let (host, port) = server.address.rsplit_once(':').unwrap();
         let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/omemo_echo_bot.py");
         let mut command = tokio::process::Command::new(python);
@@ -752,6 +764,9 @@ impl EchoBot {
             .kill_on_drop(true);
         if let Some(room) = room {
             command.env("OMEMO_BOT_ROOM", room);
+        }
+        if legacy_only {
+            command.env("OMEMO_BOT_VERSIONS", "legacy");
         }
         if let Ok(ca) = std::env::var("SSL_CERT_FILE") {
             command.arg(ca);
@@ -790,6 +805,18 @@ impl EchoBot {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a test XMPP server and slixmpp-omemo; see the module docs"]
 async fn omemo_with_slixmpp_omemo() {
+    omemo_with_python(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a test XMPP server and slixmpp-omemo; see the module docs"]
+async fn omemo_2_with_python_omemo() {
+    omemo_with_python(false).await;
+}
+
+/// Chats with the echo bot, in legacy OMEMO or (when the bot speaks both)
+/// OMEMO 2.
+async fn omemo_with_python(legacy_only: bool) {
     let server = server();
     let python = std::env::var("CONFLUX_OMEMO_PYTHON")
         .expect("set CONFLUX_OMEMO_PYTHON to a Python with slixmpp-omemo");
@@ -797,7 +824,7 @@ async fn omemo_with_slixmpp_omemo() {
     let bot_jid = server.register("bot").await;
     server.befriend(&me_jid, &bot_jid).await;
 
-    let mut bot = EchoBot::start(&server, &python, &bot_jid).await;
+    let mut bot = EchoBot::start(&server, &python, &bot_jid, None, legacy_only).await;
     let me = Conflux::sign_in(&server, &me_jid);
     me.online().await;
     me.open(&bot_jid);
@@ -806,7 +833,8 @@ async fn omemo_with_slixmpp_omemo() {
 
     // Conflux starts the session; the bot answers on it.
     me.say_sent(&bot_jid, "ping 1").await;
-    bot.expect("GOT").await;
+    let got = bot.expect("GOT").await;
+    assert!(got.contains(bot_namespace(legacy_only)), "{got}");
     me.message("the bot's echo", &bot_jid, |m| readable(m, "echo: ping 1"))
         .await;
     me.say_sent(&bot_jid, "ping 2").await;
@@ -998,13 +1026,19 @@ async fn private_group_chats() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a test XMPP server and slixmpp-omemo; see the module docs"]
 async fn group_omemo_with_slixmpp_omemo() {
+    for legacy_only in [true, false] {
+        group_omemo_with_python(legacy_only).await;
+    }
+}
+
+async fn group_omemo_with_python(legacy_only: bool) {
     let server = server();
     let python = std::env::var("CONFLUX_OMEMO_PYTHON")
         .expect("set CONFLUX_OMEMO_PYTHON to a Python with slixmpp-omemo");
     let me_jid = server.register("me").await;
     let bot_jid = server.register("bot").await;
     let room = server.private_room("Echo room", &me_jid, &[&bot_jid]).await;
-    let mut bot = EchoBot::start_in(&server, &python, &bot_jid, Some(&room)).await;
+    let mut bot = EchoBot::start(&server, &python, &bot_jid, Some(&room), legacy_only).await;
     let me = Conflux::sign_in(&server, &me_jid);
     me.online().await;
     me.send(BackendCommand::Join(room.clone()));
@@ -1018,6 +1052,7 @@ async fn group_omemo_with_slixmpp_omemo() {
     me.say(&room, "ping the room");
     let got = bot.expect("GOT-GROUP").await;
     assert!(got.ends_with("ping the room"), "{got}");
+    assert!(got.contains(bot_namespace(legacy_only)), "{got}");
     bot.expect("SENT-GROUP").await;
     me.message("the bot's echo", &room, |m| {
         readable(m, "echo: ping the room")

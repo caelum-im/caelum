@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """
-An OMEMO device run by python-omemo with its oldmemo backend, driven over
-stdin and stdout with one JSON object per line. tests/interop.rs runs it to
-check Conflux against an independent implementation of legacy OMEMO.
+An OMEMO device run by python-omemo with its oldmemo (legacy OMEMO) or
+twomemo (OMEMO 2) backend, chosen by the first argument, driven over stdin
+and stdout with one JSON object per line. tests/interop.rs runs it to check
+Conflux against an independent implementation of both.
 
 Requests (each answered with one JSON line, or {"error": ...}):
   {"op": "init", "jid": J}               -> {"device_id", "bundle", "device_list"}
@@ -24,8 +25,13 @@ import xml.etree.ElementTree as ET
 import omemo
 import oldmemo
 import oldmemo.etree
+import twomemo
+import twomemo.etree
 
-NS = oldmemo.oldmemo.NAMESPACE
+if sys.argv[1:] == ["twomemo"]:
+    BACKEND, ETREE, NS = twomemo.Twomemo, twomemo.etree, twomemo.twomemo.NAMESPACE
+else:
+    BACKEND, ETREE, NS = oldmemo.Oldmemo, oldmemo.etree, oldmemo.oldmemo.NAMESPACE
 ET.register_namespace("", NS)
 
 
@@ -60,14 +66,14 @@ SENT = []
 class Manager(omemo.SessionManager):
     @staticmethod
     async def _upload_bundle(bundle):
-        OWN["bundle"] = to_xml(oldmemo.etree.serialize_bundle(bundle))
+        OWN["bundle"] = to_xml(ETREE.serialize_bundle(bundle))
 
     @staticmethod
     async def _download_bundle(namespace, bare_jid, device_id):
         xml = BUNDLES.get((bare_jid, device_id))
         if xml is None:
             raise omemo.BundleNotFound(f"no bundle for {bare_jid}/{device_id}")
-        return oldmemo.etree.parse_bundle(ET.fromstring(xml), bare_jid, device_id)
+        return ETREE.parse_bundle(ET.fromstring(xml), bare_jid, device_id)
 
     @staticmethod
     async def _delete_bundle(namespace, device_id):
@@ -75,14 +81,14 @@ class Manager(omemo.SessionManager):
 
     @staticmethod
     async def _upload_device_list(namespace, device_list):
-        OWN["device_list"] = to_xml(oldmemo.etree.serialize_device_list(device_list))
+        OWN["device_list"] = to_xml(ETREE.serialize_device_list(device_list))
 
     @staticmethod
     async def _download_device_list(namespace, bare_jid):
         xml = DEVICE_LISTS.get(bare_jid)
         if xml is None:
             return {}
-        return oldmemo.etree.parse_device_list(ET.fromstring(xml))
+        return ETREE.parse_device_list(ET.fromstring(xml))
 
     async def _evaluate_custom_trust_level(self, device):
         return omemo.TrustLevel.TRUSTED
@@ -92,7 +98,7 @@ class Manager(omemo.SessionManager):
 
     @staticmethod
     async def _send_message(message, bare_jid):
-        SENT.append(to_xml(oldmemo.etree.serialize_message(message)))
+        SENT.append(to_xml(ETREE.serialize_message(message)))
 
 
 async def main():
@@ -104,7 +110,7 @@ async def main():
             if op == "init":
                 OWN["jid"] = request["jid"]
                 manager = await Manager.create(
-                    [oldmemo.Oldmemo(MemoryStorage())],
+                    [BACKEND(MemoryStorage())],
                     MemoryStorage(),
                     request["jid"],
                     None,
@@ -131,15 +137,16 @@ async def main():
                 if errors:
                     raise RuntimeError(f"encryption errors: {errors}")
                 (message,) = [m for m in messages if m.namespace == NS]
-                reply = {"xml": to_xml(oldmemo.etree.serialize_message(message))}
+                reply = {"xml": to_xml(ETREE.serialize_message(message))}
             elif op == "decrypt":
                 SENT.clear()
-                message = await oldmemo.etree.parse_message(
-                    ET.fromstring(request["xml"]),
-                    request["from"],
-                    OWN["jid"],
-                    manager,
-                )
+                element = ET.fromstring(request["xml"])
+                if NS == twomemo.twomemo.NAMESPACE:
+                    message = ETREE.parse_message(element, request["from"])
+                else:
+                    message = await ETREE.parse_message(
+                        element, request["from"], OWN["jid"], manager
+                    )
                 body, device, _ = await manager.decrypt(message)
                 reply = {
                     "body": None if body is None else body.decode("utf-8"),

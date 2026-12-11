@@ -1,6 +1,9 @@
-//! OMEMO end-to-end encryption for XMPP, in the legacy form every OMEMO
-//! client speaks (XEP-0384 version 0.3, `eu.siacs.conversations.axolotl`,
-//! the Signal protocol version 3).
+//! OMEMO end-to-end encryption for XMPP: the legacy form every OMEMO client
+//! speaks (XEP-0384 version 0.3, `eu.siacs.conversations.axolotl`, the
+//! Signal protocol version 3), and OMEMO 2 (XEP-0384 version 0.8 and
+//! later, `urn:xmpp:omemo:2`). Both use the same identity key, pre keys
+//! and trust; each device gets a session in the version it supports,
+//! OMEMO 2 when it supports both.
 //!
 //! [`Omemo`] is one account's OMEMO state: its own keys, the devices of the
 //! people it talks to with their trust, the sessions with them, and a cache
@@ -23,9 +26,33 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-pub use keys::{KeyPair, PublicKey};
+pub use keys::{KeyPair, PublicKey, verify_ed25519};
 use ratchet::{LocalKeys, PreKeyLookup, RemoteBundle, SessionRecord, SessionState};
 pub use xml::{Bundle, Encrypted, KeyElement};
+
+/// The OMEMO protocol a device list, session or message belongs to.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize,
+)]
+pub enum Version {
+    /// XEP-0384 version 0.3, `eu.siacs.conversations.axolotl`.
+    #[default]
+    Legacy,
+    /// XEP-0384 version 0.8 and later, `urn:xmpp:omemo:2`.
+    Two,
+}
+
+impl Version {
+    pub const ALL: [Version; 2] = [Version::Legacy, Version::Two];
+}
+
+/// A device a message is encrypted for, and in which version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recipient {
+    pub jid: String,
+    pub device: u32,
+    pub version: Version,
+}
 
 /// One-time pre keys kept published.
 const PRE_KEYS: usize = 100;
@@ -103,8 +130,10 @@ pub struct DeviceInfo {
 /// What [`Omemo::decrypt`] found.
 #[derive(Debug)]
 pub struct Decrypted {
-    /// The body; `None` for a key transport message.
-    pub body: Option<String>,
+    /// The body (legacy) or SCE envelope (OMEMO 2); `None` for a key
+    /// transport or empty message.
+    pub plaintext: Option<String>,
+    pub version: Version,
     pub device: u32,
     pub trust: Trust,
     /// A one-time pre key was used up and replaced: publish the bundle.
@@ -115,8 +144,12 @@ pub struct Decrypted {
 struct SignedPreKey {
     id: u32,
     pair: KeyPair,
+    /// XEdDSA signature of the serialized key, for legacy bundles.
     #[serde(with = "serde_bytes::vec")]
     signature: Vec<u8>,
+    /// Signature of the bare key, for OMEMO 2 bundles.
+    #[serde(default, with = "serde_bytes::vec")]
+    signature_2: Vec<u8>,
     created_ms: i64,
 }
 
@@ -124,21 +157,86 @@ struct SignedPreKey {
 struct Device {
     identity: Option<PublicKey>,
     trust: Trust,
+    /// The legacy session.
     session: SessionRecord,
+    #[serde(default)]
+    session_2: SessionRecord,
+}
+
+impl Device {
+    fn session(&self, version: Version) -> &SessionRecord {
+        match version {
+            Version::Legacy => &self.session,
+            Version::Two => &self.session_2,
+        }
+    }
+
+    fn session_mut(&mut self, version: Version) -> &mut SessionRecord {
+        match version {
+            Version::Legacy => &mut self.session,
+            Version::Two => &mut self.session_2,
+        }
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
 struct Contact {
-    /// The owner's published device list, once fetched.
+    /// The owner's published legacy device list, once fetched.
     device_list: Option<Vec<u32>>,
+    /// The owner's published OMEMO 2 device list, once fetched.
+    #[serde(default)]
+    device_list_2: Option<Vec<u32>>,
     devices: BTreeMap<u32, Device>,
     /// Whether to encrypt messages to this contact, once the user chose.
     encryption: Option<bool>,
 }
 
 impl Contact {
+    fn list(&self, version: Version) -> Option<&Vec<u32>> {
+        match version {
+            Version::Legacy => self.device_list.as_ref(),
+            Version::Two => self.device_list_2.as_ref(),
+        }
+    }
+
+    fn is_listed(&self, version: Version, id: u32) -> bool {
+        self.list(version).is_some_and(|l| l.contains(&id))
+    }
+
+    /// Listed in either device list.
     fn is_active(&self, id: u32) -> bool {
-        self.device_list.as_ref().is_some_and(|l| l.contains(&id))
+        Version::ALL.iter().any(|&v| self.is_listed(v, id))
+    }
+
+    /// All listed devices, OMEMO 2 ones first, each once.
+    fn listed(&self) -> Vec<u32> {
+        let mut out: Vec<u32> = Vec::new();
+        for version in [Version::Two, Version::Legacy] {
+            for &id in self.list(version).into_iter().flatten() {
+                if !out.contains(&id) {
+                    out.push(id);
+                }
+            }
+        }
+        out
+    }
+
+    /// The version a message to a listed device uses: the newest one it
+    /// lists itself in and has a session for.
+    fn session_version(&self, id: u32) -> Option<Version> {
+        let device = self.devices.get(&id)?;
+        [Version::Two, Version::Legacy]
+            .into_iter()
+            .find(|&v| self.is_listed(v, id) && device.session(v).current().is_some())
+    }
+
+    /// The version to start a session in with a listed device.
+    fn preferred_version(&self, id: u32) -> Version {
+        if self.is_listed(Version::Two, id) {
+            Version::Two
+        } else {
+            Version::Legacy
+        }
     }
 
     /// The trust a newly seen device starts with.
@@ -162,6 +260,7 @@ impl Contact {
                 device.identity = Some(identity);
                 device.trust = trust;
                 device.session = SessionRecord::default();
+                device.session_2 = SessionRecord::default();
             }
             None => {
                 device.identity = Some(identity);
@@ -180,8 +279,11 @@ struct State {
     signed_pre_keys: Vec<SignedPreKey>,
     pre_keys: BTreeMap<u32, KeyPair>,
     next_pre_key_id: u32,
-    /// Whether the published bundle matches these keys.
+    /// Whether the published legacy bundle matches these keys.
     bundle_published: bool,
+    /// Whether the published OMEMO 2 bundle matches these keys.
+    #[serde(default)]
+    bundle_published_2: bool,
     contacts: BTreeMap<String, Contact>,
 }
 
@@ -214,6 +316,7 @@ impl State {
             pre_keys: BTreeMap::new(),
             next_pre_key_id: 1,
             bundle_published: false,
+            bundle_published_2: false,
             contacts: BTreeMap::new(),
         };
         state.maintain(now_ms());
@@ -234,19 +337,34 @@ impl State {
                 id,
                 pair,
                 signature,
+                signature_2: Vec::new(),
                 created_ms: now,
             });
             if self.signed_pre_keys.len() > SIGNED_PRE_KEYS_KEPT {
                 self.signed_pre_keys.remove(0);
             }
-            self.bundle_published = false;
+            self.unpublished();
+        }
+        // Keys made before OMEMO 2 was supported get their second
+        // signature here.
+        for key in &mut self.signed_pre_keys {
+            if key.signature_2.is_empty() {
+                key.signature_2 = self.identity.sign(&key.pair.public.0).to_vec();
+                self.bundle_published_2 = false;
+            }
         }
         while self.pre_keys.len() < PRE_KEYS {
             self.pre_keys
                 .insert(self.next_pre_key_id, KeyPair::generate());
             self.next_pre_key_id += 1;
-            self.bundle_published = false;
+            self.unpublished();
         }
+    }
+
+    /// The keys changed: both bundles need publishing.
+    fn unpublished(&mut self) {
+        self.bundle_published = false;
+        self.bundle_published_2 = false;
     }
 
     fn local(&self) -> LocalKeys<'_> {
@@ -379,18 +497,25 @@ impl Omemo {
 
     /// This device's bundle, after topping up pre keys and replacing an old
     /// signed pre key.
-    pub fn bundle(&mut self) -> Bundle {
+    pub fn bundle(&mut self, version: Version) -> Bundle {
         self.state.maintain(now_ms());
         let signed = self
             .state
             .signed_pre_keys
             .last()
             .expect("maintain() creates a signed pre key");
+        let identity = self.state.identity.public;
+        let (signature, identity_ed25519) = match version {
+            Version::Legacy => (signed.signature.clone(), None),
+            Version::Two => (signed.signature_2.clone(), Some(identity.to_ed25519())),
+        };
         Bundle {
+            version,
             signed_pre_key_id: signed.id,
             signed_pre_key: signed.pair.public,
-            signature: signed.signature.clone(),
-            identity: self.state.identity.public,
+            signature,
+            identity,
+            identity_ed25519,
             pre_keys: self
                 .state
                 .pre_keys
@@ -400,64 +525,95 @@ impl Omemo {
         }
     }
 
-    /// Whether the published bundle is out of date.
-    pub fn bundle_needs_publishing(&mut self) -> bool {
+    /// Whether the published bundle of `version` is out of date.
+    pub fn bundle_needs_publishing(&mut self, version: Version) -> bool {
         self.state.maintain(now_ms());
-        !self.state.bundle_published
+        match version {
+            Version::Legacy => !self.state.bundle_published,
+            Version::Two => !self.state.bundle_published_2,
+        }
     }
 
-    /// The bundle from [`Omemo::bundle`] was published.
-    pub fn bundle_published(&mut self) -> Result<(), Error> {
-        self.state.bundle_published = true;
+    /// The bundle from [`Omemo::bundle`] for `version` was published.
+    pub fn bundle_published(&mut self, version: Version) -> Result<(), Error> {
+        match version {
+            Version::Legacy => self.state.bundle_published = true,
+            Version::Two => self.state.bundle_published_2 = true,
+        }
         self.save()
     }
 
-    /// Records someone's published device list.
-    pub fn set_device_list(&mut self, jid: &str, devices: Vec<u32>) -> Result<(), Error> {
+    /// Records someone's published device list of `version`.
+    pub fn set_device_list(
+        &mut self,
+        version: Version,
+        jid: &str,
+        devices: Vec<u32>,
+    ) -> Result<(), Error> {
         let contact = self.state.contacts.entry(jid.to_owned()).or_default();
-        if contact.device_list.as_ref() == Some(&devices) {
+        let list = match version {
+            Version::Legacy => &mut contact.device_list,
+            Version::Two => &mut contact.device_list_2,
+        };
+        if list.as_ref() == Some(&devices) {
             return Ok(());
         }
-        contact.device_list = Some(devices);
+        *list = Some(devices);
         self.save()
     }
 
-    /// Someone's published device list, once fetched.
-    pub fn device_list(&self, jid: &str) -> Option<&[u32]> {
+    /// Someone's published device list of `version`, once fetched.
+    pub fn device_list(&self, version: Version, jid: &str) -> Option<&[u32]> {
         self.state
             .contacts
             .get(jid)
-            .and_then(|c| c.device_list.as_deref())
+            .and_then(|c| c.list(version))
+            .map(Vec::as_slice)
+    }
+
+    /// Whether `jid` lists any device in either version.
+    pub fn has_devices(&self, jid: &str) -> bool {
+        self.state
+            .contacts
+            .get(jid)
+            .is_some_and(|c| !c.listed().is_empty())
     }
 
     /// The listed devices of `jid` that messages would be encrypted for
-    /// but that have no session yet, so their bundles are needed. Our own
-    /// device is left out.
-    pub fn devices_without_session(&self, jid: &str) -> Vec<u32> {
+    /// but that have no session in a version they list themselves in, so
+    /// a bundle is needed: of the returned version. Our own device is left
+    /// out.
+    pub fn devices_without_session(&self, jid: &str) -> Vec<(Version, u32)> {
         let Some(contact) = self.state.contacts.get(jid) else {
             return Vec::new();
         };
         contact
-            .device_list
-            .iter()
-            .flatten()
-            .copied()
+            .listed()
+            .into_iter()
             .filter(|&id| id != self.state.device_id)
             .filter(|id| {
                 contact
                     .devices
                     .get(id)
-                    .is_none_or(|d| d.session.current().is_none() && d.trust != Trust::Untrusted)
+                    .is_none_or(|d| d.trust != Trust::Untrusted)
             })
+            .filter(|&id| contact.session_version(id).is_none())
+            .map(|id| (contact.preferred_version(id), id))
             .collect()
     }
 
     /// Starts a session with a device from its bundle.
     pub fn build_session(&mut self, jid: &str, device: u32, bundle: &Bundle) -> Result<(), Error> {
-        if !bundle
-            .identity
-            .verify(&bundle.signed_pre_key.serialize(), &bundle.signature)
-        {
+        let signed = match (bundle.version, &bundle.identity_ed25519) {
+            (Version::Legacy, _) => bundle
+                .identity
+                .verify(&bundle.signed_pre_key.serialize(), &bundle.signature),
+            (Version::Two, Some(identity)) => {
+                verify_ed25519(identity, &bundle.signed_pre_key.0, &bundle.signature)
+            }
+            (Version::Two, None) => false,
+        };
+        if !signed {
             return Err(Error::BadSignature);
         }
         if bundle.pre_keys.is_empty() {
@@ -466,10 +622,18 @@ impl Omemo {
         let mut pick = [0u8; 4];
         keys::random(&mut pick);
         let pre_key = bundle.pre_keys[u32::from_be_bytes(pick) as usize % bundle.pre_keys.len()];
+        log::debug!(
+            "OMEMO {:?} session from {} to {jid}/{device} with pre key {}",
+            bundle.version,
+            self.state.device_id,
+            pre_key.0
+        );
         let session = SessionState::initiate(
             &self.state.local(),
             &RemoteBundle {
+                version: bundle.version,
                 identity: bundle.identity,
+                identity_ed25519: bundle.identity_ed25519,
                 signed_pre_key_id: bundle.signed_pre_key_id,
                 signed_pre_key: bundle.signed_pre_key,
                 pre_key: Some(pre_key),
@@ -481,50 +645,56 @@ impl Omemo {
             .devices
             .get_mut(&device)
             .expect("learn_identity adds the device")
-            .session
+            .session_mut(bundle.version)
             .promote(session);
         self.save()
     }
 
-    /// The devices of `jids` messages are encrypted for: trusted, with a
-    /// session, and (for others than us) in the current device list. Our own
-    /// device is left out.
-    pub fn recipients(&self, jids: &[&str]) -> Vec<(String, u32)> {
+    /// The devices of `jids` messages are encrypted for: trusted, listed in
+    /// a current device list, with a session in a version they list
+    /// themselves in (OMEMO 2 when both). Our own device is left out.
+    pub fn recipients(&self, jids: &[&str]) -> Vec<Recipient> {
         let mut out = Vec::new();
         for jid in jids {
             let Some(contact) = self.state.contacts.get(*jid) else {
                 continue;
             };
             for (id, device) in &contact.devices {
-                if *id != self.state.device_id
-                    && contact.is_active(*id)
-                    && device.trust.is_trusted()
-                    && device.session.current().is_some()
-                {
-                    out.push((jid.to_string(), *id));
+                if *id == self.state.device_id || !device.trust.is_trusted() {
+                    continue;
+                }
+                if let Some(version) = contact.session_version(*id) {
+                    out.push(Recipient {
+                        jid: jid.to_string(),
+                        device: *id,
+                        version,
+                    });
                 }
             }
         }
         out
     }
 
-    /// Encrypts `body` (or nothing, for a key transport message) for the
-    /// given devices, each of which needs a session.
+    /// Encrypts `plaintext` (the body for legacy OMEMO, an SCE envelope for
+    /// OMEMO 2), or nothing for a key transport or empty message, for the
+    /// recipients of `version`; the others are left out. Each needs a
+    /// session.
     pub fn encrypt(
         &mut self,
-        recipients: &[(String, u32)],
-        body: Option<&str>,
+        version: Version,
+        recipients: &[Recipient],
+        plaintext: Option<&[u8]>,
     ) -> Result<Encrypted, Error> {
-        let (key_material, iv, payload) = match body {
-            Some(body) => {
-                let sealed = payload::seal(body.as_bytes());
+        let (key_material, iv, payload) = match (version, plaintext) {
+            (Version::Legacy, Some(plaintext)) => {
+                let sealed = payload::seal(plaintext);
                 (
                     sealed.key_material,
                     sealed.iv.to_vec(),
                     Some(sealed.payload),
                 )
             }
-            None => {
+            (Version::Legacy, None) => {
                 let key: [u8; 32] = keys::random_array();
                 (
                     zeroize::Zeroizing::new(key.to_vec()),
@@ -532,25 +702,33 @@ impl Omemo {
                     None,
                 )
             }
+            (Version::Two, Some(plaintext)) => {
+                let (key_material, ciphertext) = payload::seal_2(plaintext);
+                (key_material, Vec::new(), Some(ciphertext))
+            }
+            // An empty OMEMO 2 message carries 32 zero bytes.
+            (Version::Two, None) => (zeroize::Zeroizing::new(vec![0; 32]), Vec::new(), None),
         };
         let mut keys = Vec::with_capacity(recipients.len());
-        for (jid, id) in recipients {
+        for recipient in recipients.iter().filter(|r| r.version == version) {
             let session = self
                 .state
                 .contacts
-                .get_mut(jid)
-                .and_then(|c| c.devices.get_mut(id))
-                .and_then(|d| d.session.current_mut())
+                .get_mut(&recipient.jid)
+                .and_then(|c| c.devices.get_mut(&recipient.device))
+                .and_then(|d| d.session_mut(version).current_mut())
                 .ok_or(Error::NoSession)?;
             let (data, prekey) = session.encrypt(&key_material);
             keys.push(KeyElement {
-                rid: *id,
+                jid: recipient.jid.clone(),
+                rid: recipient.device,
                 prekey,
                 data,
             });
         }
         self.save()?;
         Ok(Encrypted {
+            version,
             sid: self.state.device_id,
             keys,
             iv,
@@ -566,17 +744,17 @@ impl Omemo {
             .find(|k| k.rid == self.state.device_id)
             .ok_or(Error::NotForThisDevice)?;
         let device_id = encrypted.sid;
+        let version = encrypted.version;
         let mut record = self
             .state
             .contacts
             .get_mut(sender)
             .and_then(|c| c.devices.get_mut(&device_id))
-            .map(|d| std::mem::take(&mut d.session))
+            .map(|d| std::mem::take(d.session_mut(version)))
             .unwrap_or_default();
-
         let result = if key.prekey {
             record
-                .decrypt_pre_key(&self.state.local(), &self.state, &key.data)
+                .decrypt_pre_key(version, &self.state.local(), &self.state, &key.data)
                 .map(|out| (out.plaintext, out.remote_identity, out.used_pre_key))
         } else {
             record
@@ -589,21 +767,25 @@ impl Omemo {
             Ok(out) => out,
             Err(e) => {
                 if let Some(device) = contact.devices.get_mut(&device_id) {
-                    device.session = record;
+                    *device.session_mut(version) = record;
                 }
                 return Err(e);
             }
         };
         let key_material = zeroize::Zeroizing::new(key_material);
         let trust = contact.learn_identity(device_id, identity);
-        contact
+        *contact
             .devices
             .get_mut(&device_id)
             .expect("learn_identity adds the device")
-            .session = record;
+            .session_mut(version) = record;
 
         let republish = match used_pre_key {
             Some(id) => {
+                log::debug!(
+                    "OMEMO {version:?}: {} used its pre key {id} for {sender}/{device_id}",
+                    self.state.device_id
+                );
                 self.state.pre_keys.remove(&id);
                 self.state.maintain(now_ms());
                 true
@@ -612,15 +794,20 @@ impl Omemo {
         };
         self.save()?;
 
-        let body = match &encrypted.payload {
-            Some(payload) => {
-                let plaintext = payload::open(&key_material, &encrypted.iv, payload)?;
-                Some(String::from_utf8(plaintext).map_err(|_| Error::Payload)?)
+        let plaintext = match (&encrypted.payload, version) {
+            (Some(payload), Version::Legacy) => {
+                Some(payload::open(&key_material, &encrypted.iv, payload)?)
             }
+            (Some(payload), Version::Two) => Some(payload::open_2(&key_material, payload)?),
+            (None, _) => None,
+        };
+        let plaintext = match plaintext {
+            Some(bytes) => Some(String::from_utf8(bytes).map_err(|_| Error::Payload)?),
             None => None,
         };
         Ok(Decrypted {
-            body,
+            plaintext,
+            version,
             device: device_id,
             trust,
             republish,
@@ -632,7 +819,7 @@ impl Omemo {
         let Some(contact) = self.state.contacts.get(jid) else {
             return Vec::new();
         };
-        let mut ids: Vec<u32> = contact.device_list.clone().unwrap_or_default();
+        let mut ids: Vec<u32> = contact.listed();
         let unlisted: Vec<u32> = contact
             .devices
             .keys()
@@ -758,67 +945,164 @@ mod tests {
     const ALICE: &str = "alice@example.org";
     const BOB: &str = "bob@example.org";
 
-    /// Alice's device learns Bob's device list and bundle.
-    fn introduce(alice: &mut Omemo, bob: &mut Omemo) {
-        alice.set_device_list(BOB, vec![bob.device_id()]).unwrap();
-        assert_eq!(alice.devices_without_session(BOB), vec![bob.device_id()]);
-        let bundle = bob.bundle();
+    /// Alice's device learns Bob's device list and bundle of `version`.
+    fn introduce(alice: &mut Omemo, bob: &mut Omemo, version: Version) {
+        alice
+            .set_device_list(version, BOB, vec![bob.device_id()])
+            .unwrap();
+        assert_eq!(
+            alice.devices_without_session(BOB),
+            vec![(version, bob.device_id())]
+        );
+        let bundle = bob.bundle(version);
         alice.build_session(BOB, bob.device_id(), &bundle).unwrap();
         assert!(alice.devices_without_session(BOB).is_empty());
     }
 
+    fn text(decrypted: &Decrypted) -> Option<&str> {
+        decrypted.plaintext.as_deref()
+    }
+
     #[test]
     fn two_devices_talk() {
-        let (mut alice, mut bob) = (Omemo::in_memory(), Omemo::in_memory());
-        introduce(&mut alice, &mut bob);
-        let to_bob = alice.recipients(&[BOB]);
-        assert_eq!(to_bob, vec![(BOB.to_owned(), bob.device_id())]);
-        let message = alice.encrypt(&to_bob, Some("hi Bob")).unwrap();
-        assert!(message.keys[0].prekey);
-        let out = bob.decrypt(ALICE, &message).unwrap();
-        assert_eq!(out.body.as_deref(), Some("hi Bob"));
-        assert_eq!(out.trust, Trust::Blind);
-        assert!(out.republish);
-        // The message key is gone; decrypting again fails.
-        assert!(bob.decrypt(ALICE, &message).is_err());
+        for version in Version::ALL {
+            let (mut alice, mut bob) = (Omemo::in_memory(), Omemo::in_memory());
+            introduce(&mut alice, &mut bob, version);
+            let to_bob = alice.recipients(&[BOB]);
+            assert_eq!(
+                to_bob,
+                vec![Recipient {
+                    jid: BOB.to_owned(),
+                    device: bob.device_id(),
+                    version,
+                }]
+            );
+            let message = alice.encrypt(version, &to_bob, Some(b"hi Bob")).unwrap();
+            assert_eq!(message.version, version);
+            assert!(message.keys[0].prekey);
+            assert_eq!(message.keys[0].jid, BOB);
+            let out = bob.decrypt(ALICE, &message).unwrap();
+            assert_eq!(text(&out), Some("hi Bob"));
+            assert_eq!(out.version, version);
+            assert_eq!(out.trust, Trust::Blind);
+            assert!(out.republish);
+            // The message key is gone; decrypting again fails.
+            assert!(bob.decrypt(ALICE, &message).is_err());
 
-        bob.set_device_list(ALICE, vec![alice.device_id()]).unwrap();
-        let to_alice = bob.recipients(&[ALICE]);
-        let reply = bob.encrypt(&to_alice, Some("hi Alice")).unwrap();
-        assert!(!reply.keys[0].prekey);
-        assert_eq!(
-            alice.decrypt(BOB, &reply).unwrap().body.as_deref(),
-            Some("hi Alice")
-        );
-        // Answered, so Alice's messages are no longer pre-key messages.
-        let next = alice.encrypt(&to_bob, Some("and again")).unwrap();
-        assert!(!next.keys[0].prekey);
-        assert_eq!(
-            bob.decrypt(ALICE, &next).unwrap().body.as_deref(),
-            Some("and again")
-        );
+            bob.set_device_list(version, ALICE, vec![alice.device_id()])
+                .unwrap();
+            let to_alice = bob.recipients(&[ALICE]);
+            assert_eq!(to_alice[0].version, version);
+            let reply = bob.encrypt(version, &to_alice, Some(b"hi Alice")).unwrap();
+            assert!(!reply.keys[0].prekey);
+            assert_eq!(text(&alice.decrypt(BOB, &reply).unwrap()), Some("hi Alice"));
+            // Answered, so Alice's messages no longer start sessions.
+            let next = alice.encrypt(version, &to_bob, Some(b"and again")).unwrap();
+            assert!(!next.keys[0].prekey);
+            assert_eq!(text(&bob.decrypt(ALICE, &next).unwrap()), Some("and again"));
+        }
     }
 
     #[test]
     fn key_transport_messages_carry_no_body() {
-        let (mut alice, mut bob) = (Omemo::in_memory(), Omemo::in_memory());
-        introduce(&mut alice, &mut bob);
-        let to_bob = alice.recipients(&[BOB]);
-        let message = alice.encrypt(&to_bob, None).unwrap();
-        assert!(message.payload.is_none());
-        assert!(cache_key(&message).is_none());
-        assert!(bob.decrypt(ALICE, &message).unwrap().body.is_none());
+        for version in Version::ALL {
+            let (mut alice, mut bob) = (Omemo::in_memory(), Omemo::in_memory());
+            introduce(&mut alice, &mut bob, version);
+            let to_bob = alice.recipients(&[BOB]);
+            let message = alice.encrypt(version, &to_bob, None).unwrap();
+            assert!(message.payload.is_none());
+            assert!(cache_key(&message).is_none());
+            assert!(bob.decrypt(ALICE, &message).unwrap().plaintext.is_none());
+        }
     }
 
     #[test]
     fn bundles_with_bad_signatures_are_refused() {
+        for version in Version::ALL {
+            let (mut alice, mut bob) = (Omemo::in_memory(), Omemo::in_memory());
+            let mut bundle = bob.bundle(version);
+            bundle.signature[0] ^= 1;
+            assert!(matches!(
+                alice.build_session(BOB, bob.device_id(), &bundle),
+                Err(Error::BadSignature)
+            ));
+        }
+        // The two versions sign different bytes.
         let (mut alice, mut bob) = (Omemo::in_memory(), Omemo::in_memory());
-        let mut bundle = bob.bundle();
-        bundle.signature[0] ^= 1;
-        assert!(matches!(
-            alice.build_session(BOB, bob.device_id(), &bundle),
-            Err(Error::BadSignature)
-        ));
+        let mut bundle = bob.bundle(Version::Two);
+        bundle.signature = bob.bundle(Version::Legacy).signature;
+        assert!(alice.build_session(BOB, bob.device_id(), &bundle).is_err());
+    }
+
+    #[test]
+    fn devices_in_both_lists_get_omemo_2_and_others_keep_their_version() {
+        let (mut alice, mut bob, mut old_client) =
+            (Omemo::in_memory(), Omemo::in_memory(), Omemo::in_memory());
+        let both = bob.device_id();
+        let legacy_only = old_client.device_id();
+        alice
+            .set_device_list(Version::Legacy, BOB, vec![both, legacy_only])
+            .unwrap();
+        alice
+            .set_device_list(Version::Two, BOB, vec![both])
+            .unwrap();
+        let mut wanted = alice.devices_without_session(BOB);
+        wanted.sort();
+        assert_eq!(
+            wanted,
+            vec![(Version::Legacy, legacy_only), (Version::Two, both)]
+        );
+        alice
+            .build_session(BOB, both, &bob.bundle(Version::Two))
+            .unwrap();
+        alice
+            .build_session(BOB, legacy_only, &old_client.bundle(Version::Legacy))
+            .unwrap();
+        let recipients = alice.recipients(&[BOB]);
+        let version_of = |id| recipients.iter().find(|r| r.device == id).unwrap().version;
+        assert_eq!(version_of(both), Version::Two);
+        assert_eq!(version_of(legacy_only), Version::Legacy);
+
+        // One message becomes one element per version.
+        let two = alice
+            .encrypt(Version::Two, &recipients, Some(b"<envelope/>"))
+            .unwrap();
+        let legacy = alice
+            .encrypt(Version::Legacy, &recipients, Some(b"hi"))
+            .unwrap();
+        assert_eq!(two.keys.len(), 1);
+        assert_eq!(legacy.keys.len(), 1);
+        assert_eq!(
+            text(&bob.decrypt(ALICE, &two).unwrap()),
+            Some("<envelope/>")
+        );
+        assert_eq!(
+            text(&old_client.decrypt(ALICE, &legacy).unwrap()),
+            Some("hi")
+        );
+        // The same identity in both versions keeps its trust.
+        assert_eq!(alice.devices(BOB).len(), 2);
+    }
+
+    #[test]
+    fn a_legacy_session_is_kept_when_the_device_adds_omemo_2() {
+        let (mut alice, mut bob) = (Omemo::in_memory(), Omemo::in_memory());
+        introduce(&mut alice, &mut bob, Version::Legacy);
+        alice
+            .set_device_list(Version::Two, BOB, vec![bob.device_id()])
+            .unwrap();
+        assert!(alice.devices_without_session(BOB).is_empty());
+        assert_eq!(alice.recipients(&[BOB])[0].version, Version::Legacy);
+        // A session the other side starts in OMEMO 2 takes over.
+        bob.set_device_list(Version::Two, ALICE, vec![alice.device_id()])
+            .unwrap();
+        bob.build_session(ALICE, alice.device_id(), &alice.bundle(Version::Two))
+            .unwrap();
+        let message = bob
+            .encrypt(Version::Two, &bob.recipients(&[ALICE]), Some(b"v2"))
+            .unwrap();
+        alice.decrypt(BOB, &message).unwrap();
+        assert_eq!(alice.recipients(&[BOB])[0].version, Version::Two);
     }
 
     #[test]
@@ -826,31 +1110,35 @@ mod tests {
         let (mut alice, mut bob, mut bob2) =
             (Omemo::in_memory(), Omemo::in_memory(), Omemo::in_memory());
         alice
-            .set_device_list(BOB, vec![bob.device_id(), bob2.device_id()])
+            .set_device_list(
+                Version::Legacy,
+                BOB,
+                vec![bob.device_id(), bob2.device_id()],
+            )
             .unwrap();
         alice
-            .build_session(BOB, bob.device_id(), &bob.bundle())
+            .build_session(BOB, bob.device_id(), &bob.bundle(Version::Legacy))
             .unwrap();
         alice
-            .build_session(BOB, bob2.device_id(), &bob2.bundle())
+            .build_session(BOB, bob2.device_id(), &bob2.bundle(Version::Legacy))
             .unwrap();
         assert_eq!(alice.recipients(&[BOB]).len(), 2);
 
         alice
             .set_trust(BOB, bob.device_id(), Trust::Verified)
             .unwrap();
-        assert_eq!(
-            alice.recipients(&[BOB]),
-            vec![(BOB.to_owned(), bob.device_id())]
-        );
+        let recipients = alice.recipients(&[BOB]);
+        assert_eq!(recipients.len(), 1);
+        assert_eq!(recipients[0].device, bob.device_id());
         let devices = alice.devices(BOB);
         assert_eq!(devices.len(), 2);
         assert!(devices.iter().any(|d| d.trust == Trust::Undecided));
 
         // A device that is no longer listed is not encrypted for.
-        alice.set_device_list(BOB, vec![bob2.device_id()]).unwrap();
+        alice
+            .set_device_list(Version::Legacy, BOB, vec![bob2.device_id()])
+            .unwrap();
         assert!(alice.recipients(&[BOB]).is_empty());
-        let _ = &mut bob2;
     }
 
     #[test]
@@ -860,9 +1148,10 @@ mod tests {
         let mut bob = Omemo::in_memory();
         let (device_id, fingerprint) = {
             let mut alice = Omemo::open(dir.path(), key).unwrap();
-            introduce(&mut alice, &mut bob);
+            introduce(&mut alice, &mut bob, Version::Two);
+            let recipients = alice.recipients(&[BOB]);
             let message = alice
-                .encrypt(&alice.recipients(&[BOB]), Some("before"))
+                .encrypt(Version::Two, &recipients, Some(b"before"))
                 .unwrap();
             bob.decrypt(ALICE, &message).unwrap();
             alice.remember("k".into(), "cached body".into());
@@ -873,26 +1162,42 @@ mod tests {
         assert_eq!(alice.device_id(), device_id);
         assert_eq!(alice.fingerprint(), fingerprint);
         assert_eq!(alice.cached("k"), Some("cached body"));
+        let recipients = alice.recipients(&[BOB]);
         let message = alice
-            .encrypt(&alice.recipients(&[BOB]), Some("after"))
+            .encrypt(Version::Two, &recipients, Some(b"after"))
             .unwrap();
-        assert_eq!(
-            bob.decrypt(ALICE, &message).unwrap().body.as_deref(),
-            Some("after")
-        );
+        assert_eq!(text(&bob.decrypt(ALICE, &message).unwrap()), Some("after"));
         assert!(Omemo::open(dir.path(), [0u8; 32]).is_err());
     }
 
     #[test]
-    fn used_pre_keys_are_replaced() {
+    fn used_pre_keys_are_replaced_in_both_bundles() {
         let (mut alice, mut bob) = (Omemo::in_memory(), Omemo::in_memory());
-        assert!(bob.bundle_needs_publishing());
-        bob.bundle_published().unwrap();
-        assert!(!bob.bundle_needs_publishing());
-        introduce(&mut alice, &mut bob);
-        let message = alice.encrypt(&alice.recipients(&[BOB]), Some("x")).unwrap();
+        for version in Version::ALL {
+            assert!(bob.bundle_needs_publishing(version));
+            bob.bundle_published(version).unwrap();
+            assert!(!bob.bundle_needs_publishing(version));
+        }
+        introduce(&mut alice, &mut bob, Version::Two);
+        let recipients = alice.recipients(&[BOB]);
+        let message = alice
+            .encrypt(Version::Two, &recipients, Some(b"x"))
+            .unwrap();
         bob.decrypt(ALICE, &message).unwrap();
-        assert!(bob.bundle_needs_publishing());
-        assert_eq!(bob.bundle().pre_keys.len(), PRE_KEYS);
+        for version in Version::ALL {
+            assert!(bob.bundle_needs_publishing(version));
+            assert_eq!(bob.bundle(version).pre_keys.len(), PRE_KEYS);
+        }
+    }
+
+    #[test]
+    fn the_omemo_2_identity_is_the_legacy_one() {
+        let mut bob = Omemo::in_memory();
+        let legacy = bob.bundle(Version::Legacy);
+        let two = bob.bundle(Version::Two);
+        let ed = two.identity_ed25519.unwrap();
+        assert_eq!(PublicKey::from_ed25519(&ed).unwrap(), legacy.identity);
+        // Our signature is a valid Ed25519 signature by that key.
+        assert!(verify_ed25519(&ed, &two.signed_pre_key.0, &two.signature));
     }
 }

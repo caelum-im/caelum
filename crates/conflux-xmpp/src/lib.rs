@@ -2077,6 +2077,7 @@ fn disco_info(node: Option<String>) -> DiscoInfoResult {
             NS_REACTIONS,
             NS_REPLY,
             omemo::DEVICE_LIST_NOTIFY,
+            omemo::DEVICE_LIST_NOTIFY_2,
             muc::BOOKMARKS_NOTIFY,
         ]
         .into_iter()

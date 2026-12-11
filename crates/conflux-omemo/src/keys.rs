@@ -1,6 +1,7 @@
 //! Curve25519 keys as the Signal protocol uses them: X25519 for key
 //! agreement, XEdDSA for signatures, and the one-byte type prefix of the
-//! wire format.
+//! wire format. OMEMO 2 publishes identity keys in their Ed25519 form,
+//! which converts to and from the Curve25519 form kept here.
 
 use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
 use curve25519_dalek::montgomery::MontgomeryPoint;
@@ -61,6 +62,28 @@ impl PublicKey {
         self.0.iter().map(|b| format!("{b:02x}")).collect()
     }
 
+    /// The Ed25519 form of this key with a clear sign bit, as OMEMO 2
+    /// publishes our identity key: the key XEdDSA signatures verify with.
+    pub fn to_ed25519(&self) -> [u8; 32] {
+        MontgomeryPoint(self.0)
+            .to_edwards(0)
+            .map(|e| e.compress().to_bytes())
+            // Only the twist's points have no Edwards form, and no key
+            // generated here is one.
+            .unwrap_or_default()
+    }
+
+    /// The Curve25519 form of an Ed25519 public key, as OMEMO 2 sends
+    /// identity keys. Invalid and small-order points are refused.
+    pub fn from_ed25519(bytes: &[u8]) -> Result<Self, Error> {
+        let bytes: [u8; 32] = bytes.try_into().map_err(|_| Error::InvalidKey)?;
+        let point = CompressedEdwardsY(bytes)
+            .decompress()
+            .filter(|p| !p.is_small_order())
+            .ok_or(Error::InvalidKey)?;
+        Ok(Self(point.to_montgomery().to_bytes()))
+    }
+
     /// Checks an XEdDSA signature made with the private half of this key.
     ///
     /// The Edwards form of a Montgomery key has two candidates. XEdDSA
@@ -76,32 +99,50 @@ impl PublicKey {
         let Some(a) = MontgomeryPoint(self.0).to_edwards(sign) else {
             return false;
         };
-        let a_bytes = a.compress().to_bytes();
-        let r_bytes: [u8; 32] = signature[..32].try_into().expect("32 bytes");
-        let mut s_bytes: [u8; 32] = signature[32..].try_into().expect("32 bytes");
-        s_bytes[31] &= 0x7f;
-        let Some(s) = Option::<Scalar>::from(Scalar::from_canonical_bytes(s_bytes)) else {
-            return false;
-        };
-        // Reject a non-canonical or small-order R, as Ed25519 does.
-        let Some(r) = CompressedEdwardsY(r_bytes).decompress() else {
-            return false;
-        };
-        if r.is_small_order() || a.is_small_order() {
-            return false;
-        }
-        let h = Scalar::from_bytes_mod_order_wide(
-            &Sha512::new()
-                .chain_update(r_bytes)
-                .chain_update(a_bytes)
-                .chain_update(message)
-                .finalize()
-                .into(),
-        );
-        // R == sB - hA
-        let check = EdwardsPoint::vartime_double_scalar_mul_basepoint(&-h, &a, &s);
-        check.compress().to_bytes() == r_bytes
+        let mut signature = signature;
+        signature[63] &= 0x7f;
+        verify_edwards(&a, message, &signature)
     }
+}
+
+/// Checks an Ed25519 signature (RFC 8032) by an Ed25519 public key, as
+/// OMEMO 2 signs signed pre keys.
+pub fn verify_ed25519(key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    let (Ok(key), Ok(signature)) = (<[u8; 32]>::try_from(key), <[u8; 64]>::try_from(signature))
+    else {
+        return false;
+    };
+    match CompressedEdwardsY(key).decompress() {
+        Some(a) => verify_edwards(&a, message, &signature),
+        None => false,
+    }
+}
+
+fn verify_edwards(a: &EdwardsPoint, message: &[u8], signature: &[u8; 64]) -> bool {
+    let a_bytes = a.compress().to_bytes();
+    let r_bytes: [u8; 32] = signature[..32].try_into().expect("32 bytes");
+    let s_bytes: [u8; 32] = signature[32..].try_into().expect("32 bytes");
+    let Some(s) = Option::<Scalar>::from(Scalar::from_canonical_bytes(s_bytes)) else {
+        return false;
+    };
+    // Reject a non-canonical or small-order R, as Ed25519 does.
+    let Some(r) = CompressedEdwardsY(r_bytes).decompress() else {
+        return false;
+    };
+    if r.is_small_order() || a.is_small_order() {
+        return false;
+    }
+    let h = Scalar::from_bytes_mod_order_wide(
+        &Sha512::new()
+            .chain_update(r_bytes)
+            .chain_update(a_bytes)
+            .chain_update(message)
+            .finalize()
+            .into(),
+    );
+    // R == sB - hA
+    let check = EdwardsPoint::vartime_double_scalar_mul_basepoint(&-h, a, &s);
+    check.compress().to_bytes() == r_bytes
 }
 
 /// A Curve25519 key pair. The private half is wiped when dropped.

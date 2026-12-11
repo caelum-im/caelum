@@ -1,5 +1,6 @@
 //! Symmetric encryption of what the ratchet protects: message bodies
-//! (AES-128-GCM, legacy OMEMO) and shared files (AES-256-GCM, XEP-0454).
+//! (AES-128-GCM, legacy OMEMO), OMEMO 2 payloads (AES-256-CBC with
+//! HMAC-SHA-256) and shared files (AES-256-GCM, XEP-0454).
 
 use aes_gcm::aead::array::Array;
 use aes_gcm::aead::consts::{U12, U16};
@@ -62,6 +63,69 @@ pub fn open(key_material: &[u8], iv: &[u8], payload: &[u8]) -> Result<Vec<u8>, E
         _ => return Err(Error::Payload),
     };
     result.map_err(|_| Error::Payload)
+}
+
+/// The length of OMEMO 2's key material: the key, then the truncated
+/// HMAC of the ciphertext.
+pub const KEY_MATERIAL_2: usize = 48;
+
+/// OMEMO 2's encryption key, authentication key and IV for a payload key.
+fn payload_keys_2(key: &[u8]) -> Zeroizing<[u8; 80]> {
+    let mut okm = Zeroizing::new([0; 80]);
+    hkdf::Hkdf::<sha2::Sha256>::new(Some(&[0; 32]), key)
+        .expand(b"OMEMO Payload", &mut okm[..])
+        .expect("a valid HKDF length");
+    okm
+}
+
+fn payload_mac_2(auth_key: &[u8], ciphertext: &[u8]) -> [u8; 16] {
+    use hmac::{KeyInit as _, Mac as _};
+    let mut mac =
+        hmac::Hmac::<sha2::Sha256>::new_from_slice(auth_key).expect("HMAC takes any key length");
+    mac.update(ciphertext);
+    let full: [u8; 32] = mac.finalize().into_bytes().into();
+    full[..16].try_into().expect("16 bytes")
+}
+
+/// Encrypts an OMEMO 2 payload (an SCE envelope). Returns the key material
+/// for the ratchet and the ciphertext.
+pub fn seal_2(plaintext: &[u8]) -> (Zeroizing<Vec<u8>>, Vec<u8>) {
+    use cbc::cipher::block_padding::Pkcs7;
+    use cbc::cipher::{BlockModeEncrypt as _, KeyIvInit as _};
+    let key: Zeroizing<[u8; 32]> = Zeroizing::new(random_array());
+    let okm = payload_keys_2(&key[..]);
+    let cipher_key: [u8; 32] = okm[..32].try_into().expect("32 bytes");
+    let iv: [u8; 16] = okm[64..].try_into().expect("16 bytes");
+    let ciphertext = cbc::Encryptor::<Aes256>::new(&cipher_key.into(), &iv.into())
+        .encrypt_padded_vec::<Pkcs7>(plaintext);
+    let mut key_material = Zeroizing::new(key.to_vec());
+    key_material.extend_from_slice(&payload_mac_2(&okm[32..64], &ciphertext));
+    (key_material, ciphertext)
+}
+
+/// Decrypts an OMEMO 2 payload with the key material from the ratchet.
+pub fn open_2(key_material: &[u8], payload: &[u8]) -> Result<Vec<u8>, Error> {
+    use cbc::cipher::block_padding::Pkcs7;
+    use cbc::cipher::{BlockModeDecrypt as _, KeyIvInit as _};
+    if key_material.len() != KEY_MATERIAL_2 {
+        return Err(Error::Payload);
+    }
+    let (key, tag) = key_material.split_at(32);
+    let okm = payload_keys_2(key);
+    let expected = payload_mac_2(&okm[32..64], payload);
+    if expected
+        .iter()
+        .zip(tag)
+        .fold(0, |acc, (a, b)| acc | (a ^ b))
+        != 0
+    {
+        return Err(Error::Payload);
+    }
+    let cipher_key: [u8; 32] = okm[..32].try_into().expect("32 bytes");
+    let iv: [u8; 16] = okm[64..].try_into().expect("16 bytes");
+    cbc::Decryptor::<Aes256>::new(&cipher_key.into(), &iv.into())
+        .decrypt_padded_vec::<Pkcs7>(payload)
+        .map_err(|_| Error::Payload)
 }
 
 /// Encrypts a file for upload (XEP-0454). Returns the data to upload and
@@ -159,6 +223,17 @@ mod tests {
             .encrypt(&Array::from(iv), &b"legacy"[..])
             .unwrap();
         assert_eq!(open(&key, &iv, &payload).unwrap(), b"legacy");
+    }
+
+    #[test]
+    fn omemo_2_payloads_round_trip() {
+        let (key_material, ciphertext) = seal_2(b"<envelope/>");
+        assert_eq!(key_material.len(), KEY_MATERIAL_2);
+        assert_eq!(open_2(&key_material, &ciphertext).unwrap(), b"<envelope/>");
+        let mut bad = ciphertext.clone();
+        bad[0] ^= 1;
+        assert!(open_2(&key_material, &bad).is_err());
+        assert!(open_2(&key_material[..32], &ciphertext).is_err());
     }
 
     #[test]

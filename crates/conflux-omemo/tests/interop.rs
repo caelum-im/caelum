@@ -1,10 +1,11 @@
-//! Conflux's OMEMO against python-omemo's oldmemo backend, an independent
-//! implementation of legacy OMEMO, through the same XML they would send.
+//! Conflux's OMEMO against python-omemo's oldmemo and twomemo backends,
+//! independent implementations of legacy OMEMO and OMEMO 2, through the
+//! same XML they would send.
 //!
-//! Needs a Python with `oldmemo[xml]` installed:
+//! Needs a Python with `oldmemo[xml]` and `twomemo[xml]` installed:
 //!
 //! ```sh
-//! python3 -m venv /tmp/omemo-venv && /tmp/omemo-venv/bin/pip install 'oldmemo[xml]'
+//! python3 -m venv /tmp/omemo-venv && /tmp/omemo-venv/bin/pip install 'oldmemo[xml]' 'twomemo[xml]'
 //! CONFLUX_OMEMO_PYTHON=/tmp/omemo-venv/bin/python \
 //!     cargo test -p conflux-omemo --test interop -- --ignored
 //! ```
@@ -12,7 +13,7 @@
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-use conflux_omemo::{Omemo, xml};
+use conflux_omemo::{Omemo, Version, xml};
 use minidom::Element;
 use serde_json::{Value, json};
 
@@ -26,12 +27,16 @@ struct Peer {
 }
 
 impl Peer {
-    fn start() -> Self {
+    fn start(version: Version) -> Self {
         let python = std::env::var("CONFLUX_OMEMO_PYTHON")
-            .expect("set CONFLUX_OMEMO_PYTHON to a Python with oldmemo[xml] installed");
-        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/oldmemo_peer.py");
+            .expect("set CONFLUX_OMEMO_PYTHON to a Python with python-omemo installed");
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/omemo_peer.py");
+        let backend = match version {
+            Version::Legacy => "oldmemo",
+            Version::Two => "twomemo",
+        };
         let mut child = Command::new(python)
-            .args(["-I", script])
+            .args(["-I", script, backend])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -72,22 +77,28 @@ fn text(value: &Value) -> &str {
     value.as_str().expect("a string")
 }
 
+/// Whether an encrypted message starts a session (a pre-key message or
+/// key exchange).
+fn starts_session(xml: &str) -> bool {
+    xml::parse_encrypted(&parse(xml)).unwrap().keys[0].prekey
+}
+
 /// Publishes a Conflux device's device list and bundle to the peer.
-fn publish(peer: &mut Peer, devices: &mut [&mut Omemo]) {
+fn publish(peer: &mut Peer, version: Version, devices: &mut [&mut Omemo]) {
     let ids: Vec<u32> = devices.iter().map(|d| d.device_id()).collect();
     let bundles: serde_json::Map<String, Value> = devices
         .iter_mut()
         .map(|d| {
             (
                 d.device_id().to_string(),
-                String::from(&xml::bundle_element(&d.bundle())).into(),
+                String::from(&xml::bundle_element(&d.bundle(version))).into(),
             )
         })
         .collect();
     peer.call(json!({
         "op": "publish",
         "jid": CONFLUX,
-        "device_list": String::from(&xml::device_list_element(ids)),
+        "device_list": String::from(&xml::device_list_element(version, ids)),
         "bundles": bundles,
     }));
 }
@@ -96,14 +107,17 @@ fn publish(peer: &mut Peer, devices: &mut [&mut Omemo]) {
 fn conflux_encrypt(omemo: &mut Omemo, body: &str) -> String {
     let recipients = omemo.recipients(&[PYTHON]);
     assert!(!recipients.is_empty(), "no session with the peer");
+    let version = recipients[0].version;
     String::from(&xml::encrypted_element(
-        &omemo.encrypt(&recipients, Some(body)).unwrap(),
+        &omemo
+            .encrypt(version, &recipients, Some(body.as_bytes()))
+            .unwrap(),
     ))
 }
 
 fn conflux_decrypt(omemo: &mut Omemo, xml: &str) -> Option<String> {
     let encrypted = xml::parse_encrypted(&parse(xml)).unwrap();
-    omemo.decrypt(PYTHON, &encrypted).unwrap().body
+    omemo.decrypt(PYTHON, &encrypted).unwrap().plaintext
 }
 
 fn python_decrypt(peer: &mut Peer, xml: &str) -> Value {
@@ -117,25 +131,32 @@ fn python_encrypt(peer: &mut Peer, body: &str) -> String {
 #[test]
 #[ignore = "needs CONFLUX_OMEMO_PYTHON; see the module docs"]
 fn conflux_starts_a_session_with_python_omemo() {
-    let mut peer = Peer::start();
+    for version in Version::ALL {
+        conflux_starts_a_session(version);
+    }
+}
+
+fn conflux_starts_a_session(version: Version) {
+    let mut peer = Peer::start(version);
     let init = peer.call(json!({"op": "init", "jid": PYTHON}));
     let python_device = init["device_id"].as_u64().unwrap() as u32;
 
     let mut conflux = Omemo::in_memory();
-    publish(&mut peer, &mut [&mut conflux]);
+    publish(&mut peer, version, &mut [&mut conflux]);
 
     // Conflux reads python-omemo's device list and bundle, checks the
     // signed pre key's signature, and starts the session.
     let list = xml::parse_device_list(&parse(text(&init["device_list"]))).unwrap();
     assert_eq!(list, vec![python_device]);
-    conflux.set_device_list(PYTHON, list).unwrap();
+    conflux.set_device_list(version, PYTHON, list).unwrap();
     let bundle = xml::parse_bundle(&parse(text(&init["bundle"]))).unwrap();
+    assert_eq!(bundle.version, version);
     conflux
         .build_session(PYTHON, python_device, &bundle)
         .unwrap();
 
     let first = conflux_encrypt(&mut conflux, "Hello from Conflux ✓");
-    assert!(first.contains("prekey"));
+    assert!(starts_session(&first));
     let reply = python_decrypt(&mut peer, &first);
     assert_eq!(text(&reply["body"]), "Hello from Conflux ✓");
     assert_eq!(
@@ -158,7 +179,7 @@ fn conflux_starts_a_session_with_python_omemo() {
         for i in 0..2 {
             let body = format!("conflux round {round}.{i}");
             let xml = conflux_encrypt(&mut conflux, &body);
-            assert!(!xml.contains("prekey"), "the session is confirmed");
+            assert!(!starts_session(&xml), "the session is confirmed");
             assert_eq!(text(&python_decrypt(&mut peer, &xml)["body"]), body);
         }
     }
@@ -187,7 +208,13 @@ fn conflux_starts_a_session_with_python_omemo() {
 #[test]
 #[ignore = "needs CONFLUX_OMEMO_PYTHON; see the module docs"]
 fn python_omemo_starts_a_session_with_conflux() {
-    let mut peer = Peer::start();
+    for version in Version::ALL {
+        python_omemo_starts_a_session(version);
+    }
+}
+
+fn python_omemo_starts_a_session(version: Version) {
+    let mut peer = Peer::start(version);
     let init = peer.call(json!({"op": "init", "jid": PYTHON}));
     let python_device = init["device_id"].as_u64().unwrap() as u32;
 
@@ -195,14 +222,16 @@ fn python_omemo_starts_a_session_with_conflux() {
     let mut second = Omemo::in_memory();
     // python-omemo builds sessions from Conflux bundles, checking the
     // XEdDSA signatures Conflux made.
-    publish(&mut peer, &mut [&mut conflux, &mut second]);
+    publish(&mut peer, version, &mut [&mut conflux, &mut second]);
     conflux
-        .set_device_list(PYTHON, vec![python_device])
+        .set_device_list(version, PYTHON, vec![python_device])
         .unwrap();
-    second.set_device_list(PYTHON, vec![python_device]).unwrap();
+    second
+        .set_device_list(version, PYTHON, vec![python_device])
+        .unwrap();
 
     let first = python_encrypt(&mut peer, "Hello from python-omemo");
-    assert!(first.contains("prekey"));
+    assert!(starts_session(&first));
     // Both Conflux devices can read it, each with its own pre key.
     assert_eq!(
         conflux_decrypt(&mut conflux, &first).as_deref(),
@@ -210,14 +239,18 @@ fn python_omemo_starts_a_session_with_conflux() {
     );
     let encrypted = xml::parse_encrypted(&parse(&first)).unwrap();
     assert_eq!(
-        second.decrypt(PYTHON, &encrypted).unwrap().body.as_deref(),
+        second
+            .decrypt(PYTHON, &encrypted)
+            .unwrap()
+            .plaintext
+            .as_deref(),
         Some("Hello from python-omemo")
     );
     // The pre key is used up, so the bundle changes.
-    assert!(conflux.bundle_needs_publishing());
+    assert!(conflux.bundle_needs_publishing(version));
 
     let answer = conflux_encrypt(&mut conflux, "Hello back");
-    assert!(!answer.contains("prekey"), "answering an existing session");
+    assert!(!starts_session(&answer), "answering an existing session");
     assert_eq!(
         text(&python_decrypt(&mut peer, &answer)["body"]),
         "Hello back"

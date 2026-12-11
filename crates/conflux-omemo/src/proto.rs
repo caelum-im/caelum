@@ -1,6 +1,7 @@
-//! The two protobuf messages of the Signal protocol version 3 wire format
-//! (libsignal's `WhisperTextProtocol.proto`), encoded by hand: they are
-//! small, flat, and fixed.
+//! The protobuf messages of the Signal protocol version 3 wire format
+//! (libsignal's `WhisperTextProtocol.proto`), which legacy OMEMO uses, and
+//! of OMEMO 2 (XEP-0384 §12), encoded by hand: they are small, flat, and
+//! fixed.
 
 use crate::Error;
 use crate::keys::PublicKey;
@@ -102,6 +103,130 @@ impl PreKeySignalMessage {
                 .ok_or(Error::InvalidMessage("no signed pre key id"))?,
             base_key: base_key.ok_or(Error::InvalidMessage("no base key"))?,
             identity_key: identity_key.ok_or(Error::InvalidMessage("no identity key"))?,
+            message: message.ok_or(Error::InvalidMessage("no message"))?,
+        })
+    }
+}
+
+/// The truncated HMAC-SHA256 of an OMEMO 2 message.
+pub const MAC_LENGTH_2: usize = 16;
+
+/// OMEMO 2's `OMEMOMessage`: the Double Ratchet header and ciphertext.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OmemoMessage {
+    pub n: u32,
+    pub pn: u32,
+    pub dh_pub: PublicKey,
+    pub ciphertext: Vec<u8>,
+}
+
+/// OMEMO 2's `OMEMOAuthenticatedMessage`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthenticatedMessage {
+    pub mac: Vec<u8>,
+    /// A serialized [`OmemoMessage`], as the MAC covers it.
+    pub message: Vec<u8>,
+}
+
+/// OMEMO 2's `OMEMOKeyExchange`, which also starts a session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyExchange {
+    pub pk_id: u32,
+    pub spk_id: u32,
+    /// The sender's identity key, in its Ed25519 form.
+    pub ik: [u8; 32],
+    pub ek: PublicKey,
+    /// A serialized [`AuthenticatedMessage`].
+    pub message: Vec<u8>,
+}
+
+/// An OMEMO 2 key: exactly 32 bytes, without a type byte.
+fn raw_key(bytes: &[u8]) -> Result<[u8; 32], Error> {
+    bytes.try_into().map_err(|_| Error::InvalidKey)
+}
+
+impl OmemoMessage {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.ciphertext.len() + 48);
+        put_uint(&mut out, 1, self.n);
+        put_uint(&mut out, 2, self.pn);
+        put_bytes(&mut out, 3, &self.dh_pub.0);
+        put_bytes(&mut out, 4, &self.ciphertext);
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        let (mut n, mut pn, mut dh_pub, mut ciphertext) = (None, None, None, None);
+        for field in Fields(bytes) {
+            match field? {
+                (1, Value::Varint(v)) => n = Some(to_u32(v)?),
+                (2, Value::Varint(v)) => pn = Some(to_u32(v)?),
+                (3, Value::Bytes(b)) => dh_pub = Some(PublicKey(raw_key(b)?)),
+                (4, Value::Bytes(b)) => ciphertext = Some(b.to_vec()),
+                _ => {}
+            }
+        }
+        Ok(Self {
+            n: n.ok_or(Error::InvalidMessage("no counter"))?,
+            pn: pn.ok_or(Error::InvalidMessage("no previous counter"))?,
+            dh_pub: dh_pub.ok_or(Error::InvalidMessage("no ratchet key"))?,
+            ciphertext: ciphertext.ok_or(Error::InvalidMessage("no ciphertext"))?,
+        })
+    }
+}
+
+impl AuthenticatedMessage {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.message.len() + 24);
+        put_bytes(&mut out, 1, &self.mac);
+        put_bytes(&mut out, 2, &self.message);
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        let (mut mac, mut message) = (None, None);
+        for field in Fields(bytes) {
+            match field? {
+                (1, Value::Bytes(b)) => mac = Some(b.to_vec()),
+                (2, Value::Bytes(b)) => message = Some(b.to_vec()),
+                _ => {}
+            }
+        }
+        Ok(Self {
+            mac: mac.ok_or(Error::InvalidMessage("no MAC"))?,
+            message: message.ok_or(Error::InvalidMessage("no message"))?,
+        })
+    }
+}
+
+impl KeyExchange {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.message.len() + 80);
+        put_uint(&mut out, 1, self.pk_id);
+        put_uint(&mut out, 2, self.spk_id);
+        put_bytes(&mut out, 3, &self.ik);
+        put_bytes(&mut out, 4, &self.ek.0);
+        put_bytes(&mut out, 5, &self.message);
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        let (mut pk_id, mut spk_id, mut ik, mut ek, mut message) = (None, None, None, None, None);
+        for field in Fields(bytes) {
+            match field? {
+                (1, Value::Varint(v)) => pk_id = Some(to_u32(v)?),
+                (2, Value::Varint(v)) => spk_id = Some(to_u32(v)?),
+                (3, Value::Bytes(b)) => ik = Some(raw_key(b)?),
+                (4, Value::Bytes(b)) => ek = Some(PublicKey(raw_key(b)?)),
+                (5, Value::Bytes(b)) => message = Some(b.to_vec()),
+                _ => {}
+            }
+        }
+        Ok(Self {
+            pk_id: pk_id.ok_or(Error::InvalidMessage("no pre key id"))?,
+            spk_id: spk_id.ok_or(Error::InvalidMessage("no signed pre key id"))?,
+            ik: ik.ok_or(Error::InvalidMessage("no identity key"))?,
+            ek: ek.ok_or(Error::InvalidMessage("no base key"))?,
             message: message.ok_or(Error::InvalidMessage("no message"))?,
         })
     }
@@ -239,6 +364,44 @@ mod tests {
         let bytes = prekey.serialize();
         assert_eq!(bytes[0], VERSION);
         assert_eq!(PreKeySignalMessage::parse(&bytes).unwrap(), prekey);
+    }
+
+    #[test]
+    fn omemo_2_messages_round_trip() {
+        let message = OmemoMessage {
+            n: 0,
+            pn: 300,
+            dh_pub: KeyPair::generate().public,
+            ciphertext: vec![7; 48],
+        };
+        let encoded = message.encode();
+        // Required fields are written even when zero.
+        assert_eq!(&encoded[..2], &[0x08, 0x00]);
+        assert_eq!(OmemoMessage::decode(&encoded).unwrap(), message);
+        let authenticated = AuthenticatedMessage {
+            mac: vec![1; 16],
+            message: encoded,
+        };
+        let authenticated_bytes = authenticated.encode();
+        assert_eq!(
+            AuthenticatedMessage::decode(&authenticated_bytes).unwrap(),
+            authenticated
+        );
+        let exchange = KeyExchange {
+            pk_id: 42,
+            spk_id: 2,
+            ik: [3; 32],
+            ek: KeyPair::generate().public,
+            message: authenticated_bytes,
+        };
+        assert_eq!(KeyExchange::decode(&exchange.encode()).unwrap(), exchange);
+        // Keys with libsignal's type byte are not OMEMO 2 keys.
+        let mut bad = Vec::new();
+        put_uint(&mut bad, 1, 0);
+        put_uint(&mut bad, 2, 0);
+        put_bytes(&mut bad, 3, &KeyPair::generate().public.serialize());
+        put_bytes(&mut bad, 4, &[]);
+        assert!(OmemoMessage::decode(&bad).is_err());
     }
 
     #[test]
