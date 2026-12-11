@@ -10,10 +10,12 @@ and Android. Written in Rust with [GPUI](https://www.gpui.rs/),
 | ![Desktop, light](docs/screenshots/desktop-light.png) | ![Phone, chat](docs/screenshots/phone-chat.png) |
 | ![Desktop, dark](docs/screenshots/desktop-dark.png) | ![Phone, conversations](docs/screenshots/phone-list.png) |
 | ![Verifying a device](docs/screenshots/verify-device.png) | ![Comparing emojis](docs/screenshots/phone-emojis.png) |
+| ![OMEMO fingerprints in an XMPP chat](docs/screenshots/omemo.png) | ![A new recovery key](docs/screenshots/recovery-key.png) |
 
-> **Status: early MVP.** Text chat works on both networks, and Matrix
-> encryption includes device verification and recovery. Media, calls and
-> OMEMO are not there yet. See the compatibility lists below.
+> **Status: early MVP.** Text chat and media work on both networks, with
+> end-to-end encryption: Matrix's, including device verification and
+> recovery, and OMEMO on XMPP. Calls are not there yet. See the
+> compatibility lists below.
 
 ## Features
 
@@ -44,6 +46,11 @@ and Android. Written in Rust with [GPUI](https://www.gpui.rs/),
     retractions (XEP-0424), from a message's actions.
   - Shared images in the timeline, and sending files through HTTP File
     Upload (XEP-0363).
+  - OMEMO end-to-end encryption in one-to-one chats (legacy OMEMO, as
+    Conversations, Dino, Gajim and Monal use). It turns on by itself once
+    a contact has OMEMO devices, and never falls back to sending unencrypted. Files are encrypted too (XEP-0454). The lock
+    in a chat's header shows fingerprints to verify, and turns encryption
+    off or on for that chat.
   - Message Carbons, so messages sent from other clients show up too.
   - History from the server archive (MAM).
   - Stream Management.
@@ -176,6 +183,9 @@ cargo test --workspace
 # Matrix tests against a server need one with open registration, such as a
 # local Synapse with enable_registration_without_verification:
 CONFLUX_TEST_HOMESERVER=http://localhost:8008 cargo test -p conflux-matrix --test e2ee -- --ignored
+# OMEMO interop tests against python-omemo, from a Python with
+# `pip install omemo oldmemo` (see crates/conflux-omemo/tests/oldmemo_peer.py):
+CONFLUX_OMEMO_PYTHON=/path/to/venv/bin/python cargo test -p conflux-omemo --test interop -- --ignored
 # Regenerate docs/screenshots (renders offscreen with demo data; needs Vulkan):
 cargo run -p conflux-ui --features demo --example screenshots -- docs/screenshots
 ```
@@ -185,9 +195,9 @@ cargo run -p conflux-ui --features demo --example screenshots -- docs/screenshot
 - **Matrix encryption:** you can verify your own devices, but not other
   people's, and not by QR code. A lost recovery key cannot be reset from
   Conflux yet; use another client.
-- **XMPP:** no OMEMO, so messages are not end-to-end encrypted. No
-  subscription requests yet. Room bookmarks are stored
-  locally.
+- **XMPP:** group chats are not end-to-end encrypted (no OMEMO in MUC),
+  and only legacy OMEMO is spoken, not OMEMO 2 (`urn:xmpp:omemo:2`). No
+  subscription requests yet. Room bookmarks are stored locally.
 - **Read state:** messages are marked read whenever their conversation is
   open, even if the window is in the background.
 - **Media:** images show in the timeline, but video and audio do not play,

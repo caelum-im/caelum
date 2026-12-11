@@ -388,6 +388,57 @@ pub struct EncryptionStatus {
     pub recovery: RecoveryStatus,
 }
 
+/// Trust in one device's encryption key (XMPP OMEMO).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KeyTrust {
+    /// New, and not encrypted for: the owner has a verified device.
+    #[default]
+    Undecided,
+    /// Encrypted for without verification, as long as none of the owner's
+    /// devices is verified.
+    Blind,
+    /// The user compared the fingerprint.
+    Verified,
+    /// The user refused the key; not encrypted for.
+    Untrusted,
+}
+
+/// One device's encryption key, as the security panel lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceKey {
+    /// The user the device belongs to: the contact, or the account itself.
+    pub owner: String,
+    pub device: String,
+    /// The key's fingerprint, once known.
+    pub fingerprint: Option<String>,
+    pub trust: KeyTrust,
+    /// Listed among the owner's current devices.
+    pub active: bool,
+}
+
+/// End-to-end encryption of one conversation, for the security panel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConversationSecurity {
+    pub conversation: ConversationId,
+    /// Messages sent now are encrypted.
+    pub enabled: bool,
+    /// The contact has published encryption keys.
+    pub available: bool,
+    pub own_device: String,
+    pub own_fingerprint: String,
+    /// The contact's devices, then the account's other devices.
+    pub devices: Vec<DeviceKey>,
+}
+
+/// Formats a hex fingerprint in groups of eight for reading aloud.
+pub fn group_fingerprint(hex: &str) -> String {
+    hex.as_bytes()
+        .chunks(8)
+        .map(|c| String::from_utf8_lossy(c).into_owned())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// One emoji of a short authentication string.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SasEmoji {

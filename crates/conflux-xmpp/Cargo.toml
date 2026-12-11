@@ -8,9 +8,11 @@ rust-version.workspace = true
 
 [dependencies]
 conflux-core.workspace = true
+conflux-omemo.workspace = true
 anyhow.workspace = true
 async-channel.workspace = true
 futures-util.workspace = true
+getrandom = "0.3"
 log.workspace = true
 tokio.workspace = true
 serde.workspace = true

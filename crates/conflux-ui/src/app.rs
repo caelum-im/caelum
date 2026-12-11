@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use chrono::{Datelike as _, Local, TimeZone as _};
 use conflux_core::{
-    Attachment, AttachmentKind, ConversationKind, Features, Message, MessageKind, MessageState,
-    Protocol, ReplyPreview, format_size,
+    Attachment, AttachmentKind, ConversationKind, ConversationSecurity, Features, KeyTrust,
+    Message, MessageKind, MessageState, Protocol, ReplyPreview, format_size, group_fingerprint,
 };
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, FollowMode, FontWeight, Hsla,
@@ -63,6 +63,8 @@ pub struct ConfluxApp {
     replying_to: Option<(String, ReplyPreview)>,
     /// The own message whose text the composer is editing.
     editing: Option<String>,
+    /// The open conversation's encryption panel is showing.
+    show_security: bool,
     /// Ends "typing" after a pause in keystrokes.
     typing_idle: Option<Task<()>>,
     /// Ids of the messages the list currently shows, to compute splices.
@@ -177,6 +179,7 @@ impl ConfluxApp {
             confirm_delete: false,
             replying_to: None,
             editing: None,
+            show_security: false,
             typing_idle: None,
             shown: Vec::new(),
             timeline,
@@ -210,6 +213,27 @@ impl ConfluxApp {
             .update(cx, |chat, cx| chat.demo_previews(&image, cx));
     }
 
+    /// Opens the demo XMPP chat with its encryption panel showing.
+    #[cfg(feature = "demo")]
+    pub fn demo_encryption(&mut self, cx: &mut Context<Self>) {
+        let account = self
+            .chat
+            .read(cx)
+            .accounts
+            .iter()
+            .find(|a| a.protocol == Protocol::Xmpp)
+            .map(|a| a.id.clone());
+        if let Some(account) = account {
+            self.chat
+                .update(cx, |chat, cx| chat.select_account(account, cx));
+            self.open_conversation(
+                conflux_core::ConversationId("juliet@example.net".into()),
+                cx,
+            );
+            self.show_security = true;
+        }
+    }
+
     /// Opens the "verify this device" dialog for the active account.
     #[cfg(feature = "demo")]
     pub fn demo_verify(&mut self, cx: &mut Context<Self>) {
@@ -234,6 +258,7 @@ impl ConfluxApp {
         self.confirm_delete = false;
         self.replying_to = None;
         self.editing = None;
+        self.show_security = false;
         self.typing_idle = None;
     }
 
@@ -871,6 +896,160 @@ impl ConfluxApp {
         .into_any_element()
     }
 
+    /// The encryption panel under a chat's header: the switch, this
+    /// device's fingerprint, and the devices messages are encrypted for.
+    fn render_encryption(
+        &self,
+        security: ConversationSecurity,
+        name: &str,
+        palette: &Palette,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let enabled = security.enabled;
+        let status = if enabled && security.available {
+            format!("Messages to {name} are end-to-end encrypted with OMEMO.")
+        } else if enabled {
+            format!(
+                "Encryption is on, but {name} has no OMEMO devices now, so messages cannot \
+                 be sent. Turn it off to send them unencrypted."
+            )
+        } else if security.available {
+            format!("Messages to {name} are not end-to-end encrypted.")
+        } else {
+            format!("{name} has not published OMEMO keys, so messages cannot be encrypted yet.")
+        };
+        let muted = palette.muted_foreground;
+        let contact = security.conversation.0.clone();
+        let mut devices = div().flex().flex_col().gap_2();
+        if security.devices.is_empty() {
+            devices = devices.child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("No devices known yet."),
+            );
+        }
+        for device in security.devices {
+            let owner = if device.owner == contact {
+                format!("{name}'s device")
+            } else {
+                "Your other device".to_owned()
+            };
+            let mut label = format!("{owner} · {}", trust_label(device.trust));
+            if !device.active {
+                label.push_str(" · no longer in use");
+            }
+            let key = format!("{}/{}", device.owner, device.device);
+            let mut chips = div().flex().flex_none().gap_1();
+            if device.fingerprint.is_some() {
+                for (trust, text) in [
+                    (KeyTrust::Verified, "Verify"),
+                    (KeyTrust::Untrusted, "Distrust"),
+                ] {
+                    if device.trust == trust {
+                        continue;
+                    }
+                    let (owner, id) = (device.owner.clone(), device.device.clone());
+                    chips = chips.child(
+                        action_chip(format!("trust-{text}-{key}"), text, None, palette).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                let (owner, id) = (owner.clone(), id.clone());
+                                this.chat
+                                    .update(cx, |chat, _| chat.set_key_trust(owner, id, trust));
+                            }),
+                        ),
+                    );
+                }
+            }
+            devices = devices.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_xs().text_color(muted).child(label))
+                            .child(div().text_xs().text_color(palette.foreground).child(
+                                match &device.fingerprint {
+                                    Some(f) => group_fingerprint(f),
+                                    None => "Key not fetched yet".to_owned(),
+                                },
+                            )),
+                    )
+                    .child(chips),
+            );
+        }
+
+        div()
+            .id("encryption-panel")
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap_3()
+            .px_4()
+            .py_3()
+            .max_h(px(320.))
+            .overflow_y_scroll()
+            .border_b_1()
+            .border_color(palette.border)
+            .bg(palette.muted.opacity(0.5))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .text_color(palette.foreground)
+                            .child(status),
+                    )
+                    .child(button(
+                        "encryption-toggle",
+                        if enabled { "Turn off" } else { "Turn on" },
+                        if enabled {
+                            ButtonKind::Secondary
+                        } else {
+                            ButtonKind::Primary
+                        },
+                        palette,
+                        cx.listener(move |this, _, _, cx| {
+                            this.chat
+                                .update(cx, |chat, _| chat.set_encryption(!enabled));
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(format!("This device ({})", security.own_device)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.foreground)
+                            .child(group_fingerprint(&security.own_fingerprint)),
+                    ),
+            )
+            .child(devices)
+            .child(div().text_xs().text_color(muted).child(format!(
+                "Compare these fingerprints with the ones {name}'s devices show, then verify \
+                 them. Once a device is verified, new devices are not encrypted for until you \
+                 verify them too."
+            )))
+    }
+
     fn render_chat(
         &self,
         palette: &Palette,
@@ -900,6 +1079,7 @@ impl ConfluxApp {
         let at_start = timeline.is_some_and(|t| t.at_start);
         let empty = timeline.is_none_or(|t| t.is_empty());
         let typing = timeline.and_then(|t| typing_line(&t.typing));
+        let security = chat.open_security().cloned();
         let keyboard = self.hooks.keyboard_height();
         let subtitle = match conversation.presence {
             Some(presence) if conversation.kind == ConversationKind::Direct => {
@@ -1032,8 +1212,30 @@ impl ConfluxApp {
                                     .text_color(palette.muted_foreground)
                                     .child(subtitle),
                             ),
-                    ),
+                    )
+                    .when_some(security.as_ref(), |d, security| {
+                        let (glyph, color) = if security.enabled {
+                            (Icon::Lock, palette.foreground)
+                        } else {
+                            (Icon::LockOpen, palette.muted_foreground)
+                        };
+                        d.child(icon_button_in(
+                            "encryption",
+                            glyph,
+                            18.,
+                            color,
+                            "Encryption",
+                            palette,
+                            cx.listener(|this, _, _, cx| {
+                                this.show_security = !this.show_security;
+                                cx.notify();
+                            }),
+                        ))
+                    }),
             )
+            .when_some(security.filter(|_| self.show_security), |d, security| {
+                d.child(self.render_encryption(security, &conversation.name, palette, cx))
+            })
             .child(
                 div()
                     .relative()
@@ -1807,6 +2009,16 @@ fn image_box(size: Option<(u32, u32)>) -> (f32, f32) {
 }
 
 /// A rounded text button in a message's action row.
+/// What a device's trust means, in a few words.
+fn trust_label(trust: KeyTrust) -> &'static str {
+    match trust {
+        KeyTrust::Undecided => "Not trusted yet",
+        KeyTrust::Blind => "Trusted, not verified",
+        KeyTrust::Verified => "Verified",
+        KeyTrust::Untrusted => "Distrusted",
+    }
+}
+
 fn action_chip(
     id: String,
     label: &'static str,

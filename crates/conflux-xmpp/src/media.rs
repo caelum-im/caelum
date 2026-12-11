@@ -1,7 +1,7 @@
 //! HTTP for shared files: downloading the links of Out of Band Data
 //! (XEP-0066) messages and uploading to HTTP File Upload (XEP-0363) slots.
-
-use std::path::Path;
+//! Files shared in encrypted chats are encrypted before upload and shared
+//! as `aesgcm://` links whose fragment holds the key (XEP-0454).
 
 use anyhow::{Result, anyhow, bail};
 
@@ -21,8 +21,30 @@ pub fn client() -> reqwest::Client {
     builder.build().unwrap_or_default()
 }
 
-/// Downloads a shared file. With a `limit`, larger files fail early.
+/// Downloads a shared file, decrypting an `aesgcm://` one. With a
+/// `limit`, larger files fail early.
 pub async fn download(client: &reqwest::Client, url: &str, limit: Option<u64>) -> Result<Vec<u8>> {
+    if let Some(rest) = url.strip_prefix("aesgcm://") {
+        let (location, fragment) = rest
+            .split_once('#')
+            .ok_or_else(|| anyhow!("the encrypted file's link has no key"))?;
+        let data = fetch(client, &format!("https://{location}"), limit).await?;
+        return conflux_omemo::payload::open_file(&data, fragment)
+            .map_err(|_| anyhow!("the file could not be decrypted"));
+    }
+    fetch(client, url, limit).await
+}
+
+/// The `aesgcm://` link for an encrypted upload at `get_url`.
+pub fn encrypted_link(get_url: &str, fragment: &str) -> Result<String> {
+    let location = get_url
+        .strip_prefix("https://")
+        .ok_or_else(|| anyhow!("the server offered a download address without HTTPS"))?;
+    let location = location.split('#').next().unwrap_or(location);
+    Ok(format!("aesgcm://{location}#{fragment}"))
+}
+
+async fn fetch(client: &reqwest::Client, url: &str, limit: Option<u64>) -> Result<Vec<u8>> {
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         bail!("not a web address: {url}");
     }
@@ -47,13 +69,12 @@ pub async fn upload(
     client: &reqwest::Client,
     put_url: &str,
     headers: &[(&'static str, String)],
-    path: &Path,
+    body: Vec<u8>,
     mime: &str,
 ) -> Result<()> {
     if !put_url.starts_with("https://") {
         bail!("the server offered an upload address without HTTPS");
     }
-    let body = tokio::fs::read(path).await?;
     let mut request = client
         .put(put_url)
         .header(reqwest::header::CONTENT_TYPE, mime)
@@ -67,4 +88,18 @@ pub async fn upload(
     }
     request.body(body).send().await?.error_for_status()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encrypted_links_keep_the_path_and_add_the_key() {
+        assert_eq!(
+            encrypted_link("https://up.example.org/a/b%20c.png", "00ff").unwrap(),
+            "aesgcm://up.example.org/a/b%20c.png#00ff"
+        );
+        assert!(encrypted_link("http://up.example.org/a", "00").is_err());
+    }
 }

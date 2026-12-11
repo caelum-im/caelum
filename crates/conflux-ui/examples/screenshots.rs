@@ -34,6 +34,8 @@ enum Security {
     Emojis,
     /// A newly created recovery key.
     NewKey,
+    /// An XMPP chat's OMEMO panel.
+    Omemo,
 }
 
 const SHOTS: &[Shot] = &[
@@ -109,13 +111,22 @@ const SHOTS: &[Shot] = &[
         open: false,
         security: Security::NewKey,
     },
+    Shot {
+        name: "omemo",
+        width: 1100.,
+        height: 700.,
+        dark: false,
+        demo: true,
+        open: false,
+        security: Security::Omemo,
+    },
 ];
 
 /// Canned events for a shot's encryption prompt.
 fn security_events(security: Security) -> Vec<BackendEvent> {
     let status = |device, recovery| BackendEvent::Encryption(EncryptionStatus { device, recovery });
     match security {
-        Security::None => vec![],
+        Security::None | Security::Omemo => vec![],
         Security::Unlock => vec![
             status(DeviceTrust::Unverified, RecoveryStatus::Incomplete),
             BackendEvent::RecoveryFailed("That recovery key or passphrase is not correct.".into()),
@@ -188,6 +199,9 @@ fn main() -> anyhow::Result<()> {
             }
             if shot.security == Security::Unlock {
                 view.update(cx, |view, cx| view.demo_verify(cx));
+            }
+            if shot.security == Security::Omemo {
+                view.update(cx, |view, cx| view.demo_encryption(cx));
             }
             cx.new(|cx| gpui_base::Root::new(view, window, cx))
         })?;

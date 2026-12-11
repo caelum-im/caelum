@@ -9,6 +9,7 @@
 
 mod connector;
 mod media;
+mod omemo;
 mod parse;
 mod timeline;
 
@@ -29,6 +30,7 @@ use tokio_xmpp::connect::DnsConfig;
 use tokio_xmpp::jid::{BareJid, Jid};
 use tokio_xmpp::minidom::Element;
 use tokio_xmpp::minidom::rxml::xml_ncname;
+use tokio_xmpp::parsers::caps::{self, Caps};
 use tokio_xmpp::parsers::carbons;
 use tokio_xmpp::parsers::chatstates::ChatState;
 use tokio_xmpp::parsers::data_forms::{DataForm, DataFormType, Field};
@@ -36,6 +38,7 @@ use tokio_xmpp::parsers::disco::{
     DiscoInfoQuery, DiscoInfoResult, DiscoItemsQuery, DiscoItemsResult, Identity,
 };
 use tokio_xmpp::parsers::displayed_markers::{Displayed, Markable};
+use tokio_xmpp::parsers::hashes::Algo;
 use tokio_xmpp::parsers::http_upload::{SlotRequest, SlotResult};
 use tokio_xmpp::parsers::iq::Iq;
 use tokio_xmpp::parsers::mam;
@@ -55,6 +58,7 @@ use tokio_xmpp::parsers::stanza_id::OriginId;
 use tokio_xmpp::{Client, Event, Stanza};
 
 use crate::connector::{Attempt, ReportingConnector};
+use crate::omemo::{Incoming, OmemoSession, QueuedSend};
 use crate::parse::{
     Action, Envelope, NS_FALLBACK, NS_REPLY, NS_RETRACT, ParseContext, Parsed, ReplyRef,
 };
@@ -62,6 +66,11 @@ use crate::timeline::Timelines;
 
 /// Messages requested per MAM page.
 const MAM_PAGE: usize = 30;
+/// The content type of encrypted uploads.
+const ENCRYPTED_MIME: &str = "application/octet-stream";
+/// Names Conflux in entity capabilities (XEP-0115), which every contact
+/// sees. Conflux has no public homepage yet; `.invalid` never resolves.
+const CAPS_NODE: &str = "https://conflux.invalid";
 /// How long a send may wait for the transport before it counts as failed.
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 /// A "composing" chat state older than this is treated as stale: senders
@@ -132,6 +141,8 @@ struct PendingUpload {
     /// The id of its local echo, which the sent message keeps.
     id: String,
     file: LocalFile,
+    /// Encrypt the file and share it in an OMEMO message (XEP-0454).
+    encrypt: bool,
 }
 
 /// Where an attachment's content is.
@@ -147,6 +158,8 @@ enum Internal {
         conversation: BareJid,
         id: String,
         url: String,
+        /// The key of an encrypted upload, for its `aesgcm://` link.
+        fragment: Option<String>,
     },
     UploadFailed {
         conversation: BareJid,
@@ -202,6 +215,8 @@ struct Session {
     unmarked: HashMap<BareJid, String>,
     /// The chat state last sent to each conversation.
     sent_states: HashMap<BareJid, ChatState>,
+    /// OMEMO state and the fetches and messages waiting on it.
+    e2e: OmemoSession,
     counter: u64,
 }
 
@@ -264,6 +279,7 @@ impl Session {
             typing: HashMap::new(),
             unmarked: HashMap::new(),
             sent_states: HashMap::new(),
+            e2e: OmemoSession::default(),
             counter: 0,
         })
     }
@@ -283,7 +299,13 @@ impl Session {
         let mut tick = tokio::time::interval(Duration::from_secs(5));
         loop {
             tokio::select! {
-                _ = tick.tick() => self.expire_typing(),
+                _ = tick.tick() => {
+                    self.expire_typing();
+                    if let Err(e) = self.pump_queue().await {
+                        log::warn!("xmpp: {e:#}");
+                    }
+                    self.save_omemo_history();
+                }
                 event = self.client.next() => {
                     let Some(event) = event else { break };
                     match self.handle_event(event).await {
@@ -319,6 +341,7 @@ impl Session {
                 }
             }
         }
+        self.save_omemo_history();
         let _ = self.client.send_end().await;
     }
 
@@ -361,6 +384,7 @@ impl Session {
                 if !self.ever_online {
                     self.ever_online = true;
                     self.on_first_login()?;
+                    self.open_omemo();
                 }
                 self.ctx.events.send(BackendEvent::Status(String::new()));
                 if !resumed {
@@ -427,7 +451,13 @@ impl Session {
     /// Session setup after a fresh (not resumed) stream: presence, roster,
     /// carbons, and rejoining rooms.
     async fn on_new_stream(&mut self) -> Result<()> {
-        self.send(Presence::available().into()).await?;
+        // Entity capabilities (XEP-0115), so the server pushes the PEP
+        // nodes we ask for with "+notify", such as OMEMO device lists.
+        let presence = match caps::hash_caps(&caps::compute_disco(&disco_info(None)), Algo::Sha_1) {
+            Ok(hash) => Presence::available().with_payload(Caps::new(CAPS_NODE, hash)),
+            Err(_) => Presence::available(),
+        };
+        self.send(presence.into()).await?;
         self.send(
             Iq::from_get(
                 "roster",
@@ -465,7 +495,7 @@ impl Session {
         for (jid, nick) in rooms {
             self.join_presence(&jid, &nick).await?;
         }
-        Ok(())
+        self.omemo_stream_started().await
     }
 
     async fn on_message(&mut self, message: XmppMessage) -> Result<()> {
@@ -473,7 +503,10 @@ impl Session {
             self.on_message_error(&message);
             return Ok(());
         }
-        let unwrapped = parse::unwrap(message, &self.own);
+        if self.on_pep_event(&message).await? {
+            return Ok(());
+        }
+        let mut unwrapped = parse::unwrap(message, &self.own);
         let mut archive_query = None;
         if let Envelope::Archive {
             query_id, archive, ..
@@ -494,6 +527,16 @@ impl Session {
             Envelope::CarbonSent | Envelope::Archive { .. } => {}
         }
         let live = unwrapped.envelope != Envelope::CarbonSent && archive_query.is_none();
+        let sender = unwrapped
+            .message
+            .from
+            .as_ref()
+            .map(|f| f.to_bare())
+            .unwrap_or_else(|| self.own.clone());
+        let incoming = self.decrypt_incoming(&mut unwrapped.message, &sender).await;
+        if incoming == Incoming::KeysOnly {
+            return Ok(());
+        }
         let rooms = &self.rooms;
         let roster = &self.roster;
         let room_nick = |jid: &BareJid| rooms.get(jid).map(|r| r.nick.clone());
@@ -503,9 +546,17 @@ impl Session {
             room_nick: &room_nick,
             contact_name: &contact_name,
         };
-        let Some(parsed) = parse::parse(unwrapped, &cx) else {
+        let Some(mut parsed) = parse::parse(unwrapped, &cx) else {
             return Ok(());
         };
+        match incoming {
+            Incoming::Decrypted => parsed.message.encrypted = true,
+            Incoming::Failed => {
+                parsed.message.encrypted = true;
+                parsed.message.kind = conflux_core::MessageKind::Undecryptable;
+            }
+            Incoming::Plain | Incoming::KeysOnly => {}
+        }
         if let Some(expected) = &archive_query
             && *expected != parsed.conversation
         {
@@ -641,14 +692,26 @@ impl Session {
             .timelines
             .correction_reference(&to, &id)
             .ok_or_else(|| anyhow!("that message is no longer loaded"))?;
-        let (_, mut stanza) = self.stanza_to(&to);
-        stanza.bodies.insert(Lang(String::new()), body.clone());
+        let (id, mut stanza) = self.stanza_to(&to);
         stanza.payloads.push(
             Replace {
                 id: MessageId(target.clone()),
             }
             .into(),
         );
+        if self.encryption_enabled(&to) {
+            self.apply_own(&to, Action::Correction { target }, body.clone());
+            return self
+                .queue_encrypted(QueuedSend {
+                    to,
+                    id,
+                    stanza,
+                    body,
+                    deadline: Self::key_deadline(),
+                })
+                .await;
+        }
+        stanza.bodies.insert(Lang(String::new()), body.clone());
         self.send(stanza.into()).await?;
         self.apply_own(&to, Action::Correction { target }, body);
         Ok(())
@@ -857,9 +920,11 @@ impl Session {
             c.last_message = Some(format!("{}: {}", message.sender_name, message.preview()));
             c
         } else {
+            let encrypted = self.encryption_enabled(jid);
             let entry = self.roster.entry(jid.clone()).or_insert_with(|| {
                 Conversation::new(jid.as_str(), jid.as_str(), ConversationKind::Direct)
             });
+            entry.encrypted = encrypted;
             entry.last_message = Some(message.preview());
             if live && !message.own && !open {
                 entry.unread += 1;
@@ -879,7 +944,9 @@ impl Session {
             Iq::Result {
                 id, payload, from, ..
             } => {
-                if id == "roster" {
+                if let Some(kind) = self.e2e.iqs.remove(&id) {
+                    self.on_omemo_iq(kind, Ok(payload)).await?;
+                } else if id == "roster" {
                     if let Some(payload) = payload {
                         self.set_roster(Roster::try_from(payload)?, true);
                     }
@@ -904,7 +971,9 @@ impl Session {
             }
             Iq::Error { id, error, .. } => {
                 self.upload_probes.remove(&id);
-                if let Some(upload) = self.slots.remove(&id) {
+                if let Some(kind) = self.e2e.iqs.remove(&id) {
+                    self.on_omemo_iq(kind, Err(error)).await?;
+                } else if let Some(upload) = self.slots.remove(&id) {
                     let reason = error
                         .texts
                         .values()
@@ -1011,19 +1080,24 @@ impl Session {
                 .iter()
                 .map(|h| (h.name.as_str(), h.value.clone()))
                 .collect();
-            let result = media::upload(
-                &http,
-                &slot.put.url,
-                &headers,
-                &upload.file.path,
-                &upload.file.mime,
-            )
+            let result = async {
+                let body = tokio::fs::read(&upload.file.path).await?;
+                if upload.encrypt {
+                    let (body, fragment) = conflux_omemo::payload::seal_file(&body);
+                    media::upload(&http, &slot.put.url, &headers, body, ENCRYPTED_MIME).await?;
+                    anyhow::Ok(Some(fragment))
+                } else {
+                    media::upload(&http, &slot.put.url, &headers, body, &upload.file.mime).await?;
+                    Ok(None)
+                }
+            }
             .await;
             let _ = done.send(match result {
-                Ok(()) => Internal::Uploaded {
+                Ok(fragment) => Internal::Uploaded {
                     conversation: upload.conversation,
                     id: upload.id,
                     url: slot.get.url,
+                    fragment,
                 },
                 Err(e) => Internal::UploadFailed {
                     conversation: upload.conversation,
@@ -1040,6 +1114,35 @@ impl Session {
                 conversation,
                 id,
                 url,
+                fragment: Some(fragment),
+            } => {
+                let link = match media::encrypted_link(&url, &fragment) {
+                    Ok(link) => link,
+                    Err(e) => {
+                        self.upload_failed(&conversation, &id, &format!("{e:#}"));
+                        return Ok(());
+                    }
+                };
+                let mut stanza = self.stanza_with_id(&conversation, &id);
+                stanza.payloads.push(ChatState::Active.into());
+                stanza.payloads.push(receipts::Request.into());
+                stanza.payloads.push(Markable.into());
+                self.timelines
+                    .set_media_url(&conversation, &id, link.clone());
+                self.queue_encrypted(QueuedSend {
+                    to: conversation,
+                    id,
+                    stanza,
+                    body: link,
+                    deadline: Self::key_deadline(),
+                })
+                .await?;
+            }
+            Internal::Uploaded {
+                conversation,
+                id,
+                url,
+                fragment: None,
             } => {
                 let group = self.rooms.contains_key(&conversation);
                 let mut stanza = self.stanza_with_id(&conversation, &id);
@@ -1103,8 +1206,11 @@ impl Session {
             .upload
             .clone()
             .ok_or_else(|| anyhow!("your server does not offer file upload (XEP-0363)"))?;
+        let encrypt = self.encryption_enabled(&to);
+        // AES-GCM adds its 16-byte tag.
+        let upload_size = if encrypt { file.size + 16 } else { file.size };
         if let Some(max) = service.max_size
-            && file.size > max
+            && upload_size > max
         {
             anyhow::bail!(
                 "{} is {}; your server accepts files up to {}",
@@ -1119,6 +1225,7 @@ impl Session {
         let mut echo = Message::text(id.clone(), own_sender, "", now_ms());
         echo.own = true;
         echo.state = MessageState::Sending;
+        echo.encrypted = encrypt;
         echo.attachment = Some(Attachment {
             kind: file.kind,
             name: file.name.clone(),
@@ -1144,10 +1251,29 @@ impl Session {
         });
         self.uploads.insert(id.clone(), path);
         let iq_id = self.next_id("slot");
-        let request = SlotRequest {
-            filename: file.name.clone(),
-            size: file.size,
-            content_type: Some(file.mime.clone()),
+        // An encrypted upload gets a random name that keeps only the
+        // extension, which receivers go by to show it (as Conversations does).
+        let request = if encrypt {
+            let mut random = [0u8; 12];
+            getrandom::fill(&mut random).map_err(|e| anyhow!("no random source: {e}"))?;
+            let stem: String = random.iter().map(|b| format!("{b:02x}")).collect();
+            let extension = std::path::Path::new(&file.name)
+                .extension()
+                .and_then(|e| e.to_str())
+                .filter(|e| e.chars().all(|c| c.is_ascii_alphanumeric()) && e.len() <= 8)
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_else(|| "bin".to_owned());
+            SlotRequest {
+                filename: format!("{stem}.{extension}"),
+                size: upload_size,
+                content_type: Some(ENCRYPTED_MIME.to_owned()),
+            }
+        } else {
+            SlotRequest {
+                filename: file.name.clone(),
+                size: file.size,
+                content_type: Some(file.mime.clone()),
+            }
         };
         self.slots.insert(
             iq_id.clone(),
@@ -1155,6 +1281,7 @@ impl Session {
                 conversation: to,
                 id,
                 file,
+                encrypt,
             },
         );
         self.send(Iq::from_get(iq_id, request).with_to(service.jid).into())
@@ -1262,11 +1389,13 @@ impl Session {
             self.subscriptions
                 .insert(item.jid.clone(), item.subscription.clone());
             let presence = self.availability(&item.jid);
+            let encrypted = self.encryption_enabled(&item.jid);
             let entry = self.roster.entry(item.jid.clone()).or_insert_with(|| {
                 Conversation::new(item.jid.as_str(), name.clone(), ConversationKind::Direct)
             });
             entry.name = name;
             entry.presence = presence;
+            entry.encrypted = encrypted;
             if !full {
                 self.ctx
                     .events
@@ -1368,8 +1497,9 @@ impl Session {
                 }
                 let history = self.history.entry(jid.clone()).or_default();
                 if history.oldest.is_none() && !history.complete && !history.in_flight {
-                    self.query_archive(jid).await?;
+                    self.query_archive(jid.clone()).await?;
                 }
+                self.conversation_opened(&jid).await?;
             }
             BackendCommand::CloseConversation(id) => {
                 if let Ok(jid) = BareJid::new(&id.0) {
@@ -1467,7 +1597,20 @@ impl Session {
                 );
                 self.join_presence(&room, &nick).await?;
             }
-            // Matrix device verification and recovery; OMEMO is not supported yet.
+            BackendCommand::SetEncryption {
+                conversation,
+                enabled,
+            } => {
+                self.set_encryption(BareJid::new(&conversation.0)?, enabled)
+                    .await?
+            }
+            BackendCommand::SetKeyTrust {
+                conversation,
+                owner,
+                device,
+                trust,
+            } => self.set_key_trust(BareJid::new(&conversation.0)?, &owner, &device, trust)?,
+            // Matrix device verification and recovery.
             BackendCommand::Recover(_)
             | BackendCommand::EnableRecovery
             | BackendCommand::StartVerification
@@ -1524,7 +1667,10 @@ impl Session {
                     .build(),
             );
         }
-        stanza.bodies.insert(Lang(String::new()), wire_body);
+        let encrypted = self.encryption_enabled(&to);
+        if !encrypted {
+            stanza.bodies.insert(Lang(String::new()), wire_body.clone());
+        }
         stanza.payloads.push(ChatState::Active.into());
         self.sent_states.insert(to.clone(), ChatState::Active);
         if !group {
@@ -1536,6 +1682,7 @@ impl Session {
         let mut echo = Message::text(id.clone(), own_sender.as_str(), body, now_ms());
         echo.own = true;
         echo.state = MessageState::Sending;
+        echo.encrypted = encrypted;
         if group {
             echo.sender_name = self.rooms[&to].nick.clone();
         }
@@ -1555,6 +1702,17 @@ impl Session {
             }),
             media_url: None,
         });
+        if encrypted {
+            return self
+                .queue_encrypted(QueuedSend {
+                    to,
+                    id,
+                    stanza,
+                    body: wire_body,
+                    deadline: Self::key_deadline(),
+                })
+                .await;
+        }
 
         let sent = tokio::time::timeout(SEND_TIMEOUT, self.client.send_stanza(stanza.into())).await;
         let state = match sent {
@@ -1858,6 +2016,7 @@ fn disco_info(node: Option<String>) -> DiscoInfoResult {
             NS_RETRACT,
             NS_REACTIONS,
             NS_REPLY,
+            omemo::DEVICE_LIST_NOTIFY,
         ]
         .into_iter()
         .map(String::from)

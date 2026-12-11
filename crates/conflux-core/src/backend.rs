@@ -11,8 +11,8 @@ use std::future::Future;
 use async_channel::{Receiver, Sender};
 
 use crate::model::{
-    AccountId, Conversation, ConversationId, EncryptionStatus, Message, MessageState,
-    VerificationStage,
+    AccountId, Conversation, ConversationId, ConversationSecurity, EncryptionStatus, KeyTrust,
+    Message, MessageState, VerificationStage,
 };
 use crate::storage::Storage;
 
@@ -78,6 +78,9 @@ pub enum BackendEvent {
     RecoveryUnlocked,
     /// Unlocking with a recovery key, or setting up recovery, failed.
     RecoveryFailed(String),
+    /// A conversation's end-to-end encryption changed (XMPP OMEMO), or was
+    /// asked for by opening it.
+    Security(ConversationSecurity),
     /// The account logged out; the backend task has ended.
     LoggedOut,
 }
@@ -118,6 +121,18 @@ pub enum BackendCommand {
         conversation: ConversationId,
         message_id: String,
         path: std::path::PathBuf,
+    },
+    /// Turn end-to-end encryption of a conversation on or off (XMPP OMEMO).
+    SetEncryption {
+        conversation: ConversationId,
+        enabled: bool,
+    },
+    /// Trust or distrust one device's key (XMPP OMEMO).
+    SetKeyTrust {
+        conversation: ConversationId,
+        owner: String,
+        device: String,
+        trust: KeyTrust,
     },
     /// Replace the text of an own message.
     EditMessage {

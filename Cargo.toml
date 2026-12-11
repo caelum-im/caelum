@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-default-members = ["crates/conflux-core", "crates/conflux-matrix", "crates/conflux-xmpp", "crates/conflux-ui", "crates/conflux-desktop"]
+default-members = ["crates/conflux-core", "crates/conflux-matrix", "crates/conflux-omemo", "crates/conflux-xmpp", "crates/conflux-ui", "crates/conflux-desktop"]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,6 +12,7 @@ rust-version = "1.98"
 [workspace.dependencies]
 conflux-core = { path = "crates/conflux-core" }
 conflux-matrix = { path = "crates/conflux-matrix" }
+conflux-omemo = { path = "crates/conflux-omemo" }
 conflux-xmpp = { path = "crates/conflux-xmpp" }
 conflux-ui = { path = "crates/conflux-ui" }
 

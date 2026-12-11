@@ -2,7 +2,8 @@
 
 use conflux_core::{
     Attachment, AttachmentKind, BackendEvent, Conversation, ConversationId, ConversationKind,
-    Message, MessageKind, MessageState, Presence, Protocol, Reaction, ReplyPreview, now_ms,
+    ConversationSecurity, DeviceKey, KeyTrust, Message, MessageKind, MessageState, Presence,
+    Protocol, Reaction, ReplyPreview, now_ms,
 };
 use gpui::{App, Entity};
 
@@ -33,7 +34,6 @@ fn message(id: &str, sender: &str, name: &str, body: &str, ago_min: i64, own: bo
     m
 }
 
-/// Adds a Matrix and an XMPP account. Returns the conversation to open.
 /// A 320×200 gradient as a 24-bit BMP, the demo's sample photo.
 pub fn sample_image() -> Vec<u8> {
     let (w, h) = (320u32, 200u32);
@@ -63,6 +63,7 @@ pub fn sample_image() -> Vec<u8> {
     bmp
 }
 
+/// Adds a Matrix and an XMPP account. Returns the conversation to open.
 pub fn populate(chat: &Entity<ChatState>, cx: &mut App) -> ConversationId {
     let room = ConversationId("!design:example.org".into());
     let mut timeline = vec![
@@ -195,6 +196,70 @@ pub fn populate(chat: &Entity<ChatState>, cx: &mut App) -> ConversationId {
         5,
     );
     juliet.presence = Some(Presence::Away);
+    juliet.encrypted = true;
+    let juliet_id = ConversationId("juliet@example.net".into());
+    let juliet_timeline = vec![
+        message(
+            "j1",
+            "juliet@example.net",
+            "Juliet",
+            "Did the new keys reach you?",
+            12,
+            false,
+        ),
+        message(
+            "j2",
+            "me@example.net",
+            "me",
+            "Yes, I checked your fingerprint.",
+            9,
+            true,
+        ),
+        message(
+            "j3",
+            "juliet@example.net",
+            "Juliet",
+            "Are you coming tonight?",
+            5,
+            false,
+        ),
+    ];
+    let juliet_security = ConversationSecurity {
+        conversation: juliet_id.clone(),
+        enabled: true,
+        available: true,
+        own_device: "1849304712".into(),
+        own_fingerprint: "05e1d1b9c7a3f0e2a6d4b8c0f2e4a6c8b0d2f4e6a8c0b2d4f6e8a0c2b4d6f8e0".into(),
+        devices: vec![
+            DeviceKey {
+                owner: "juliet@example.net".into(),
+                device: "771205503".into(),
+                fingerprint: Some(
+                    "3c9a1e7f5b2d8c4a6e0f1b3d5c7e9a2b4d6f8a0c2e4b6d8f0a1c3e5b7d9f1a3c".into(),
+                ),
+                trust: KeyTrust::Verified,
+                active: true,
+            },
+            DeviceKey {
+                owner: "juliet@example.net".into(),
+                device: "120044871".into(),
+                fingerprint: Some(
+                    "8f2b6d0a4c8e2f6b0d4a8c2e6f0b4d8a2c6e0f4b8d2a6c0e4f8b2d6a0c4e8f2b".into(),
+                ),
+                trust: KeyTrust::Undecided,
+                active: true,
+            },
+            DeviceKey {
+                owner: "me@example.net".into(),
+                device: "309112876".into(),
+                fingerprint: Some(
+                    "a4c8e2f6b0d4a8c2e6f0b4d8a2c6e0f4b8d2a6c0e4f8b2d6a0c4e8f2b6d0a4c8".into(),
+                ),
+                trust: KeyTrust::Blind,
+                active: true,
+            },
+        ],
+    };
 
     let mut design = conversation(
         "!design:example.org",
@@ -255,6 +320,12 @@ pub fn populate(chat: &Entity<ChatState>, cx: &mut App) -> ConversationId {
                 90,
             ),
         ]),
+        BackendEvent::TimelineReset {
+            conversation: juliet_id.clone(),
+            messages: juliet_timeline,
+        },
+        BackendEvent::HistoryExhausted(juliet_id),
+        BackendEvent::Security(juliet_security),
     ];
     chat.update(cx, |chat, cx| {
         chat.add_demo_account(Protocol::Matrix, "@me:example.org", matrix_events, cx);

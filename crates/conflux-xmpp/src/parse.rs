@@ -292,13 +292,22 @@ pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
 
 /// The attachment of a message whose body is just an out-of-band URL.
 fn media(payloads: &[Element], body: &str) -> Option<(String, Attachment)> {
-    let oob = payloads
-        .iter()
-        .find_map(|p| Oob::try_from(p.clone()).ok())?;
-    let url = oob.url.trim();
-    if url != body.trim() || !(url.starts_with("https://") || url.starts_with("http://")) {
-        return None;
-    }
+    let body = body.trim();
+    // An encrypted file (XEP-0454) comes as a lone `aesgcm://` link in an
+    // encrypted body, without OOB, which would reveal it.
+    let url = if body.starts_with("aesgcm://") && !body.contains(char::is_whitespace) {
+        body.to_owned()
+    } else {
+        let oob = payloads
+            .iter()
+            .find_map(|p| Oob::try_from(p.clone()).ok())?;
+        let url = oob.url.trim().to_owned();
+        if url != body || !(url.starts_with("https://") || url.starts_with("http://")) {
+            return None;
+        }
+        url
+    };
+    let url = url.as_str();
     let path = url.split(['?', '#']).next().unwrap_or(url);
     let name = path
         .rsplit('/')
@@ -783,6 +792,20 @@ mod tests {
         )
         .unwrap();
         assert!(link.message.attachment.is_none());
+        // An encrypted file needs no OOB.
+        let encrypted = run(
+            "<message xmlns='jabber:client' type='chat' from='friend@example.org/a' id='f3'>
+               <body>aesgcm://upload.example.org/x/photo.png#00112233</body>
+             </message>",
+        )
+        .unwrap();
+        let attachment = encrypted.message.attachment.unwrap();
+        assert_eq!(attachment.name, "photo.png");
+        assert_eq!(attachment.kind, AttachmentKind::Image);
+        assert_eq!(
+            encrypted.media_url.as_deref(),
+            Some("aesgcm://upload.example.org/x/photo.png#00112233")
+        );
     }
 
     #[test]

@@ -597,6 +597,9 @@ impl Session {
                 }
             }
             BackendCommand::CancelVerification => self.cancel_verification().await,
+            // Matrix rooms encrypt as their settings say, and device trust
+            // goes through verification instead.
+            BackendCommand::SetEncryption { .. } | BackendCommand::SetKeyTrust { .. } => {}
             BackendCommand::Logout | BackendCommand::Shutdown => unreachable!(),
         }
         Ok(())

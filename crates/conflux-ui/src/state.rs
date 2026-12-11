@@ -8,8 +8,9 @@ use std::sync::Arc;
 use async_channel::Sender;
 use conflux_core::{
     AccountHandle, AccountId, AttachmentKind, BackendCommand, BackendEvent, BackendTask,
-    ConversationId, ConversationList, EncryptionStatus, LoginRequest, MessageState, Protocol,
-    Runtime, StartMode, Storage, Timeline, Timelines, VerificationStage, account_channels,
+    ConversationId, ConversationList, ConversationSecurity, EncryptionStatus, KeyTrust,
+    LoginRequest, MessageState, Protocol, Runtime, StartMode, Storage, Timeline, Timelines,
+    VerificationStage, account_channels,
 };
 use gpui::{Context, EventEmitter, ImageFormat, Task};
 
@@ -50,6 +51,9 @@ pub struct Account {
     /// The device verification being shown, if any.
     pub verification: Option<VerificationStage>,
     pub recovery: RecoveryTask,
+    /// End-to-end encryption of open conversations, where the protocol
+    /// reports it per conversation (XMPP OMEMO).
+    pub security: HashMap<ConversationId, ConversationSecurity>,
     handle: AccountHandle,
     /// The backend task; `None` for demo accounts, or once shutdown took it.
     task: Option<BackendTask>,
@@ -203,6 +207,7 @@ impl ChatState {
             encryption: None,
             verification: None,
             recovery: RecoveryTask::Idle,
+            security: HashMap::new(),
             handle,
             task: Some(task),
         });
@@ -403,6 +408,29 @@ impl ChatState {
             conversation,
             message_id,
             body,
+        });
+    }
+
+    /// The open conversation's encryption, if its protocol reports it.
+    pub fn open_security(&self) -> Option<&ConversationSecurity> {
+        self.active()?
+            .security
+            .get(self.active_conversation.as_ref()?)
+    }
+
+    pub fn set_encryption(&mut self, enabled: bool) {
+        self.send_to_open(|conversation| BackendCommand::SetEncryption {
+            conversation,
+            enabled,
+        });
+    }
+
+    pub fn set_key_trust(&mut self, owner: String, device: String, trust: KeyTrust) {
+        self.send_to_open(|conversation| BackendCommand::SetKeyTrust {
+            conversation,
+            owner,
+            device,
+            trust,
         });
     }
 
@@ -633,6 +661,7 @@ impl ChatState {
             encryption: None,
             verification: None,
             recovery: RecoveryTask::Idle,
+            security: HashMap::new(),
             handle,
             task: None,
         });
@@ -767,6 +796,11 @@ impl ChatState {
                 self.error = Some(message);
             }
             BackendEvent::Encryption(status) => account.encryption = Some(status),
+            BackendEvent::Security(security) => {
+                account
+                    .security
+                    .insert(security.conversation.clone(), security);
+            }
             BackendEvent::Verification(stage) => {
                 // The end of a flow the user already closed needs no dialog.
                 if !(stage.is_finished() && account.verification.is_none()) {
