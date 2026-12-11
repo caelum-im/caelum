@@ -38,7 +38,8 @@ and Android. Written in Rust with [GPUI](https://www.gpui.rs/),
     or with your recovery key. Recovery setup and server-side key backup,
     so a new device can read your earlier encrypted messages.
 - **XMPP:**
-  - Roster, with each contact's availability.
+  - Roster, with each contact's availability. Add contacts with the
+    person icon, and accept or decline requests from others in their chat.
   - One-to-one chat, with typing notifications (XEP-0085), delivery
     receipts (XEP-0184) and read markers (XEP-0333).
   - Group chats (MUC).
@@ -192,10 +193,11 @@ cargo run -p conflux-ui --features demo --example screenshots -- docs/screenshot
 
 ### Live XMPP tests
 
-`crates/conflux-xmpp/tests/omemo_live.rs` runs OMEMO through a real server:
-between Conflux sessions (several devices, carbons, corrections, encrypted
-files, trust), and with [slixmpp-omemo](https://github.com/Syndace/slixmpp-omemo)
-through `tests/omemo_echo_bot.py`. They need a local ejabberd that lets them
+`crates/conflux-xmpp/tests/xmpp_live.rs` runs against a real server: contact
+requests, presence after a reconnect, and OMEMO, between Conflux sessions
+(several devices, carbons, corrections, encrypted files, trust) and with
+[slixmpp-omemo](https://github.com/Syndace/slixmpp-omemo) through
+`tests/omemo_echo_bot.py`. They need a local ejabberd that lets them
 register throwaway users. With Podman, and a test CA whose `server.pem`
 (certificate and key) is valid for `localhost`:
 
@@ -207,7 +209,7 @@ podman run -d --name conflux-ejabberd --network host \
 # The second test also needs `pip install slixmpp-omemo`.
 SSL_CERT_FILE=/path/to/test-ca.pem CONFLUX_TEST_XMPP=127.0.0.1:5222 \
   CONFLUX_OMEMO_PYTHON=/path/to/venv/bin/python \
-  cargo test -p conflux-xmpp --test omemo_live -- --ignored
+  cargo test -p conflux-xmpp --test xmpp_live -- --ignored
 ```
 
 The server listens on loopback only (5222 for XMPP, 5443 for its HTTP API
@@ -219,10 +221,9 @@ and uploads).
   people's, and not by QR code. A lost recovery key cannot be reset from
   Conflux yet; use another client.
 - **XMPP:** group chats are not end-to-end encrypted (no OMEMO in MUC),
-  and only legacy OMEMO is spoken, not OMEMO 2 (`urn:xmpp:omemo:2`). No
-  subscription requests yet. Room bookmarks are stored locally.
-- **Read state:** messages are marked read whenever their conversation is
-  open, even if the window is in the background.
+  and only legacy OMEMO is spoken, not OMEMO 2 (`urn:xmpp:omemo:2`).
+  Contacts can be added, but not renamed or removed. Room bookmarks are
+  stored locally.
 - **Media:** images show in the timeline, but video and audio do not play,
   and there are no voice messages. On Android, received files cannot be
   saved yet, because gpui-mobile has no save dialog there.

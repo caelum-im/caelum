@@ -5,8 +5,9 @@
 //! it waits without asking to be woken, so after an unlucky send it never
 //! reads again: stanzas keep arriving on the socket (and are acknowledged)
 //! but never reach the session. The session owns the `StanzaStream` here
-//! instead, which needs neither the worker nor the mutex, and keeps the
-//! same events as `Client`.
+//! instead, which needs neither the worker nor the mutex. It gives the
+//! same events as `Client`, and `Disconnected` when the connection drops,
+//! which `Client` keeps to itself.
 
 use std::io;
 use std::pin::Pin;
@@ -95,7 +96,10 @@ impl Stream for Connection {
                     },
                     None => continue,
                 },
-                StreamEvent::Stream(Change::Suspended) => continue,
+                // The connection dropped; the stream may still resume.
+                StreamEvent::Stream(Change::Suspended) => {
+                    Event::Disconnected(tokio_xmpp::Error::Disconnected)
+                }
             };
             return Poll::Ready(Some(event));
         }

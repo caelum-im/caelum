@@ -1,17 +1,18 @@
-//! OMEMO through a real XMPP server. Between Conflux sessions: sessions,
+//! Conflux against a real XMPP server: contact requests, presence after a
+//! reconnect, and OMEMO. OMEMO between Conflux sessions covers sessions,
 //! replies, corrections, encrypted files, history after a restart, several
-//! devices, carbons, and blind trust before verification. And with another
+//! devices, carbons, and blind trust before verification; and with another
 //! implementation, slixmpp-omemo (python-omemo), through the echo bot in
 //! `tests/omemo_echo_bot.py`.
 //!
 //! These tests need a server where they can register users, so they are
 //! ignored by default. They expect ejabberd with `mod_http_api` allowing
-//! `register` and `add_rosteritem` from loopback, as in
-//! `tests/ejabberd.yml`:
+//! `register`, `add_rosteritem`, `change_password` and `kick_user` from
+//! loopback, as in `tests/ejabberd.yml`:
 //!
 //! ```text
 //! SSL_CERT_FILE=/path/to/test-ca.pem CONFLUX_TEST_XMPP=127.0.0.1:5222 \
-//!   cargo test -p conflux-xmpp --test omemo_live -- --ignored
+//!   cargo test -p conflux-xmpp --test xmpp_live -- --ignored
 //! ```
 //!
 //! `CONFLUX_TEST_XMPP` is the server's address. The XMPP domain is
@@ -26,9 +27,9 @@ use std::time::Duration;
 
 use async_channel::Receiver;
 use conflux_core::{
-    AccountHandle, AccountId, BackendCommand, BackendEvent, ConversationId, ConversationSecurity,
-    KeyTrust, LoginRequest, Message, MessageKind, MessageState, Protocol, StartMode, Storage,
-    account_channels,
+    AccountHandle, AccountId, BackendCommand, BackendEvent, ContactStatus, Conversation,
+    ConversationId, ConversationSecurity, KeyTrust, LoginRequest, Message, MessageKind,
+    MessageState, Presence, Protocol, StartMode, Storage, account_channels,
 };
 
 const STEP: Duration = Duration::from_secs(60);
@@ -83,6 +84,22 @@ impl Server {
         format!("{user}@{}", self.domain)
     }
 
+    async fn set_password(&self, jid: &str, password: &str) {
+        let (user, host) = jid.split_once('@').unwrap();
+        self.api(
+            "change_password",
+            serde_json::json!({"user": user, "host": host, "newpass": password}),
+        )
+        .await;
+    }
+
+    /// Ends every session of `jid` on the server, so none can resume.
+    async fn kick(&self, jid: &str) {
+        let (user, host) = jid.split_once('@').unwrap();
+        self.api("kick_user", serde_json::json!({"user": user, "host": host}))
+            .await;
+    }
+
     /// Makes `a` and `b` each other's contacts, with presence both ways.
     async fn befriend(&self, a: &str, b: &str) {
         for (local, other) in [(a, b), (b, a)] {
@@ -111,6 +128,8 @@ struct Conflux {
     /// The latest security view of each conversation, also from events
     /// that `expect` passed over.
     security: Mutex<HashMap<String, ConversationSecurity>>,
+    /// The latest state of each conversation in the list, likewise.
+    conversations: Mutex<HashMap<String, Conversation>>,
 }
 
 impl Conflux {
@@ -139,6 +158,7 @@ impl Conflux {
             task,
             dir,
             security: Mutex::default(),
+            conversations: Mutex::default(),
         }
     }
 
@@ -175,6 +195,22 @@ impl Conflux {
                         .lock()
                         .unwrap()
                         .insert(s.conversation.0.clone(), s.clone());
+                }
+                match &event {
+                    BackendEvent::ConversationUpserted(c) => {
+                        self.conversations
+                            .lock()
+                            .unwrap()
+                            .insert(c.id.0.clone(), c.clone());
+                    }
+                    BackendEvent::ConversationsReset(list) => {
+                        let mut conversations = self.conversations.lock().unwrap();
+                        conversations.clear();
+                        for c in list {
+                            conversations.insert(c.id.0.clone(), c.clone());
+                        }
+                    }
+                    _ => {}
                 }
                 if let BackendEvent::LoginFailed(reason) | BackendEvent::Error(reason) = &event {
                     panic!("{}: {what}: backend reported {reason:?}", self.jid);
@@ -238,6 +274,28 @@ impl Conflux {
         .await
     }
 
+    /// Waits until the conversation with `peer` is listed in a state that
+    /// `want` accepts.
+    async fn contact(
+        &self,
+        what: &str,
+        peer: &str,
+        mut want: impl FnMut(&Conversation) -> bool,
+    ) -> Conversation {
+        let latest = self.conversations.lock().unwrap().get(peer).cloned();
+        if let Some(latest) = latest.filter(|c| want(c)) {
+            return latest;
+        }
+        self.expect(what, |e| match e {
+            BackendEvent::ConversationUpserted(c) if c.id.0 == peer && want(c) => Some(c.clone()),
+            BackendEvent::ConversationsReset(list) => {
+                list.iter().find(|c| c.id.0 == peer && want(c)).cloned()
+            }
+            _ => None,
+        })
+        .await
+    }
+
     fn open(&self, peer: &str) {
         self.send(BackendCommand::OpenConversation(conversation(peer)));
     }
@@ -291,6 +349,125 @@ fn conversation(jid: &str) -> ConversationId {
 /// A received message that decrypted.
 fn readable(m: &Message, body: &str) -> bool {
     !m.own && m.body == body && m.encrypted && m.kind != MessageKind::Undecryptable
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a test XMPP server; see the module docs"]
+async fn contact_requests() {
+    let server = server();
+    let alice_jid = server.register("alice").await;
+    let bob_jid = server.register("bob").await;
+    let carol_jid = server.register("carol").await;
+    let alice = Conflux::sign_in(&server, &alice_jid);
+    let bob = Conflux::sign_in(&server, &bob_jid);
+    alice.online().await;
+    bob.online().await;
+
+    // Alice adds Bob: he is listed at once, as asked, and Bob sees her
+    // request.
+    alice.send(BackendCommand::AddContact(bob_jid.clone()));
+    alice
+        .contact("Bob, asked", &bob_jid, |c| {
+            c.contact == Some(ContactStatus::Requested)
+        })
+        .await;
+    bob.contact("Alice's request", &alice_jid, |c| {
+        c.contact_request && c.contact == Some(ContactStatus::NotAdded)
+    })
+    .await;
+
+    // The server delivers it again until it is answered.
+    let bob = bob.restart().await;
+    bob.contact("Alice's request after a restart", &alice_jid, |c| {
+        c.contact_request
+    })
+    .await;
+
+    // Bob accepts, which adds Alice back; Alice accepts that by herself.
+    bob.send(BackendCommand::AnswerContactRequest {
+        conversation: conversation(&alice_jid),
+        accept: true,
+    });
+    let added = |c: &Conversation| {
+        !c.contact_request
+            && c.contact == Some(ContactStatus::Added)
+            && c.presence == Some(Presence::Online)
+    };
+    alice.contact("Bob, added", &bob_jid, added).await;
+    bob.contact("Alice, added", &alice_jid, added).await;
+    assert!(
+        !alice.conversations.lock().unwrap()[&bob_jid].contact_request,
+        "Alice was asked about Bob"
+    );
+
+    // Carol asks Alice, who declines.
+    let carol = Conflux::sign_in(&server, &carol_jid);
+    carol.online().await;
+    carol.send(BackendCommand::AddContact(alice_jid.clone()));
+    carol
+        .contact("Alice, asked", &alice_jid, |c| {
+            c.contact == Some(ContactStatus::Requested)
+        })
+        .await;
+    alice
+        .contact("Carol's request", &carol_jid, |c| c.contact_request)
+        .await;
+    alice.send(BackendCommand::AnswerContactRequest {
+        conversation: conversation(&carol_jid),
+        accept: false,
+    });
+    alice
+        .contact("Carol, declined", &carol_jid, |c| {
+            !c.contact_request && c.contact == Some(ContactStatus::NotAdded)
+        })
+        .await;
+    carol
+        .contact("declined by Alice", &alice_jid, |c| {
+            c.contact == Some(ContactStatus::NotAdded) && c.presence.is_none()
+        })
+        .await;
+
+    for session in [alice, bob, carol] {
+        session.shutdown().await;
+    }
+}
+
+/// After a reconnect that cannot resume the stream, contacts who left in
+/// the meantime show as offline.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a test XMPP server; see the module docs"]
+async fn presence_after_a_reconnect() {
+    let server = server();
+    let alice_jid = server.register("alice").await;
+    let bob_jid = server.register("bob").await;
+    server.befriend(&alice_jid, &bob_jid).await;
+    let alice = Conflux::sign_in(&server, &alice_jid);
+    let bob = Conflux::sign_in(&server, &bob_jid);
+    alice.online().await;
+    bob.online().await;
+    alice
+        .contact("Bob online", &bob_jid, |c| {
+            c.presence == Some(Presence::Online)
+        })
+        .await;
+
+    // Cut Alice off, and keep her off while Bob leaves.
+    server.set_password(&alice_jid, "locked-out").await;
+    server.kick(&alice_jid).await;
+    alice
+        .expect("the connection lost", |e| {
+            matches!(e, BackendEvent::Disconnected(_)).then_some(())
+        })
+        .await;
+    bob.shutdown().await;
+
+    server.set_password(&alice_jid, PASSWORD).await;
+    alice
+        .contact("Bob offline", &bob_jid, |c| {
+            c.presence == Some(Presence::Offline)
+        })
+        .await;
+    alice.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

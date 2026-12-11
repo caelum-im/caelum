@@ -124,6 +124,12 @@ pub struct ChatState {
     pub error: Option<String>,
     /// The newest message the open conversation was marked read up to.
     marked_read: Option<String>,
+    /// Whether the window has focus (on Android: the app is in front).
+    /// Messages count as read only while it does.
+    window_active: bool,
+    /// A contact just added, by account and address as typed, whose
+    /// conversation opens once the backend lists it.
+    open_when_listed: Option<(AccountId, String)>,
     /// Image previews of the open conversation's messages, by message id.
     previews: HashMap<String, Preview>,
     _pump: Task<()>,
@@ -163,6 +169,8 @@ impl ChatState {
             active_conversation: None,
             error: None,
             marked_read: None,
+            window_active: true,
+            open_when_listed: None,
             previews: HashMap::new(),
             _pump: pump,
         };
@@ -248,6 +256,7 @@ impl ChatState {
             return;
         }
         self.close_conversation(cx);
+        let window_active = self.window_active;
         let Some(account_id) = self.active_account.clone() else {
             return;
         };
@@ -255,7 +264,9 @@ impl ChatState {
             return;
         };
         account.send(BackendCommand::OpenConversation(conversation.clone()));
-        account.send(BackendCommand::MarkRead(conversation.clone()));
+        if window_active {
+            account.send(BackendCommand::MarkRead(conversation.clone()));
+        }
         let timeline = account.timelines.entry(conversation.clone());
         if account.protocol == Protocol::Matrix && !timeline.at_start && !timeline.loading_older {
             // The live timeline starts with only what sync delivered; fetch a
@@ -268,10 +279,13 @@ impl ChatState {
             c.unread = 0;
             account.conversations.upsert(c);
         }
+        // Unless the window has focus, the conversation is marked read
+        // once it does.
         self.marked_read = account
             .timelines
             .get(&conversation)
             .and_then(|t| t.messages().last())
+            .filter(|_| window_active)
             .map(|m| m.id.clone());
         self.active_conversation = Some(conversation.clone());
         self.request_previews(&account_id, &conversation);
@@ -452,8 +466,24 @@ impl ChatState {
 
     /// Marks the open conversation read when a message from someone else
     /// arrived since it was last marked.
+    /// The window gained or lost focus. Regaining it marks what arrived in
+    /// the open conversation meanwhile as read.
+    pub fn set_window_active(&mut self, active: bool) {
+        if self.window_active == active {
+            return;
+        }
+        self.window_active = active;
+        if let (Some(account), Some(conversation)) = (
+            self.active_account.clone(),
+            self.active_conversation.clone(),
+        ) {
+            self.mark_new_messages_read(&account, &conversation);
+        }
+    }
+
     fn mark_new_messages_read(&mut self, account: &AccountId, conversation: &ConversationId) {
-        if self.active_account.as_ref() != Some(account)
+        if !self.window_active
+            || self.active_account.as_ref() != Some(account)
             || self.active_conversation.as_ref() != Some(conversation)
         {
             return;
@@ -498,6 +528,28 @@ impl ChatState {
     pub fn join(&mut self, target: String) {
         if let Some(account) = self.active() {
             account.send(BackendCommand::Join(target));
+        }
+    }
+
+    /// Adds a contact to the active account, and opens the conversation
+    /// with them once the backend lists it (XMPP).
+    pub fn add_contact(&mut self, address: String) {
+        if let Some(account) = self.active() {
+            account.send(BackendCommand::AddContact(address.clone()));
+            self.open_when_listed = Some((account.id.clone(), address));
+        }
+    }
+
+    /// Accepts or declines the open conversation's contact request (XMPP).
+    pub fn answer_contact_request(&mut self, accept: bool) {
+        let Some(conversation) = self.active_conversation.clone() else {
+            return;
+        };
+        if let Some(account) = self.active() {
+            account.send(BackendCommand::AnswerContactRequest {
+                conversation,
+                accept,
+            });
         }
     }
 
@@ -642,8 +694,21 @@ impl ChatState {
         events: Vec<BackendEvent>,
         cx: &mut Context<Self>,
     ) -> AccountId {
+        self.add_offline_account(protocol, user_id, events, cx).0
+    }
+
+    /// An account with no backend running: `events` stand in for its
+    /// backend, and the commands for it collect in the returned channel.
+    #[cfg(any(test, feature = "demo"))]
+    fn add_offline_account(
+        &mut self,
+        protocol: Protocol,
+        user_id: &str,
+        events: Vec<BackendEvent>,
+        cx: &mut Context<Self>,
+    ) -> (AccountId, async_channel::Receiver<BackendCommand>) {
         let id = AccountId::generate(protocol);
-        let (handle, _ctx) = account_channels(
+        let (handle, ctx) = account_channels(
             id.clone(),
             StartMode::Restore,
             self.events.clone(),
@@ -672,7 +737,7 @@ impl ChatState {
             self.active_account = Some(id.clone());
         }
         cx.notify();
-        id
+        (id, ctx.commands)
     }
 
     fn remove_account(&mut self, id: &AccountId) {
@@ -691,7 +756,13 @@ impl ChatState {
             return;
         };
         match event {
-            BackendEvent::Status(status) => account.status = status,
+            BackendEvent::Status(status) => {
+                // An empty status means connected and up to date.
+                if status.is_empty() && matches!(account.connection, Connection::Offline(_)) {
+                    account.connection = Connection::Online;
+                }
+                account.status = status;
+            }
             BackendEvent::LoggedIn { user_id } => {
                 account.user_id = user_id;
                 account.connection = Connection::Online;
@@ -720,7 +791,22 @@ impl ChatState {
                 if is_active && active_conversation.as_ref() == Some(&conversation.id) {
                     conversation.unread = 0;
                 }
+                let listed = conversation.id.clone();
                 account.conversations.upsert(conversation);
+                // The backend's address is normalized; what was typed may
+                // differ in case.
+                let added = self
+                    .open_when_listed
+                    .as_ref()
+                    .is_some_and(|(account, address)| {
+                        *account == id && listed.0.eq_ignore_ascii_case(address.trim())
+                    });
+                if added {
+                    self.open_when_listed = None;
+                    if is_active {
+                        self.open_conversation(listed, cx);
+                    }
+                }
             }
             BackendEvent::ConversationRemoved(conversation) => {
                 account.conversations.remove(&conversation);
@@ -874,6 +960,111 @@ mod tests {
             chat.apply(id.clone(), BackendEvent::Error("no identity".into()), cx);
             assert_eq!(stage(chat, &id), None);
             assert_eq!(chat.error.as_deref(), Some("no identity"));
+        });
+    }
+
+    #[gpui::test]
+    fn messages_count_as_read_only_while_the_window_has_focus(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path(), false).unwrap();
+        let chat = cx.new(|cx| ChatState::new(storage, cx));
+        chat.update(cx, |chat, cx| {
+            let juliet = ConversationId("juliet@example.net".into());
+            let list = vec![conflux_core::Conversation::new(
+                juliet.0.clone(),
+                "Juliet",
+                conflux_core::ConversationKind::Direct,
+            )];
+            let (id, commands) = chat.add_offline_account(
+                Protocol::Xmpp,
+                "me@example.net",
+                vec![BackendEvent::ConversationsReset(list)],
+                cx,
+            );
+            let marks = || {
+                std::iter::from_fn(|| commands.try_recv().ok())
+                    .filter(|c| matches!(c, BackendCommand::MarkRead(_)))
+                    .count()
+            };
+            let message = |chat: &mut ChatState, n: u32, own: bool, cx: &mut Context<ChatState>| {
+                let sender = if own {
+                    "me@example.net"
+                } else {
+                    "juliet@example.net"
+                };
+                let mut m = conflux_core::Message::text(format!("m{n}"), sender, "hi", n.into());
+                m.own = own;
+                chat.apply(
+                    id.clone(),
+                    BackendEvent::MessagesUpserted {
+                        conversation: juliet.clone(),
+                        messages: vec![m],
+                    },
+                    cx,
+                );
+            };
+
+            // In the background, opening a chat and receiving messages
+            // marks nothing read.
+            chat.set_window_active(false);
+            chat.open_conversation(juliet.clone(), cx);
+            message(chat, 1, false, cx);
+            assert_eq!(marks(), 0);
+
+            // Focus marks what arrived meanwhile, and later messages too.
+            chat.set_window_active(true);
+            assert_eq!(marks(), 1);
+            message(chat, 2, false, cx);
+            assert_eq!(marks(), 1);
+            // Own messages need no marking, and regaining focus with nothing
+            // new marks nothing.
+            message(chat, 3, true, cx);
+            chat.set_window_active(false);
+            chat.set_window_active(true);
+            assert_eq!(marks(), 0);
+        });
+    }
+
+    #[gpui::test]
+    fn an_added_contact_opens_once_listed(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path(), false).unwrap();
+        let chat = cx.new(|cx| ChatState::new(storage, cx));
+        chat.update(cx, |chat, cx| {
+            let (id, commands) =
+                chat.add_offline_account(Protocol::Xmpp, "me@example.net", vec![], cx);
+            chat.add_contact(" Romeo@Example.net ".into());
+            assert!(matches!(
+                commands.try_recv(),
+                Ok(BackendCommand::AddContact(address)) if address == " Romeo@Example.net "
+            ));
+            // Another conversation changing opens nothing.
+            let listed = |jid: &str| {
+                BackendEvent::ConversationUpserted(conflux_core::Conversation::new(
+                    jid,
+                    jid,
+                    conflux_core::ConversationKind::Direct,
+                ))
+            };
+            chat.apply(id.clone(), listed("juliet@example.net"), cx);
+            assert_eq!(chat.active_conversation, None);
+            // The backend lists the contact under its normalized address.
+            chat.apply(id.clone(), listed("romeo@example.net"), cx);
+            let romeo = ConversationId("romeo@example.net".into());
+            assert_eq!(chat.active_conversation, Some(romeo.clone()));
+            // Once only.
+            chat.close_conversation(cx);
+            chat.apply(id.clone(), listed("romeo@example.net"), cx);
+            assert_eq!(chat.active_conversation, None);
+
+            chat.open_conversation(romeo.clone(), cx);
+            while commands.try_recv().is_ok() {}
+            chat.answer_contact_request(true);
+            assert!(matches!(
+                commands.try_recv(),
+                Ok(BackendCommand::AnswerContactRequest { conversation, accept: true })
+                    if conversation == romeo
+            ));
         });
     }
 

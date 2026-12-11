@@ -598,8 +598,11 @@ impl Session {
             }
             BackendCommand::CancelVerification => self.cancel_verification().await,
             // Matrix rooms encrypt as their settings say, and device trust
-            // goes through verification instead.
-            BackendCommand::SetEncryption { .. } | BackendCommand::SetKeyTrust { .. } => {}
+            // goes through verification instead. Matrix has no contact list.
+            BackendCommand::SetEncryption { .. }
+            | BackendCommand::SetKeyTrust { .. }
+            | BackendCommand::AddContact(_)
+            | BackendCommand::AnswerContactRequest { .. } => {}
             BackendCommand::Logout | BackendCommand::Shutdown => unreachable!(),
         }
         Ok(())

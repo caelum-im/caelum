@@ -1,9 +1,9 @@
 //! Canned accounts and conversations for screenshots and offline UI work.
 
 use conflux_core::{
-    Attachment, AttachmentKind, BackendEvent, Conversation, ConversationId, ConversationKind,
-    ConversationSecurity, DeviceKey, KeyTrust, Message, MessageKind, MessageState, Presence,
-    Protocol, Reaction, ReplyPreview, now_ms,
+    Attachment, AttachmentKind, BackendEvent, ContactStatus, Conversation, ConversationId,
+    ConversationKind, ConversationSecurity, DeviceKey, KeyTrust, Message, MessageKind,
+    MessageState, Presence, Protocol, Reaction, ReplyPreview, now_ms,
 };
 use gpui::{App, Entity};
 
@@ -197,6 +197,18 @@ pub fn populate(chat: &Entity<ChatState>, cx: &mut App) -> ConversationId {
     );
     juliet.presence = Some(Presence::Away);
     juliet.encrypted = true;
+    juliet.contact = Some(ContactStatus::Added);
+    let mut mercutio = conversation(
+        "mercutio@example.net",
+        "mercutio@example.net",
+        ConversationKind::Direct,
+        0,
+        "",
+        30,
+    );
+    mercutio.last_message = None;
+    mercutio.contact = Some(ContactStatus::NotAdded);
+    mercutio.contact_request = true;
     let juliet_id = ConversationId("juliet@example.net".into());
     let juliet_timeline = vec![
         message(
@@ -311,6 +323,7 @@ pub fn populate(chat: &Entity<ChatState>, cx: &mut App) -> ConversationId {
         },
         BackendEvent::ConversationsReset(vec![
             juliet,
+            mercutio,
             conversation(
                 "devs@conference.example.net",
                 "devs",

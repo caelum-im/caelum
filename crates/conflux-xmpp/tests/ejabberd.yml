@@ -48,6 +48,8 @@ api_permissions:
     what:
       - register
       - add_rosteritem
+      - change_password
+      - kick_user
 modules:
   mod_admin_extra: {}
   mod_caps: {}

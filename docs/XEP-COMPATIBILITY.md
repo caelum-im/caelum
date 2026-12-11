@@ -20,7 +20,7 @@ same change as any change in protocol behaviour.
 | RFC | Name | Status | Since | Notes |
 | --- | --- | --- | --- | --- |
 | [RFC 6120](https://www.rfc-editor.org/rfc/rfc6120) | XMPP Core | ✅ | 0.1.0 | Through tokio-xmpp: STARTTLS (rustls), SASL SCRAM-SHA-256/-1 and PLAIN, resource binding. Uses `tls-exporter` channel binding (`-PLUS`) when the server offers it. Connects via SRV, or to a given host and port. Unsupported IQ requests get `service-unavailable`. |
-| [RFC 6121](https://www.rfc-editor.org/rfc/rfc6121) | XMPP IM | 🟡 | 0.1.0 | Gets the roster and handles roster pushes. Sends initial presence. Every roster contact becomes a conversation. Shows each contact's availability (online, away, busy or offline) from the most available of their resources; `xa` counts as away. Does not yet handle subscription requests, set a status, or edit the roster. |
+| [RFC 6121](https://www.rfc-editor.org/rfc/rfc6121) | XMPP IM | 🟡 | 0.1.0 | Gets the roster and handles roster pushes. Sends initial presence. Every roster contact becomes a conversation. Shows each contact's availability (online, away, busy or offline) from the most available of their resources; `xa` counts as away; after a reconnect that cannot resume the stream, availability starts afresh. Adds contacts (a roster item and a subscription request) and shows incoming subscription requests to accept or decline; accepting also asks back, and a request from a contact the user added is accepted by itself. Does not yet set a status, rename or remove contacts, or edit groups. |
 
 ## XEPs
 

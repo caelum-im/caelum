@@ -121,6 +121,11 @@ pub struct Conversation {
     /// The contact's availability, for one-to-one chats whose protocol
     /// shares it with us; `None` when unknown.
     pub presence: Option<Presence>,
+    /// Where a one-to-one chat's contact stands in the user's contact list,
+    /// for protocols that have one (XMPP); `None` otherwise.
+    pub contact: Option<ContactStatus>,
+    /// The contact asked to add the user, and waits for an answer (XMPP).
+    pub contact_request: bool,
 }
 
 impl Conversation {
@@ -134,8 +139,22 @@ impl Conversation {
             last_activity_ms: None,
             encrypted: false,
             presence: None,
+            contact: None,
+            contact_request: false,
         }
     }
+}
+
+/// Whether the user added a contact, which lets them see the contact's
+/// presence (an XMPP presence subscription).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContactStatus {
+    /// Not added: the user neither sees their presence nor asked to.
+    NotAdded,
+    /// The user asked to add them; they have not answered yet.
+    Requested,
+    /// Added: the user sees their presence.
+    Added,
 }
 
 /// A contact's availability, from the most available of their devices.

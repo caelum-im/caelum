@@ -21,9 +21,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow};
 use conflux_core::{
-    Attachment, BackendCommand, BackendContext, BackendEvent, Conversation, ConversationId,
-    ConversationKind, LocalFile, Message, MessageState, Presence as Availability, Protocol,
-    StartMode, StoredAccount, format_size, now_ms, secret_keys,
+    Attachment, BackendCommand, BackendContext, BackendEvent, ContactStatus, Conversation,
+    ConversationId, ConversationKind, LocalFile, Message, MessageState, Presence as Availability,
+    Protocol, StartMode, StoredAccount, format_size, now_ms, secret_keys,
 };
 use futures_util::StreamExt as _;
 use tokio::sync::mpsc;
@@ -52,7 +52,7 @@ use tokio_xmpp::parsers::oob::Oob;
 use tokio_xmpp::parsers::presence::{Presence, Show, Type as PresenceType};
 use tokio_xmpp::parsers::reactions::{Reaction as XmppReaction, Reactions};
 use tokio_xmpp::parsers::receipts;
-use tokio_xmpp::parsers::roster::{Roster, Subscription};
+use tokio_xmpp::parsers::roster::{Ask, Item as RosterItem, Roster, Subscription};
 use tokio_xmpp::parsers::rsm::SetQuery;
 use tokio_xmpp::parsers::stanza_error::{DefinedCondition, ErrorType, StanzaError};
 use tokio_xmpp::parsers::stanza_id::OriginId;
@@ -208,6 +208,11 @@ struct Session {
     internal: mpsc::UnboundedReceiver<Internal>,
     /// Roster subscription of each contact.
     subscriptions: HashMap<BareJid, Subscription>,
+    /// Contacts we asked to see the presence of, who have not answered.
+    asking: HashSet<BareJid>,
+    /// Who asked to see our presence and waits for the user's answer. The
+    /// server delivers these again with every new stream until answered.
+    requests: HashSet<BareJid>,
     /// The available resources of each contact, with their availability.
     resources: HashMap<BareJid, HashMap<String, Availability>>,
     /// Who is typing in each conversation, and since when.
@@ -277,6 +282,8 @@ impl Session {
             internal_tx,
             internal,
             subscriptions: HashMap::new(),
+            asking: HashSet::new(),
+            requests: HashSet::new(),
             resources: HashMap::new(),
             typing: HashMap::new(),
             unmarked: HashMap::new(),
@@ -383,6 +390,7 @@ impl Session {
             Event::Online { resumed, .. } => {
                 self.attempts_since_online = 0;
                 self.last_attempt_failed = false;
+                let reconnected = self.ever_online;
                 if !self.ever_online {
                     self.ever_online = true;
                     self.on_first_login()?;
@@ -390,44 +398,48 @@ impl Session {
                 }
                 self.ctx.events.send(BackendEvent::Status(String::new()));
                 if !resumed {
+                    if reconnected {
+                        self.forget_stream_state();
+                    }
                     self.on_new_stream().await?;
                 }
             }
-            Event::Disconnected(error) => {
-                let auth = matches!(error, tokio_xmpp::Error::Auth(_));
-                if !self.ever_online && (auth || matches!(self.ctx.mode, StartMode::Login(_))) {
-                    let reason = if auth {
-                        "wrong JID or password".to_owned()
-                    } else {
-                        error.to_string()
-                    };
-                    self.ctx.events.send(BackendEvent::LoginFailed(reason));
-                    return Ok(false);
+            // The connection dropped (see `Connection`). Sign-in failures
+            // come from the connection attempts instead. The stream may
+            // still resume, so its state is kept until a new one starts.
+            Event::Disconnected(_) => {
+                if self.ever_online {
+                    self.ctx.events.send(BackendEvent::Disconnected(
+                        "connection lost; reconnecting".into(),
+                    ));
                 }
-                for room in self.rooms.values_mut() {
-                    room.joined = false;
-                }
-                // Presence and typing are resent on the next stream.
-                self.resources.clear();
-                let contacts: Vec<BareJid> = self.roster.keys().cloned().collect();
-                for jid in contacts {
-                    self.update_presence(&jid);
-                }
-                for (jid, typing) in std::mem::take(&mut self.typing) {
-                    if !typing.is_empty() {
-                        self.send_typing(&jid);
-                    }
-                }
-                self.sent_states.clear();
-                self.ctx
-                    .events
-                    .send(BackendEvent::Disconnected(error.to_string()));
             }
             Event::Stanza(Stanza::Message(message)) => self.on_message(message).await?,
             Event::Stanza(Stanza::Iq(iq)) => self.on_iq(iq).await?,
-            Event::Stanza(Stanza::Presence(presence)) => self.on_presence(presence),
+            Event::Stanza(Stanza::Presence(presence)) => self.on_presence(presence).await?,
         }
         Ok(true)
+    }
+
+    /// Forgets what a lost stream told us, before a new one starts in its
+    /// place: rooms must be joined again, and contacts' presence and typing
+    /// come anew. (A resumed stream keeps all of it: the server replays
+    /// what was missed.)
+    fn forget_stream_state(&mut self) {
+        for room in self.rooms.values_mut() {
+            room.joined = false;
+        }
+        self.resources.clear();
+        let contacts: Vec<BareJid> = self.roster.keys().cloned().collect();
+        for jid in contacts {
+            self.update_contact(&jid);
+        }
+        for (jid, typing) in std::mem::take(&mut self.typing) {
+            if !typing.is_empty() {
+                self.send_typing(&jid);
+            }
+        }
+        self.sent_states.clear();
     }
 
     fn on_first_login(&mut self) -> Result<()> {
@@ -883,13 +895,38 @@ impl Session {
         online.or(subscribed.then_some(Availability::Offline))
     }
 
-    /// Recomputes a roster contact's availability and reports a change.
-    fn update_presence(&mut self, jid: &BareJid) {
+    /// Whether the user added a contact, asked to, or neither.
+    fn contact_status(&self, jid: &BareJid) -> ContactStatus {
+        match self.subscriptions.get(jid) {
+            Some(Subscription::To | Subscription::Both) => ContactStatus::Added,
+            _ if self.asking.contains(jid) => ContactStatus::Requested,
+            _ => ContactStatus::NotAdded,
+        }
+    }
+
+    /// A new one-to-one conversation with what we know of the contact.
+    fn direct_conversation(&self, jid: &BareJid, name: &str) -> Conversation {
+        let mut conversation = Conversation::new(jid.as_str(), name, ConversationKind::Direct);
+        conversation.presence = self.availability(jid);
+        conversation.contact = Some(self.contact_status(jid));
+        conversation.contact_request = self.requests.contains(jid);
+        conversation.encrypted = self.encryption_enabled(jid);
+        conversation
+    }
+
+    /// Recomputes a one-to-one conversation's presence and contact state,
+    /// and reports a change.
+    fn update_contact(&mut self, jid: &BareJid) {
         let presence = self.availability(jid);
+        let contact = Some(self.contact_status(jid));
+        let request = self.requests.contains(jid);
         if let Some(entry) = self.roster.get_mut(jid)
-            && entry.presence != presence
+            && (entry.presence, entry.contact, entry.contact_request)
+                != (presence, contact, request)
         {
             entry.presence = presence;
+            entry.contact = contact;
+            entry.contact_request = request;
             self.ctx
                 .events
                 .send(BackendEvent::ConversationUpserted(entry.clone()));
@@ -923,9 +960,8 @@ impl Session {
             c
         } else {
             let encrypted = self.encryption_enabled(jid);
-            let entry = self.roster.entry(jid.clone()).or_insert_with(|| {
-                Conversation::new(jid.as_str(), jid.as_str(), ConversationKind::Direct)
-            });
+            let fresh = self.direct_conversation(jid, jid.as_str());
+            let entry = self.roster.entry(jid.clone()).or_insert(fresh);
             entry.encrypted = encrypted;
             entry.last_message = Some(message.preview());
             if live && !message.own && !open {
@@ -1380,6 +1416,7 @@ impl Session {
             if item.subscription == Subscription::Remove {
                 self.roster.remove(&item.jid);
                 self.subscriptions.remove(&item.jid);
+                self.asking.remove(&item.jid);
                 self.ctx
                     .events
                     .send(BackendEvent::ConversationRemoved(ConversationId(
@@ -1390,14 +1427,18 @@ impl Session {
             let name = item.name.clone().unwrap_or_else(|| item.jid.to_string());
             self.subscriptions
                 .insert(item.jid.clone(), item.subscription.clone());
-            let presence = self.availability(&item.jid);
-            let encrypted = self.encryption_enabled(&item.jid);
-            let entry = self.roster.entry(item.jid.clone()).or_insert_with(|| {
-                Conversation::new(item.jid.as_str(), name.clone(), ConversationKind::Direct)
-            });
+            if item.ask == Ask::Subscribe {
+                self.asking.insert(item.jid.clone());
+            } else {
+                self.asking.remove(&item.jid);
+            }
+            let fresh = self.direct_conversation(&item.jid, &name);
+            let entry = self.roster.entry(item.jid.clone()).or_insert(fresh.clone());
             entry.name = name;
-            entry.presence = presence;
-            entry.encrypted = encrypted;
+            entry.presence = fresh.presence;
+            entry.encrypted = fresh.encrypted;
+            entry.contact = fresh.contact;
+            entry.contact_request = fresh.contact_request;
             if !full {
                 self.ctx
                     .events
@@ -1415,17 +1456,28 @@ impl Session {
         self.ctx.events.send(BackendEvent::ConversationsReset(list));
     }
 
-    fn on_presence(&mut self, presence: Presence) {
+    async fn on_presence(&mut self, presence: Presence) -> Result<()> {
         let Some(from) = presence.from.clone() else {
-            return;
+            return Ok(());
         };
         let bare = from.to_bare();
         if self.rooms.contains_key(&bare) {
             self.on_room_presence(from, bare, presence);
-            return;
+            return Ok(());
         }
         if bare == self.own {
-            return;
+            return Ok(());
+        }
+        match presence.type_ {
+            PresenceType::Subscribe => return self.on_contact_request(bare).await,
+            // They withdrew a request the user has not answered.
+            PresenceType::Unsubscribe => {
+                if self.requests.remove(&bare) {
+                    self.update_contact(&bare);
+                }
+                return Ok(());
+            }
+            _ => {}
         }
         let resource = from.resource().map(|r| r.to_string());
         let resources = self.resources.entry(bare.clone()).or_default();
@@ -1438,14 +1490,99 @@ impl Session {
             }
             // Unavailable from the bare JID: every resource is gone.
             (PresenceType::Unavailable, None) => resources.clear(),
-            _ => return,
+            // Subscription answers change the roster, which the server
+            // pushes.
+            _ => return Ok(()),
         }
         if resources.is_empty() {
             // Nobody left to finish typing.
             let name = self.contact_name(&bare);
             self.set_typing(&bare, name, false);
         }
-        self.update_presence(&bare);
+        self.update_contact(&bare);
+        Ok(())
+    }
+
+    /// Someone asked to see our presence (RFC 6121 §3.1.3).
+    async fn on_contact_request(&mut self, jid: BareJid) -> Result<()> {
+        // Someone the user added, or asked to add, is expected to ask back,
+        // and one who sees our presence already has the user's consent.
+        if self.contact_status(&jid) != ContactStatus::NotAdded || self.shares_presence(&jid) {
+            return self.send(Presence::subscribed().with_to(jid).into()).await;
+        }
+        self.requests.insert(jid.clone());
+        if self.roster.contains_key(&jid) {
+            self.update_contact(&jid);
+        } else {
+            let conversation = self.direct_conversation(&jid, jid.as_str());
+            self.roster.insert(jid, conversation.clone());
+            self.ctx
+                .events
+                .send(BackendEvent::ConversationUpserted(conversation));
+        }
+        Ok(())
+    }
+
+    /// Adds a contact to the roster and asks to see their presence.
+    async fn add_contact(&mut self, address: &str) -> Result<()> {
+        let jid = BareJid::new(address.trim())
+            .ok()
+            .filter(|jid| jid.node().is_some())
+            .ok_or_else(|| anyhow!("enter an address like friend@example.org"))?;
+        if jid == self.own {
+            anyhow::bail!("that is your own address");
+        }
+        if self.rooms.contains_key(&jid) {
+            anyhow::bail!("{jid} is a room you joined");
+        }
+        if !self.subscriptions.contains_key(&jid) {
+            // Into the roster first, so the contact shows before they
+            // answer. (A roster set replaces an item, name included, so
+            // only for new ones.)
+            let item = RosterItem {
+                jid: jid.clone(),
+                name: None,
+                subscription: Subscription::None,
+                ask: Ask::None,
+                groups: vec![],
+                approved: None,
+            };
+            let id = self.next_id("roster-add");
+            let roster = Roster {
+                ver: None,
+                items: vec![item],
+            };
+            self.send(Iq::from_set(id, roster).into()).await?;
+        }
+        // Adding someone who asked to add the user accepts them too.
+        if self.requests.remove(&jid) {
+            self.send(Presence::subscribed().with_to(jid.clone()).into())
+                .await?;
+        }
+        if self.contact_status(&jid) == ContactStatus::NotAdded {
+            self.send(Presence::subscribe().with_to(jid.clone()).into())
+                .await?;
+        }
+        self.update_contact(&jid);
+        Ok(())
+    }
+
+    async fn answer_contact_request(&mut self, jid: BareJid, accept: bool) -> Result<()> {
+        self.requests.remove(&jid);
+        if accept {
+            self.send(Presence::subscribed().with_to(jid.clone()).into())
+                .await?;
+            // Add them back, as they presumably expect.
+            if self.contact_status(&jid) == ContactStatus::NotAdded {
+                self.send(Presence::subscribe().with_to(jid.clone()).into())
+                    .await?;
+            }
+        } else {
+            let decline = Presence::new(PresenceType::Unsubscribed).with_to(jid.clone());
+            self.send(decline.into()).await?;
+        }
+        self.update_contact(&jid);
+        Ok(())
     }
 
     fn on_room_presence(&mut self, from: Jid, bare: BareJid, presence: Presence) {
@@ -1585,6 +1722,14 @@ impl Session {
                         .with_payloads(vec![hint("store")]);
                     self.send(marker.into()).await?;
                 }
+            }
+            BackendCommand::AddContact(address) => self.add_contact(&address).await?,
+            BackendCommand::AnswerContactRequest {
+                conversation,
+                accept,
+            } => {
+                self.answer_contact_request(BareJid::new(&conversation.0)?, accept)
+                    .await?
             }
             BackendCommand::Join(target) => {
                 let room = BareJid::new(target.trim())

@@ -1,5 +1,5 @@
 """An OMEMO echo bot on slixmpp-omemo, the other side of Conflux's live
-interop test (tests/omemo_live.rs).
+interop test (tests/xmpp_live.rs).
 
 It answers each OMEMO message with an encrypted "echo: <body>", and an
 `aesgcm://` link with the bare link, as a file shared from another client

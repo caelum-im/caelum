@@ -6,8 +6,9 @@ use std::time::Duration;
 
 use chrono::{Datelike as _, Local, TimeZone as _};
 use conflux_core::{
-    Attachment, AttachmentKind, ConversationKind, ConversationSecurity, Features, KeyTrust,
-    Message, MessageKind, MessageState, Protocol, ReplyPreview, format_size, group_fingerprint,
+    Attachment, AttachmentKind, ContactStatus, Conversation, ConversationKind,
+    ConversationSecurity, Features, KeyTrust, Message, MessageKind, MessageState, Protocol,
+    ReplyPreview, format_size, group_fingerprint,
 };
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, FollowMode, FontWeight, Hsla,
@@ -45,6 +46,13 @@ const TYPING_IDLE: Duration = Duration::from_secs(5);
 /// The reactions offered on a selected message.
 const QUICK_REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "🎉", "😮", "😢"];
 
+/// What the box under the account header adds.
+#[derive(Clone, Copy, PartialEq)]
+enum AddBox {
+    Room,
+    Contact,
+}
+
 pub struct ConfluxApp {
     chat: Entity<ChatState>,
     hooks: PlatformHooks,
@@ -53,7 +61,9 @@ pub struct ConfluxApp {
     adding_account: bool,
     composer: Entity<TextareaState>,
     join_input: Entity<InputState>,
-    joining: bool,
+    contact_input: Entity<InputState>,
+    /// The box under the account header that joins a room or adds a contact.
+    add_box: Option<AddBox>,
     confirm_sign_out: bool,
     /// The message whose actions (react, reply, edit, delete) are showing.
     selected: Option<String>,
@@ -91,6 +101,11 @@ impl ConfluxApp {
         let join_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("#room:server or room@conference.server")
         });
+        let contact_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("friend@example.org"));
+        // Messages count as read only while the window has focus.
+        let active = window.is_window_active();
+        chat.update(cx, |chat, _| chat.set_window_active(active));
 
         let timeline = ListState::new(0, ListAlignment::Bottom, px(800.));
         timeline.set_follow_mode(FollowMode::Tail);
@@ -156,10 +171,24 @@ impl ConfluxApp {
                 window,
                 |this, _, event: &InputEvent, window, cx| {
                     if let InputEvent::PressEnter { .. } = event {
-                        this.join(window, cx);
+                        this.submit_add_box(window, cx);
                     }
                 },
             ),
+            cx.subscribe_in(
+                &contact_input,
+                window,
+                |this, _, event: &InputEvent, window, cx| {
+                    if let InputEvent::PressEnter { .. } = event {
+                        this.submit_add_box(window, cx);
+                    }
+                },
+            ),
+            cx.observe_window_activation(window, |this, window, cx| {
+                let active = window.is_window_active();
+                this.chat
+                    .update(cx, |chat, _| chat.set_window_active(active));
+            }),
             cx.observe_window_appearance(window, |_, window, cx| {
                 crate::theme::apply(window.appearance(), cx);
             }),
@@ -173,7 +202,8 @@ impl ConfluxApp {
             adding_account: false,
             composer,
             join_input,
-            joining: false,
+            contact_input,
+            add_box: None,
             confirm_sign_out: false,
             selected: None,
             confirm_delete: false,
@@ -434,15 +464,39 @@ impl ConfluxApp {
         self.composer.update(cx, |s, cx| s.focus(window, cx));
     }
 
-    fn join(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let target = self.join_input.read(cx).value().trim().to_string();
+    fn add_box_input(&self, kind: AddBox) -> &Entity<InputState> {
+        match kind {
+            AddBox::Room => &self.join_input,
+            AddBox::Contact => &self.contact_input,
+        }
+    }
+
+    fn toggle_add_box(&mut self, kind: AddBox, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_box = (self.add_box != Some(kind)).then_some(kind);
+        if self.add_box.is_some() {
+            self.add_box_input(kind)
+                .update(cx, |s, cx| s.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// Joins the room or adds the contact the box under the account header
+    /// names.
+    fn submit_add_box(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(kind) = self.add_box else {
+            return;
+        };
+        let input = self.add_box_input(kind).clone();
+        let target = input.read(cx).value().trim().to_string();
         if target.is_empty() {
             return;
         }
-        self.chat.update(cx, |chat, _| chat.join(target));
-        self.join_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        self.joining = false;
+        self.chat.update(cx, |chat, _| match kind {
+            AddBox::Room => chat.join(target),
+            AddBox::Contact => chat.add_contact(target),
+        });
+        input.update(cx, |s, cx| s.set_value("", window, cx));
+        self.add_box = None;
         cx.notify();
     }
 
@@ -620,17 +674,24 @@ impl ConfluxApp {
                                             .child(status),
                                     ),
                             )
+                            .when(protocol == Protocol::Xmpp, |d| {
+                                d.child(icon_button(
+                                    "add-contact",
+                                    Icon::UserPlus,
+                                    "Add a contact",
+                                    palette,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.toggle_add_box(AddBox::Contact, window, cx)
+                                    }),
+                                ))
+                            })
                             .child(icon_button(
                                 "join",
                                 Icon::Hash,
                                 "Join a room",
                                 palette,
                                 cx.listener(|this, _, window, cx| {
-                                    this.joining = !this.joining;
-                                    if this.joining {
-                                        this.join_input.update(cx, |s, cx| s.focus(window, cx));
-                                    }
-                                    cx.notify();
+                                    this.toggle_add_box(AddBox::Room, window, cx)
                                 }),
                             ))
                             .child(icon_button(
@@ -697,29 +758,33 @@ impl ConfluxApp {
                                 ),
                         )
                     })
-                    .when(self.joining, |d| {
+                    .when_some(self.add_box, |d, kind| {
+                        let (label, action) = match (kind, protocol) {
+                            (AddBox::Room, Protocol::Matrix) => ("Room ID or alias", "Join"),
+                            (AddBox::Room, Protocol::Xmpp) => ("Room address", "Join"),
+                            (AddBox::Contact, _) => ("Contact's address", "Add"),
+                        };
                         d.child(
                             div()
                                 .flex()
                                 .items_end()
                                 .gap_2()
                                 .child(div().flex_1().child(text_field(
-                                    "join-field",
-                                    match protocol {
-                                        Protocol::Matrix => "Room ID or alias",
-                                        Protocol::Xmpp => "Room address",
-                                    },
-                                    &self.join_input,
+                                    "add-box-field",
+                                    label,
+                                    self.add_box_input(kind),
                                     palette,
                                     window,
                                     cx,
                                 )))
                                 .child(button(
-                                    "join-submit",
-                                    "Join",
+                                    "add-box-submit",
+                                    action,
                                     ButtonKind::Primary,
                                     palette,
-                                    cx.listener(|this, _, window, cx| this.join(window, cx)),
+                                    cx.listener(|this, _, window, cx| {
+                                        this.submit_add_box(window, cx)
+                                    }),
                                 )),
                         )
                     }),
@@ -734,10 +799,12 @@ impl ConfluxApp {
                     .p_6()
                     .text_sm()
                     .text_color(palette.muted_foreground)
-                    .child(if matches!(account.connection, Connection::Online) {
-                        "No conversations yet. Join a room with #."
-                    } else {
+                    .child(if !matches!(account.connection, Connection::Online) {
                         "Loading conversations…"
+                    } else if protocol == Protocol::Xmpp {
+                        "No conversations yet. Add a contact, or join a room with #."
+                    } else {
+                        "No conversations yet. Join a room with #."
                     })
                     .into_any_element()
             } else {
@@ -817,14 +884,18 @@ impl ConfluxApp {
         let selected = chat.active_conversation.as_ref() == Some(&conversation.id);
         let id = conversation.id.clone();
         let hover = palette.accent;
-        let preview =
+        let request = conversation.contact_request;
+        let preview = if request {
+            "Wants to add you as a contact".to_owned()
+        } else {
             conversation
                 .last_message
                 .clone()
                 .unwrap_or_else(|| match conversation.kind {
                     ConversationKind::Direct => conversation.id.0.clone(),
                     ConversationKind::Group => "Group".into(),
-                });
+                })
+        };
         Button::new(gpui::ElementId::Name(
             format!("conv-{}", conversation.id).into(),
         ))
@@ -882,7 +953,11 @@ impl ConfluxApp {
                         .truncate()
                         .text_sm()
                         .line_height(px(20.))
-                        .text_color(palette.muted_foreground)
+                        .text_color(if request {
+                            palette.primary
+                        } else {
+                            palette.muted_foreground
+                        })
                         .child(preview),
                 ),
         )
@@ -894,6 +969,85 @@ impl ConfluxApp {
             ))
         })
         .into_any_element()
+    }
+
+    /// Under a one-to-one chat's header: the contact's request to add the
+    /// user, or an offer to add them (XMPP).
+    fn render_contact_banner(
+        &self,
+        conversation: &Conversation,
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let (text, actions) = if conversation.contact_request {
+            let answer = |accept: bool| {
+                cx.listener(move |this: &mut Self, _, _, cx| {
+                    this.chat
+                        .update(cx, |chat, _| chat.answer_contact_request(accept))
+                })
+            };
+            (
+                format!(
+                    "{} wants to add you as a contact and see when you are online.",
+                    conversation.name
+                ),
+                vec![
+                    button(
+                        "contact-decline",
+                        "Decline",
+                        ButtonKind::Secondary,
+                        palette,
+                        answer(false),
+                    ),
+                    button(
+                        "contact-accept",
+                        "Accept",
+                        ButtonKind::Primary,
+                        palette,
+                        answer(true),
+                    ),
+                ],
+            )
+        } else if conversation.contact == Some(ContactStatus::NotAdded) {
+            let address = conversation.id.0.clone();
+            (
+                format!("{} is not in your contacts.", conversation.name),
+                vec![button(
+                    "contact-add",
+                    "Add contact",
+                    ButtonKind::Secondary,
+                    palette,
+                    cx.listener(move |this, _, _, cx| {
+                        let address = address.clone();
+                        this.chat.update(cx, |chat, _| chat.add_contact(address))
+                    }),
+                )],
+            )
+        } else {
+            return None;
+        };
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_4()
+                .py_2()
+                .flex_none()
+                .border_b_1()
+                .border_color(palette.border)
+                .bg(palette.muted)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_sm()
+                        .text_color(palette.foreground)
+                        .child(text),
+                )
+                .children(actions)
+                .into_any_element(),
+        )
     }
 
     /// The encryption panel under a chat's header: the switch, this
@@ -1081,12 +1235,16 @@ impl ConfluxApp {
         let typing = timeline.and_then(|t| typing_line(&t.typing));
         let security = chat.open_security().cloned();
         let keyboard = self.hooks.keyboard_height();
-        let subtitle = match conversation.presence {
-            Some(presence) if conversation.kind == ConversationKind::Direct => {
+        let subtitle = match (conversation.presence, conversation.contact) {
+            (Some(presence), _) if conversation.kind == ConversationKind::Direct => {
                 format!("{} · {}", presence.label(), conversation.id)
+            }
+            (None, Some(ContactStatus::Requested)) => {
+                format!("Contact request sent · {}", conversation.id)
             }
             _ => conversation.id.0.clone(),
         };
+        let contact_banner = self.render_contact_banner(&conversation, palette, cx);
         let reply_bar = self.replying_to.as_ref().map(|(_, preview)| {
             div()
                 .flex()
@@ -1233,6 +1391,7 @@ impl ConfluxApp {
                         ))
                     }),
             )
+            .children(contact_banner)
             .when_some(security.filter(|_| self.show_security), |d, security| {
                 d.child(self.render_encryption(security, &conversation.name, palette, cx))
             })

@@ -154,6 +154,14 @@ pub enum BackendCommand {
     MarkRead(ConversationId),
     /// Join a Matrix room (id or alias) or an XMPP MUC (bare JID).
     Join(String),
+    /// Add a contact by address, asking to see their presence (XMPP).
+    AddContact(String),
+    /// Accept or decline a contact's request to add the user (XMPP).
+    /// Accepting also asks to add them back.
+    AnswerContactRequest {
+        conversation: ConversationId,
+        accept: bool,
+    },
     /// Unlock secret storage with a recovery key or passphrase, which also
     /// verifies this device (Matrix).
     Recover(String),

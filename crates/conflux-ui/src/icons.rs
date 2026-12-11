@@ -30,6 +30,7 @@ mod tests {
             Icon::LogOut,
             Icon::Plus,
             Icon::Send,
+            Icon::UserPlus,
             Icon::X,
         ] {
             let svg = Assets.load(icon.asset_path()).unwrap().unwrap();
