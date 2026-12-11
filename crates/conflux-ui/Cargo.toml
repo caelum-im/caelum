@@ -18,6 +18,7 @@ log.workspace = true
 gpui.workspace = true
 gpui-base.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+imagesize = "0.14"
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 # Finds the desktop's sans-serif font (see theme::ui_font_family).

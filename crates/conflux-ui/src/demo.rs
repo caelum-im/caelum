@@ -1,8 +1,8 @@
 //! Canned accounts and conversations for screenshots and offline UI work.
 
 use conflux_core::{
-    BackendEvent, Conversation, ConversationId, ConversationKind, Message, MessageKind,
-    MessageState, Presence, Protocol, Reaction, ReplyPreview, now_ms,
+    Attachment, AttachmentKind, BackendEvent, Conversation, ConversationId, ConversationKind,
+    Message, MessageKind, MessageState, Presence, Protocol, Reaction, ReplyPreview, now_ms,
 };
 use gpui::{App, Entity};
 
@@ -34,6 +34,35 @@ fn message(id: &str, sender: &str, name: &str, body: &str, ago_min: i64, own: bo
 }
 
 /// Adds a Matrix and an XMPP account. Returns the conversation to open.
+/// A 320×200 gradient as a 24-bit BMP, the demo's sample photo.
+pub fn sample_image() -> Vec<u8> {
+    let (w, h) = (320u32, 200u32);
+    let pixels = w * h * 3;
+    let mut bmp = Vec::with_capacity(54 + pixels as usize);
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&(54 + pixels).to_le_bytes());
+    bmp.extend_from_slice(&[0; 4]);
+    bmp.extend_from_slice(&54u32.to_le_bytes());
+    bmp.extend_from_slice(&40u32.to_le_bytes());
+    bmp.extend_from_slice(&(w as i32).to_le_bytes());
+    bmp.extend_from_slice(&(h as i32).to_le_bytes());
+    bmp.extend_from_slice(&1u16.to_le_bytes());
+    bmp.extend_from_slice(&24u16.to_le_bytes());
+    bmp.extend_from_slice(&[0; 24]);
+    // Rows go bottom to top, as blue, green, red.
+    for y in 0..h {
+        for x in 0..w {
+            let t = x as f32 / w as f32;
+            let sky = y as f32 / h as f32;
+            let r = 250. - 40. * (1. - sky);
+            let g = 120. + 90. * sky * (1. - t * 0.5);
+            let b = 90. + 140. * sky * t;
+            bmp.extend_from_slice(&[b as u8, g as u8, r as u8]);
+        }
+    }
+    bmp
+}
+
 pub fn populate(chat: &Entity<ChatState>, cx: &mut App) -> ConversationId {
     let room = ConversationId("!design:example.org".into());
     let mut timeline = vec![
@@ -97,6 +126,35 @@ pub fn populate(chat: &Entity<ChatState>, cx: &mut App) -> ConversationId {
             40,
             true,
         ),
+        {
+            let mut m = message(
+                "4b",
+                "@ana:example.org",
+                "Ana",
+                "The new sunset palette",
+                41,
+                false,
+            );
+            m.attachment = Some(Attachment {
+                kind: AttachmentKind::Image,
+                name: "palette.bmp".into(),
+                mime: Some("image/bmp".into()),
+                size: Some(192_054),
+                dimensions: Some((320, 200)),
+            });
+            m
+        },
+        {
+            let mut m = message("5b", "@kofi:example.org", "Kofi", "", 30, false);
+            m.attachment = Some(Attachment {
+                kind: AttachmentKind::File,
+                name: "room-list-profile.pdf".into(),
+                mime: Some("application/pdf".into()),
+                size: Some(2_400_000),
+                dimensions: None,
+            });
+            m
+        },
     ];
     let mut utd = message(
         "6",

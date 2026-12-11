@@ -9,13 +9,14 @@
 // matrix-sdk's nested futures exceed the default limit.
 #![recursion_limit = "256"]
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use async_channel::Receiver;
 use conflux_core::{
-    AccountId, BackendCommand, BackendEvent, ConversationId, DeviceTrust, LoginRequest, Message,
-    MessageKind, MessageState, Protocol, Reaction, RecoveryStatus, StartMode, Storage,
-    VerificationStage, account_channels,
+    AccountId, AttachmentKind, BackendCommand, BackendEvent, ConversationId, DeviceTrust,
+    LoginRequest, Message, MessageKind, MessageState, Protocol, Reaction, RecoveryStatus,
+    StartMode, Storage, VerificationStage, account_channels,
 };
 use futures_util::StreamExt as _;
 use matrix_sdk::Client;
@@ -224,7 +225,7 @@ impl Conflux {
                 if let Some(value) = want(&event) {
                     return value;
                 }
-                seen.push(format!("{event:?}").chars().take(120).collect::<String>());
+                seen.push(format!("{event:?}").chars().take(600).collect::<String>());
             }
         })
         .await;
@@ -816,3 +817,106 @@ async fn find_in_room(
     .await
     .unwrap_or_else(|_| panic!("{what}"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs CONFLUX_TEST_HOMESERVER"]
+async fn send_and_fetch_files() {
+    let hs = homeserver();
+    let me = unique("me");
+    let friend = unique("friend");
+    register(&hs, &me).await;
+    register(&hs, &friend).await;
+    let other = OtherDevice::sign_in(&hs, &friend).await;
+    let my_id = format!("@{me}:{}", other.client.user_id().unwrap().server_name());
+    let mut create = create_room::v3::Request::new();
+    create.invite = vec![my_id.as_str().try_into().unwrap()];
+    let room = other.client.create_room(create).await.unwrap();
+    let room_id = ConversationId(room.room_id().to_string());
+    let conflux = Conflux::sign_in(&hs, &me);
+    conflux.handle.send(BackendCommand::Join(room_id.0.clone()));
+    conflux
+        .expect("the joined room", |e| match e {
+            BackendEvent::ConversationsReset(list) if list.iter().any(|c| c.id == room_id) => {
+                Some(())
+            }
+            _ => None,
+        })
+        .await;
+    conflux
+        .handle
+        .send(BackendCommand::OpenConversation(room_id.clone()));
+
+    // A 1×1 PNG and a text file.
+    let dir = tempfile::tempdir().unwrap();
+    let png = dir.path().join("dot.png");
+    std::fs::write(&png, PNG).unwrap();
+    let notes = dir.path().join("notes.txt");
+    std::fs::write(&notes, "hello file").unwrap();
+    for path in [&png, &notes] {
+        conflux.handle.send(BackendCommand::SendFile {
+            conversation: room_id.clone(),
+            path: path.clone(),
+        });
+    }
+    let (image, file) = expect_timeline(&conflux, "both files, sent", &room_id, |messages| {
+        let sent = |name: &str| {
+            messages.iter().find(|m| {
+                m.state == MessageState::Sent
+                    && m.attachment.as_ref().is_some_and(|a| a.name == name)
+            })
+        };
+        Some((sent("dot.png")?.clone(), sent("notes.txt")?.clone()))
+    })
+    .await;
+    let attachment = image.attachment.clone().unwrap();
+    assert_eq!(attachment.kind, AttachmentKind::Image);
+    assert_eq!(attachment.dimensions, Some((1, 1)));
+    assert_eq!(file.attachment.as_ref().unwrap().kind, AttachmentKind::File);
+
+    for (message, thumbnail) in [(&image, true), (&file, false)] {
+        conflux.handle.send(BackendCommand::FetchMedia {
+            conversation: room_id.clone(),
+            message_id: message.id.clone(),
+            thumbnail,
+        });
+    }
+    let mut results = HashMap::new();
+    conflux
+        .expect("both downloads", |e| {
+            if let BackendEvent::Media {
+                message_id, result, ..
+            } = e
+            {
+                results.insert(message_id.clone(), result.clone());
+            }
+            (results.len() == 2).then_some(())
+        })
+        .await;
+    // A server thumbnail of a 1×1 image may be re-encoded; it must exist.
+    let thumbnail = results[&image.id].clone().expect("thumbnail");
+    assert!(!thumbnail.is_empty());
+    let text = results[&file.id].clone().expect("file");
+    assert_eq!(text.as_slice(), b"hello file");
+
+    let saved = dir.path().join("saved.txt");
+    conflux.handle.send(BackendCommand::SaveMedia {
+        conversation: room_id.clone(),
+        message_id: file.id.clone(),
+        path: saved.clone(),
+    });
+    tokio::time::timeout(STEP, async {
+        while std::fs::read(&saved).ok().as_deref() != Some(b"hello file".as_slice()) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the file was never saved");
+}
+
+const PNG: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+    0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0,
+    0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99, 0x3d, 0x1d, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+    0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+];

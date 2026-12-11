@@ -8,17 +8,20 @@
 //! retractions, reactions and replies.
 
 mod connector;
+mod media;
 mod parse;
 mod timeline;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow};
 use conflux_core::{
-    BackendCommand, BackendContext, BackendEvent, Conversation, ConversationId, ConversationKind,
-    Message, MessageState, Presence as Availability, Protocol, StartMode, StoredAccount, now_ms,
-    secret_keys,
+    Attachment, BackendCommand, BackendContext, BackendEvent, Conversation, ConversationId,
+    ConversationKind, LocalFile, Message, MessageState, Presence as Availability, Protocol,
+    StartMode, StoredAccount, format_size, now_ms, secret_keys,
 };
 use futures_util::StreamExt as _;
 use tokio::sync::mpsc;
@@ -29,8 +32,11 @@ use tokio_xmpp::minidom::rxml::xml_ncname;
 use tokio_xmpp::parsers::carbons;
 use tokio_xmpp::parsers::chatstates::ChatState;
 use tokio_xmpp::parsers::data_forms::{DataForm, DataFormType, Field};
-use tokio_xmpp::parsers::disco::{DiscoInfoQuery, DiscoInfoResult, Identity};
+use tokio_xmpp::parsers::disco::{
+    DiscoInfoQuery, DiscoInfoResult, DiscoItemsQuery, DiscoItemsResult, Identity,
+};
 use tokio_xmpp::parsers::displayed_markers::{Displayed, Markable};
+use tokio_xmpp::parsers::http_upload::{SlotRequest, SlotResult};
 use tokio_xmpp::parsers::iq::Iq;
 use tokio_xmpp::parsers::mam;
 use tokio_xmpp::parsers::message::{Id as MessageId, Lang, Message as XmppMessage, MessageType};
@@ -38,6 +44,7 @@ use tokio_xmpp::parsers::message_correct::Replace;
 use tokio_xmpp::parsers::muc::muc::{History, Muc};
 use tokio_xmpp::parsers::muc::user::{MucUser, Status as MucStatus};
 use tokio_xmpp::parsers::ns;
+use tokio_xmpp::parsers::oob::Oob;
 use tokio_xmpp::parsers::presence::{Presence, Show, Type as PresenceType};
 use tokio_xmpp::parsers::reactions::{Reaction as XmppReaction, Reactions};
 use tokio_xmpp::parsers::receipts;
@@ -66,6 +73,10 @@ const NS_HINTS: &str = "urn:xmpp:hints";
 const NS_REACTIONS: &str = "urn:xmpp:reactions:0";
 /// Last Message Correction (XEP-0308).
 const NS_CORRECT: &str = "urn:xmpp:message-correct:0";
+/// Largest shared file loaded automatically for a preview.
+const PREVIEW_LIMIT: u64 = 15_000_000;
+/// IQ id of the server's disco#items query for an upload service.
+const UPLOAD_ITEMS: &str = "upload-items";
 /// The body a retraction carries for clients without XEP-0424.
 const RETRACT_FALLBACK: &str =
     "This person attempted to retract a previous message, but it's unsupported by your client.";
@@ -107,6 +118,43 @@ struct MamQuery {
     archive: BareJid,
 }
 
+/// An HTTP File Upload (XEP-0363) service.
+#[derive(Clone)]
+struct UploadService {
+    jid: Jid,
+    /// Largest file it accepts, if it says.
+    max_size: Option<u64>,
+}
+
+/// A file waiting for its upload slot.
+struct PendingUpload {
+    conversation: BareJid,
+    /// The id of its local echo, which the sent message keeps.
+    id: String,
+    file: LocalFile,
+}
+
+/// Where an attachment's content is.
+enum MediaSource {
+    /// An own upload, still on disk.
+    Local(PathBuf),
+    Url(String),
+}
+
+/// Results of work the session spawned.
+enum Internal {
+    Uploaded {
+        conversation: BareJid,
+        id: String,
+        url: String,
+    },
+    UploadFailed {
+        conversation: BareJid,
+        id: String,
+        error: String,
+    },
+}
+
 struct Session {
     ctx: BackendContext,
     client: Client,
@@ -132,6 +180,17 @@ struct Session {
     pending: HashMap<String, BareJid>,
     /// Messages seen this session, for corrections, reactions and replies.
     timelines: Timelines,
+    http: reqwest::Client,
+    upload: Option<UploadService>,
+    /// disco#info queries looking for an upload service.
+    upload_probes: HashSet<String>,
+    /// Uploads waiting for a slot, by IQ id.
+    slots: HashMap<String, PendingUpload>,
+    /// The local file of each own upload, by message id, so it shows
+    /// without downloading it again.
+    uploads: HashMap<String, PathBuf>,
+    internal_tx: mpsc::UnboundedSender<Internal>,
+    internal: mpsc::UnboundedReceiver<Internal>,
     /// Roster subscription of each contact.
     subscriptions: HashMap<BareJid, Subscription>,
     /// The available resources of each contact, with their availability.
@@ -173,6 +232,7 @@ impl Session {
             anyhow::bail!("enter a JID like you@example.org");
         }
         let (client, attempts) = connect(&own, &server, &password);
+        let (internal_tx, internal) = mpsc::unbounded_channel();
         ctx.events.send(BackendEvent::Status("Connecting…".into()));
         Ok(Self {
             ctx,
@@ -192,6 +252,13 @@ impl Session {
             mam_iqs: HashMap::new(),
             pending: HashMap::new(),
             timelines: Timelines::default(),
+            http: media::client(),
+            upload: None,
+            upload_probes: HashSet::new(),
+            slots: HashMap::new(),
+            uploads: HashMap::new(),
+            internal_tx,
+            internal,
             subscriptions: HashMap::new(),
             resources: HashMap::new(),
             typing: HashMap::new(),
@@ -223,6 +290,11 @@ impl Session {
                         Ok(true) => {}
                         Ok(false) => return,
                         Err(e) => log::warn!("xmpp: {e:#}"),
+                    }
+                }
+                Some(internal) = self.internal.recv() => {
+                    if let Err(e) = self.on_internal(internal).await {
+                        self.ctx.events.error(format!("{e:#}"));
                     }
                 }
                 Some(attempt) = self.attempts.recv() => {
@@ -369,6 +441,22 @@ impl Session {
         .await?;
         self.send(Iq::from_set("carbons", carbons::Enable).into())
             .await?;
+        // Look for an HTTP File Upload service: the server itself, or one
+        // of its items (XEP-0363 §2).
+        let domain = Jid::from(BareJid::from_parts(None, self.own.domain()));
+        self.send(
+            Iq::from_get(
+                UPLOAD_ITEMS,
+                DiscoItemsQuery {
+                    node: None,
+                    rsm: None,
+                },
+            )
+            .with_to(domain.clone())
+            .into(),
+        )
+        .await?;
+        self.probe_upload(domain).await?;
         let rooms: Vec<(BareJid, String)> = self
             .rooms
             .iter()
@@ -467,6 +555,7 @@ impl Session {
             stanza_id: None,
             room_id: None,
             reply: None,
+            media_url: None,
         });
     }
 
@@ -500,14 +589,20 @@ impl Session {
     /// A message stanza to a conversation with a fresh id and origin-id.
     fn stanza_to(&mut self, to: &BareJid) -> (String, XmppMessage) {
         let id = self.next_id("msg");
+        let stanza = self.stanza_with_id(to, &id);
+        (id, stanza)
+    }
+
+    /// A message stanza to a conversation with `id` as id and origin-id.
+    fn stanza_with_id(&self, to: &BareJid, id: &str) -> XmppMessage {
         let mut stanza = if self.rooms.contains_key(to) {
             XmppMessage::groupchat(Some(Jid::from(to.clone())))
         } else {
             XmppMessage::chat(Some(Jid::from(to.clone())))
         };
-        stanza.id = Some(MessageId(id.clone()));
-        stanza.payloads.push(OriginId { id: id.clone() }.into());
-        (id, stanza)
+        stanza.id = Some(MessageId(id.to_owned()));
+        stanza.payloads.push(OriginId { id: id.to_owned() }.into());
+        stanza
     }
 
     async fn toggle_reaction(&mut self, to: BareJid, id: String, key: String) -> Result<()> {
@@ -759,13 +854,13 @@ impl Session {
         let open = self.open.contains(jid);
         let conversation = if group {
             let mut c = room_conversation(jid);
-            c.last_message = Some(format!("{}: {}", message.sender_name, message.body));
+            c.last_message = Some(format!("{}: {}", message.sender_name, message.preview()));
             c
         } else {
             let entry = self.roster.entry(jid.clone()).or_insert_with(|| {
                 Conversation::new(jid.as_str(), jid.as_str(), ConversationKind::Direct)
             });
-            entry.last_message = Some(message.body.clone());
+            entry.last_message = Some(message.preview());
             if live && !message.own && !open {
                 entry.unread += 1;
             }
@@ -788,12 +883,40 @@ impl Session {
                     if let Some(payload) = payload {
                         self.set_roster(Roster::try_from(payload)?, true);
                     }
+                } else if id == UPLOAD_ITEMS {
+                    if let Some(items) = payload.and_then(|p| DiscoItemsResult::try_from(p).ok()) {
+                        for item in items.items {
+                            self.probe_upload(item.jid).await?;
+                        }
+                    }
+                } else if self.upload_probes.remove(&id) {
+                    if let (Some(info), Some(from)) = (
+                        payload.and_then(|p| DiscoInfoResult::try_from(p).ok()),
+                        from,
+                    ) {
+                        self.found_service(from, info);
+                    }
+                } else if let Some(upload) = self.slots.remove(&id) {
+                    self.on_slot(upload, payload);
                 } else if let Some(query_id) = self.mam_iqs.remove(&id) {
                     self.on_mam_fin(&query_id, payload, from);
                 }
             }
             Iq::Error { id, error, .. } => {
-                if let Some(query_id) = self.mam_iqs.remove(&id) {
+                self.upload_probes.remove(&id);
+                if let Some(upload) = self.slots.remove(&id) {
+                    let reason = error
+                        .texts
+                        .values()
+                        .next()
+                        .cloned()
+                        .unwrap_or_else(|| format!("{:?}", error.defined_condition));
+                    self.upload_failed(
+                        &upload.conversation,
+                        &upload.id,
+                        &format!("The server refused to store {}: {reason}", upload.file.name),
+                    );
+                } else if let Some(query_id) = self.mam_iqs.remove(&id) {
                     // No archive (or no access): treat as the start of history.
                     if let Some(query) = self.mam_queries.remove(&query_id) {
                         log::info!("MAM query for {} failed: {error:?}", query.conversation);
@@ -840,6 +963,287 @@ impl Session {
             }
         }
         Ok(())
+    }
+
+    async fn probe_upload(&mut self, jid: Jid) -> Result<()> {
+        let id = self.next_id("upload-info");
+        self.upload_probes.insert(id.clone());
+        self.send(
+            Iq::from_get(id, DiscoInfoQuery { node: None })
+                .with_to(jid)
+                .into(),
+        )
+        .await
+    }
+
+    fn found_service(&mut self, jid: Jid, info: DiscoInfoResult) {
+        if self.upload.is_some() || !info.features.contains(ns::HTTP_UPLOAD) {
+            return;
+        }
+        let max_size = info
+            .extensions
+            .iter()
+            .filter(|form| form.form_type() == Some(ns::HTTP_UPLOAD))
+            .flat_map(|form| &form.fields)
+            .find(|field| field.var.as_deref() == Some("max-file-size"))
+            .and_then(|field| field.values.first())
+            .and_then(|value| value.parse().ok());
+        log::info!("HTTP upload service: {jid}");
+        self.upload = Some(UploadService { jid, max_size });
+    }
+
+    /// Uploads a file once the service granted a slot.
+    fn on_slot(&mut self, upload: PendingUpload, payload: Option<Element>) {
+        let Some(slot) = payload.and_then(|p| SlotResult::try_from(p).ok()) else {
+            self.upload_failed(
+                &upload.conversation,
+                &upload.id,
+                &format!("The server gave no upload address for {}", upload.file.name),
+            );
+            return;
+        };
+        let http = self.http.clone();
+        let done = self.internal_tx.clone();
+        tokio::spawn(async move {
+            let headers: Vec<(&'static str, String)> = slot
+                .put
+                .headers
+                .iter()
+                .map(|h| (h.name.as_str(), h.value.clone()))
+                .collect();
+            let result = media::upload(
+                &http,
+                &slot.put.url,
+                &headers,
+                &upload.file.path,
+                &upload.file.mime,
+            )
+            .await;
+            let _ = done.send(match result {
+                Ok(()) => Internal::Uploaded {
+                    conversation: upload.conversation,
+                    id: upload.id,
+                    url: slot.get.url,
+                },
+                Err(e) => Internal::UploadFailed {
+                    conversation: upload.conversation,
+                    id: upload.id,
+                    error: format!("Could not upload {}: {e:#}", upload.file.name),
+                },
+            });
+        });
+    }
+
+    async fn on_internal(&mut self, internal: Internal) -> Result<()> {
+        match internal {
+            Internal::Uploaded {
+                conversation,
+                id,
+                url,
+            } => {
+                let group = self.rooms.contains_key(&conversation);
+                let mut stanza = self.stanza_with_id(&conversation, &id);
+                stanza.bodies.insert(Lang(String::new()), url.clone());
+                stanza.payloads.push(
+                    Oob {
+                        url: url.clone(),
+                        desc: None,
+                    }
+                    .into(),
+                );
+                stanza.payloads.push(ChatState::Active.into());
+                if !group {
+                    stanza.payloads.push(receipts::Request.into());
+                    stanza.payloads.push(Markable.into());
+                }
+                self.timelines.set_media_url(&conversation, &id, url);
+                let state = match self.send(stanza.into()).await {
+                    Ok(()) => {
+                        self.pending.insert(id.clone(), conversation.clone());
+                        if group {
+                            return Ok(());
+                        }
+                        MessageState::Sent
+                    }
+                    Err(_) => MessageState::Failed,
+                };
+                self.show_state(&conversation, &id, state);
+            }
+            Internal::UploadFailed {
+                conversation,
+                id,
+                error,
+            } => self.upload_failed(&conversation, &id, &error),
+        }
+        Ok(())
+    }
+
+    fn upload_failed(&mut self, conversation: &BareJid, id: &str, error: &str) {
+        self.show_state(conversation, id, MessageState::Failed);
+        self.ctx.events.error(error);
+    }
+
+    fn show_state(&mut self, conversation: &BareJid, id: &str, state: MessageState) {
+        let own_sender = self.own_sender(conversation);
+        if let Some(message) = self
+            .timelines
+            .set_state(conversation, id, state, &own_sender)
+        {
+            self.ctx.events.send(BackendEvent::MessagesUpserted {
+                conversation: ConversationId(conversation.to_string()),
+                messages: vec![message],
+            });
+        }
+    }
+
+    /// Shows the file as an own message and asks for an upload slot.
+    async fn send_file(&mut self, to: BareJid, path: PathBuf) -> Result<()> {
+        let file = LocalFile::read(&path)?;
+        let service = self
+            .upload
+            .clone()
+            .ok_or_else(|| anyhow!("your server does not offer file upload (XEP-0363)"))?;
+        if let Some(max) = service.max_size
+            && file.size > max
+        {
+            anyhow::bail!(
+                "{} is {}; your server accepts files up to {}",
+                file.name,
+                format_size(file.size),
+                format_size(max)
+            );
+        }
+        let group = self.rooms.contains_key(&to);
+        let id = self.next_id("msg");
+        let own_sender = self.own_sender(&to);
+        let mut echo = Message::text(id.clone(), own_sender, "", now_ms());
+        echo.own = true;
+        echo.state = MessageState::Sending;
+        echo.attachment = Some(Attachment {
+            kind: file.kind,
+            name: file.name.clone(),
+            mime: Some(file.mime.clone()),
+            size: Some(file.size),
+            dimensions: file.dimensions,
+        });
+        if let Some(room) = self.rooms.get(&to) {
+            echo.sender_name = room.nick.clone();
+        }
+        if !group {
+            self.touch_conversation(&to, false, &echo, false);
+        }
+        self.apply(Parsed {
+            conversation: to.clone(),
+            group,
+            message: echo,
+            action: Action::New,
+            stanza_id: Some(id.clone()),
+            room_id: None,
+            reply: None,
+            media_url: None,
+        });
+        self.uploads.insert(id.clone(), path);
+        let iq_id = self.next_id("slot");
+        let request = SlotRequest {
+            filename: file.name.clone(),
+            size: file.size,
+            content_type: Some(file.mime.clone()),
+        };
+        self.slots.insert(
+            iq_id.clone(),
+            PendingUpload {
+                conversation: to,
+                id,
+                file,
+            },
+        );
+        self.send(Iq::from_get(iq_id, request).with_to(service.jid).into())
+            .await
+    }
+
+    /// Loads an attachment for the UI: an own upload from its file, others
+    /// from their URL. Previews from people not in the roster wait for the
+    /// user to ask, since loading one tells the file's host our address.
+    fn fetch_media(
+        &self,
+        conversation: ConversationId,
+        message_id: String,
+        thumbnail: bool,
+    ) -> Result<()> {
+        let source = self.media_source(&conversation, &message_id)?;
+        if thumbnail && let MediaSource::Url(_) = source {
+            let jid = BareJid::new(&conversation.0)?;
+            let trusted = self.rooms.contains_key(&jid)
+                || self.roster.contains_key(&jid) && self.subscriptions.contains_key(&jid);
+            if !trusted {
+                self.ctx.events.send(BackendEvent::Media {
+                    conversation,
+                    message_id,
+                    thumbnail,
+                    result: Err(
+                        "Not loaded automatically from someone outside your contacts".to_owned(),
+                    ),
+                });
+                return Ok(());
+            }
+        }
+        let http = self.http.clone();
+        let events = self.ctx.events.clone();
+        tokio::spawn(async move {
+            let result = match source {
+                MediaSource::Local(path) => tokio::fs::read(path).await.map_err(Into::into),
+                MediaSource::Url(url) => {
+                    media::download(&http, &url, thumbnail.then_some(PREVIEW_LIMIT)).await
+                }
+            };
+            events.send(BackendEvent::Media {
+                conversation,
+                message_id,
+                thumbnail,
+                result: result.map(Arc::new).map_err(|e| format!("{e:#}")),
+            });
+        });
+        Ok(())
+    }
+
+    fn save_media(
+        &self,
+        conversation: ConversationId,
+        message_id: String,
+        path: PathBuf,
+    ) -> Result<()> {
+        let source = self.media_source(&conversation, &message_id)?;
+        let http = self.http.clone();
+        let events = self.ctx.events.clone();
+        tokio::spawn(async move {
+            let saved = async {
+                match source {
+                    MediaSource::Local(from) => {
+                        tokio::fs::copy(from, &path).await?;
+                    }
+                    MediaSource::Url(url) => {
+                        let bytes = media::download(&http, &url, None).await?;
+                        tokio::fs::write(&path, bytes).await?;
+                    }
+                }
+                anyhow::Ok(())
+            };
+            if let Err(e) = saved.await {
+                events.error(format!("Could not save the file: {e:#}"));
+            }
+        });
+        Ok(())
+    }
+
+    fn media_source(&self, conversation: &ConversationId, message_id: &str) -> Result<MediaSource> {
+        if let Some(path) = self.uploads.get(message_id) {
+            return Ok(MediaSource::Local(path.clone()));
+        }
+        let jid = BareJid::new(&conversation.0)?;
+        self.timelines
+            .media_url(&jid, message_id)
+            .map(MediaSource::Url)
+            .ok_or_else(|| anyhow!("that message has no attachment"))
     }
 
     fn set_roster(&mut self, roster: Roster, full: bool) {
@@ -997,6 +1401,19 @@ impl Session {
                 self.toggle_reaction(BareJid::new(&conversation.0)?, message_id, key)
                     .await?
             }
+            BackendCommand::SendFile { conversation, path } => {
+                self.send_file(BareJid::new(&conversation.0)?, path).await?
+            }
+            BackendCommand::FetchMedia {
+                conversation,
+                message_id,
+                thumbnail,
+            } => self.fetch_media(conversation, message_id, thumbnail)?,
+            BackendCommand::SaveMedia {
+                conversation,
+                message_id,
+                path,
+            } => self.save_media(conversation, message_id, path)?,
             BackendCommand::EditMessage {
                 conversation,
                 message_id,
@@ -1086,7 +1503,7 @@ impl Session {
         let (id, mut stanza) = self.stanza_to(&to);
         let mut wire_body = body.clone();
         if let Some((target, quoted)) = &reply {
-            let quote = quote_fallback(&quoted.body);
+            let quote = quote_fallback(&quoted.preview());
             let end = quote.chars().count();
             wire_body = format!("{quote}{body}");
             stanza.payloads.push(
@@ -1134,8 +1551,9 @@ impl Session {
             room_id: None,
             reply: reply.map(|(target, quoted)| ReplyRef {
                 id: target,
-                quote: Some(quoted.body),
+                quote: Some(quoted.preview()),
             }),
+            media_url: None,
         });
 
         let sent = tokio::time::timeout(SEND_TIMEOUT, self.client.send_stanza(stanza.into())).await;
@@ -1435,6 +1853,7 @@ fn disco_info(node: Option<String>) -> DiscoInfoResult {
             ns::CHATSTATES,
             ns::RECEIPTS,
             ns::DISPLAYED_MARKERS,
+            ns::OOB,
             NS_CORRECT,
             NS_RETRACT,
             NS_REACTIONS,

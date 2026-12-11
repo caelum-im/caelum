@@ -1,13 +1,17 @@
 //! Application state: accounts, their conversations and timelines, fed by
 //! backend events.
 
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
 use async_channel::Sender;
 use conflux_core::{
-    AccountHandle, AccountId, BackendCommand, BackendEvent, BackendTask, ConversationId,
-    ConversationList, EncryptionStatus, LoginRequest, Protocol, Runtime, StartMode, Storage,
-    Timeline, Timelines, VerificationStage, account_channels,
+    AccountHandle, AccountId, AttachmentKind, BackendCommand, BackendEvent, BackendTask,
+    ConversationId, ConversationList, EncryptionStatus, LoginRequest, MessageState, Protocol,
+    Runtime, StartMode, Storage, Timeline, Timelines, VerificationStage, account_channels,
 };
-use gpui::{Context, EventEmitter, Task};
+use gpui::{Context, EventEmitter, ImageFormat, Task};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Connection {
@@ -61,8 +65,49 @@ impl Account {
 pub enum ChatEvent {
     /// The timeline of this conversation changed.
     TimelineChanged(AccountId, ConversationId),
+    /// The preview of a message's image loaded or failed.
+    PreviewChanged(AccountId, ConversationId, String),
     LoginSucceeded(AccountId),
     LoginFailed(String),
+}
+
+/// The image of a message, as shown in its bubble.
+#[derive(Clone)]
+pub enum Preview {
+    Loading,
+    Ready {
+        image: Arc<gpui::Image>,
+        /// Width and height in pixels.
+        size: (u32, u32),
+    },
+    Failed(String),
+}
+
+impl Preview {
+    /// Decodes a downloaded image, if GPUI can draw its format.
+    pub fn decode(bytes: &[u8]) -> Preview {
+        use imagesize::ImageType;
+        let format = match imagesize::image_type(bytes) {
+            Ok(ImageType::Png) => ImageFormat::Png,
+            Ok(ImageType::Jpeg) => ImageFormat::Jpeg,
+            Ok(ImageType::Webp) => ImageFormat::Webp,
+            Ok(ImageType::Gif) => ImageFormat::Gif,
+            Ok(ImageType::Bmp) => ImageFormat::Bmp,
+            Ok(ImageType::Tiff) => ImageFormat::Tiff,
+            _ => return Preview::Failed("This image format cannot be shown".to_owned()),
+        };
+        let Some(size) = imagesize::blob_size(bytes)
+            .ok()
+            .and_then(|s| Some((u32::try_from(s.width).ok()?, u32::try_from(s.height).ok()?)))
+            .filter(|&(w, h)| w > 0 && h > 0)
+        else {
+            return Preview::Failed("The image is damaged".to_owned());
+        };
+        Preview::Ready {
+            image: Arc::new(gpui::Image::from_bytes(format, bytes.to_vec())),
+            size,
+        }
+    }
 }
 
 pub struct ChatState {
@@ -75,6 +120,8 @@ pub struct ChatState {
     pub error: Option<String>,
     /// The newest message the open conversation was marked read up to.
     marked_read: Option<String>,
+    /// Image previews of the open conversation's messages, by message id.
+    previews: HashMap<String, Preview>,
     _pump: Task<()>,
 }
 
@@ -112,6 +159,7 @@ impl ChatState {
             active_conversation: None,
             error: None,
             marked_read: None,
+            previews: HashMap::new(),
             _pump: pump,
         };
         for stored in state.storage.load_accounts() {
@@ -221,6 +269,7 @@ impl ChatState {
             .and_then(|t| t.messages().last())
             .map(|m| m.id.clone());
         self.active_conversation = Some(conversation.clone());
+        self.request_previews(&account_id, &conversation);
         cx.emit(ChatEvent::TimelineChanged(account_id, conversation));
         cx.notify();
     }
@@ -233,6 +282,7 @@ impl ChatState {
             account.send(BackendCommand::CloseConversation(conversation));
         }
         self.marked_read = None;
+        self.previews.clear();
         cx.notify();
     }
 
@@ -249,6 +299,95 @@ impl ChatState {
             body,
             reply_to,
         });
+    }
+
+    pub fn send_file(&mut self, path: PathBuf) {
+        self.send_to_open(|conversation| BackendCommand::SendFile { conversation, path });
+    }
+
+    pub fn save_media(&mut self, message_id: String, path: PathBuf) {
+        self.send_to_open(|conversation| BackendCommand::SaveMedia {
+            conversation,
+            message_id,
+            path,
+        });
+    }
+
+    /// Shows `image` for every image preview waiting in the open
+    /// conversation, as if the backend had sent it.
+    #[cfg(feature = "demo")]
+    pub fn demo_previews(&mut self, image: &[u8], cx: &mut Context<Self>) {
+        let (Some(account), Some(conversation)) = (
+            self.active_account.clone(),
+            self.active_conversation.clone(),
+        ) else {
+            return;
+        };
+        for (id, preview) in &mut self.previews {
+            *preview = Preview::decode(image);
+            cx.emit(ChatEvent::PreviewChanged(
+                account.clone(),
+                conversation.clone(),
+                id.clone(),
+            ));
+        }
+    }
+
+    /// The image preview of a message in the open conversation.
+    pub fn preview(&self, message_id: &str) -> Option<&Preview> {
+        self.previews.get(message_id)
+    }
+
+    /// Loads a message's image at full size, for previews that were not
+    /// loaded automatically or failed.
+    pub fn load_media(&mut self, message_id: String) {
+        self.previews.insert(message_id.clone(), Preview::Loading);
+        self.send_to_open(|conversation| BackendCommand::FetchMedia {
+            conversation,
+            message_id,
+            thumbnail: false,
+        });
+    }
+
+    /// Asks for the previews of the open conversation's images that have
+    /// none yet.
+    fn request_previews(&mut self, account: &AccountId, conversation: &ConversationId) {
+        if self.active_account.as_ref() != Some(account)
+            || self.active_conversation.as_ref() != Some(conversation)
+        {
+            return;
+        }
+        let Some(account) = self.account(account) else {
+            return;
+        };
+        let Some(timeline) = account.timelines.get(conversation) else {
+            return;
+        };
+        let wanted: Vec<String> = timeline
+            .messages()
+            .iter()
+            .filter(|m| {
+                m.attachment
+                    .as_ref()
+                    .is_some_and(|a| a.kind == AttachmentKind::Image)
+                    && matches!(
+                        m.state,
+                        MessageState::Sent | MessageState::Delivered | MessageState::Read
+                    )
+                    && !self.previews.contains_key(&m.id)
+            })
+            .map(|m| m.id.clone())
+            .collect();
+        for message_id in &wanted {
+            account.send(BackendCommand::FetchMedia {
+                conversation: conversation.clone(),
+                message_id: message_id.clone(),
+                thumbnail: true,
+            });
+        }
+        for message_id in wanted {
+            self.previews.insert(message_id, Preview::Loading);
+        }
     }
 
     pub fn toggle_reaction(&mut self, message_id: String, key: String) {
@@ -569,6 +708,7 @@ impl ChatState {
                     .entry(conversation.clone())
                     .reset(messages);
                 self.mark_new_messages_read(&id, &conversation);
+                self.request_previews(&id, &conversation);
                 cx.emit(ChatEvent::TimelineChanged(id, conversation));
             }
             BackendEvent::MessagesUpserted {
@@ -580,7 +720,24 @@ impl ChatState {
                     .entry(conversation.clone())
                     .upsert(messages);
                 self.mark_new_messages_read(&id, &conversation);
+                self.request_previews(&id, &conversation);
                 cx.emit(ChatEvent::TimelineChanged(id, conversation));
+            }
+            BackendEvent::Media {
+                conversation,
+                message_id,
+                result,
+                ..
+            } => {
+                let open = is_active && active_conversation.as_ref() == Some(&conversation);
+                if open && self.previews.contains_key(&message_id) {
+                    let preview = match result {
+                        Ok(bytes) => Preview::decode(&bytes),
+                        Err(reason) => Preview::Failed(reason),
+                    };
+                    self.previews.insert(message_id.clone(), preview);
+                    cx.emit(ChatEvent::PreviewChanged(id, conversation, message_id));
+                }
             }
             BackendEvent::Receipt {
                 conversation,

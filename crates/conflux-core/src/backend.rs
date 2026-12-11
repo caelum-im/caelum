@@ -57,6 +57,13 @@ pub enum BackendEvent {
         conversation: ConversationId,
         users: Vec<String>,
     },
+    /// The content of a message's attachment, as `FetchMedia` asked.
+    Media {
+        conversation: ConversationId,
+        message_id: String,
+        thumbnail: bool,
+        result: Result<std::sync::Arc<Vec<u8>>, String>,
+    },
     /// No older history exists for this conversation.
     HistoryExhausted(ConversationId),
     /// A non-fatal error worth showing to the user.
@@ -93,6 +100,24 @@ pub enum BackendCommand {
         conversation: ConversationId,
         message_id: String,
         key: String,
+    },
+    /// Upload a file and send it as a message.
+    SendFile {
+        conversation: ConversationId,
+        path: std::path::PathBuf,
+    },
+    /// Load a message's attachment, answered by `Media`. With `thumbnail`,
+    /// a smaller version will do if the protocol offers one.
+    FetchMedia {
+        conversation: ConversationId,
+        message_id: String,
+        thumbnail: bool,
+    },
+    /// Download a message's attachment to a file.
+    SaveMedia {
+        conversation: ConversationId,
+        message_id: String,
+        path: std::path::PathBuf,
     },
     /// Replace the text of an own message.
     EditMessage {

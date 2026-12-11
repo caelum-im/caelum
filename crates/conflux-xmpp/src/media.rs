@@ -1,0 +1,70 @@
+//! HTTP for shared files: downloading the links of Out of Band Data
+//! (XEP-0066) messages and uploading to HTTP File Upload (XEP-0363) slots.
+
+use std::path::Path;
+
+use anyhow::{Result, anyhow, bail};
+
+/// The HTTP client for one account.
+pub fn client() -> reqwest::Client {
+    let builder = reqwest::Client::builder()
+        .user_agent("Conflux")
+        .connect_timeout(std::time::Duration::from_secs(20));
+    // rustls' platform verifier needs a JNI-initialised Java helper on
+    // Android; use the Mozilla roots there, as the XMPP connection does.
+    #[cfg(target_os = "android")]
+    let builder = builder.tls_certs_only(
+        webpki_root_certs::TLS_SERVER_ROOT_CERTS
+            .iter()
+            .filter_map(|der| reqwest::Certificate::from_der(der.as_ref()).ok()),
+    );
+    builder.build().unwrap_or_default()
+}
+
+/// Downloads a shared file. With a `limit`, larger files fail early.
+pub async fn download(client: &reqwest::Client, url: &str, limit: Option<u64>) -> Result<Vec<u8>> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        bail!("not a web address: {url}");
+    }
+    let mut response = client.get(url).send().await?.error_for_status()?;
+    let too_big = |size: u64| limit.is_some_and(|limit| size > limit);
+    if response.content_length().is_some_and(too_big) {
+        bail!("the file is too large to preview");
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        bytes.extend_from_slice(&chunk);
+        if too_big(bytes.len() as u64) {
+            bail!("the file is too large to preview");
+        }
+    }
+    Ok(bytes)
+}
+
+/// Uploads a file to the PUT URL of an upload slot, with the headers the
+/// slot names. Only the headers XEP-0363 allows are sent.
+pub async fn upload(
+    client: &reqwest::Client,
+    put_url: &str,
+    headers: &[(&'static str, String)],
+    path: &Path,
+    mime: &str,
+) -> Result<()> {
+    if !put_url.starts_with("https://") {
+        bail!("the server offered an upload address without HTTPS");
+    }
+    let body = tokio::fs::read(path).await?;
+    let mut request = client
+        .put(put_url)
+        .header(reqwest::header::CONTENT_TYPE, mime)
+        .header(reqwest::header::CONTENT_LENGTH, body.len());
+    for (name, value) in headers {
+        // Header values must not carry line breaks (XEP-0363 §5).
+        if value.contains(['\r', '\n']) {
+            return Err(anyhow!("the server sent an invalid upload header"));
+        }
+        request = request.header(*name, value);
+    }
+    request.body(body).send().await?.error_for_status()?;
+    Ok(())
+}

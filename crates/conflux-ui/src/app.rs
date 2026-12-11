@@ -6,13 +6,15 @@ use std::time::Duration;
 
 use chrono::{Datelike as _, Local, TimeZone as _};
 use conflux_core::{
-    ConversationKind, Features, Message, MessageKind, MessageState, Protocol, ReplyPreview,
+    Attachment, AttachmentKind, ConversationKind, Features, Message, MessageKind, MessageState,
+    Protocol, ReplyPreview, format_size,
 };
 use gpui::{
-    AnyElement, AppContext as _, Context, Entity, FollowMode, FontWeight, InteractiveElement as _,
-    IntoElement, ListAlignment, ListState, ParentElement as _, Pixels, Render,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, list,
-    prelude::FluentBuilder as _, px, relative, size,
+    AnyElement, AppContext as _, Context, Entity, FollowMode, FontWeight, Hsla,
+    InteractiveElement as _, IntoElement, ListAlignment, ListState, ObjectFit, ParentElement as _,
+    PathPromptOptions, Pixels, Render, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, Subscription, Task, Window, div, img, list, prelude::FluentBuilder as _, px,
+    relative, size,
 };
 use gpui_base::input::{InputEvent, InputState, TextareaState};
 use gpui_base::{Button, v_virtual_list};
@@ -21,7 +23,7 @@ use crate::PlatformHooks;
 use crate::icons::{Icon, icon};
 use crate::login::LoginView;
 use crate::security::SecurityPanel;
-use crate::state::{ChatEvent, ChatState, Connection};
+use crate::state::{ChatEvent, ChatState, Connection, Preview};
 use crate::theme::Palette;
 use crate::widgets::{
     ButtonKind, avatar, badge, button, composer_field, icon_button, icon_button_in, text_field,
@@ -118,6 +120,17 @@ impl ConfluxApp {
                         this.sync_timeline(cx);
                     }
                 }
+                ChatEvent::PreviewChanged(account, conversation, message_id) => {
+                    let chat = chat.read(cx);
+                    if chat.active_account.as_ref() == Some(account)
+                        && chat.active_conversation.as_ref() == Some(conversation)
+                        && let Some(ix) = this.shown.iter().position(|m| &m.id == message_id)
+                    {
+                        // The row changes height once the image is in.
+                        this.timeline.splice(ix..ix + 1, 1);
+                        cx.notify();
+                    }
+                }
                 ChatEvent::LoginSucceeded(_) => {
                     this.adding_account = false;
                     this.sync_timeline(cx);
@@ -192,6 +205,9 @@ impl ConfluxApp {
     #[cfg(feature = "demo")]
     pub fn demo_open(&mut self, id: conflux_core::ConversationId, cx: &mut Context<Self>) {
         self.open_conversation(id, cx);
+        let image = crate::demo::sample_image();
+        self.chat
+            .update(cx, |chat, cx| chat.demo_previews(&image, cx));
     }
 
     /// Opens the "verify this device" dialog for the active account.
@@ -251,6 +267,64 @@ impl ConfluxApp {
         self.composer
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.timeline.scroll_to_end();
+    }
+
+    /// Lets the user pick a file and sends it to the open conversation.
+    fn attach(&mut self, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Send".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let path = match picked.await {
+                Ok(Ok(Some(mut paths))) if !paths.is_empty() => paths.remove(0),
+                Ok(Ok(_)) | Err(_) => return,
+                Ok(Err(e)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.chat.update(cx, |chat, cx| {
+                            chat.error = Some(format!("Could not open the file: {e:#}"));
+                            cx.notify();
+                        });
+                    });
+                    return;
+                }
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.chat.update(cx, |chat, _| chat.send_file(path));
+                this.timeline.scroll_to_end();
+            });
+        })
+        .detach();
+    }
+
+    /// Asks where to save a message's attachment, then saves it there.
+    fn save(&mut self, message: &Message, cx: &mut Context<Self>) {
+        let Some(attachment) = &message.attachment else {
+            return;
+        };
+        let directory = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(std::path::PathBuf::from)
+            .map(|home| {
+                let downloads = home.join("Downloads");
+                if downloads.is_dir() { downloads } else { home }
+            })
+            .unwrap_or_default();
+        let picked = cx.prompt_for_new_path(&directory, Some(&attachment.name));
+        let id = message.id.clone();
+        if self.selected.as_ref() == Some(&id) {
+            self.toggle_selected(id.clone(), cx);
+        }
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(path))) = picked.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.chat.update(cx, |chat, _| chat.save_media(id, path));
+                });
+            }
+        })
+        .detach();
     }
 
     /// Puts an own message's text in the composer to correct it.
@@ -1034,6 +1108,19 @@ impl ConfluxApp {
                             .flex()
                             .items_end()
                             .gap_2()
+                            .child(
+                                icon_button_in(
+                                    "attach",
+                                    Icon::Paperclip,
+                                    18.,
+                                    palette.muted_foreground,
+                                    "Send a file",
+                                    palette,
+                                    cx.listener(|this, _, _, cx| this.attach(cx)),
+                                )
+                                .size(px(40.))
+                                .rounded_full(),
+                            )
                             .child(composer_field(&self.composer, palette, window, cx))
                             .child(
                                 icon_button_in(
@@ -1131,6 +1218,11 @@ impl ConfluxApp {
                 .child(div().line_clamp(2).child(reply.body))
         });
         let message_id = message.id.clone();
+        let attachment = message
+            .attachment
+            .as_ref()
+            .map(|a| self.render_attachment(message, a, bubble_fg, &palette, cx));
+        let show_body = !body.is_empty() || message.attachment.is_none();
 
         div()
             .flex()
@@ -1182,13 +1274,16 @@ impl ConfluxApp {
                                 }))
                         })
                         .children(reply)
-                        .child(
-                            div()
-                                .text_sm()
-                                .when(italic, |d| d.italic().opacity(0.8))
-                                .when(message.kind == MessageKind::Notice, |d| d.opacity(0.85))
-                                .child(body),
-                        )
+                        .children(attachment)
+                        .when(show_body, |d| {
+                            d.child(
+                                div()
+                                    .text_sm()
+                                    .when(italic, |d| d.italic().opacity(0.8))
+                                    .when(message.kind == MessageKind::Notice, |d| d.opacity(0.85))
+                                    .child(body),
+                            )
+                        })
                         .child(
                             div()
                                 .flex()
@@ -1207,6 +1302,134 @@ impl ConfluxApp {
             )
             .children(reactions)
             .children(actions)
+            .into_any_element()
+    }
+
+    /// An attachment inside a bubble: the image itself, or a file line.
+    fn render_attachment(
+        &self,
+        message: &Message,
+        attachment: &Attachment,
+        fg: Hsla,
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if attachment.kind == AttachmentKind::Image {
+            let preview = self.chat.read(cx).preview(&message.id).cloned();
+            let (w, h) = image_box(match &preview {
+                Some(Preview::Ready { size, .. }) => Some(*size),
+                _ => attachment.dimensions,
+            });
+            let frame = div()
+                .mb_1()
+                .w(px(w))
+                .h(px(h))
+                .rounded(px(10.))
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_1()
+                .bg(palette.muted);
+            return match preview {
+                Some(Preview::Ready { image, .. }) => frame
+                    .child(
+                        img(image)
+                            .w(px(w))
+                            .h(px(h))
+                            .rounded(px(10.))
+                            .object_fit(ObjectFit::Cover),
+                    )
+                    .into_any_element(),
+                Some(Preview::Failed(reason)) => {
+                    let id = message.id.clone();
+                    let hover = palette.accent;
+                    frame
+                        .p_2()
+                        .child(icon(Icon::Image, 22., palette.muted_foreground))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_center()
+                                .text_color(palette.muted_foreground)
+                                .child(reason),
+                        )
+                        .child(
+                            action_chip(
+                                format!("load-{}", message.id),
+                                "Load image",
+                                None,
+                                palette,
+                            )
+                            .h(px(28.))
+                            .bg(palette.background)
+                            .hover(move |s| s.bg(hover))
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.chat.update(cx, |chat, _| chat.load_media(id.clone()));
+                                    cx.stop_propagation();
+                                },
+                            )),
+                        )
+                        .into_any_element()
+                }
+                Some(Preview::Loading) | None => frame
+                    .child(icon(Icon::Image, 22., palette.muted_foreground))
+                    .child(div().text_xs().text_color(palette.muted_foreground).child(
+                        if message.state == MessageState::Sending {
+                            "Uploading…"
+                        } else {
+                            "Loading image…"
+                        },
+                    ))
+                    .into_any_element(),
+            };
+        }
+        let detail = match (attachment.size, message.state) {
+            (_, MessageState::Sending) => "Uploading…".to_owned(),
+            (Some(size), _) => format_size(size),
+            (None, _) => attachment.kind.label().to_owned(),
+        };
+        div()
+            .mb_1()
+            .flex()
+            .items_center()
+            .gap_2()
+            .min_w(px(180.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(36.))
+                    .rounded(px(8.))
+                    .bg(fg.opacity(0.15))
+                    .child(icon(
+                        match attachment.kind {
+                            AttachmentKind::Image => Icon::Image,
+                            AttachmentKind::Video => Icon::Video,
+                            AttachmentKind::Audio => Icon::Music,
+                            AttachmentKind::File => Icon::File,
+                        },
+                        18.,
+                        fg,
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .truncate()
+                            .child(attachment.name.clone()),
+                    )
+                    .child(div().text_xs().opacity(0.75).child(detail)),
+            )
             .into_any_element()
     }
 
@@ -1379,7 +1602,22 @@ impl ConfluxApp {
                 .child("Reply"),
             );
         }
+        if message.attachment.is_some() && CAN_SAVE_FILES && message.state != MessageState::Sending
+        {
+            let message = message.clone();
+            row = row.child(
+                action_chip(
+                    format!("save-{}", message.id),
+                    "Save",
+                    Some(icon(Icon::Download, 14., palette.foreground)),
+                    palette,
+                )
+                .hover(move |s| s.bg(hover))
+                .on_click(cx.listener(move |this, _, _, cx| this.save(&message, cx))),
+            );
+        }
         let editable = matches!(message.kind, MessageKind::Text | MessageKind::Emote)
+            && message.attachment.is_none()
             && message.state != MessageState::Sending;
         if message.own && features.edits && editable {
             let message = message.clone();
@@ -1552,6 +1790,22 @@ pub fn changed_range(old: &[Message], new: &[Message]) -> (usize, usize, usize) 
 }
 
 /// "Ana is typing…" for the people typing, or `None` when nobody is.
+/// Whether this platform can ask where to save a file.
+const CAN_SAVE_FILES: bool = !cfg!(target_os = "android");
+/// Largest size an image shows at in a bubble.
+const IMAGE_MAX: (f32, f32) = (260., 320.);
+
+/// The size an image shows at: its own, scaled down to fit, or a default
+/// box while its size is unknown.
+fn image_box(size: Option<(u32, u32)>) -> (f32, f32) {
+    let Some((w, h)) = size.filter(|&(w, h)| w > 0 && h > 0) else {
+        return (240., 180.);
+    };
+    let (w, h) = (w as f32, h as f32);
+    let scale = (IMAGE_MAX.0 / w).min(IMAGE_MAX.1 / h).min(1.);
+    ((w * scale).max(48.), (h * scale).max(48.))
+}
+
 /// A rounded text button in a message's action row.
 fn action_chip(
     id: String,

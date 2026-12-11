@@ -45,7 +45,7 @@ impl LoginView {
                         this.error = None;
                         cx.notify();
                     }
-                    ChatEvent::TimelineChanged(..) => {}
+                    ChatEvent::TimelineChanged(..) | ChatEvent::PreviewChanged(..) => {}
                 }),
             ];
         for input in [&user, &server, &password] {

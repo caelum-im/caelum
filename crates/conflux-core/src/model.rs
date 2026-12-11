@@ -227,6 +227,89 @@ pub struct Message {
     /// Reactions in the order they were first added.
     pub reactions: Vec<Reaction>,
     pub reply_to: Option<ReplyPreview>,
+    /// A file sent with the message; `body` is then its caption, if any.
+    pub attachment: Option<Attachment>,
+}
+
+impl Message {
+    /// One line for conversation lists and reply quotes: the text, or a
+    /// summary of the attachment when there is no caption.
+    pub fn preview(&self) -> String {
+        match &self.attachment {
+            Some(attachment) if self.body.is_empty() => attachment.summary(),
+            _ => self.body.clone(),
+        }
+    }
+}
+
+/// What kind of file an attachment is, for how to show it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttachmentKind {
+    Image,
+    Video,
+    Audio,
+    File,
+}
+
+impl AttachmentKind {
+    /// The kind of a file with this MIME type.
+    pub fn from_mime(mime: &str) -> Self {
+        match mime.split('/').next() {
+            Some("image") => AttachmentKind::Image,
+            Some("video") => AttachmentKind::Video,
+            Some("audio") => AttachmentKind::Audio,
+            _ => AttachmentKind::File,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AttachmentKind::Image => "Image",
+            AttachmentKind::Video => "Video",
+            AttachmentKind::Audio => "Audio",
+            AttachmentKind::File => "File",
+        }
+    }
+}
+
+/// A file attached to a message. The backend that made the message knows
+/// how to fetch its content (`FetchMedia`, `SaveMedia`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Attachment {
+    pub kind: AttachmentKind,
+    /// File name, for display and as the suggested name when saving.
+    pub name: String,
+    pub mime: Option<String>,
+    /// Size in bytes, when known.
+    pub size: Option<u64>,
+    /// Width and height in pixels of an image or video, when known.
+    pub dimensions: Option<(u32, u32)>,
+}
+
+impl Attachment {
+    /// One line for conversation previews, such as "Image: cat.png".
+    pub fn summary(&self) -> String {
+        format!("{}: {}", self.kind.label(), self.name)
+    }
+}
+
+/// "1.5 MB" and the like, for file sizes.
+pub fn format_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if bytes < 1000 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64 / 1000.0;
+    let mut unit = 0;
+    while value >= 1000.0 && unit + 1 < UNITS.len() {
+        value /= 1000.0;
+        unit += 1;
+    }
+    if value < 10.0 {
+        format!("{value:.1} {}", UNITS[unit])
+    } else {
+        format!("{value:.0} {}", UNITS[unit])
+    }
 }
 
 impl Message {
@@ -250,6 +333,7 @@ impl Message {
             edited: false,
             reactions: Vec::new(),
             reply_to: None,
+            attachment: None,
         }
     }
 }

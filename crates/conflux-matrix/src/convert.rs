@@ -3,11 +3,14 @@
 use std::sync::Arc;
 
 use conflux_core::{
-    Conversation, ConversationKind, Message, MessageKind, MessageState, Reaction, ReplyPreview,
+    Attachment, AttachmentKind, Conversation, ConversationKind, Message, MessageKind, MessageState,
+    Reaction, ReplyPreview,
 };
 use matrix_sdk::Room;
+use matrix_sdk::media::{MediaFormat, MediaRequestParameters, MediaThumbnailSettings};
+use matrix_sdk::ruma::events::room::MediaSource;
 use matrix_sdk::ruma::events::room::message::MessageType;
-use matrix_sdk::ruma::{OwnedEventId, UserId};
+use matrix_sdk::ruma::{OwnedEventId, UInt, UserId};
 use matrix_sdk_ui::timeline::{
     EventSendState, EventTimelineItem, MsgLikeKind, Profile, TimelineDetails, TimelineItem,
     TimelineItemContent,
@@ -61,7 +64,7 @@ pub fn messages(items: &[Arc<TimelineItem>], own: &UserId) -> Vec<Message> {
 /// not show (date dividers, read markers, state events).
 pub fn message(item: &TimelineItem, own: &UserId) -> Option<Message> {
     let event = item.as_event()?;
-    let (kind, body, edited) = content(event.content())?;
+    let (kind, body, edited, attachment) = content(event.content())?;
     Some(Message {
         id: item.unique_id().0.clone(),
         sender_id: event.sender().to_string(),
@@ -83,6 +86,7 @@ pub fn message(item: &TimelineItem, own: &UserId) -> Option<Message> {
             })
             .collect(),
         reply_to: reply_preview(event),
+        attachment,
     })
 }
 
@@ -92,7 +96,10 @@ fn reply_preview(event: &EventTimelineItem) -> Option<ReplyPreview> {
         TimelineDetails::Ready(original) => ReplyPreview {
             sender_name: sender_name(&original.sender, &original.sender_profile),
             body: content(&original.content)
-                .map(|(_, body, _)| body)
+                .map(|(_, body, _, attachment)| match attachment {
+                    Some(a) if body.is_empty() => a.summary(),
+                    _ => body,
+                })
                 .unwrap_or_else(|| "Message".to_owned()),
         },
         TimelineDetails::Error(_) => ReplyPreview {
@@ -140,43 +147,165 @@ fn send_state(event: &EventTimelineItem) -> MessageState {
     }
 }
 
-fn content(content: &TimelineItemContent) -> Option<(MessageKind, String, bool)> {
+type Content = (MessageKind, String, bool, Option<Attachment>);
+
+fn content(content: &TimelineItemContent) -> Option<Content> {
     let TimelineItemContent::MsgLike(msg_like) = content else {
         return None;
     };
     Some(match &msg_like.kind {
         MsgLikeKind::Message(message) => {
-            let (kind, body) = message_type(message.msgtype());
-            (kind, body, message.is_edited())
+            let (kind, body, attachment) = message_type(message.msgtype());
+            (kind, body, message.is_edited(), attachment)
         }
-        MsgLikeKind::Redacted => (MessageKind::Redacted, "Message deleted".to_owned(), false),
+        MsgLikeKind::Redacted => (
+            MessageKind::Redacted,
+            "Message deleted".to_owned(),
+            false,
+            None,
+        ),
         MsgLikeKind::UnableToDecrypt(_) => (
             MessageKind::Undecryptable,
             "Unable to decrypt this message yet".to_owned(),
             false,
+            None,
         ),
-        MsgLikeKind::Sticker(_) => (MessageKind::Unsupported, "Sticker".to_owned(), false),
-        MsgLikeKind::Poll(_) => (MessageKind::Unsupported, "Poll".to_owned(), false),
+        MsgLikeKind::Sticker(_) => (MessageKind::Unsupported, "Sticker".to_owned(), false, None),
+        MsgLikeKind::Poll(_) => (MessageKind::Unsupported, "Poll".to_owned(), false, None),
         _ => (
             MessageKind::Unsupported,
             "Unsupported message".to_owned(),
             false,
+            None,
         ),
     })
 }
 
-pub fn message_type(msgtype: &MessageType) -> (MessageKind, String) {
+/// The kind and text of a message, and its attachment. A media message's
+/// text is its caption: empty when the body is only the file name.
+pub fn message_type(msgtype: &MessageType) -> (MessageKind, String, Option<Attachment>) {
+    let media = |kind, filename: &str, caption: Option<&str>, mime, size, dimensions| {
+        (
+            MessageKind::Text,
+            caption.unwrap_or_default().to_owned(),
+            Some(Attachment {
+                kind,
+                name: filename.to_owned(),
+                mime,
+                size,
+                dimensions,
+            }),
+        )
+    };
+    let uint = |n: Option<UInt>| n.map(u64::from);
+    let pixels =
+        |w: Option<UInt>, h: Option<UInt>| Some((u32::try_from(w?).ok()?, u32::try_from(h?).ok()?));
     match msgtype {
-        MessageType::Text(t) => (MessageKind::Text, t.body.clone()),
-        MessageType::Notice(n) => (MessageKind::Notice, n.body.clone()),
-        MessageType::Emote(e) => (MessageKind::Emote, e.body.clone()),
-        MessageType::Image(i) => (MessageKind::Unsupported, format!("Image: {}", i.body)),
-        MessageType::Video(v) => (MessageKind::Unsupported, format!("Video: {}", v.body)),
-        MessageType::Audio(a) => (MessageKind::Unsupported, format!("Audio: {}", a.body)),
-        MessageType::File(f) => (MessageKind::Unsupported, format!("File: {}", f.body)),
-        MessageType::Location(l) => (MessageKind::Unsupported, format!("Location: {}", l.body)),
-        other => (MessageKind::Unsupported, other.body().to_owned()),
+        MessageType::Text(t) => (MessageKind::Text, t.body.clone(), None),
+        MessageType::Notice(n) => (MessageKind::Notice, n.body.clone(), None),
+        MessageType::Emote(e) => (MessageKind::Emote, e.body.clone(), None),
+        MessageType::Image(i) => {
+            let info = i.info.as_deref();
+            media(
+                AttachmentKind::Image,
+                i.filename(),
+                i.caption(),
+                info.and_then(|i| i.mimetype.clone()),
+                uint(info.and_then(|i| i.size)),
+                info.and_then(|i| pixels(i.width, i.height)),
+            )
+        }
+        MessageType::Video(v) => {
+            let info = v.info.as_deref();
+            media(
+                AttachmentKind::Video,
+                v.filename(),
+                v.caption(),
+                info.and_then(|i| i.mimetype.clone()),
+                uint(info.and_then(|i| i.size)),
+                info.and_then(|i| pixels(i.width, i.height)),
+            )
+        }
+        MessageType::Audio(a) => {
+            let info = a.info.as_deref();
+            media(
+                AttachmentKind::Audio,
+                a.filename(),
+                a.caption(),
+                info.and_then(|i| i.mimetype.clone()),
+                uint(info.and_then(|i| i.size)),
+                None,
+            )
+        }
+        MessageType::File(f) => {
+            let info = f.info.as_deref();
+            media(
+                AttachmentKind::File,
+                f.filename(),
+                f.caption(),
+                info.and_then(|i| i.mimetype.clone()),
+                uint(info.and_then(|i| i.size)),
+                None,
+            )
+        }
+        MessageType::Location(l) => (
+            MessageKind::Unsupported,
+            format!("Location: {}", l.body),
+            None,
+        ),
+        other => (MessageKind::Unsupported, other.body().to_owned(), None),
     }
+}
+
+/// Longest side of the thumbnails Conflux asks the server for.
+const THUMBNAIL_SIZE: u32 = 800;
+
+/// How to download a media message's file, or a thumbnail of an image.
+/// Encrypted images have no server thumbnails, so without one from the
+/// sender the whole file is fetched.
+pub fn media_request(msgtype: &MessageType, thumbnail: bool) -> Option<MediaRequestParameters> {
+    let (source, sender_thumbnail, image) = match msgtype {
+        MessageType::Image(i) => (
+            &i.source,
+            i.info.as_ref().and_then(|i| i.thumbnail_source.clone()),
+            true,
+        ),
+        MessageType::Video(v) => (
+            &v.source,
+            v.info.as_ref().and_then(|i| i.thumbnail_source.clone()),
+            false,
+        ),
+        MessageType::Audio(a) => (&a.source, None, false),
+        MessageType::File(f) => (
+            &f.source,
+            f.info.as_ref().and_then(|i| i.thumbnail_source.clone()),
+            false,
+        ),
+        _ => return None,
+    };
+    let file = |source: MediaSource| MediaRequestParameters {
+        source,
+        format: MediaFormat::File,
+    };
+    if !thumbnail {
+        return Some(file(source.clone()));
+    }
+    if let Some(sender_thumbnail) = sender_thumbnail {
+        return Some(file(sender_thumbnail));
+    }
+    if !image {
+        return None;
+    }
+    Some(match source {
+        MediaSource::Plain(_) => MediaRequestParameters {
+            source: source.clone(),
+            format: MediaFormat::Thumbnail(MediaThumbnailSettings::new(
+                THUMBNAIL_SIZE.into(),
+                THUMBNAIL_SIZE.into(),
+            )),
+        },
+        MediaSource::Encrypted(_) => file(source.clone()),
+    })
 }
 
 #[cfg(test)]
@@ -188,14 +317,14 @@ mod tests {
 
     #[test]
     fn text_types_map_to_kinds() {
-        let (kind, body) =
+        let (kind, body, _) =
             message_type(&MessageType::Text(TextMessageEventContent::plain("hello")));
         assert_eq!((kind, body.as_str()), (MessageKind::Text, "hello"));
-        let (kind, _) = message_type(&MessageType::Notice(NoticeMessageEventContent::plain(
+        let (kind, _, _) = message_type(&MessageType::Notice(NoticeMessageEventContent::plain(
             "bot",
         )));
         assert_eq!(kind, MessageKind::Notice);
-        let (kind, body) = message_type(&MessageType::Emote(EmoteMessageEventContent::plain(
+        let (kind, body, _) = message_type(&MessageType::Emote(EmoteMessageEventContent::plain(
             "waves",
         )));
         assert_eq!((kind, body.as_str()), (MessageKind::Emote, "waves"));

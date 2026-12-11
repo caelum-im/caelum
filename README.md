@@ -24,6 +24,8 @@ and Android. Written in Rust with [GPUI](https://www.gpui.rs/),
   - Simplified Sliding Sync (MSC4186) room list.
   - Timelines with scroll-back.
   - Markdown sending.
+  - Images in the timeline, and sending files and images (encrypted in
+    encrypted rooms).
   - Reactions (MSC2677), replies, and editing and deleting your own
     messages: tap or click a message for its actions.
   - Read receipts, shown as ticks on your messages, and typing
@@ -40,6 +42,8 @@ and Android. Written in Rust with [GPUI](https://www.gpui.rs/),
   - Group chats (MUC).
   - Reactions (XEP-0444), replies (XEP-0461), corrections (XEP-0308) and
     retractions (XEP-0424), from a message's actions.
+  - Shared images in the timeline, and sending files through HTTP File
+    Upload (XEP-0363).
   - Message Carbons, so messages sent from other clients show up too.
   - History from the server archive (MAM).
   - Stream Management.
@@ -186,7 +190,9 @@ cargo run -p conflux-ui --features demo --example screenshots -- docs/screenshot
   locally.
 - **Read state:** messages are marked read whenever their conversation is
   open, even if the window is in the background.
-- **No media:** images, files and voice messages show as a placeholder line.
+- **Media:** images show in the timeline, but video and audio do not play,
+  and there are no voice messages. On Android, received files cannot be
+  saved yet, because gpui-mobile has no save dialog there.
 - **Android secrets:** the Keystore key does not leave the device. If the
   app's data is moved to another device, its accounts must sign in again.
 - **Android TLS:** certificates are checked against the bundled Mozilla
@@ -200,9 +206,10 @@ cargo run -p conflux-ui --features demo --example screenshots -- docs/screenshot
 ## License
 
 Conflux is licensed under the [GNU General Public License v3.0 or later](LICENSE).
-The vendored `GpuiInputActivity.java` comes from gpui-mobile, which offers
-GPL-3.0-or-later among its licences. Conflux uses it under that licence, with
-the changes listed in the header of that file.
+The vendored `GpuiInputActivity.java` and `GpuiPathPicker.java` come from
+gpui-mobile, which offers GPL-3.0-or-later among its licences. Conflux uses
+them under that licence; the changes to `GpuiInputActivity.java` are listed in
+the header of that file, and `GpuiPathPicker.java` is unchanged.
 Icons are from [Lucide](https://lucide.dev) (ISC licence), embedded through
 [gpui-icons](https://github.com/karyalabs/gpui-icons) (MIT). The Android app
 bundles [Noto Color Emoji](https://github.com/googlefonts/noto-emoji) (SIL

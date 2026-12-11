@@ -38,6 +38,8 @@ struct Record {
     stanza_id: Option<String>,
     room_id: Option<String>,
     reply: Option<ReplyRef>,
+    /// Where the attachment can be downloaded.
+    media_url: Option<String>,
     /// When the correction now shown was sent.
     corrected_at: i64,
     /// Each sender's reactions and when they set them, in the order the
@@ -111,6 +113,22 @@ impl Timelines {
         Some(conversation.render(id, own_sender))
     }
 
+    /// Where a message's attachment can be downloaded.
+    pub fn media_url(&self, conversation: &BareJid, id: &str) -> Option<String> {
+        self.record(conversation, id)?.media_url.clone()
+    }
+
+    /// Records where an own upload can be downloaded once it is sent.
+    pub fn set_media_url(&mut self, conversation: &BareJid, id: &str, url: String) {
+        if let Some(record) = self
+            .conversations
+            .get_mut(conversation)
+            .and_then(|c| c.records.get_mut(id))
+        {
+            record.media_url = Some(url);
+        }
+    }
+
     pub fn get(&self, conversation: &BareJid, id: &str) -> Option<&Message> {
         Some(&self.record(conversation, id)?.message)
     }
@@ -169,6 +187,7 @@ impl Conversation {
             let record = self.records.get_mut(&id).expect("indexed record");
             record.stanza_id = record.stanza_id.take().or(parsed.stanza_id);
             record.room_id = record.room_id.take().or(parsed.room_id);
+            record.media_url = record.media_url.take().or(parsed.media_url);
             if matches!(
                 record.message.state,
                 MessageState::Sending | MessageState::Failed
@@ -200,6 +219,7 @@ impl Conversation {
                 stanza_id: parsed.stanza_id,
                 room_id: parsed.room_id,
                 reply: parsed.reply,
+                media_url: parsed.media_url,
                 corrected_at: i64::MIN,
                 reactions: Vec::new(),
             },
@@ -322,7 +342,7 @@ impl Conversation {
             match (original, &reply.quote) {
                 (Some(original), _) => ReplyPreview {
                     sender_name: original.message.sender_name.clone(),
-                    body: original.message.body.clone(),
+                    body: original.message.preview(),
                 },
                 (None, Some(quote)) => ReplyPreview {
                     sender_name: String::new(),
@@ -357,6 +377,7 @@ mod tests {
             stanza_id: Some(id.to_owned()),
             room_id: None,
             reply: None,
+            media_url: None,
         }
     }
 

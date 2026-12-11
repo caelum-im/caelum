@@ -19,6 +19,7 @@ matrix-sdk = { workspace = true, features = ["e2e-encryption", "automatic-room-k
 matrix-sdk-ui = { workspace = true, features = ["rustls-aws-lc-rs"] }
 eyeball-im = "0.9.1"
 getrandom = "0.3"
+mime = "0.3"
 
 # reqwest's platform verifier needs a JNI-initialised Java helper on Android;
 # use Mozilla's root store there instead.

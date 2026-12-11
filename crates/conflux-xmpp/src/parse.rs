@@ -13,7 +13,7 @@
 //! Replies (XEP-0461) refer to their original and carry a quote as
 //! fallback (XEP-0428), which is cut from the body.
 
-use conflux_core::{Message, MessageKind, MessageState, now_ms};
+use conflux_core::{Attachment, AttachmentKind, Message, MessageKind, MessageState, now_ms};
 use tokio_xmpp::jid::BareJid;
 use tokio_xmpp::minidom::Element;
 use tokio_xmpp::parsers::carbons;
@@ -24,6 +24,7 @@ use tokio_xmpp::parsers::forwarding::Forwarded;
 use tokio_xmpp::parsers::mam;
 use tokio_xmpp::parsers::message::{Message as XmppMessage, MessageType};
 use tokio_xmpp::parsers::message_correct::Replace;
+use tokio_xmpp::parsers::oob::Oob;
 use tokio_xmpp::parsers::reactions::Reactions;
 use tokio_xmpp::parsers::receipts;
 use tokio_xmpp::parsers::stanza_id::{OriginId, StanzaId};
@@ -123,6 +124,8 @@ pub struct Parsed {
     /// replies and retractions refer to messages by it.
     pub room_id: Option<String>,
     pub reply: Option<ReplyRef>,
+    /// Where the attachment can be downloaded (XEP-0066).
+    pub media_url: Option<String>,
 }
 
 /// What a message does.
@@ -176,6 +179,14 @@ pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
         Some((id, ranges)) if action == Action::New => {
             let (body, quote) = cut_fallback(&body, &ranges);
             (body, Some(ReplyRef { id, quote }))
+        }
+        _ => (body, None),
+    };
+    // A file shared by URL (XEP-0066), as HTTP File Upload senders do: the
+    // body repeats the URL for clients that cannot show the file.
+    let (body, media) = match media(&message.payloads, &body) {
+        Some((url, attachment)) if action == Action::New => {
+            (String::new(), Some((url, attachment)))
         }
         _ => (body, None),
     };
@@ -260,6 +271,7 @@ pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
         stanza_id: attribute_id,
         room_id,
         reply,
+        media_url: media.as_ref().map(|(url, _)| url.clone()),
         message: Message {
             id,
             sender_id,
@@ -273,8 +285,62 @@ pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
             edited: false,
             reactions: Vec::new(),
             reply_to: None,
+            attachment: media.map(|(_, attachment)| attachment),
         },
     })
+}
+
+/// The attachment of a message whose body is just an out-of-band URL.
+fn media(payloads: &[Element], body: &str) -> Option<(String, Attachment)> {
+    let oob = payloads
+        .iter()
+        .find_map(|p| Oob::try_from(p.clone()).ok())?;
+    let url = oob.url.trim();
+    if url != body.trim() || !(url.starts_with("https://") || url.starts_with("http://")) {
+        return None;
+    }
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let name = path
+        .rsplit('/')
+        .next()
+        .filter(|n| !n.is_empty())
+        .map(percent_decode)
+        .unwrap_or_else(|| "file".to_owned());
+    let mime = conflux_core::media::guess_mime(&name);
+    let kind = mime
+        .as_deref()
+        .map(AttachmentKind::from_mime)
+        .unwrap_or(AttachmentKind::File);
+    Some((
+        url.to_owned(),
+        Attachment {
+            kind,
+            name,
+            mime,
+            size: None,
+            dimensions: None,
+        },
+    ))
+}
+
+/// Decodes `%XX` escapes in a URL path segment, keeping invalid ones.
+fn percent_decode(segment: &str) -> String {
+    let bytes = segment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let Some(hex) = segment.get(i + 1..i + 3)
+            && let Ok(byte) = u8::from_str_radix(hex, 16)
+        {
+            out.push(byte);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn action(payloads: &[Element]) -> Action {
@@ -689,6 +755,34 @@ mod tests {
         assert_eq!(parsed.room_id.as_deref(), Some("sid-7"));
         assert_eq!(parsed.stanza_id.as_deref(), Some("a1"));
         assert_eq!(parsed.message.id, "sid-7");
+    }
+
+    #[test]
+    fn shared_files_become_attachments() {
+        let parsed = run(
+            "<message xmlns='jabber:client' type='chat' from='friend@example.org/a' id='f1'>
+               <body>https://upload.example.org/abc/My%20Cat.jpg</body>
+               <x xmlns='jabber:x:oob'><url>https://upload.example.org/abc/My%20Cat.jpg</url></x>
+             </message>",
+        )
+        .unwrap();
+        let attachment = parsed.message.attachment.unwrap();
+        assert_eq!(attachment.kind, AttachmentKind::Image);
+        assert_eq!(attachment.name, "My Cat.jpg");
+        assert_eq!(parsed.message.body, "");
+        assert_eq!(
+            parsed.media_url.as_deref(),
+            Some("https://upload.example.org/abc/My%20Cat.jpg")
+        );
+        // A link with other text is just a link.
+        let link = run(
+            "<message xmlns='jabber:client' type='chat' from='friend@example.org/a' id='f2'>
+               <body>look: https://example.org/a.png</body>
+               <x xmlns='jabber:x:oob'><url>https://example.org/a.png</url></x>
+             </message>",
+        )
+        .unwrap();
+        assert!(link.message.attachment.is_none());
     }
 
     #[test]

@@ -35,7 +35,7 @@ because the SDK could.
 | Typing notifications (`m.typing`) | ✅ | 0.1.0 | Shows who is typing in the open room. Sends typing while the composer has text, and stops after 5 s without a keystroke, on send, or when the room closes. |
 | Rich replies (`m.in_reply_to`) | ✅ | 0.1.0 | Shows the quoted sender and text above a reply, and fetches the original when it is not loaded. Reply from a message's actions (tap or click the message). |
 | Room membership | 🟡 | 0.1.0 | Joined rooms are listed. Joins by alias or ID. No invites, leave or knock. |
-| Media (images, files, voice, video) | 📅 | | Shown as a placeholder line, for example "Image: name.png". |
+| Media (`m.image`, `m.file`, `m.video`, `m.audio`) | 🟡 | 0.1.0 | Images show in the timeline, from a server thumbnail, or from the sender's thumbnail or the whole file when encrypted. Other files show their name and size and can be saved (not yet on Android). Sending picks a file and uploads it through the send queue, encrypted in encrypted rooms, with the size and an image's dimensions. Not yet: playing video or audio, voice messages, captions on sent files, or thumbnails for sent images. |
 
 ## MSCs
 
@@ -45,8 +45,8 @@ because the SDK could.
 | [MSC2676](https://github.com/matrix-org/matrix-spec-proposals/pull/2676) | Message editing | ✅ | 0.1.0 | Edits are applied and the message is marked "edited". Own text messages can be edited from their actions; the new text is sent as Markdown. |
 | [MSC3575](https://github.com/matrix-org/matrix-spec-proposals/pull/3575) | Sliding Sync (proxy) | ❌ | | Replaced by MSC4186. |
 | [MSC3967](https://github.com/matrix-org/matrix-spec-proposals/pull/3967) | No password prompt for the first cross-signing key upload | ✅ | 0.1.0 | Automatic cross-signing setup relies on it. On servers without it, set up cross-signing in another client first. |
-| [MSC3916](https://github.com/matrix-org/matrix-spec-proposals/pull/3916) | Authenticated media | 📅 | | Comes with media support. The SDK already uses the authenticated endpoints. |
-| [MSC2246](https://github.com/matrix-org/matrix-spec-proposals/pull/2246) | Asynchronous media uploads | 📅 | | With media support. |
+| [MSC3916](https://github.com/matrix-org/matrix-spec-proposals/pull/3916) | Authenticated media | ✅ | 0.1.0 | Downloads and thumbnails use the authenticated endpoints when the server supports them, through the SDK. |
+| [MSC2246](https://github.com/matrix-org/matrix-spec-proposals/pull/2246) | Asynchronous media uploads | 📅 | | Uploads are sent whole before the event. |
 | [MSC2677](https://github.com/matrix-org/matrix-spec-proposals/pull/2677) | Annotations and reactions | 🟡 | 0.1.0 | Reactions show under a message with their counts, and the user's own are highlighted. Tapping one adds or removes the user's reaction. A message's actions offer six quick reactions; there is no full emoji picker yet. Other annotation types are ignored. |
 | [MSC2781](https://github.com/matrix-org/matrix-spec-proposals/pull/2781) | Remove reply fallbacks (rich replies) | ✅ | 0.1.0 | Replies are sent without a fallback. The SDK strips fallbacks from replies other clients send. |
 | [MSC3440](https://github.com/matrix-org/matrix-spec-proposals/pull/3440) | Threading | 📅 | | |

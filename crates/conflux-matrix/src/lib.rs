@@ -14,28 +14,33 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result, anyhow};
 use conflux_core::{
-    BackendCommand, BackendContext, BackendEvent, ConversationId, EncryptionStatus, EventSink,
-    LoginRequest, Protocol, StartMode, Storage, StoredAccount, VerificationStage, secret_keys,
+    AttachmentKind, BackendCommand, BackendContext, BackendEvent, ConversationId, EncryptionStatus,
+    EventSink, LocalFile, LoginRequest, Protocol, StartMode, Storage, StoredAccount,
+    VerificationStage, secret_keys,
 };
 use eyeball_im::Vector;
 use futures_util::StreamExt as _;
+use matrix_sdk::attachment::{AttachmentInfo, BaseFileInfo, BaseImageInfo};
 use matrix_sdk::authentication::matrix::MatrixSession;
 use matrix_sdk::encryption::recovery::RecoveryError;
 use matrix_sdk::encryption::secret_storage::SecretStorageError;
 use matrix_sdk::encryption::verification::{VerificationRequest, VerificationRequestState};
 use matrix_sdk::encryption::{BackupDownloadStrategy, EncryptionSettings};
 use matrix_sdk::event_handler::EventHandlerHandle;
+use matrix_sdk::media::MediaRequestParameters;
 use matrix_sdk::room::edit::EditedContent;
 use matrix_sdk::ruma::api::client::receipt::create_receipt::v3::ReceiptType;
 use matrix_sdk::ruma::events::key::verification::request::ToDeviceKeyVerificationRequestEvent;
 use matrix_sdk::ruma::events::room::message::{
     MessageType, RoomMessageEventContent, RoomMessageEventContentWithoutRelation,
 };
-use matrix_sdk::ruma::{OwnedRoomId, OwnedUserId, RoomOrAliasId, UserId};
+use matrix_sdk::ruma::{OwnedRoomId, OwnedUserId, RoomOrAliasId, UInt, UserId};
 use matrix_sdk::{Client, Room};
 use matrix_sdk_ui::room_list_service::filters::new_filter_non_left;
 use matrix_sdk_ui::sync_service::{self, SyncService};
-use matrix_sdk_ui::timeline::{EventTimelineItem, RoomExt as _, Timeline, TimelineItem};
+use matrix_sdk_ui::timeline::{
+    AttachmentConfig, EventTimelineItem, RoomExt as _, Timeline, TimelineItem,
+};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -385,6 +390,83 @@ impl Session {
                 let event = find_event(&timeline, &message_id).await?;
                 timeline.toggle_reaction(&event.identifier(), &key).await?;
             }
+            BackendCommand::SendFile { conversation, path } => {
+                let timeline = self.timeline(&conversation).await?;
+                let file = LocalFile::read(&path)?;
+                let mime: mime::Mime = file.mime.parse().unwrap_or(mime::APPLICATION_OCTET_STREAM);
+                let size = UInt::try_from(file.size).ok();
+                let config = AttachmentConfig {
+                    info: Some(match file.kind {
+                        AttachmentKind::Image => AttachmentInfo::Image(BaseImageInfo {
+                            width: file.dimensions.map(|(w, _)| w.into()),
+                            height: file.dimensions.map(|(_, h)| h.into()),
+                            size,
+                            ..Default::default()
+                        }),
+                        _ => AttachmentInfo::File(BaseFileInfo { size }),
+                    }),
+                    ..Default::default()
+                };
+                let events = self.ctx.events.clone();
+                // Uploading can take a while; the local echo shows meanwhile.
+                tokio::spawn(async move {
+                    let send = timeline
+                        .send_attachment(path, mime, config)
+                        .use_send_queue();
+                    if let Err(e) = send.await {
+                        events.error(format!("Could not send {}: {e}", file.name));
+                    }
+                });
+            }
+            BackendCommand::FetchMedia {
+                conversation,
+                message_id,
+                thumbnail,
+            } => {
+                let request = self
+                    .media_request(&conversation, &message_id, thumbnail)
+                    .await;
+                let client = self.client.clone();
+                let events = self.ctx.events.clone();
+                tokio::spawn(async move {
+                    let result = match request {
+                        Ok(request) => client
+                            .media()
+                            .get_media_content(&request, true)
+                            .await
+                            .map(Arc::new)
+                            .map_err(|e| e.to_string()),
+                        Err(e) => Err(format!("{e:#}")),
+                    };
+                    events.send(BackendEvent::Media {
+                        conversation,
+                        message_id,
+                        thumbnail,
+                        result,
+                    });
+                });
+            }
+            BackendCommand::SaveMedia {
+                conversation,
+                message_id,
+                path,
+            } => {
+                let request = self
+                    .media_request(&conversation, &message_id, false)
+                    .await?;
+                let client = self.client.clone();
+                let events = self.ctx.events.clone();
+                tokio::spawn(async move {
+                    let saved = async {
+                        let bytes = client.media().get_media_content(&request, true).await?;
+                        tokio::fs::write(&path, bytes).await?;
+                        anyhow::Ok(())
+                    };
+                    if let Err(e) = saved.await {
+                        events.error(format!("Could not save the file: {e:#}"));
+                    }
+                });
+            }
             BackendCommand::EditMessage {
                 conversation,
                 message_id,
@@ -708,6 +790,25 @@ async fn message_count(timeline: &Timeline) -> usize {
 }
 
 /// The event behind a message id the UI holds.
+impl Session {
+    /// How to download the attachment of a message in an open room.
+    async fn media_request(
+        &mut self,
+        conversation: &ConversationId,
+        message_id: &str,
+        thumbnail: bool,
+    ) -> Result<MediaRequestParameters> {
+        let timeline = self.timeline(conversation).await?;
+        let event = find_event(&timeline, message_id).await?;
+        let message = event
+            .content()
+            .as_message()
+            .ok_or_else(|| anyhow!("that message has no attachment"))?;
+        convert::media_request(message.msgtype(), thumbnail)
+            .ok_or_else(|| anyhow!("that message has no attachment"))
+    }
+}
+
 async fn find_event(timeline: &Timeline, message_id: &str) -> Result<EventTimelineItem> {
     timeline
         .items()
