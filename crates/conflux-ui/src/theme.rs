@@ -125,6 +125,28 @@ impl Palette {
         color
     }
 
+    /// The dot color for a contact's availability.
+    pub fn presence(&self, presence: conflux_core::Presence) -> Hsla {
+        use conflux_core::Presence;
+        match presence {
+            Presence::Online => hsla(142.0 / 360.0, 0.6, 0.42, 1.0),
+            Presence::Away => hsla(38.0 / 360.0, 0.92, 0.5, 1.0),
+            Presence::Busy => self.destructive,
+            Presence::Offline => self.muted_foreground,
+        }
+    }
+
+    /// The color of the "read" ticks on an own message's bubble, which uses
+    /// the primary color: a light blue on the dark light-theme primary, a
+    /// deeper blue on the light dark-theme one.
+    pub fn read_receipt(&self) -> Hsla {
+        if self.dark {
+            hsla(212.0 / 360.0, 0.85, 0.45, 1.0)
+        } else {
+            hsla(200.0 / 360.0, 0.9, 0.72, 1.0)
+        }
+    }
+
     /// Matrix green and XMPP blue, for the small protocol badges.
     pub fn protocol(&self, protocol: conflux_core::Protocol) -> Hsla {
         match protocol {

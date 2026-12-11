@@ -66,7 +66,6 @@ pub fn button(
         .child(label)
 }
 
-/// A square icon-sized button with a short glyph label.
 /// A square button showing `icon` in the foreground color.
 pub fn icon_button(
     id: impl Into<ElementId>,
@@ -206,6 +205,34 @@ pub fn avatar(seed: &str, name: &str, size: f32, palette: &Palette) -> impl Into
         .when(size < 40., |d| d.text_sm())
         .font_weight(FontWeight::SEMIBOLD)
         .child(initials)
+}
+
+/// A colored dot over the bottom-right of an avatar of `size`, for presence.
+pub fn with_status_dot(
+    avatar: impl IntoElement,
+    size: f32,
+    color: Option<Hsla>,
+    ring: Hsla,
+) -> impl IntoElement {
+    let dot = (size * 0.32).max(10.);
+    div()
+        .relative()
+        .flex_none()
+        .size(px(size))
+        .child(avatar)
+        .when_some(color, |d, color| {
+            d.child(
+                div()
+                    .absolute()
+                    .bottom(px(-1.))
+                    .right(px(-1.))
+                    .size(px(dot))
+                    .rounded_full()
+                    .border_2()
+                    .border_color(ring)
+                    .bg(color),
+            )
+        })
 }
 
 /// A small pill, e.g. for unread counts and protocol tags.

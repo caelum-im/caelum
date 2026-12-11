@@ -19,6 +19,29 @@ impl Protocol {
             Protocol::Xmpp => "XMPP",
         }
     }
+
+    /// What the UI may offer for this protocol's messages.
+    pub fn features(self) -> Features {
+        match self {
+            Protocol::Matrix => Features {
+                reactions: true,
+                replies: true,
+            },
+            Protocol::Xmpp => Features {
+                reactions: false,
+                replies: false,
+            },
+        }
+    }
+}
+
+/// Message actions a backend implements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Features {
+    /// Reacting with an emoji: Matrix annotations (MSC2677).
+    pub reactions: bool,
+    /// Replying to a message.
+    pub replies: bool,
 }
 
 /// Local identifier of an account. It is assigned when the account is added
@@ -76,6 +99,9 @@ pub struct Conversation {
     /// Milliseconds since the Unix epoch of the latest activity, for sorting.
     pub last_activity_ms: Option<i64>,
     pub encrypted: bool,
+    /// The contact's availability, for one-to-one chats whose protocol
+    /// shares it with us; `None` when unknown.
+    pub presence: Option<Presence>,
 }
 
 impl Conversation {
@@ -88,16 +114,69 @@ impl Conversation {
             last_message: None,
             last_activity_ms: None,
             encrypted: false,
+            presence: None,
         }
     }
 }
 
+/// A contact's availability, from the most available of their devices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Presence {
+    Offline,
+    /// Away or extended away.
+    Away,
+    /// Do not disturb.
+    Busy,
+    Online,
+}
+
+impl Presence {
+    pub fn label(self) -> &'static str {
+        match self {
+            Presence::Online => "Online",
+            Presence::Away => "Away",
+            Presence::Busy => "Busy",
+            Presence::Offline => "Offline",
+        }
+    }
+}
+
+/// How far a message got. For own messages the last two come from the
+/// recipient: a delivery receipt, then a read receipt or chat marker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MessageState {
     /// Local echo, not yet acknowledged by the server.
     Sending,
     Sent,
+    /// The recipient's client received it.
+    Delivered,
+    /// The recipient has seen it.
+    Read,
     Failed,
+}
+
+impl MessageState {
+    /// Whether a recipient confirmed this message.
+    pub fn is_receipt(self) -> bool {
+        matches!(self, MessageState::Delivered | MessageState::Read)
+    }
+}
+
+/// One emoji reaction to a message and who sent it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reaction {
+    pub key: String,
+    pub count: usize,
+    /// Whether the account's own user is among the senders.
+    pub own: bool,
+}
+
+/// The message a reply answers, as shown above the reply.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplyPreview {
+    pub sender_name: String,
+    /// The quoted text; a placeholder while the original is loading.
+    pub body: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,6 +205,9 @@ pub struct Message {
     pub kind: MessageKind,
     pub encrypted: bool,
     pub edited: bool,
+    /// Reactions in the order they were first added.
+    pub reactions: Vec<Reaction>,
+    pub reply_to: Option<ReplyPreview>,
 }
 
 impl Message {
@@ -147,6 +229,8 @@ impl Message {
             kind: MessageKind::Text,
             encrypted: false,
             edited: false,
+            reactions: Vec::new(),
+            reply_to: None,
         }
     }
 }

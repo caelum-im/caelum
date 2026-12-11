@@ -2,19 +2,21 @@
 //!
 //! One account is one [`run`] task holding one client connection. The
 //! client handles STARTTLS, SASL, resource binding, reconnection and Stream
-//! Management (XEP-0198); this module implements the IM layer: roster,
-//! one-to-one chat, Message Carbons, MAM history and MUC.
+//! Management (XEP-0198); this module implements the IM layer: roster and
+//! presence, one-to-one chat, Message Carbons, MAM history, MUC, chat
+//! states, delivery receipts and displayed markers.
 
 mod connector;
 mod parse;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow};
 use conflux_core::{
     BackendCommand, BackendContext, BackendEvent, Conversation, ConversationId, ConversationKind,
-    Message, MessageState, Protocol, StartMode, StoredAccount, now_ms, secret_keys,
+    Message, MessageState, Presence as Availability, Protocol, StartMode, StoredAccount, now_ms,
+    secret_keys,
 };
 use futures_util::StreamExt as _;
 use tokio::sync::mpsc;
@@ -22,15 +24,18 @@ use tokio_xmpp::connect::DnsConfig;
 use tokio_xmpp::jid::{BareJid, Jid};
 use tokio_xmpp::minidom::Element;
 use tokio_xmpp::parsers::carbons;
+use tokio_xmpp::parsers::chatstates::ChatState;
 use tokio_xmpp::parsers::data_forms::{DataForm, DataFormType, Field};
 use tokio_xmpp::parsers::disco::{DiscoInfoQuery, DiscoInfoResult, Identity};
+use tokio_xmpp::parsers::displayed_markers::{Displayed, Markable};
 use tokio_xmpp::parsers::iq::Iq;
 use tokio_xmpp::parsers::mam;
-use tokio_xmpp::parsers::message::{Id as MessageId, Lang, Message as XmppMessage};
+use tokio_xmpp::parsers::message::{Id as MessageId, Lang, Message as XmppMessage, MessageType};
 use tokio_xmpp::parsers::muc::muc::{History, Muc};
 use tokio_xmpp::parsers::muc::user::{MucUser, Status as MucStatus};
 use tokio_xmpp::parsers::ns;
-use tokio_xmpp::parsers::presence::{Presence, Type as PresenceType};
+use tokio_xmpp::parsers::presence::{Presence, Show, Type as PresenceType};
+use tokio_xmpp::parsers::receipts;
 use tokio_xmpp::parsers::roster::{Roster, Subscription};
 use tokio_xmpp::parsers::rsm::SetQuery;
 use tokio_xmpp::parsers::stanza_error::{DefinedCondition, ErrorType, StanzaError};
@@ -44,6 +49,11 @@ use crate::parse::{Envelope, ParseContext};
 const MAM_PAGE: usize = 30;
 /// How long a send may wait for the transport before it counts as failed.
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
+/// A "composing" chat state older than this is treated as stale: senders
+/// switch to "paused" after 30 s (XEP-0085 §5.2), unless they went away.
+const TYPING_EXPIRY: Duration = Duration::from_secs(40);
+/// Message Processing Hints (XEP-0334).
+const NS_HINTS: &str = "urn:xmpp:hints";
 
 /// Runs one XMPP account until it logs out, shuts down or the UI goes away.
 pub async fn run(ctx: BackendContext) {
@@ -105,6 +115,17 @@ struct Session {
     mam_iqs: HashMap<String, String>,
     /// Sent messages not yet confirmed, for error reporting.
     pending: HashMap<String, (BareJid, Message)>,
+    /// Roster subscription of each contact.
+    subscriptions: HashMap<BareJid, Subscription>,
+    /// The available resources of each contact, with their availability.
+    resources: HashMap<BareJid, HashMap<String, Availability>>,
+    /// Who is typing in each conversation, and since when.
+    typing: HashMap<BareJid, Vec<(String, Instant)>>,
+    /// The id of the latest markable message per conversation that has not
+    /// been marked displayed yet.
+    unmarked: HashMap<BareJid, String>,
+    /// The chat state last sent to each conversation.
+    sent_states: HashMap<BareJid, ChatState>,
     counter: u64,
 }
 
@@ -153,6 +174,11 @@ impl Session {
             mam_queries: HashMap::new(),
             mam_iqs: HashMap::new(),
             pending: HashMap::new(),
+            subscriptions: HashMap::new(),
+            resources: HashMap::new(),
+            typing: HashMap::new(),
+            unmarked: HashMap::new(),
+            sent_states: HashMap::new(),
             counter: 0,
         })
     }
@@ -169,8 +195,10 @@ impl Session {
                 );
             }
         }
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
         loop {
             tokio::select! {
+                _ = tick.tick() => self.expire_typing(),
                 event = self.client.next() => {
                     let Some(event) = event else { break };
                     match self.handle_event(event).await {
@@ -263,11 +291,23 @@ impl Session {
                 for room in self.rooms.values_mut() {
                     room.joined = false;
                 }
+                // Presence and typing are resent on the next stream.
+                self.resources.clear();
+                let contacts: Vec<BareJid> = self.roster.keys().cloned().collect();
+                for jid in contacts {
+                    self.update_presence(&jid);
+                }
+                for (jid, typing) in std::mem::take(&mut self.typing) {
+                    if !typing.is_empty() {
+                        self.send_typing(&jid);
+                    }
+                }
+                self.sent_states.clear();
                 self.ctx
                     .events
                     .send(BackendEvent::Disconnected(error.to_string()));
             }
-            Event::Stanza(Stanza::Message(message)) => self.on_message(message),
+            Event::Stanza(Stanza::Message(message)) => self.on_message(message).await?,
             Event::Stanza(Stanza::Iq(iq)) => self.on_iq(iq).await?,
             Event::Stanza(Stanza::Presence(presence)) => self.on_presence(presence),
         }
@@ -322,10 +362,10 @@ impl Session {
         Ok(())
     }
 
-    fn on_message(&mut self, message: XmppMessage) {
-        if message.type_ == tokio_xmpp::parsers::message::MessageType::Error {
+    async fn on_message(&mut self, message: XmppMessage) -> Result<()> {
+        if message.type_ == MessageType::Error {
             self.on_message_error(&message);
-            return;
+            return Ok(());
         }
         let unwrapped = parse::unwrap(message, &self.own);
         let mut archive_query = None;
@@ -335,12 +375,17 @@ impl Session {
         {
             // Only accept results for queries we made, from the archive we asked.
             let Some(query) = query_id.as_ref().and_then(|q| self.mam_queries.get(q)) else {
-                return;
+                return Ok(());
             };
             if &query.archive != archive {
-                return;
+                return Ok(());
             }
             archive_query = Some(query.conversation.clone());
+        }
+        match unwrapped.envelope {
+            Envelope::Live => self.on_signals(&unwrapped.message, true).await?,
+            Envelope::CarbonReceived => self.on_signals(&unwrapped.message, false).await?,
+            Envelope::CarbonSent | Envelope::Archive { .. } => {}
         }
         let live = unwrapped.envelope != Envelope::CarbonSent && archive_query.is_none();
         let rooms = &self.rooms;
@@ -353,12 +398,12 @@ impl Session {
             contact_name: &contact_name,
         };
         let Some(parsed) = parse::parse(unwrapped, &cx) else {
-            return;
+            return Ok(());
         };
         if let Some(expected) = &archive_query
             && *expected != parsed.conversation
         {
-            return;
+            return Ok(());
         }
         self.pending.remove(&parsed.message.id);
         let id = ConversationId(parsed.conversation.to_string());
@@ -369,6 +414,161 @@ impl Session {
             conversation: id,
             messages: vec![parsed.message],
         });
+        Ok(())
+    }
+
+    /// Handles chat states, receipts and markers of a received message.
+    /// `direct` is false for a carbon of a message another of our clients
+    /// received: that client answers the receipt request.
+    async fn on_signals(&mut self, message: &XmppMessage, direct: bool) -> Result<()> {
+        let signals = parse::signals(message);
+        let Some(from) = message.from.clone() else {
+            return Ok(());
+        };
+        let peer = from.to_bare();
+        let has_body = !message.bodies.is_empty();
+        let typing = match signals.chat_state {
+            Some(state) => Some(state == ChatState::Composing),
+            // A message ends composing even without a chat state.
+            None => has_body.then_some(false),
+        };
+        match message.type_ {
+            MessageType::Groupchat => {
+                let Some(room) = self.rooms.get(&peer) else {
+                    return Ok(());
+                };
+                let Some(nick) = from.resource().map(|r| r.to_string()) else {
+                    return Ok(());
+                };
+                if nick != room.nick
+                    && let Some(typing) = typing
+                {
+                    self.set_typing(&peer, nick, typing);
+                }
+            }
+            MessageType::Chat | MessageType::Normal => {
+                if peer == self.own || self.rooms.contains_key(&peer) {
+                    return Ok(());
+                }
+                if let Some(typing) = typing {
+                    let name = self.contact_name(&peer);
+                    self.set_typing(&peer, name, typing);
+                }
+                let conversation = ConversationId(peer.to_string());
+                if let Some(id) = signals.received {
+                    self.ctx.events.send(BackendEvent::Receipt {
+                        conversation: conversation.clone(),
+                        message_id: id,
+                        state: MessageState::Delivered,
+                    });
+                }
+                if let Some(id) = signals.displayed {
+                    self.ctx.events.send(BackendEvent::Receipt {
+                        conversation,
+                        message_id: id,
+                        state: MessageState::Read,
+                    });
+                }
+                let Some(id) = message.id.as_ref().filter(|_| has_body) else {
+                    return Ok(());
+                };
+                if signals.markable {
+                    self.unmarked.insert(peer.clone(), id.0.clone());
+                }
+                if direct && signals.wants_receipt && self.shares_presence(&peer) {
+                    let receipt = XmppMessage::chat(Some(from))
+                        .with_payload(receipts::Received { id: id.0.clone() });
+                    self.send(receipt.into()).await?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn contact_name(&self, jid: &BareJid) -> String {
+        self.roster
+            .get(jid)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| jid.to_string())
+    }
+
+    /// Records whether `name` is typing in `conversation`, and tells the UI
+    /// if that changed.
+    fn set_typing(&mut self, conversation: &BareJid, name: String, typing: bool) {
+        let list = self.typing.entry(conversation.clone()).or_default();
+        let was = list.iter().any(|(n, _)| *n == name);
+        list.retain(|(n, _)| *n != name);
+        if typing {
+            list.push((name, Instant::now()));
+        }
+        if was != typing {
+            self.send_typing(conversation);
+        }
+    }
+
+    fn send_typing(&self, conversation: &BareJid) {
+        let users = self
+            .typing
+            .get(conversation)
+            .map(|list| list.iter().map(|(name, _)| name.clone()).collect())
+            .unwrap_or_default();
+        self.ctx.events.send(BackendEvent::Typing {
+            conversation: ConversationId(conversation.to_string()),
+            users,
+        });
+    }
+
+    /// Forgets "composing" states the sender never ended.
+    fn expire_typing(&mut self) {
+        let mut changed = Vec::new();
+        for (jid, list) in &mut self.typing {
+            let before = list.len();
+            list.retain(|(_, since)| since.elapsed() < TYPING_EXPIRY);
+            if list.len() != before {
+                changed.push(jid.clone());
+            }
+        }
+        for jid in changed {
+            self.send_typing(&jid);
+        }
+    }
+
+    /// Whether the contact may see our presence. Typing notifications,
+    /// receipts and markers reveal that we are online, so only such
+    /// contacts get them (XEP-0184 §8).
+    fn shares_presence(&self, jid: &BareJid) -> bool {
+        matches!(
+            self.subscriptions.get(jid),
+            Some(Subscription::From | Subscription::Both)
+        )
+    }
+
+    /// A contact's availability: the most available of their resources, or
+    /// offline when we are subscribed but none is online.
+    fn availability(&self, jid: &BareJid) -> Option<Availability> {
+        let online = self
+            .resources
+            .get(jid)
+            .and_then(|resources| resources.values().max().copied());
+        let subscribed = matches!(
+            self.subscriptions.get(jid),
+            Some(Subscription::To | Subscription::Both)
+        );
+        online.or(subscribed.then_some(Availability::Offline))
+    }
+
+    /// Recomputes a roster contact's availability and reports a change.
+    fn update_presence(&mut self, jid: &BareJid) {
+        let presence = self.availability(jid);
+        if let Some(entry) = self.roster.get_mut(jid)
+            && entry.presence != presence
+        {
+            entry.presence = presence;
+            self.ctx
+                .events
+                .send(BackendEvent::ConversationUpserted(entry.clone()));
+        }
     }
 
     fn on_message_error(&mut self, message: &XmppMessage) {
@@ -476,6 +676,7 @@ impl Session {
         for item in roster.items {
             if item.subscription == Subscription::Remove {
                 self.roster.remove(&item.jid);
+                self.subscriptions.remove(&item.jid);
                 self.ctx
                     .events
                     .send(BackendEvent::ConversationRemoved(ConversationId(
@@ -484,10 +685,14 @@ impl Session {
                 continue;
             }
             let name = item.name.clone().unwrap_or_else(|| item.jid.to_string());
+            self.subscriptions
+                .insert(item.jid.clone(), item.subscription.clone());
+            let presence = self.availability(&item.jid);
             let entry = self.roster.entry(item.jid.clone()).or_insert_with(|| {
                 Conversation::new(item.jid.as_str(), name.clone(), ConversationKind::Direct)
             });
             entry.name = name;
+            entry.presence = presence;
             if !full {
                 self.ctx
                     .events
@@ -510,6 +715,35 @@ impl Session {
             return;
         };
         let bare = from.to_bare();
+        if self.rooms.contains_key(&bare) {
+            self.on_room_presence(from, bare, presence);
+            return;
+        }
+        if bare == self.own {
+            return;
+        }
+        let resource = from.resource().map(|r| r.to_string());
+        let resources = self.resources.entry(bare.clone()).or_default();
+        match (presence.type_, resource) {
+            (PresenceType::None, Some(resource)) => {
+                resources.insert(resource, availability(presence.show.as_ref()));
+            }
+            (PresenceType::Unavailable, Some(resource)) => {
+                resources.remove(&resource);
+            }
+            // Unavailable from the bare JID: every resource is gone.
+            (PresenceType::Unavailable, None) => resources.clear(),
+            _ => return,
+        }
+        if resources.is_empty() {
+            // Nobody left to finish typing.
+            let name = self.contact_name(&bare);
+            self.set_typing(&bare, name, false);
+        }
+        self.update_presence(&bare);
+    }
+
+    fn on_room_presence(&mut self, from: Jid, bare: BareJid, presence: Presence) {
         let Some(room) = self.rooms.get_mut(&bare) else {
             return;
         };
@@ -541,6 +775,11 @@ impl Session {
                     .send(BackendEvent::ConversationUpserted(room_conversation(&bare)));
             }
             PresenceType::Unavailable if is_self => room.joined = false,
+            PresenceType::Unavailable => {
+                if let Some(nick) = from.resource().map(|r| r.to_string()) {
+                    self.set_typing(&bare, nick, false);
+                }
+            }
             _ => {}
         }
     }
@@ -572,17 +811,35 @@ impl Session {
                     self.query_archive(jid).await?;
                 }
             }
-            BackendCommand::SendText { conversation, body } => {
+            // Replies (XEP-0461) are not supported yet; the UI does not offer them.
+            BackendCommand::SendText {
+                conversation, body, ..
+            } => {
                 self.send_text(BareJid::new(&conversation.0)?, body).await?;
             }
+            BackendCommand::SetTyping {
+                conversation,
+                typing,
+            } => {
+                self.set_own_typing(BareJid::new(&conversation.0)?, typing)
+                    .await?
+            }
             BackendCommand::MarkRead(id) => {
-                if let Ok(jid) = BareJid::new(&id.0)
-                    && let Some(c) = self.roster.get_mut(&jid)
-                {
+                let jid = BareJid::new(&id.0)?;
+                if let Some(c) = self.roster.get_mut(&jid) {
                     c.unread = 0;
                     self.ctx
                         .events
                         .send(BackendEvent::ConversationUpserted(c.clone()));
+                }
+                if let Some(id) = self.unmarked.remove(&jid)
+                    && self.shares_presence(&jid)
+                {
+                    // To the bare JID, so every client of the contact sees it.
+                    let marker = XmppMessage::chat(Some(Jid::from(jid)))
+                        .with_payload(Displayed { id: MessageId(id) })
+                        .with_payloads(vec![hint("store")]);
+                    self.send(marker.into()).await?;
                 }
             }
             BackendCommand::Join(target) => {
@@ -598,6 +855,8 @@ impl Session {
                 );
                 self.join_presence(&room, &nick).await?;
             }
+            // Reactions (XEP-0444) are not supported yet; the UI does not offer them.
+            BackendCommand::ToggleReaction { .. } => {}
             // Matrix device verification and recovery; OMEMO is not supported yet.
             BackendCommand::Recover(_)
             | BackendCommand::EnableRecovery
@@ -621,6 +880,12 @@ impl Session {
         stanza.id = Some(MessageId(id.clone()));
         stanza.bodies.insert(Lang(String::new()), body.clone());
         stanza.payloads.push(OriginId { id: id.clone() }.into());
+        stanza.payloads.push(ChatState::Active.into());
+        self.sent_states.insert(to.clone(), ChatState::Active);
+        if !group {
+            stanza.payloads.push(receipts::Request.into());
+            stanza.payloads.push(Markable.into());
+        }
 
         let mut echo = Message::text(id.clone(), self.own.as_str(), body, now_ms());
         echo.own = true;
@@ -653,6 +918,39 @@ impl Session {
             messages: vec![echo],
         });
         Ok(())
+    }
+
+    /// Sends "composing" or "paused" (XEP-0085) when it changes. Contacts
+    /// that cannot see our presence and rooms not joined get nothing, and
+    /// "paused" only follows "composing".
+    async fn set_own_typing(&mut self, to: BareJid, typing: bool) -> Result<()> {
+        let group = match self.rooms.get(&to) {
+            Some(room) if room.joined => true,
+            Some(_) => return Ok(()),
+            None if self.shares_presence(&to) => false,
+            None => return Ok(()),
+        };
+        let previous = self.sent_states.get(&to).cloned();
+        let state = if typing {
+            ChatState::Composing
+        } else if previous == Some(ChatState::Composing) {
+            ChatState::Paused
+        } else {
+            return Ok(());
+        };
+        if previous.as_ref() == Some(&state) {
+            return Ok(());
+        }
+        self.sent_states.insert(to.clone(), state.clone());
+        let stanza = if group {
+            XmppMessage::groupchat(Some(Jid::from(to)))
+        } else {
+            XmppMessage::chat(Some(Jid::from(to)))
+        };
+        let stanza = stanza
+            .with_payload(state)
+            .with_payloads(vec![hint("no-store")]);
+        self.send(stanza.into()).await
     }
 
     /// Requests the page of archived messages before the oldest one seen.
@@ -823,6 +1121,20 @@ fn connect(
     (client, attempts)
 }
 
+/// A contact resource's availability from its presence `<show/>`.
+fn availability(show: Option<&Show>) -> Availability {
+    match show {
+        None | Some(Show::Chat) => Availability::Online,
+        Some(Show::Dnd) => Availability::Busy,
+        Some(Show::Away | Show::Xa) => Availability::Away,
+    }
+}
+
+/// A Message Processing Hint (XEP-0334) such as `store` or `no-store`.
+fn hint(name: &str) -> Element {
+    Element::builder(name, NS_HINTS).build()
+}
+
 fn room_conversation(jid: &BareJid) -> Conversation {
     let name = jid
         .node()
@@ -871,6 +1183,9 @@ fn disco_info(node: Option<String>) -> DiscoInfoResult {
             ns::CARBONS,
             ns::MAM,
             ns::SID,
+            ns::CHATSTATES,
+            ns::RECEIPTS,
+            ns::DISPLAYED_MARKERS,
         ]
         .into_iter()
         .map(String::from)

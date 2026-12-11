@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use crate::model::{Conversation, ConversationId, Message};
+use crate::model::{Conversation, ConversationId, Message, MessageState};
 
 /// Messages of one conversation, ordered by timestamp, unique by id.
 #[derive(Default, Debug, Clone)]
@@ -13,6 +13,8 @@ pub struct Timeline {
     pub at_start: bool,
     /// A "load older" request is in flight.
     pub loading_older: bool,
+    /// Who is typing, by display name.
+    pub typing: Vec<String>,
 }
 
 impl Timeline {
@@ -36,10 +38,15 @@ impl Timeline {
     }
 
     /// Inserts or replaces messages by id and keeps the list sorted by
-    /// timestamp. Messages with equal timestamps keep arrival order.
+    /// timestamp. Messages with equal timestamps keep arrival order. A
+    /// receipt already applied survives a plain "sent" copy of the message,
+    /// such as one from the archive.
     pub fn upsert(&mut self, incoming: impl IntoIterator<Item = Message>) {
-        for message in incoming {
+        for mut message in incoming {
             if let Some(existing) = self.messages.iter_mut().find(|m| m.id == message.id) {
+                if existing.state.is_receipt() && message.state == MessageState::Sent {
+                    message.state = existing.state;
+                }
                 *existing = message;
                 continue;
             }
@@ -56,6 +63,35 @@ impl Timeline {
 
     pub fn remove(&mut self, id: &str) {
         self.messages.retain(|m| m.id != id);
+    }
+
+    /// Applies a recipient's receipt for the own message `id`: `Delivered`
+    /// marks that message, `Read` it and every earlier own message. A state
+    /// never moves backwards. Returns whether anything changed.
+    pub fn apply_receipt(&mut self, id: &str, state: MessageState) -> bool {
+        let Some(pos) = self.messages.iter().position(|m| m.id == id) else {
+            return false;
+        };
+        let range = match state {
+            MessageState::Read => 0..=pos,
+            MessageState::Delivered => pos..=pos,
+            _ => return false,
+        };
+        let mut changed = false;
+        for message in &mut self.messages[range] {
+            let upgrade = matches!(
+                (message.state, state),
+                (
+                    MessageState::Sent,
+                    MessageState::Delivered | MessageState::Read
+                ) | (MessageState::Delivered, MessageState::Read)
+            );
+            if message.own && upgrade {
+                message.state = state;
+                changed = true;
+            }
+        }
+        changed
     }
 }
 
@@ -118,7 +154,7 @@ impl Timelines {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{ConversationKind, MessageState};
+    use crate::model::ConversationKind;
 
     fn msg(id: &str, ts: i64) -> Message {
         Message::text(id, "@a:example.org", id, ts)
@@ -172,6 +208,43 @@ mod tests {
         };
         t.upsert([]);
         assert!(!t.loading_older);
+    }
+
+    fn own(id: &str, ts: i64) -> Message {
+        let mut m = msg(id, ts);
+        m.own = true;
+        m
+    }
+
+    fn states(t: &Timeline) -> Vec<MessageState> {
+        t.messages().iter().map(|m| m.state).collect()
+    }
+
+    #[test]
+    fn read_receipt_covers_earlier_own_messages() {
+        let mut t = Timeline::default();
+        t.upsert([own("a", 1), msg("theirs", 2), own("b", 3), own("c", 4)]);
+        assert!(t.apply_receipt("a", MessageState::Delivered));
+        assert!(t.apply_receipt("b", MessageState::Read));
+        use MessageState::*;
+        assert_eq!(states(&t), [Read, Sent, Read, Sent]);
+        // Never backwards, and unknown ids change nothing.
+        assert!(!t.apply_receipt("b", Delivered));
+        assert!(!t.apply_receipt("missing", Read));
+        assert_eq!(states(&t), [Read, Sent, Read, Sent]);
+    }
+
+    #[test]
+    fn archive_copy_keeps_the_receipt() {
+        let mut t = Timeline::default();
+        t.upsert([own("a", 1)]);
+        t.apply_receipt("a", MessageState::Read);
+        t.upsert([own("a", 1)]);
+        assert_eq!(t.messages()[0].state, MessageState::Read);
+        let mut failed = own("a", 1);
+        failed.state = MessageState::Failed;
+        t.upsert([failed]);
+        assert_eq!(t.messages()[0].state, MessageState::Failed);
     }
 
     #[test]

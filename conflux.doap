@@ -21,7 +21,7 @@
     <os>Android</os>
 
     <implements rdf:resource="https://xmpp.org/rfcs/rfc6120.html"/>
-    <!-- RFC 6121 is partial: roster and initial presence; see docs/XEP-COMPATIBILITY.md. -->
+    <!-- RFC 6121 is partial: roster, initial presence and contact availability; see docs/XEP-COMPATIBILITY.md. -->
     <implements rdf:resource="https://xmpp.org/rfcs/rfc6121.html"/>
 
     <implements>
@@ -95,6 +95,38 @@
     </implements>
     <implements>
       <xmpp:SupportedXep>
+        <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0085.html"/>
+        <xmpp:status>partial</xmpp:status>
+        <xmpp:since>0.1.0</xmpp:since>
+        <xmpp:note xml:lang="en">Shows and sends composing and paused, one-to-one and MUC; no inactive or gone</xmpp:note>
+      </xmpp:SupportedXep>
+    </implements>
+    <implements>
+      <xmpp:SupportedXep>
+        <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0184.html"/>
+        <xmpp:status>complete</xmpp:status>
+        <xmpp:since>0.1.0</xmpp:since>
+        <xmpp:note xml:lang="en">One-to-one only; answered for contacts with a presence subscription</xmpp:note>
+      </xmpp:SupportedXep>
+    </implements>
+    <implements>
+      <xmpp:SupportedXep>
+        <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0333.html"/>
+        <xmpp:status>partial</xmpp:status>
+        <xmpp:since>0.1.0</xmpp:since>
+        <xmpp:note xml:lang="en">Displayed markers in one-to-one chats only</xmpp:note>
+      </xmpp:SupportedXep>
+    </implements>
+    <implements>
+      <xmpp:SupportedXep>
+        <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0334.html"/>
+        <xmpp:status>partial</xmpp:status>
+        <xmpp:since>0.1.0</xmpp:since>
+        <xmpp:note xml:lang="en">no-store on chat states, store on markers</xmpp:note>
+      </xmpp:SupportedXep>
+    </implements>
+    <implements>
+      <xmpp:SupportedXep>
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0359.html"/>
         <xmpp:status>complete</xmpp:status>
         <xmpp:since>0.1.0</xmpp:since>
@@ -103,31 +135,13 @@
 
     <implements>
       <xmpp:SupportedXep>
-        <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0085.html"/>
-        <xmpp:status>planned</xmpp:status>
-      </xmpp:SupportedXep>
-    </implements>
-    <implements>
-      <xmpp:SupportedXep>
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0115.html"/>
         <xmpp:status>planned</xmpp:status>
       </xmpp:SupportedXep>
     </implements>
     <implements>
       <xmpp:SupportedXep>
-        <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0184.html"/>
-        <xmpp:status>planned</xmpp:status>
-      </xmpp:SupportedXep>
-    </implements>
-    <implements>
-      <xmpp:SupportedXep>
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0308.html"/>
-        <xmpp:status>planned</xmpp:status>
-      </xmpp:SupportedXep>
-    </implements>
-    <implements>
-      <xmpp:SupportedXep>
-        <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0333.html"/>
         <xmpp:status>planned</xmpp:status>
       </xmpp:SupportedXep>
     </implements>

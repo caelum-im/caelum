@@ -22,16 +22,20 @@ and Android. Written in Rust with [GPUI](https://www.gpui.rs/),
 - **Matrix:**
   - Password login.
   - Simplified Sliding Sync (MSC4186) room list.
-  - Timelines with scroll-back and read receipts.
+  - Timelines with scroll-back.
   - Markdown sending.
+  - Reactions (MSC2677) and replies: tap or click a message for its actions.
+  - Read receipts, shown as ticks on your messages, and typing
+    notifications.
   - End-to-end encrypted rooms through matrix-sdk, with an encrypted SQLite
     store.
   - Device verification by comparing emojis with another of your devices,
     or with your recovery key. Recovery setup and server-side key backup,
     so a new device can read your earlier encrypted messages.
 - **XMPP:**
-  - Roster.
-  - One-to-one chat.
+  - Roster, with each contact's availability.
+  - One-to-one chat, with typing notifications (XEP-0085), delivery
+    receipts (XEP-0184) and read markers (XEP-0333).
   - Group chats (MUC).
   - Message Carbons, so messages sent from other clients show up too.
   - History from the server archive (MAM).
@@ -54,7 +58,7 @@ them in the same commit.
 
 ## Building
 
-You need Rust 1.90 or newer (`rustup`), a C compiler, CMake and pkg-config.
+You need Rust 1.98 or newer (`rustup`), a C compiler, CMake and pkg-config.
 matrix-sdk bundles SQLite, and the TLS stack (aws-lc-rs) compiles C.
 
 ### Linux
@@ -86,7 +90,7 @@ cross-check from Linux, run
 You need:
 
 - The Android SDK with an NDK (r27 or newer).
-- JDK 17 or newer.
+- JDK 17 or newer, and python3.
 - [cargo-ndk](https://github.com/bbqsrc/cargo-ndk).
 - The Rust targets:
 
@@ -102,6 +106,12 @@ The script finds the SDK at `$ANDROID_HOME`, or `~/Android/Sdk` if that is
 unset. It uses the newest NDK unless `ANDROID_NDK_HOME` is set. The debug
 APK is large (about 500 MB) because it is unoptimised and keeps symbols. To
 make a release APK installable, sign it with `apksigner`.
+
+Android 13 and later ship a colour emoji font that gpui-mobile's text
+renderer cannot draw. The script therefore copies a bitmap Noto Color Emoji
+(about 10 MB) from the pinned gpui-mobile checkout into the APK's assets and
+checks its SHA-256. Its licence (SIL OFL 1.1) is committed next to it in
+`android/app/src/main/assets/fonts/`.
 
 The Android app is a `NativeActivity` (`im.conflux.app.ConfluxActivity`).
 It extends gpui-mobile's `GpuiInputActivity`, which is vendored under
@@ -168,8 +178,11 @@ cargo run -p conflux-ui --features demo --example screenshots -- docs/screenshot
 - **Matrix encryption:** you can verify your own devices, but not other
   people's, and not by QR code. A lost recovery key cannot be reset from
   Conflux yet; use another client.
-- **XMPP:** no OMEMO, so messages are not end-to-end encrypted. No contact
-  presence or subscription requests yet. Room bookmarks are stored locally.
+- **XMPP:** no OMEMO, so messages are not end-to-end encrypted. No
+  subscription requests, reactions or replies yet. Room bookmarks are stored
+  locally.
+- **Read state:** messages are marked read whenever their conversation is
+  open, even if the window is in the background.
 - **No media:** images, files and voice messages show as a placeholder line.
 - **Android secrets:** the Keystore key does not leave the device. If the
   app's data is moved to another device, its accounts must sign in again.
@@ -188,4 +201,6 @@ The vendored `GpuiInputActivity.java` comes from gpui-mobile, which offers
 GPL-3.0-or-later among its licences. Conflux uses it under that licence, with
 the changes listed in the header of that file.
 Icons are from [Lucide](https://lucide.dev) (ISC licence), embedded through
-[gpui-icons](https://github.com/karyalabs/gpui-icons) (MIT).
+[gpui-icons](https://github.com/karyalabs/gpui-icons) (MIT). The Android app
+bundles [Noto Color Emoji](https://github.com/googlefonts/noto-emoji) (SIL
+Open Font License 1.1).

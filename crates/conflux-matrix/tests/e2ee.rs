@@ -1,4 +1,5 @@
-//! Recovery, device verification and history against a real homeserver.
+//! Recovery, device verification, history, reactions, replies, typing and
+//! read receipts against a real homeserver.
 //!
 //! These tests need a homeserver with open registration, so they are ignored
 //! by default. Run them against one with
@@ -12,8 +13,9 @@ use std::time::Duration;
 
 use async_channel::Receiver;
 use conflux_core::{
-    AccountId, BackendCommand, BackendEvent, ConversationId, DeviceTrust, LoginRequest, Protocol,
-    RecoveryStatus, StartMode, Storage, VerificationStage, account_channels,
+    AccountId, BackendCommand, BackendEvent, ConversationId, DeviceTrust, LoginRequest, Message,
+    MessageState, Protocol, Reaction, RecoveryStatus, StartMode, Storage, VerificationStage,
+    account_channels,
 };
 use futures_util::StreamExt as _;
 use matrix_sdk::Client;
@@ -22,9 +24,17 @@ use matrix_sdk::encryption::EncryptionSettings;
 use matrix_sdk::encryption::verification::{
     SasState, SasVerification, VerificationRequest, VerificationRequestState,
 };
+use matrix_sdk::room::MessagesOptions;
 use matrix_sdk::ruma::api::client::account::register;
+use matrix_sdk::ruma::api::client::receipt::create_receipt::v3::ReceiptType;
+use matrix_sdk::ruma::api::client::room::create_room;
 use matrix_sdk::ruma::api::client::uiaa::{AuthData, Dummy};
 use matrix_sdk::ruma::events::key::verification::request::ToDeviceKeyVerificationRequestEvent;
+use matrix_sdk::ruma::events::receipt::ReceiptThread;
+use matrix_sdk::ruma::events::room::message::{Relation, RoomMessageEventContent};
+use matrix_sdk::ruma::events::{
+    AnySyncMessageLikeEvent, AnySyncTimelineEvent, SyncMessageLikeEvent,
+};
 use tokio::sync::mpsc;
 
 const STEP: Duration = Duration::from_secs(60);
@@ -545,5 +555,141 @@ async fn a_room_without_messages_reaches_the_start_of_history() {
             _ => None,
         })
         .await;
+    conflux.stop().await;
+}
+
+/// Waits for a timeline of `room` whose messages `want` accepts.
+async fn expect_timeline<T>(
+    conflux: &Conflux,
+    what: &str,
+    room: &ConversationId,
+    want: impl Fn(&[Message]) -> Option<T>,
+) -> T {
+    conflux
+        .expect(what, |e| match e {
+            BackendEvent::TimelineReset {
+                conversation,
+                messages,
+            } if conversation == room => want(messages),
+            _ => None,
+        })
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs CONFLUX_TEST_HOMESERVER"]
+async fn reactions_replies_typing_and_read_receipts() {
+    let hs = homeserver();
+    let me = unique("me");
+    let friend = unique("friend");
+    register(&hs, &me).await;
+    register(&hs, &friend).await;
+    let other = OtherDevice::sign_in(&hs, &friend).await;
+    let my_id = format!("@{me}:{}", other.client.user_id().unwrap().server_name());
+    let mut create = create_room::v3::Request::new();
+    create.invite = vec![my_id.as_str().try_into().unwrap()];
+    let room = other.client.create_room(create).await.unwrap();
+    let id = ConversationId(room.room_id().to_string());
+
+    let conflux = Conflux::sign_in(&hs, &me);
+    conflux.handle.send(BackendCommand::Join(id.0.clone()));
+    conflux
+        .expect("the joined room", |e| match e {
+            BackendEvent::ConversationsReset(list) if list.iter().any(|c| c.id == id) => Some(()),
+            _ => None,
+        })
+        .await;
+    room.send(RoomMessageEventContent::text_plain("hello"))
+        .await
+        .unwrap();
+    conflux
+        .handle
+        .send(BackendCommand::OpenConversation(id.clone()));
+    let hello = expect_timeline(&conflux, "hello", &id, |messages| {
+        messages
+            .iter()
+            .find(|m| m.body == "hello")
+            .map(|m| m.id.clone())
+    })
+    .await;
+
+    conflux.handle.send(BackendCommand::ToggleReaction {
+        conversation: id.clone(),
+        message_id: hello.clone(),
+        key: "👍".into(),
+    });
+    expect_timeline(&conflux, "own reaction", &id, |messages| {
+        let message = messages.iter().find(|m| m.id == hello)?;
+        (message.reactions
+            == [Reaction {
+                key: "👍".into(),
+                count: 1,
+                own: true,
+            }])
+        .then_some(())
+    })
+    .await;
+
+    conflux.handle.send(BackendCommand::SendText {
+        conversation: id.clone(),
+        body: "hi back".into(),
+        reply_to: Some(hello.clone()),
+    });
+    expect_timeline(&conflux, "the reply, sent", &id, |messages| {
+        let reply = messages.iter().find(|m| m.body == "hi back")?;
+        let quoted = reply.reply_to.as_ref()?;
+        assert_eq!(quoted.body, "hello");
+        (reply.state == MessageState::Sent).then_some(())
+    })
+    .await;
+
+    // The friend sees the reply as one, and the reaction.
+    let reply_event = tokio::time::timeout(STEP, async {
+        loop {
+            let options = MessagesOptions::backward();
+            let chunk = room.messages(options).await.unwrap().chunk;
+            let reply = chunk.iter().find_map(|event| {
+                let raw = event.raw().deserialize().ok()?;
+                let AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomMessage(
+                    SyncMessageLikeEvent::Original(message),
+                )) = raw
+                else {
+                    return None;
+                };
+                let in_reply_to =
+                    matches!(message.content.relates_to, Some(Relation::Reply { .. }));
+                (message.content.body() == "hi back" && in_reply_to)
+                    .then(|| message.event_id.clone())
+            });
+            if let Some(reply) = reply {
+                break reply;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .expect("the friend never received the reply");
+
+    room.typing_notice(true).await.unwrap();
+    conflux
+        .expect("friend typing", |e| match e {
+            BackendEvent::Typing {
+                conversation,
+                users,
+            } if *conversation == id => {
+                (users.len() == 1 && users[0].contains(&friend)).then_some(())
+            }
+            _ => None,
+        })
+        .await;
+
+    room.send_single_receipt(ReceiptType::Read, ReceiptThread::Unthreaded, reply_event)
+        .await
+        .unwrap();
+    expect_timeline(&conflux, "the reply, read", &id, |messages| {
+        let reply = messages.iter().find(|m| m.body == "hi back")?;
+        (reply.state == MessageState::Read).then_some(())
+    })
+    .await;
     conflux.stop().await;
 }

@@ -31,7 +31,9 @@ because the SDK could.
 | Room key requests (`m.room_key_request`) | ✅ | 0.1.0 | SDK `automatic-room-key-forwarding`, between the account's own verified devices. |
 | Text messages (`m.text`, `m.notice`, `m.emote`) | ✅ | 0.1.0 | Shown. Sent messages are Markdown, with an `org.matrix.custom.html` formatted body. |
 | Redactions | 🟡 | 0.1.0 | Redacted events show as "Message deleted". Conflux cannot redact. |
-| Read receipts (`m.read`) | ✅ | 0.1.0 | Sent when a room is opened. |
+| Read receipts (`m.read`) | ✅ | 0.1.0 | Sent when a room is opened, and again when someone else's message arrives while it is open. Once another member's receipt reaches an own message, that message and the ones before it show a blue double tick. |
+| Typing notifications (`m.typing`) | ✅ | 0.1.0 | Shows who is typing in the open room. Sends typing while the composer has text, and stops after 5 s without a keystroke, on send, or when the room closes. |
+| Rich replies (`m.in_reply_to`) | ✅ | 0.1.0 | Shows the quoted sender and text above a reply, and fetches the original when it is not loaded. Reply from a message's actions (tap or click the message). |
 | Room membership | 🟡 | 0.1.0 | Joined rooms are listed. Joins by alias or ID. No invites, leave or knock. |
 | Media (images, files, voice, video) | 📅 | | Shown as a placeholder line, for example "Image: name.png". |
 
@@ -45,8 +47,8 @@ because the SDK could.
 | [MSC3967](https://github.com/matrix-org/matrix-spec-proposals/pull/3967) | No password prompt for the first cross-signing key upload | ✅ | 0.1.0 | Automatic cross-signing setup relies on it. On servers without it, set up cross-signing in another client first. |
 | [MSC3916](https://github.com/matrix-org/matrix-spec-proposals/pull/3916) | Authenticated media | 📅 | | Comes with media support. The SDK already uses the authenticated endpoints. |
 | [MSC2246](https://github.com/matrix-org/matrix-spec-proposals/pull/2246) | Asynchronous media uploads | 📅 | | With media support. |
-| [MSC2677](https://github.com/matrix-org/matrix-spec-proposals/pull/2677) | Annotations and reactions | 📅 | | |
-| [MSC2781](https://github.com/matrix-org/matrix-spec-proposals/pull/2781) | Remove reply fallbacks (rich replies) | 📅 | | Replies show only their body today. |
+| [MSC2677](https://github.com/matrix-org/matrix-spec-proposals/pull/2677) | Annotations and reactions | 🟡 | 0.1.0 | Reactions show under a message with their counts, and the user's own are highlighted. Tapping one adds or removes the user's reaction. A message's actions offer six quick reactions; there is no full emoji picker yet. Other annotation types are ignored. |
+| [MSC2781](https://github.com/matrix-org/matrix-spec-proposals/pull/2781) | Remove reply fallbacks (rich replies) | ✅ | 0.1.0 | Replies are sent without a fallback. The SDK strips fallbacks from replies other clients send. |
 | [MSC3440](https://github.com/matrix-org/matrix-spec-proposals/pull/3440) | Threading | 📅 | | |
 | [MSC3245](https://github.com/matrix-org/matrix-spec-proposals/pull/3245) | Voice messages | 📅 | | |
 | [MSC3861](https://github.com/matrix-org/matrix-spec-proposals/pull/3861) | Next-generation auth (OAuth 2.0 / OIDC) | 📅 | | Includes MSC2964, MSC2965, MSC2966 and MSC2967. Needed for matrix.org-style MAS servers that have no password login. |

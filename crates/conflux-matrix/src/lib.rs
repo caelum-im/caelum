@@ -7,7 +7,7 @@
 mod convert;
 mod crypto;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::pin::pin;
 use std::sync::Arc;
@@ -27,12 +27,14 @@ use matrix_sdk::encryption::{BackupDownloadStrategy, EncryptionSettings};
 use matrix_sdk::event_handler::EventHandlerHandle;
 use matrix_sdk::ruma::api::client::receipt::create_receipt::v3::ReceiptType;
 use matrix_sdk::ruma::events::key::verification::request::ToDeviceKeyVerificationRequestEvent;
-use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
-use matrix_sdk::ruma::{OwnedRoomId, RoomOrAliasId, UserId};
+use matrix_sdk::ruma::events::room::message::{
+    MessageType, RoomMessageEventContent, RoomMessageEventContentWithoutRelation,
+};
+use matrix_sdk::ruma::{OwnedRoomId, OwnedUserId, RoomOrAliasId, UserId};
 use matrix_sdk::{Client, Room};
 use matrix_sdk_ui::room_list_service::filters::new_filter_non_left;
 use matrix_sdk_ui::sync_service::{self, SyncService};
-use matrix_sdk_ui::timeline::{RoomExt as _, Timeline, TimelineItem};
+use matrix_sdk_ui::timeline::{EventTimelineItem, RoomExt as _, Timeline, TimelineItem};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -349,11 +351,49 @@ impl Session {
                     open.task.abort();
                 }
             }
-            BackendCommand::SendText { conversation, body } => {
+            BackendCommand::SendText {
+                conversation,
+                body,
+                reply_to,
+            } => {
                 let timeline = self.timeline(&conversation).await?;
-                timeline
-                    .send(RoomMessageEventContent::text_markdown(body).into())
-                    .await?;
+                match reply_to {
+                    None => {
+                        timeline
+                            .send(RoomMessageEventContent::text_markdown(body).into())
+                            .await?;
+                    }
+                    Some(id) => {
+                        let original = find_event(&timeline, &id).await?;
+                        let event_id = original.event_id().ok_or_else(|| {
+                            anyhow!("that message is still sending; reply once it is sent")
+                        })?;
+                        let content = RoomMessageEventContentWithoutRelation::new(
+                            MessageType::text_markdown(body),
+                        );
+                        timeline.send_reply(content, event_id.to_owned()).await?;
+                    }
+                }
+            }
+            BackendCommand::ToggleReaction {
+                conversation,
+                message_id,
+                key,
+            } => {
+                let timeline = self.timeline(&conversation).await?;
+                let event = find_event(&timeline, &message_id).await?;
+                timeline.toggle_reaction(&event.identifier(), &key).await?;
+            }
+            BackendCommand::SetTyping {
+                conversation,
+                typing,
+            } => {
+                let room = self.room(&conversation)?;
+                tokio::spawn(async move {
+                    if let Err(e) = room.typing_notice(typing).await {
+                        log::debug!("typing notice: {e}");
+                    }
+                });
             }
             BackendCommand::LoadOlder(id) => {
                 let timeline = self.timeline(&id).await?;
@@ -536,19 +576,52 @@ impl Session {
             return Ok(());
         }
         let room = self.room(&id)?;
+        let own = self
+            .client
+            .user_id()
+            .ok_or_else(|| anyhow!("not signed in"))?
+            .to_owned();
         let timeline = Arc::new(room.timeline().await?);
         let (items, mut stream) = timeline.subscribe().await;
+        let (_typing_guard, mut typing) = room.subscribe_to_typing_notifications();
         let events = self.ctx.events.clone();
         let conversation = id.clone();
+        let fetcher = timeline.clone();
         let task = tokio::spawn(async move {
+            // Dropping the guard (when the task ends) stops typing updates.
+            let _typing_guard = _typing_guard;
             let mut items: Vector<Arc<TimelineItem>> = items;
-            send_timeline(&events, &conversation, &items);
-            while let Some(diffs) = stream.next().await {
-                for diff in diffs {
-                    diff.apply(&mut items);
-                }
-                if !send_timeline(&events, &conversation, &items) {
-                    break;
+            let mut fetched = HashSet::new();
+            events.send(BackendEvent::Typing {
+                conversation: conversation.clone(),
+                users: Vec::new(),
+            });
+            send_timeline(&events, &conversation, &items, &own);
+            fetch_replies(&fetcher, &items, &mut fetched);
+            loop {
+                tokio::select! {
+                    diffs = stream.next() => {
+                        let Some(diffs) = diffs else { break };
+                        for diff in diffs {
+                            diff.apply(&mut items);
+                        }
+                        if !send_timeline(&events, &conversation, &items, &own) {
+                            break;
+                        }
+                        fetch_replies(&fetcher, &items, &mut fetched);
+                    }
+                    users = typing.recv() => {
+                        let users = match users {
+                            Ok(users) => users,
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        };
+                        let users = display_names(&room, users).await;
+                        events.send(BackendEvent::Typing {
+                            conversation: conversation.clone(),
+                            users,
+                        });
+                    }
                 }
             }
         });
@@ -603,26 +676,68 @@ fn recovery_error(error: &RecoveryError) -> String {
 }
 
 async fn message_count(timeline: &Timeline) -> usize {
+    let own = timeline.room().own_user_id().to_owned();
     timeline
         .items()
         .await
         .iter()
-        .filter(|item| convert::message(item).is_some())
+        .filter(|item| convert::message(item, &own).is_some())
         .count()
+}
+
+/// The event behind a message id the UI holds.
+async fn find_event(timeline: &Timeline, message_id: &str) -> Result<EventTimelineItem> {
+    timeline
+        .items()
+        .await
+        .iter()
+        .find(|item| item.unique_id().0 == message_id)
+        .and_then(|item| item.as_event().cloned())
+        .ok_or_else(|| anyhow!("that message is no longer in the timeline"))
+}
+
+/// Loads the originals of replies whose original is not in the timeline,
+/// once per reply. The timeline updates when one arrives.
+fn fetch_replies(
+    timeline: &Arc<Timeline>,
+    items: &Vector<Arc<TimelineItem>>,
+    fetched: &mut HashSet<matrix_sdk::ruma::OwnedEventId>,
+) {
+    let items: Vec<Arc<TimelineItem>> = items.iter().cloned().collect();
+    for event_id in convert::missing_replies(&items) {
+        if fetched.insert(event_id.clone()) {
+            let timeline = timeline.clone();
+            tokio::spawn(async move {
+                if let Err(e) = timeline.fetch_details_for_event(&event_id).await {
+                    log::debug!("loading the original of reply {event_id}: {e}");
+                }
+            });
+        }
+    }
+}
+
+async fn display_names(room: &Room, users: Vec<OwnedUserId>) -> Vec<String> {
+    let mut names = Vec::with_capacity(users.len());
+    for user in users {
+        let name = match room.get_member_no_sync(&user).await {
+            Ok(Some(member)) => member.name().to_owned(),
+            _ => user.to_string(),
+        };
+        names.push(name);
+    }
+    names
 }
 
 fn send_timeline(
     events: &EventSink,
     conversation: &ConversationId,
     items: &Vector<Arc<TimelineItem>>,
+    own: &UserId,
 ) -> bool {
-    let messages = items
-        .iter()
-        .filter_map(|item| convert::message(item))
-        .collect();
+    let items: Vec<Arc<TimelineItem>> = items.iter().cloned().collect();
     events.send(BackendEvent::TimelineReset {
         conversation: conversation.clone(),
-        messages,
+        messages: convert::messages(&items, own),
     })
 }
 

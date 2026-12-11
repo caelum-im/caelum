@@ -11,7 +11,8 @@ use std::future::Future;
 use async_channel::{Receiver, Sender};
 
 use crate::model::{
-    AccountId, Conversation, ConversationId, EncryptionStatus, Message, VerificationStage,
+    AccountId, Conversation, ConversationId, EncryptionStatus, Message, MessageState,
+    VerificationStage,
 };
 use crate::storage::Storage;
 
@@ -43,6 +44,19 @@ pub enum BackendEvent {
         conversation: ConversationId,
         messages: Vec<Message>,
     },
+    /// The recipient confirmed an own message. `Read` also covers every own
+    /// message before it, as chat markers and read receipts do.
+    Receipt {
+        conversation: ConversationId,
+        message_id: String,
+        state: MessageState,
+    },
+    /// Who is typing in a conversation now, by display name; empty when
+    /// nobody is.
+    Typing {
+        conversation: ConversationId,
+        users: Vec<String>,
+    },
     /// No older history exists for this conversation.
     HistoryExhausted(ConversationId),
     /// A non-fatal error worth showing to the user.
@@ -71,6 +85,19 @@ pub enum BackendCommand {
     SendText {
         conversation: ConversationId,
         body: String,
+        /// Id of the message this one replies to.
+        reply_to: Option<String>,
+    },
+    /// Add the user's reaction `key` to a message, or remove it if present.
+    ToggleReaction {
+        conversation: ConversationId,
+        message_id: String,
+        key: String,
+    },
+    /// Tell the conversation the user started or stopped typing.
+    SetTyping {
+        conversation: ConversationId,
+        typing: bool,
     },
     LoadOlder(ConversationId),
     MarkRead(ConversationId),

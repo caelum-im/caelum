@@ -20,7 +20,7 @@ same change as any change in protocol behaviour.
 | RFC | Name | Status | Since | Notes |
 | --- | --- | --- | --- | --- |
 | [RFC 6120](https://www.rfc-editor.org/rfc/rfc6120) | XMPP Core | ✅ | 0.1.0 | Through tokio-xmpp: STARTTLS (rustls), SASL SCRAM-SHA-256/-1 and PLAIN, resource binding. Uses `tls-exporter` channel binding (`-PLUS`) when the server offers it. Connects via SRV, or to a given host and port. Unsupported IQ requests get `service-unavailable`. |
-| [RFC 6121](https://www.rfc-editor.org/rfc/rfc6121) | XMPP IM | 🟡 | 0.1.0 | Gets the roster and handles roster pushes. Sends initial presence. Every roster contact becomes a conversation. Does not yet handle subscription requests, show contact presence or edit the roster. |
+| [RFC 6121](https://www.rfc-editor.org/rfc/rfc6121) | XMPP IM | 🟡 | 0.1.0 | Gets the roster and handles roster pushes. Sends initial presence. Every roster contact becomes a conversation. Shows each contact's availability (online, away, busy or offline) from the most available of their resources; `xa` counts as away. Does not yet handle subscription requests, set a status, or edit the roster. |
 
 ## XEPs
 
@@ -36,16 +36,17 @@ same change as any change in protocol behaviour.
 | [XEP-0297](https://xmpp.org/extensions/xep-0297.html) | Stanza Forwarding | ✅ | 0.1.0 | Unwrapped for carbons and MAM. |
 | [XEP-0313](https://xmpp.org/extensions/xep-0313.html) | Message Archive Management | ✅ | 0.1.0 | When a conversation opens and on scroll-back: the user archive filtered by `with` for one-to-one chats, and the room archive for MUC. Stops at `complete`. |
 | [XEP-0359](https://xmpp.org/extensions/xep-0359.html) | Unique and Stable Stanza IDs | ✅ | 0.1.0 | Sends `origin-id`. Deduplicates by `origin-id`, then by `stanza-id`, trusting the latter only when `by` names the archive. |
-| [XEP-0085](https://xmpp.org/extensions/xep-0085.html) | Chat State Notifications | 📅 | | |
+| [XEP-0085](https://xmpp.org/extensions/xep-0085.html) | Chat State Notifications | 🟡 | 0.1.0 | Shows who is composing, in one-to-one chats and MUC; a "composing" left for 40 s expires. Sends `<active/>` with every message, and `<composing/>` and `<paused/>` (5 s after the last keystroke), only to contacts with a presence subscription from us and to joined rooms. Does not send `<inactive/>` or `<gone/>`. |
 | [XEP-0115](https://xmpp.org/extensions/xep-0115.html) | Entity Capabilities | 📅 | | |
-| [XEP-0184](https://xmpp.org/extensions/xep-0184.html) | Message Delivery Receipts | 📅 | | |
-| [XEP-0333](https://xmpp.org/extensions/xep-0333.html) | Displayed Markers | 📅 | | |
+| [XEP-0184](https://xmpp.org/extensions/xep-0184.html) | Message Delivery Receipts | ✅ | 0.1.0 | Requests receipts on one-to-one messages and shows a double tick when one arrives. Answers requests only from contacts with a presence subscription from us (§8), and not for carbons, which the receiving client answers. Not used in MUC, as the XEP advises. |
+| [XEP-0333](https://xmpp.org/extensions/xep-0333.html) | Displayed Markers | 🟡 | 0.1.0 | Marks one-to-one messages markable. Sends `<displayed/>` for the latest markable message when its conversation is opened or a message arrives while it is open, to the contact's bare JID, only for contacts with a presence subscription from us. A received marker turns that message and earlier ones to a blue double tick. Not in MUC. |
+| [XEP-0334](https://xmpp.org/extensions/xep-0334.html) | Message Processing Hints | 🟡 | 0.1.0 | `<no-store/>` on standalone chat states and `<store/>` on displayed markers. |
 | [XEP-0308](https://xmpp.org/extensions/xep-0308.html) | Last Message Correction | 📅 | | Corrections show as new messages today. |
 | [XEP-0363](https://xmpp.org/extensions/xep-0363.html) | HTTP File Upload | 📅 | | |
 | [XEP-0368](https://xmpp.org/extensions/xep-0368.html) | SRV records for XMPP over TLS | 📅 | | STARTTLS only for now. |
 | [XEP-0384](https://xmpp.org/extensions/xep-0384.html) | OMEMO Encryption | 📅 | | Messages are not end-to-end encrypted on XMPP yet. |
 | [XEP-0402](https://xmpp.org/extensions/xep-0402.html) | PEP Native Bookmarks | 📅 | | Joined rooms are stored locally for now. |
-| [XEP-0444](https://xmpp.org/extensions/xep-0444.html) | Message Reactions | 📅 | | |
-| [XEP-0461](https://xmpp.org/extensions/xep-0461.html) | Message Replies | 📅 | | |
+| [XEP-0444](https://xmpp.org/extensions/xep-0444.html) | Message Reactions | 📅 | | Reactions work on Matrix; XMPP conversations do not offer them yet. |
+| [XEP-0461](https://xmpp.org/extensions/xep-0461.html) | Message Replies | 📅 | | Replies work on Matrix; XMPP conversations do not offer them yet. |
 | [XEP-0388](https://xmpp.org/extensions/xep-0388.html) | Extensible SASL Profile (SASL2) | 📅 | | Requires support in tokio-xmpp. |
 | [XEP-0071](https://xmpp.org/extensions/xep-0071.html) | XHTML-IM | ❌ | | Deprecated. |

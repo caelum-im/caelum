@@ -1,10 +1,15 @@
 //! Mapping from matrix-sdk types to the Conflux model.
 
-use conflux_core::{Conversation, ConversationKind, Message, MessageKind, MessageState};
+use std::sync::Arc;
+
+use conflux_core::{
+    Conversation, ConversationKind, Message, MessageKind, MessageState, Reaction, ReplyPreview,
+};
 use matrix_sdk::Room;
 use matrix_sdk::ruma::events::room::message::MessageType;
+use matrix_sdk::ruma::{OwnedEventId, UserId};
 use matrix_sdk_ui::timeline::{
-    EventSendState, EventTimelineItem, MsgLikeKind, TimelineDetails, TimelineItem,
+    EventSendState, EventTimelineItem, MsgLikeKind, Profile, TimelineDetails, TimelineItem,
     TimelineItemContent,
 };
 
@@ -26,15 +31,41 @@ pub fn conversation(room: &Room) -> Conversation {
     c
 }
 
+/// Converts a timeline to messages. An own message counts as read once
+/// another member's read receipt points at it or at a later event.
+pub fn messages(items: &[Arc<TimelineItem>], own: &UserId) -> Vec<Message> {
+    let mut messages = Vec::new();
+    let mut read_up_to = None;
+    for item in items {
+        let Some(event) = item.as_event() else {
+            continue;
+        };
+        if let Some(message) = message(item, own) {
+            messages.push(message);
+        }
+        if !messages.is_empty() && event.read_receipts().keys().any(|user| user != own) {
+            read_up_to = Some(messages.len() - 1);
+        }
+    }
+    if let Some(last) = read_up_to {
+        for message in &mut messages[..=last] {
+            if message.own && message.state == MessageState::Sent {
+                message.state = MessageState::Read;
+            }
+        }
+    }
+    messages
+}
+
 /// Converts a timeline item to a message, or `None` for items Conflux does
 /// not show (date dividers, read markers, state events).
-pub fn message(item: &TimelineItem) -> Option<Message> {
+pub fn message(item: &TimelineItem, own: &UserId) -> Option<Message> {
     let event = item.as_event()?;
     let (kind, body, edited) = content(event.content())?;
     Some(Message {
         id: item.unique_id().0.clone(),
         sender_id: event.sender().to_string(),
-        sender_name: sender_name(event),
+        sender_name: sender_name(event.sender(), event.sender_profile()),
         body,
         timestamp_ms: i64::from(event.timestamp().0),
         own: event.is_own(),
@@ -42,16 +73,62 @@ pub fn message(item: &TimelineItem) -> Option<Message> {
         kind,
         encrypted: event.encryption_info().is_some() || kind == MessageKind::Undecryptable,
         edited,
+        reactions: event
+            .reactions()
+            .iter()
+            .map(|(key, senders)| Reaction {
+                key: key.clone(),
+                count: senders.len(),
+                own: senders.contains_key(own),
+            })
+            .collect(),
+        reply_to: reply_preview(event),
     })
 }
 
-fn sender_name(event: &EventTimelineItem) -> String {
-    match event.sender_profile() {
+fn reply_preview(event: &EventTimelineItem) -> Option<ReplyPreview> {
+    let details = event.content().in_reply_to()?;
+    Some(match &details.event {
+        TimelineDetails::Ready(original) => ReplyPreview {
+            sender_name: sender_name(&original.sender, &original.sender_profile),
+            body: content(&original.content)
+                .map(|(_, body, _)| body)
+                .unwrap_or_else(|| "Message".to_owned()),
+        },
+        TimelineDetails::Error(_) => ReplyPreview {
+            sender_name: String::new(),
+            body: "The original message is not available".to_owned(),
+        },
+        TimelineDetails::Unavailable | TimelineDetails::Pending => ReplyPreview {
+            sender_name: String::new(),
+            body: "Loading…".to_owned(),
+        },
+    })
+}
+
+/// Replies whose original message is not loaded, by the reply's event id,
+/// for `Timeline::fetch_details_for_event`.
+pub fn missing_replies(items: &[Arc<TimelineItem>]) -> Vec<OwnedEventId> {
+    items
+        .iter()
+        .filter_map(|item| item.as_event())
+        .filter(|event| {
+            event
+                .content()
+                .in_reply_to()
+                .is_some_and(|details| matches!(details.event, TimelineDetails::Unavailable))
+        })
+        .filter_map(|event| event.event_id().map(ToOwned::to_owned))
+        .collect()
+}
+
+fn sender_name(sender: &UserId, profile: &TimelineDetails<Profile>) -> String {
+    match profile {
         TimelineDetails::Ready(profile) => profile
             .display_name
             .clone()
-            .unwrap_or_else(|| event.sender().to_string()),
-        _ => event.sender().to_string(),
+            .unwrap_or_else(|| sender.to_string()),
+        _ => sender.to_string(),
     }
 }
 

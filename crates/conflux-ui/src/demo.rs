@@ -2,7 +2,7 @@
 
 use conflux_core::{
     BackendEvent, Conversation, ConversationId, ConversationKind, Message, MessageKind,
-    MessageState, Protocol, now_ms,
+    MessageState, Presence, Protocol, Reaction, ReplyPreview, now_ms,
 };
 use gpui::{App, Entity};
 
@@ -53,14 +53,34 @@ pub fn populate(chat: &Entity<ChatState>, cx: &mut App) -> ConversationId {
             189,
             false,
         ),
-        message(
-            "3",
-            "@me:example.org",
-            "Me",
-            "Yes, sliding sync is on now. Initial load is under a second here.",
-            150,
-            true,
-        ),
+        {
+            let mut m = message(
+                "3",
+                "@me:example.org",
+                "Me",
+                "Yes, sliding sync is on now. Initial load is under a second here.",
+                150,
+                true,
+            );
+            m.state = MessageState::Read;
+            m.reply_to = Some(ReplyPreview {
+                sender_name: "Ana".into(),
+                body: "Morning! Did the new build land?".into(),
+            });
+            m.reactions = vec![
+                Reaction {
+                    key: "🎉".into(),
+                    count: 2,
+                    own: false,
+                },
+                Reaction {
+                    key: "👍".into(),
+                    count: 1,
+                    own: true,
+                },
+            ];
+            m
+        },
         message(
             "4",
             "@kofi:example.org",
@@ -99,6 +119,25 @@ pub fn populate(chat: &Entity<ChatState>, cx: &mut App) -> ConversationId {
     sending.state = MessageState::Sending;
     timeline.push(sending);
 
+    let mut ana = conversation(
+        "!ana:example.org",
+        "Ana",
+        ConversationKind::Direct,
+        2,
+        "See you at 3?",
+        25,
+    );
+    ana.presence = Some(Presence::Online);
+    let mut juliet = conversation(
+        "juliet@example.net",
+        "Juliet",
+        ConversationKind::Direct,
+        1,
+        "Are you coming tonight?",
+        5,
+    );
+    juliet.presence = Some(Presence::Away);
+
     let mut design = conversation(
         "!design:example.org",
         "Design review",
@@ -115,14 +154,7 @@ pub fn populate(chat: &Entity<ChatState>, cx: &mut App) -> ConversationId {
         },
         BackendEvent::ConversationsReset(vec![
             design,
-            conversation(
-                "!ana:example.org",
-                "Ana",
-                ConversationKind::Direct,
-                2,
-                "See you at 3?",
-                25,
-            ),
+            ana,
             conversation(
                 "!rust:example.org",
                 "Rust GUI",
@@ -145,20 +177,17 @@ pub fn populate(chat: &Entity<ChatState>, cx: &mut App) -> ConversationId {
             messages: timeline,
         },
         BackendEvent::HistoryExhausted(room.clone()),
+        BackendEvent::Typing {
+            conversation: room.clone(),
+            users: vec!["Kofi".into()],
+        },
     ];
     let xmpp_events = vec![
         BackendEvent::LoggedIn {
             user_id: "me@example.net".into(),
         },
         BackendEvent::ConversationsReset(vec![
-            conversation(
-                "juliet@example.net",
-                "Juliet",
-                ConversationKind::Direct,
-                1,
-                "Are you coming tonight?",
-                5,
-            ),
+            juliet,
             conversation(
                 "devs@conference.example.net",
                 "devs",

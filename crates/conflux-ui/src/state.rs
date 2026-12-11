@@ -73,6 +73,8 @@ pub struct ChatState {
     pub active_account: Option<AccountId>,
     pub active_conversation: Option<ConversationId>,
     pub error: Option<String>,
+    /// The newest message the open conversation was marked read up to.
+    marked_read: Option<String>,
     _pump: Task<()>,
 }
 
@@ -109,6 +111,7 @@ impl ChatState {
             active_account: None,
             active_conversation: None,
             error: None,
+            marked_read: None,
             _pump: pump,
         };
         for stored in state.storage.load_accounts() {
@@ -212,27 +215,83 @@ impl ChatState {
             c.unread = 0;
             account.conversations.upsert(c);
         }
+        self.marked_read = account
+            .timelines
+            .get(&conversation)
+            .and_then(|t| t.messages().last())
+            .map(|m| m.id.clone());
         self.active_conversation = Some(conversation.clone());
         cx.emit(ChatEvent::TimelineChanged(account_id, conversation));
         cx.notify();
     }
 
     pub fn close_conversation(&mut self, cx: &mut Context<Self>) {
+        self.set_typing(false);
         if let (Some(conversation), Some(account)) =
             (self.active_conversation.take(), self.active())
         {
             account.send(BackendCommand::CloseConversation(conversation));
         }
+        self.marked_read = None;
         cx.notify();
     }
 
-    pub fn send_text(&mut self, body: String) {
+    /// Sends a command about the open conversation to its account.
+    fn send_to_open(&self, command: impl FnOnce(ConversationId) -> BackendCommand) {
         if let (Some(account), Some(conversation)) = (self.active(), &self.active_conversation) {
-            account.send(BackendCommand::SendText {
-                conversation: conversation.clone(),
-                body,
-            });
+            account.send(command(conversation.clone()));
         }
+    }
+
+    pub fn send_text(&mut self, body: String, reply_to: Option<String>) {
+        self.send_to_open(|conversation| BackendCommand::SendText {
+            conversation,
+            body,
+            reply_to,
+        });
+    }
+
+    pub fn toggle_reaction(&mut self, message_id: String, key: String) {
+        self.send_to_open(|conversation| BackendCommand::ToggleReaction {
+            conversation,
+            message_id,
+            key,
+        });
+    }
+
+    /// Tells the open conversation whether the user is typing. Backends
+    /// drop repeats.
+    pub fn set_typing(&mut self, typing: bool) {
+        self.send_to_open(|conversation| BackendCommand::SetTyping {
+            conversation,
+            typing,
+        });
+    }
+
+    /// Marks the open conversation read when a message from someone else
+    /// arrived since it was last marked.
+    fn mark_new_messages_read(&mut self, account: &AccountId, conversation: &ConversationId) {
+        if self.active_account.as_ref() != Some(account)
+            || self.active_conversation.as_ref() != Some(conversation)
+        {
+            return;
+        }
+        let Some(account) = self.account(account) else {
+            return;
+        };
+        let Some(last) = account
+            .timelines
+            .get(conversation)
+            .and_then(|t| t.messages().last())
+        else {
+            return;
+        };
+        if last.own || self.marked_read.as_ref() == Some(&last.id) {
+            return;
+        }
+        let id = last.id.clone();
+        account.send(BackendCommand::MarkRead(conversation.clone()));
+        self.marked_read = Some(id);
     }
 
     pub fn load_older(&mut self, cx: &mut Context<Self>) {
@@ -494,6 +553,7 @@ impl ChatState {
                     .timelines
                     .entry(conversation.clone())
                     .reset(messages);
+                self.mark_new_messages_read(&id, &conversation);
                 cx.emit(ChatEvent::TimelineChanged(id, conversation));
             }
             BackendEvent::MessagesUpserted {
@@ -504,8 +564,23 @@ impl ChatState {
                     .timelines
                     .entry(conversation.clone())
                     .upsert(messages);
+                self.mark_new_messages_read(&id, &conversation);
                 cx.emit(ChatEvent::TimelineChanged(id, conversation));
             }
+            BackendEvent::Receipt {
+                conversation,
+                message_id,
+                state,
+            } => {
+                let timeline = account.timelines.entry(conversation.clone());
+                if timeline.apply_receipt(&message_id, state) {
+                    cx.emit(ChatEvent::TimelineChanged(id, conversation));
+                }
+            }
+            BackendEvent::Typing {
+                conversation,
+                users,
+            } => account.timelines.entry(conversation).typing = users,
             BackendEvent::HistoryExhausted(conversation) => {
                 let timeline = account.timelines.entry(conversation.clone());
                 timeline.at_start = true;

@@ -2,13 +2,16 @@
 //! laid out in three panes on wide windows and as a stack on phones.
 
 use std::rc::Rc;
+use std::time::Duration;
 
 use chrono::{Datelike as _, Local, TimeZone as _};
-use conflux_core::{ConversationKind, Message, MessageKind, MessageState, Protocol};
+use conflux_core::{
+    ConversationKind, Features, Message, MessageKind, MessageState, Protocol, ReplyPreview,
+};
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, FollowMode, FontWeight, InteractiveElement as _,
     IntoElement, ListAlignment, ListState, ParentElement as _, Pixels, Render,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, list,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, list,
     prelude::FluentBuilder as _, px, relative, size,
 };
 use gpui_base::input::{InputEvent, InputState, TextareaState};
@@ -22,6 +25,7 @@ use crate::state::{ChatEvent, ChatState, Connection};
 use crate::theme::Palette;
 use crate::widgets::{
     ButtonKind, avatar, badge, button, composer_field, icon_button, icon_button_in, text_field,
+    with_status_dot,
 };
 
 /// Windows narrower than this use the stacked phone layout.
@@ -34,6 +38,10 @@ const CONVERSATION_ROW: f32 = 64.;
 const ENTER_SENDS: bool = !cfg!(target_os = "android");
 /// Consecutive messages from one sender within this window share a header.
 const GROUP_WINDOW_MS: i64 = 5 * 60 * 1000;
+/// After this long without a keystroke the user counts as no longer typing.
+const TYPING_IDLE: Duration = Duration::from_secs(5);
+/// The reactions offered on a selected message.
+const QUICK_REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "🎉", "😮", "😢"];
 
 pub struct ConfluxApp {
     chat: Entity<ChatState>,
@@ -45,6 +53,12 @@ pub struct ConfluxApp {
     join_input: Entity<InputState>,
     joining: bool,
     confirm_sign_out: bool,
+    /// The message whose actions (react, reply) are showing.
+    selected: Option<String>,
+    /// The message the composer replies to.
+    replying_to: Option<(String, ReplyPreview)>,
+    /// Ends "typing" after a pause in keystrokes.
+    typing_idle: Option<Task<()>>,
     /// Ids of the messages the list currently shows, to compute splices.
     shown: Vec<Message>,
     timeline: ListState,
@@ -109,13 +123,13 @@ impl ConfluxApp {
             cx.subscribe_in(
                 &composer,
                 window,
-                |this, _, event: &InputEvent, window, cx| {
+                |this, _, event: &InputEvent, window, cx| match event {
                     // gpui-base also reports the Enter that inserted a newline.
-                    if let InputEvent::PressEnter { shift: false, .. } = event
-                        && ENTER_SENDS
-                    {
+                    InputEvent::PressEnter { shift: false, .. } if ENTER_SENDS => {
                         this.send(window, cx);
                     }
+                    InputEvent::Change => this.composer_changed(cx),
+                    _ => {}
                 },
             ),
             cx.subscribe_in(
@@ -142,6 +156,9 @@ impl ConfluxApp {
             join_input,
             joining: false,
             confirm_sign_out: false,
+            selected: None,
+            replying_to: None,
+            typing_idle: None,
             shown: Vec::new(),
             timeline,
             _subscriptions: subscriptions,
@@ -181,6 +198,7 @@ impl ConfluxApp {
     }
 
     fn open_conversation(&mut self, id: conflux_core::ConversationId, cx: &mut Context<Self>) {
+        self.clear_conversation_ui();
         self.shown.clear();
         self.timeline.reset(0);
         self.chat
@@ -188,7 +206,15 @@ impl ConfluxApp {
         self.sync_timeline(cx);
     }
 
+    /// Forgets what belonged to the previous conversation.
+    fn clear_conversation_ui(&mut self) {
+        self.selected = None;
+        self.replying_to = None;
+        self.typing_idle = None;
+    }
+
     fn back(&mut self, cx: &mut Context<Self>) {
+        self.clear_conversation_ui();
         self.chat.update(cx, |chat, cx| chat.close_conversation(cx));
         self.shown.clear();
         self.timeline.reset(0);
@@ -200,10 +226,60 @@ impl ConfluxApp {
         if body.is_empty() {
             return;
         }
-        self.chat.update(cx, |chat, _| chat.send_text(body));
+        let reply_to = self.replying_to.take().map(|(id, _)| id);
+        self.chat
+            .update(cx, |chat, _| chat.send_text(body, reply_to));
         self.composer
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.timeline.scroll_to_end();
+    }
+
+    /// Reports typing while the composer has text, until a pause.
+    fn composer_changed(&mut self, cx: &mut Context<Self>) {
+        let typing = !self.composer.read(cx).value().trim().is_empty();
+        self.chat.update(cx, |chat, _| chat.set_typing(typing));
+        self.typing_idle = typing.then(|| {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(TYPING_IDLE).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.chat.update(cx, |chat, _| chat.set_typing(false));
+                });
+            })
+        });
+    }
+
+    /// Shows or hides the actions of a message.
+    fn toggle_selected(&mut self, id: String, cx: &mut Context<Self>) {
+        let previous = self.selected.take();
+        if previous.as_ref() != Some(&id) {
+            self.selected = Some(id);
+        }
+        for id in previous.iter().chain(self.selected.iter()) {
+            if let Some(ix) = self.shown.iter().position(|m| &m.id == id) {
+                self.timeline.splice(ix..ix + 1, 1);
+            }
+        }
+        cx.notify();
+    }
+
+    fn react(&mut self, id: String, key: String, cx: &mut Context<Self>) {
+        self.chat
+            .update(cx, |chat, _| chat.toggle_reaction(id.clone(), key));
+        if self.selected.as_ref() == Some(&id) {
+            self.toggle_selected(id, cx);
+        }
+    }
+
+    fn reply_to(&mut self, message: &Message, window: &mut Window, cx: &mut Context<Self>) {
+        self.replying_to = Some((
+            message.id.clone(),
+            ReplyPreview {
+                sender_name: message.sender_name.clone(),
+                body: message.body.clone(),
+            },
+        ));
+        self.toggle_selected(message.id.clone(), cx);
+        self.composer.update(cx, |s, cx| s.focus(window, cx));
     }
 
     fn join(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -268,6 +344,7 @@ impl ConfluxApp {
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.confirm_sign_out = false;
+                        this.clear_conversation_ui();
                         this.chat
                             .update(cx, |chat, cx| chat.select_account(id.clone(), cx));
                         this.shown.clear();
@@ -610,7 +687,16 @@ impl ConfluxApp {
         .when(selected, |d| d.bg(palette.accent))
         .hover(move |s| s.bg(hover))
         .on_click(cx.listener(move |this, _, _, cx| this.open_conversation(id.clone(), cx)))
-        .child(avatar(&conversation.id.0, &conversation.name, 40., palette))
+        .child(with_status_dot(
+            avatar(&conversation.id.0, &conversation.name, 40., palette),
+            40.,
+            conversation.presence.map(|p| palette.presence(p)),
+            if selected {
+                palette.accent
+            } else {
+                palette.surface
+            },
+        ))
         .child(
             div()
                 .flex()
@@ -686,7 +772,55 @@ impl ConfluxApp {
         let loading = timeline.is_some_and(|t| t.loading_older);
         let at_start = timeline.is_some_and(|t| t.at_start);
         let empty = timeline.is_none_or(|t| t.is_empty());
+        let typing = timeline.and_then(|t| typing_line(&t.typing));
         let keyboard = self.hooks.keyboard_height();
+        let subtitle = match conversation.presence {
+            Some(presence) if conversation.kind == ConversationKind::Direct => {
+                format!("{} · {}", presence.label(), conversation.id)
+            }
+            _ => conversation.id.0.clone(),
+        };
+        let reply_bar = self.replying_to.as_ref().map(|(_, preview)| {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .pl_3()
+                .border_l_2()
+                .border_color(palette.primary)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.foreground)
+                                .child(format!("Replying to {}", preview.sender_name)),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_color(palette.muted_foreground)
+                                .child(preview.body.clone()),
+                        ),
+                )
+                .child(icon_button_in(
+                    "cancel-reply",
+                    Icon::X,
+                    16.,
+                    palette.muted_foreground,
+                    "Cancel reply",
+                    palette,
+                    cx.listener(|this, _, _, cx| {
+                        this.replying_to = None;
+                        cx.notify();
+                    }),
+                ))
+        });
 
         div()
             .flex()
@@ -714,7 +848,15 @@ impl ConfluxApp {
                             cx.listener(|this, _, _, cx| this.back(cx)),
                         ))
                     })
-                    .child(avatar(&conversation.id.0, &conversation.name, 32., palette))
+                    .child(with_status_dot(
+                        avatar(&conversation.id.0, &conversation.name, 32., palette),
+                        32.,
+                        conversation
+                            .presence
+                            .filter(|_| conversation.kind == ConversationKind::Direct)
+                            .map(|p| palette.presence(p)),
+                        palette.background,
+                    ))
                     .child(
                         div()
                             .flex()
@@ -733,7 +875,7 @@ impl ConfluxApp {
                                     .truncate()
                                     .text_xs()
                                     .text_color(palette.muted_foreground)
-                                    .child(conversation.id.0.clone()),
+                                    .child(subtitle),
                             ),
                     ),
             )
@@ -781,31 +923,51 @@ impl ConfluxApp {
                         )
                     }),
             )
+            .when_some(typing, |d, typing| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .px_4()
+                        .pb_1()
+                        .truncate()
+                        .text_xs()
+                        .italic()
+                        .text_color(palette.muted_foreground)
+                        .child(typing),
+                )
+            })
             .child(
                 div()
                     .flex()
-                    .items_end()
+                    .flex_col()
                     .gap_2()
                     .p_3()
                     .pb(px(12. + keyboard))
                     .flex_none()
                     .border_t_1()
                     .border_color(palette.border)
-                    .child(composer_field(&self.composer, palette, window, cx))
+                    .children(reply_bar)
                     .child(
-                        icon_button_in(
-                            "send",
-                            Icon::Send,
-                            18.,
-                            palette.primary_foreground,
-                            "Send",
-                            palette,
-                            cx.listener(|this, _, window, cx| this.send(window, cx)),
-                        )
-                        .size(px(40.))
-                        .rounded_full()
-                        .bg(palette.primary)
-                        .hover(move |s| s.bg(send_hover)),
+                        div()
+                            .flex()
+                            .items_end()
+                            .gap_2()
+                            .child(composer_field(&self.composer, palette, window, cx))
+                            .child(
+                                icon_button_in(
+                                    "send",
+                                    Icon::Send,
+                                    18.,
+                                    palette.primary_foreground,
+                                    "Send",
+                                    palette,
+                                    cx.listener(|this, _, window, cx| this.send(window, cx)),
+                                )
+                                .size(px(40.))
+                                .rounded_full()
+                                .bg(palette.primary)
+                                .hover(move |s| s.bg(send_hover)),
+                            ),
                     ),
             )
             .into_any_element()
@@ -840,11 +1002,56 @@ impl ConfluxApp {
         if message.edited {
             meta.push_str(" · edited");
         }
-        match message.state {
-            MessageState::Sending => meta.push_str(" · sending"),
-            MessageState::Failed => meta.push_str(" · failed"),
-            MessageState::Sent => {}
-        }
+        let receipt = match message.state {
+            MessageState::Sending => {
+                meta.push_str(" · sending");
+                None
+            }
+            MessageState::Failed => {
+                meta.push_str(" · failed");
+                None
+            }
+            MessageState::Sent => own.then(|| icon(Icon::Check, 12., bubble_fg)),
+            MessageState::Delivered => Some(icon(Icon::CheckCheck, 12., bubble_fg)),
+            MessageState::Read => Some(icon(Icon::CheckCheck, 12., palette.read_receipt())),
+        };
+        let features = self
+            .chat
+            .read(cx)
+            .active()
+            .map(|a| a.protocol.features())
+            .unwrap_or(Features {
+                reactions: false,
+                replies: false,
+            });
+        let actionable = (features.reactions || features.replies)
+            && matches!(
+                message.kind,
+                MessageKind::Text | MessageKind::Notice | MessageKind::Emote
+            );
+        let selected = actionable && self.selected.as_ref() == Some(&message.id);
+        let reactions = self.render_reactions(message, features.reactions, &palette, cx);
+        let actions = selected.then(|| self.render_actions(message, features, &palette, cx));
+        let reply = message.reply_to.clone().map(|reply| {
+            div()
+                .flex()
+                .flex_col()
+                .mb_1()
+                .pl_2()
+                .border_l_2()
+                .border_color(bubble_fg.opacity(0.5))
+                .text_xs()
+                .opacity(0.85)
+                .when(!reply.sender_name.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(reply.sender_name),
+                    )
+                })
+                .child(div().line_clamp(2).child(reply.body))
+        });
+        let message_id = message.id.clone();
 
         div()
             .flex()
@@ -888,6 +1095,14 @@ impl ConfluxApp {
                         .when(message.state == MessageState::Failed, |d| {
                             d.border_1().border_color(palette.destructive)
                         })
+                        .when(selected, |d| d.border_2().border_color(palette.ring))
+                        .when(actionable, |d| {
+                            d.cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_selected(message_id.clone(), cx)
+                                }))
+                        })
+                        .children(reply)
                         .child(
                             div()
                                 .text_sm()
@@ -906,11 +1121,142 @@ impl ConfluxApp {
                                 .when(message.encrypted, |d| {
                                     d.child(icon(Icon::Lock, 11., bubble_fg))
                                 })
-                                .child(meta),
+                                .child(meta)
+                                .children(receipt),
                         ),
                 ),
             )
+            .children(reactions)
+            .children(actions)
             .into_any_element()
+    }
+
+    /// The reaction chips under a message. Tapping one toggles the user's
+    /// own reaction when the protocol supports reacting.
+    fn render_reactions(
+        &self,
+        message: &Message,
+        can_react: bool,
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if message.reactions.is_empty() {
+            return None;
+        }
+        let mut row = div()
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .pt_1()
+            .w_full()
+            .when(message.own, |d| d.justify_end());
+        for reaction in &message.reactions {
+            let id = message.id.clone();
+            let key = reaction.key.clone();
+            let hover = palette.accent;
+            row = row.child(
+                Button::new(gpui::ElementId::Name(
+                    format!("reaction-{}-{}", message.id, reaction.key).into(),
+                ))
+                .accessibility_label(format!("{} {}", reaction.key, reaction.count))
+                .flex()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .h(px(26.))
+                .rounded_full()
+                .border_1()
+                .border_color(if reaction.own {
+                    palette.primary
+                } else {
+                    palette.border
+                })
+                .bg(if reaction.own {
+                    palette.accent
+                } else {
+                    palette.background
+                })
+                .text_xs()
+                .text_color(palette.foreground)
+                .when(can_react, |d| {
+                    d.cursor_pointer().hover(move |s| s.bg(hover)).on_click(
+                        cx.listener(move |this, _, _, cx| this.react(id.clone(), key.clone(), cx)),
+                    )
+                })
+                .child(reaction.key.clone())
+                .child(reaction.count.to_string()),
+            );
+        }
+        Some(row.into_any_element())
+    }
+
+    /// Quick reactions and Reply for the selected message.
+    fn render_actions(
+        &self,
+        message: &Message,
+        features: Features,
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let hover = palette.accent;
+        let mut row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .pt_1()
+            .w_full()
+            .when(message.own, |d| d.justify_end());
+        if features.reactions {
+            for key in QUICK_REACTIONS {
+                let id = message.id.clone();
+                row =
+                    row.child(
+                        Button::new(gpui::ElementId::Name(
+                            format!("react-{}-{key}", message.id).into(),
+                        ))
+                        .accessibility_label(format!("React {key}"))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(34.))
+                        .rounded_full()
+                        .bg(palette.muted)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.react(id.clone(), key.to_owned(), cx)
+                        }))
+                        .child(key),
+                    );
+            }
+        }
+        if features.replies {
+            let message = message.clone();
+            row = row.child(
+                Button::new(gpui::ElementId::Name(
+                    format!("reply-{}", message.id).into(),
+                ))
+                .accessibility_label("Reply")
+                .flex()
+                .items_center()
+                .gap_1()
+                .px_3()
+                .h(px(34.))
+                .rounded_full()
+                .bg(palette.muted)
+                .text_sm()
+                .text_color(palette.foreground)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.reply_to(&message, window, cx)),
+                )
+                .child(icon(Icon::Reply, 14., palette.foreground))
+                .child("Reply"),
+            );
+        }
+        row.into_any_element()
     }
 
     fn render_placeholder(&self, palette: &Palette, text: &'static str) -> impl IntoElement {
@@ -1044,6 +1390,17 @@ pub fn changed_range(old: &[Message], new: &[Message]) -> (usize, usize, usize) 
     (prefix, old.len() - suffix, new.len() - suffix)
 }
 
+/// "Ana is typing…" for the people typing, or `None` when nobody is.
+fn typing_line(users: &[String]) -> Option<String> {
+    Some(match users {
+        [] => return None,
+        [one] => format!("{one} is typing…"),
+        [one, two] => format!("{one} and {two} are typing…"),
+        [one, two, three] => format!("{one}, {two} and {three} are typing…"),
+        _ => "Several people are typing…".to_owned(),
+    })
+}
+
 fn local(ms: i64) -> Option<chrono::DateTime<Local>> {
     Local.timestamp_millis_opt(ms).single()
 }
@@ -1078,6 +1435,21 @@ mod tests {
 
     fn m(id: &str) -> Message {
         Message::text(id, "s", id, 0)
+    }
+
+    #[test]
+    fn typing_line_names_up_to_three() {
+        let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(typing_line(&[]), None);
+        assert_eq!(typing_line(&names(&["Ana"])).unwrap(), "Ana is typing…");
+        assert_eq!(
+            typing_line(&names(&["Ana", "Kofi"])).unwrap(),
+            "Ana and Kofi are typing…"
+        );
+        assert_eq!(
+            typing_line(&names(&["A", "B", "C", "D"])).unwrap(),
+            "Several people are typing…"
+        );
     }
 
     #[test]

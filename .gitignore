@@ -5,3 +5,4 @@ target/
 /android/build/
 /android/local.properties
 *.apk
+/android/app/src/main/assets/fonts/NotoColorEmoji.ttf

@@ -4,15 +4,20 @@
 //! unwrapping their forwarded payload, takes timestamps from Delayed
 //! Delivery (XEP-0203), and derives stable ids from Unique and Stable Stanza
 //! IDs (XEP-0359) so live copies, carbons and archive copies of one message
-//! collapse into a single timeline entry.
+//! collapse into a single timeline entry. Also reads the notifications a
+//! message can carry besides a body: chat states (XEP-0085), delivery
+//! receipts (XEP-0184) and displayed markers (XEP-0333).
 
 use conflux_core::{Message, MessageKind, MessageState, now_ms};
 use tokio_xmpp::jid::BareJid;
 use tokio_xmpp::parsers::carbons;
+use tokio_xmpp::parsers::chatstates::ChatState;
 use tokio_xmpp::parsers::delay::Delay;
+use tokio_xmpp::parsers::displayed_markers::{Displayed, Markable};
 use tokio_xmpp::parsers::forwarding::Forwarded;
 use tokio_xmpp::parsers::mam;
 use tokio_xmpp::parsers::message::{Message as XmppMessage, MessageType};
+use tokio_xmpp::parsers::receipts;
 use tokio_xmpp::parsers::stanza_id::{OriginId, StanzaId};
 
 /// How a message reached us.
@@ -191,8 +196,42 @@ pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
             kind: MessageKind::Text,
             encrypted: false,
             edited: false,
+            reactions: Vec::new(),
+            reply_to: None,
         },
     })
+}
+
+/// What a message says besides its body.
+#[derive(Debug, Default, PartialEq)]
+pub struct Signals {
+    pub chat_state: Option<ChatState>,
+    /// The sender asks for a delivery receipt.
+    pub wants_receipt: bool,
+    /// A delivery receipt for the message with this id.
+    pub received: Option<String>,
+    /// The sender asks for a displayed marker.
+    pub markable: bool,
+    /// Every message up to the one with this id was displayed.
+    pub displayed: Option<String>,
+}
+
+pub fn signals(message: &XmppMessage) -> Signals {
+    let mut signals = Signals::default();
+    for payload in &message.payloads {
+        if let Ok(state) = ChatState::try_from(payload.clone()) {
+            signals.chat_state = Some(state);
+        } else if receipts::Request::try_from(payload.clone()).is_ok() {
+            signals.wants_receipt = true;
+        } else if let Ok(received) = receipts::Received::try_from(payload.clone()) {
+            signals.received = Some(received.id);
+        } else if Markable::try_from(payload.clone()).is_ok() {
+            signals.markable = true;
+        } else if let Ok(displayed) = Displayed::try_from(payload.clone()) {
+            signals.displayed = Some(displayed.id.0);
+        }
+    }
+    signals
 }
 
 #[cfg(test)]
@@ -359,6 +398,37 @@ mod tests {
         )
         .unwrap();
         assert!(!other.message.own);
+    }
+
+    #[test]
+    fn signals_are_read_from_payloads() {
+        let message = stanza(
+            "<message xmlns='jabber:client' type='chat' from='friend@example.org/a' id='m1'>
+               <body>hi</body>
+               <active xmlns='http://jabber.org/protocol/chatstates'/>
+               <request xmlns='urn:xmpp:receipts'/>
+               <markable xmlns='urn:xmpp:chat-markers:0'/>
+             </message>",
+        );
+        assert_eq!(
+            signals(&message),
+            Signals {
+                chat_state: Some(ChatState::Active),
+                wants_receipt: true,
+                markable: true,
+                ..Default::default()
+            }
+        );
+        let receipt = stanza(
+            "<message xmlns='jabber:client' type='chat' from='friend@example.org/a'>
+               <received xmlns='urn:xmpp:receipts' id='out-1'/>
+               <displayed xmlns='urn:xmpp:chat-markers:0' id='out-2'/>
+             </message>",
+        );
+        let found = signals(&receipt);
+        assert_eq!(found.received.as_deref(), Some("out-1"));
+        assert_eq!(found.displayed.as_deref(), Some("out-2"));
+        assert_eq!(found.chat_state, None);
     }
 
     #[test]
