@@ -1,5 +1,5 @@
 //! Seals the secrets file with a key in the Android Keystore, through
-//! `im.conflux.app.SecretBox`.
+//! `rocks.conflux.app.SecretBox`.
 
 use anyhow::{Result, anyhow};
 use conflux_core::SecretSealer;
@@ -23,7 +23,7 @@ impl SecretSealer for KeystoreSealer {
 /// after logging the Java exception.
 fn call(method: &JNIStr, input: &[u8]) -> Result<Vec<u8>, String> {
     host::with_env(|env| {
-        let class = host::find_app_class(env, "im.conflux.app.SecretBox")?;
+        let class = host::find_app_class(env, "rocks.conflux.app.SecretBox")?;
         let input = env
             .byte_array_from_slice(input)
             .map_err(|e| e.to_string())?;

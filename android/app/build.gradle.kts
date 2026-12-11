@@ -6,11 +6,11 @@ plugins {
 val nativeLibraryName = "conflux_android"
 
 android {
-    namespace = "im.conflux.app"
+    namespace = "rocks.conflux.app"
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "im.conflux.app"
+        applicationId = "rocks.conflux.app"
         minSdk = 26 // Vulkan 1.0 is available from API 26.
         targetSdk = 36
         versionCode = 1

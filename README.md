@@ -141,7 +141,7 @@ renderer cannot draw. The script therefore copies a bitmap Noto Color Emoji
 checks its SHA-256. Its licence (SIL OFL 1.1) is committed next to it in
 `android/app/src/main/assets/fonts/`.
 
-The Android app is a `NativeActivity` (`im.conflux.app.ConfluxActivity`).
+The Android app is a `NativeActivity` (`rocks.conflux.app.ConfluxActivity`).
 It extends gpui-mobile's `GpuiInputActivity`, which is vendored under
 `android/app/src/main/java/dev/gpui/mobile/`, and adds soft-keyboard height
 reporting.

@@ -57,11 +57,11 @@ mod android {
             });
     }
 
-    /// Called by `im.conflux.app.ConfluxActivity` on the UI thread whenever
+    /// Called by `rocks.conflux.app.ConfluxActivity` on the UI thread whenever
     /// the soft keyboard's height (in logical pixels) changes. gpui-mobile
     /// stores it and forces a redraw.
     #[unsafe(no_mangle)]
-    extern "system" fn Java_im_conflux_app_ConfluxActivity_nativeKeyboardHeight(
+    extern "system" fn Java_rocks_conflux_app_ConfluxActivity_nativeKeyboardHeight(
         _env: *mut std::ffi::c_void,
         _class: *mut std::ffi::c_void,
         height: f32,
@@ -72,10 +72,10 @@ mod android {
     /// Enter presses from the soft keyboard, for the current window.
     static SOFT_ENTER: Mutex<Option<async_channel::Sender<()>>> = Mutex::new(None);
 
-    /// Called by `im.conflux.app.ConfluxActivity` on the UI thread when the
+    /// Called by `rocks.conflux.app.ConfluxActivity` on the UI thread when the
     /// soft keyboard sends Enter, after the text before it was handed over.
     #[unsafe(no_mangle)]
-    extern "system" fn Java_im_conflux_app_ConfluxActivity_nativeSoftEnter(
+    extern "system" fn Java_rocks_conflux_app_ConfluxActivity_nativeSoftEnter(
         _env: *mut std::ffi::c_void,
         _class: *mut std::ffi::c_void,
     ) {
@@ -122,7 +122,7 @@ mod android {
     fn open_url(url: &str) -> Result<(), String> {
         use ::jni::objects::JValue;
         jni::with_env(|env| {
-            let class = jni::find_app_class(env, "im.conflux.app.ConfluxActivity")?;
+            let class = jni::find_app_class(env, "rocks.conflux.app.ConfluxActivity")?;
             let url = env.new_string(url).map_err(|e| e.to_string())?;
             env.call_static_method(
                 &class,

@@ -102,7 +102,7 @@ pub fn open_main_window(
                 cx,
             ))),
             window_min_size: Some(size(px(360.), px(480.))),
-            app_id: Some("im.conflux.Conflux".into()),
+            app_id: Some("rocks.conflux.Conflux".into()),
             titlebar: Some(gpui::TitlebarOptions {
                 title: Some("Conflux".into()),
                 ..Default::default()

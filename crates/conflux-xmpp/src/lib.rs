@@ -71,8 +71,8 @@ const MAM_PAGE: usize = 30;
 /// The content type of encrypted uploads.
 const ENCRYPTED_MIME: &str = "application/octet-stream";
 /// Names Conflux in entity capabilities (XEP-0115), which every contact
-/// sees. Conflux has no public homepage yet; `.invalid` never resolves.
-const CAPS_NODE: &str = "https://conflux.invalid";
+/// sees.
+const CAPS_NODE: &str = "https://conflux.rocks";
 /// How long a send may wait for the transport before it counts as failed.
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 /// A "composing" chat state older than this is treated as stale: senders

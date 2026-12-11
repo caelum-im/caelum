@@ -17,7 +17,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{AccountId, Protocol};
 
-const SERVICE: &str = "im.conflux.Conflux";
+const SERVICE: &str = "rocks.conflux.Conflux";
+/// The credential store service before Conflux took its own domain. A
+/// secret still there moves to [`SERVICE`] when it is first read.
+#[cfg(not(target_os = "android"))]
+const OLD_SERVICE: &str = "im.conflux.Conflux";
 const PLAIN_SECRETS: &str = "secrets.json";
 const SEALED_SECRETS: &str = "secrets.sealed";
 
@@ -289,6 +293,11 @@ fn keyring_entry(id: &AccountId, key: &str) -> keyring::Result<keyring::Entry> {
 }
 
 #[cfg(not(target_os = "android"))]
+fn old_keyring_entry(id: &AccountId, key: &str) -> keyring::Result<keyring::Entry> {
+    keyring::Entry::new(OLD_SERVICE, &secret_name(id, key))
+}
+
+#[cfg(not(target_os = "android"))]
 fn keyring_set(id: &AccountId, key: &str, value: &str) -> Result<()> {
     keyring_entry(id, key)?.set_password(value)?;
     Ok(())
@@ -296,12 +305,30 @@ fn keyring_set(id: &AccountId, key: &str, value: &str) -> Result<()> {
 
 #[cfg(not(target_os = "android"))]
 fn keyring_get(id: &AccountId, key: &str) -> Option<String> {
-    keyring_entry(id, key).ok()?.get_password().ok()
+    if let Some(value) = keyring_entry(id, key)
+        .ok()
+        .and_then(|e| e.get_password().ok())
+    {
+        return Some(value);
+    }
+    let old = old_keyring_entry(id, key).ok()?;
+    let value = old.get_password().ok()?;
+    // Keep the old copy unless the new one was written.
+    match keyring_set(id, key, &value) {
+        Ok(()) => {
+            let _ = old.delete_credential();
+        }
+        Err(e) => log::warn!("could not move a secret to {SERVICE}: {e:#}"),
+    }
+    Some(value)
 }
 
 #[cfg(not(target_os = "android"))]
 fn keyring_delete(id: &AccountId, key: &str) {
-    if let Ok(entry) = keyring_entry(id, key) {
+    for entry in [keyring_entry(id, key), old_keyring_entry(id, key)]
+        .into_iter()
+        .flatten()
+    {
         let _ = entry.delete_credential();
     }
 }

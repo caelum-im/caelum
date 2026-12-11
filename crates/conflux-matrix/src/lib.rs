@@ -65,8 +65,8 @@ const MAX_EMPTY_PAGES: usize = 10;
 /// The name this device gets on the server.
 const DEVICE_NAME: &str = "Conflux";
 /// The homepage Conflux registers with OAuth 2.0 servers, which may show it
-/// on their consent page. A placeholder until Conflux has a public one.
-const CLIENT_URI: &str = "https://conflux.invalid/";
+/// on their consent page.
+const CLIENT_URI: &str = "https://conflux.rocks/";
 /// The page the browser shows once it hands the sign-in back to Conflux.
 const SIGNED_IN_PAGE: &str = "<!DOCTYPE html><html><head><meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width\"><title>Conflux</title></head>\
@@ -1172,7 +1172,7 @@ async fn wake_encryption_sync(client: &Client) {
         )]
         .into(),
     );
-    let request = Request::new_raw("im.conflux.wake".into(), TransactionId::new(), messages);
+    let request = Request::new_raw("rocks.conflux.wake".into(), TransactionId::new(), messages);
     if let Err(e) = client.send(request).await {
         log::warn!("waking the encryption sync: {e}");
     }
