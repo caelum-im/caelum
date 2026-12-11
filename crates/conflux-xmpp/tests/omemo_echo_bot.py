@@ -3,8 +3,11 @@ interop test (tests/xmpp_live.rs).
 
 It answers each OMEMO message with an encrypted "echo: <body>", and an
 `aesgcm://` link with the bare link, as a file shared from another client
-looks. It trusts every device (blind trust), keeps its keys in memory, and
-prints READY once it is online with its OMEMO keys published.
+looks. With OMEMO_BOT_ROOM set to a room's address it also joins that room
+as "echobot" and echoes encrypted group messages to every occupant. It
+trusts every device (blind trust), keeps its keys in memory, and prints
+READY once it is online with its OMEMO keys published (and the room
+joined).
 
 Needs slixmpp-omemo 2 (with python-omemo and oldmemo). Usage:
     python omemo_echo_bot.py JID PASSWORD HOST PORT [CA_FILE]
@@ -74,11 +77,16 @@ class XEP_0384Impl(XEP_0384):  # pylint: disable=invalid-name
 register_plugin(XEP_0384Impl)
 
 
+NICK = "echobot"
+
+
 class EchoBot(ClientXMPP):
-    def __init__(self, jid: str, password: str) -> None:
+    def __init__(self, jid: str, password: str, room: Optional[str]) -> None:
         super().__init__(jid, password)
+        self.__room = JID(room) if room else None
         self.__online = False
         self.__omemo = False
+        self.__joined = room is None
         self.add_event_handler("session_start", self.__start)
         self.add_event_handler("omemo_initialized", self.__omemo_ready)
         self.register_handler(
@@ -88,13 +96,20 @@ class EchoBot(ClientXMPP):
         )
 
     def __ready(self) -> None:
-        if self.__online and self.__omemo:
+        if self.__online and self.__omemo and self.__joined:
             print("READY", flush=True)
 
     def __start(self, _event: Any) -> None:
         self.send_presence()
         self.get_roster()
         self.__online = True
+        if self.__room is not None:
+            asyncio.ensure_future(self.__join())
+        self.__ready()
+
+    async def __join(self) -> None:
+        await self["xep_0045"].join_muc_wait(self.__room, NICK, maxstanzas=0)
+        self.__joined = True
         self.__ready()
 
     def __omemo_ready(self, _event: Any) -> None:
@@ -103,6 +118,9 @@ class EchoBot(ClientXMPP):
 
     async def __on_message(self, stanza: Message) -> None:
         xep_0384: XEP_0384 = self["xep_0384"]
+        if stanza["type"] == "groupchat":
+            await self.__on_group_message(stanza)
+            return
         if stanza["type"] not in {"chat", "normal"} or not xep_0384.is_encrypted(stanza):
             return
         try:
@@ -132,13 +150,49 @@ class EchoBot(ClientXMPP):
             print(f"SENT {reply_body}", flush=True)
 
 
+    async def __on_group_message(self, stanza: Message) -> None:
+        xep_0384: XEP_0384 = self["xep_0384"]
+        xep_0045 = self["xep_0045"]
+        room = JID(stanza["from"].bare)
+        if room != self.__room or stanza["from"].resource == NICK:
+            return
+        if not xep_0384.is_encrypted(stanza):
+            return
+        try:
+            message, device = await xep_0384.decrypt_message(stanza)
+        except Exception as e:  # pylint: disable=broad-except
+            print(f"DECRYPT-FAILED {type(e).__name__}: {e}", flush=True)
+            return
+        body = message["body"]
+        if not body:
+            return
+        print(f"GOT-GROUP {device.device_id} {body}", flush=True)
+        members = set()
+        for nick in xep_0045.get_roster(room):
+            jid = xep_0045.get_jid_property(room, nick, "jid")
+            if nick != NICK and jid:
+                members.add(JID(JID(jid).bare))
+        await xep_0384.refresh_device_lists(members, force_download=True)
+        reply = self.make_message(mto=room, mtype="groupchat")
+        reply["body"] = f"echo: {body}"
+        encrypted, errors = await xep_0384.encrypt_message(reply, members)
+        for error in errors:
+            print(f"ENCRYPT-ERROR {error}", flush=True)
+        if encrypted is not None:
+            encrypted["eme"]["namespace"] = "eu.siacs.conversations.axolotl"
+            encrypted["eme"]["name"] = "OMEMO"
+            encrypted.send()
+            print(f"SENT-GROUP echo: {body}", flush=True)
+
+
 def main() -> None:
     jid, password, host, port = sys.argv[1:5]
     debug = os.environ.get("OMEMO_BOT_DEBUG")
     logging.basicConfig(level=logging.DEBUG if debug else logging.WARNING, stream=sys.stderr)
-    bot = EchoBot(jid, password)
+    bot = EchoBot(jid, password, os.environ.get("OMEMO_BOT_ROOM"))
     if len(sys.argv) > 5:
         bot.ca_certs = sys.argv[5]
+    bot.register_plugin("xep_0045")
     bot.register_plugin("xep_0199")
     bot.register_plugin("xep_0380")
     bot.register_plugin("xep_0384", module=sys.modules[__name__])

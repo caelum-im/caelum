@@ -1,0 +1,1100 @@
+//! Group chats (XEP-0045): what a room is like and who is in it,
+//! invitations (XEP-0249 and mediated ones), leaving, and the rooms kept as
+//! bookmarks on the server (XEP-0402), so every client of the account
+//! joins the same rooms.
+
+use std::collections::{HashMap, HashSet};
+
+use anyhow::{Result, anyhow};
+use conflux_core::{BackendEvent, Conversation, ConversationId, ConversationKind, Invite};
+use tokio_xmpp::jid::{BareJid, Jid};
+use tokio_xmpp::minidom::Element;
+use tokio_xmpp::minidom::rxml::xml_ncname;
+use tokio_xmpp::parsers::bookmarks2::Conference;
+use tokio_xmpp::parsers::disco::{DiscoInfoQuery, DiscoInfoResult};
+use tokio_xmpp::parsers::iq::Iq;
+use tokio_xmpp::parsers::message::{Message as XmppMessage, MessageType};
+use tokio_xmpp::parsers::muc::muc::{History, Muc};
+use tokio_xmpp::parsers::muc::user::{MucUser, Status as MucStatus};
+use tokio_xmpp::parsers::ns;
+use tokio_xmpp::parsers::presence::{Presence, Type as PresenceType};
+use tokio_xmpp::parsers::stanza_error::{DefinedCondition, StanzaError};
+
+use crate::Session;
+
+/// Advertised so the server pushes bookmark changes (XEP-0163).
+pub const BOOKMARKS_NOTIFY: &str = "urn:xmpp:bookmarks:1+notify";
+/// Direct invitations (XEP-0249).
+const NS_CONFERENCE: &str = "jabber:x:conference";
+const NS_MUC_ADMIN: &str = "http://jabber.org/protocol/muc#admin";
+
+pub struct Room {
+    pub nick: String,
+    pub joined: bool,
+    /// The user asked to join just now: the room opens once joined.
+    pub asked: bool,
+    /// The room's own name, from its service discovery.
+    pub name: Option<String>,
+    pub password: Option<String>,
+    /// Members-only and showing everyone's address: OMEMO works here
+    /// (XEP-0384 §5.6).
+    pub private: bool,
+    /// Occupants by nickname, with their address when the room shows it.
+    pub occupants: HashMap<String, Option<BareJid>>,
+    /// Owners, admins and members, other than the user.
+    pub members: HashSet<BareJid>,
+    /// Saved in the user's bookmarks on the server.
+    pub bookmarked: bool,
+    /// The latest message's preview and time, for the conversation list.
+    pub preview: Option<(String, i64)>,
+}
+
+impl Room {
+    pub fn new(nick: String) -> Self {
+        Self {
+            nick,
+            joined: false,
+            asked: false,
+            name: None,
+            password: None,
+            private: false,
+            occupants: HashMap::new(),
+            members: HashSet::new(),
+            bookmarked: false,
+            preview: None,
+        }
+    }
+}
+
+/// A room as saved on this device, between sessions.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct SavedRoom {
+    pub jid: String,
+    pub nick: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+    /// Published as a bookmark once: if the server's bookmarks lack it
+    /// later, another client removed it.
+    #[serde(default)]
+    pub bookmarked: bool,
+}
+
+/// An invitation to a room the user has not answered.
+pub struct Invitation {
+    pub inviter: BareJid,
+    pub password: Option<String>,
+    /// Sent through the room (XEP-0045 §7.8.2), which can carry a decline.
+    pub mediated: bool,
+}
+
+/// A room-related IQ in flight.
+pub enum MucIq {
+    /// Service discovery of a joined room.
+    Info(BareJid),
+    /// One affiliation list of a room: owners, admins or members.
+    Members(BareJid),
+    /// The user's bookmarks.
+    Bookmarks,
+    /// Publishing (with the item) or retracting one bookmark.
+    Bookmark {
+        room: BareJid,
+        item: Option<Element>,
+        with_options: bool,
+    },
+}
+
+#[derive(Default)]
+pub struct MucSession {
+    pub iqs: HashMap<String, MucIq>,
+    pub invitations: HashMap<BareJid, Invitation>,
+    /// Whether the server keeps bookmarks; `None` until it answered.
+    bookmarks: Option<bool>,
+}
+
+/// One bookmark, as kept on the server.
+#[derive(Debug, PartialEq)]
+pub struct Bookmark {
+    pub room: BareJid,
+    pub name: Option<String>,
+    pub nick: Option<String>,
+    pub password: Option<String>,
+    pub autojoin: bool,
+}
+
+impl Bookmark {
+    fn parse(item: &Element) -> Option<Self> {
+        let room = BareJid::new(item.attr("id")?).ok()?;
+        let conference = item
+            .get_child("conference", ns::BOOKMARKS2)
+            .and_then(|c| Conference::try_from(c.clone()).ok())?;
+        Some(Self {
+            room,
+            name: conference.name.filter(|n| !n.is_empty()),
+            nick: conference.nick.map(|n| n.to_string()),
+            password: conference.password,
+            autojoin: conference.autojoin,
+        })
+    }
+}
+
+/// The bookmarks in a pubsub `<items/>` result or event.
+pub fn parse_bookmarks(items: &Element, ns: &str) -> Vec<Bookmark> {
+    items
+        .children()
+        .filter(|c| c.is("item", ns))
+        .filter_map(Bookmark::parse)
+        .collect()
+}
+
+/// The rooms a bookmarks event retracted.
+fn parse_retracted(items: &Element) -> Vec<BareJid> {
+    items
+        .children()
+        .filter(|c| c.is("retract", ns::PUBSUB_EVENT))
+        .filter_map(|c| BareJid::new(c.attr("id")?).ok())
+        .collect()
+}
+
+fn conference_element(room: &Room) -> Element {
+    let mut conference =
+        Element::builder("conference", ns::BOOKMARKS2).attr(xml_ncname!("autojoin").into(), "true");
+    if let Some(name) = &room.name {
+        conference = conference.attr(xml_ncname!("name").into(), name.as_str());
+    }
+    conference = conference.append(
+        Element::builder("nick", ns::BOOKMARKS2)
+            .append(room.nick.as_str())
+            .build(),
+    );
+    if let Some(password) = &room.password {
+        conference = conference.append(
+            Element::builder("password", ns::BOOKMARKS2)
+                .append(password.as_str())
+                .build(),
+        );
+    }
+    conference.build()
+}
+
+/// Publishes one bookmark; the options keep the node private and every
+/// bookmark in it (XEP-0402 §3).
+fn publish_request(room: &BareJid, conference: Element, with_options: bool) -> Element {
+    let mut pubsub = Element::builder("pubsub", ns::PUBSUB).append(
+        Element::builder("publish", ns::PUBSUB)
+            .attr(xml_ncname!("node").into(), ns::BOOKMARKS2)
+            .append(
+                Element::builder("item", ns::PUBSUB)
+                    .attr(xml_ncname!("id").into(), room.as_str())
+                    .append(conference)
+                    .build(),
+            )
+            .build(),
+    );
+    if with_options {
+        let field = |var: &str, value: &str| {
+            let mut field =
+                Element::builder("field", ns::DATA_FORMS).attr(xml_ncname!("var").into(), var);
+            if var == "FORM_TYPE" {
+                field = field.attr(xml_ncname!("type").into(), "hidden");
+            }
+            field
+                .append(
+                    Element::builder("value", ns::DATA_FORMS)
+                        .append(value)
+                        .build(),
+                )
+                .build()
+        };
+        pubsub = pubsub.append(
+            Element::builder("publish-options", ns::PUBSUB)
+                .append(
+                    Element::builder("x", ns::DATA_FORMS)
+                        .attr(xml_ncname!("type").into(), "submit")
+                        .append(field(
+                            "FORM_TYPE",
+                            "http://jabber.org/protocol/pubsub#publish-options",
+                        ))
+                        .append(field("pubsub#persist_items", "true"))
+                        .append(field("pubsub#max_items", "max"))
+                        .append(field("pubsub#send_last_published_item", "never"))
+                        .append(field("pubsub#access_model", "whitelist"))
+                        .build(),
+                )
+                .build(),
+        );
+    }
+    pubsub.build()
+}
+
+fn retract_request(room: &BareJid) -> Element {
+    Element::builder("pubsub", ns::PUBSUB)
+        .append(
+            Element::builder("retract", ns::PUBSUB)
+                .attr(xml_ncname!("node").into(), ns::BOOKMARKS2)
+                .attr(xml_ncname!("notify").into(), "true")
+                .append(
+                    Element::builder("item", ns::PUBSUB)
+                        .attr(xml_ncname!("id").into(), room.as_str())
+                        .build(),
+                )
+                .build(),
+        )
+        .build()
+}
+
+fn affiliation_request(affiliation: &str) -> Element {
+    Element::builder("query", NS_MUC_ADMIN)
+        .append(
+            Element::builder("item", NS_MUC_ADMIN)
+                .attr(xml_ncname!("affiliation").into(), affiliation)
+                .build(),
+        )
+        .build()
+}
+
+/// The addresses in an affiliation list.
+pub fn parse_affiliations(query: &Element) -> Vec<BareJid> {
+    query
+        .children()
+        .filter(|c| c.is("item", NS_MUC_ADMIN))
+        .filter_map(|item| Jid::new(item.attr("jid")?).ok())
+        .map(|jid| jid.to_bare())
+        .collect()
+}
+
+/// What a `<x xmlns='…muc#user'/>` says about an occupant: their address,
+/// when the room shows it, and whether they belong to the room.
+fn occupant_item(payloads: &[Element]) -> (Option<BareJid>, Option<bool>) {
+    let Some(item) = payloads
+        .iter()
+        .filter(|p| p.is("x", ns::MUC_USER))
+        .find_map(|x| x.get_child("item", ns::MUC_USER))
+    else {
+        return (None, None);
+    };
+    let jid = item
+        .attr("jid")
+        .and_then(|j| Jid::new(j).ok())
+        .map(|j| j.to_bare());
+    let member = item
+        .attr("affiliation")
+        .map(|a| matches!(a, "owner" | "admin" | "member"));
+    (jid, member)
+}
+
+/// The sender's address in a room message, when the message says
+/// (as archives of non-anonymous rooms do).
+pub fn message_real_jid(message: &XmppMessage) -> Option<BareJid> {
+    occupant_item(&message.payloads).0
+}
+
+/// An invitation in a message, with the room it is to.
+fn parse_invitation(message: &XmppMessage) -> Option<(BareJid, Invitation)> {
+    let from = message.from.as_ref()?;
+    if let Some(x) = message.payloads.iter().find(|p| p.is("x", NS_CONFERENCE)) {
+        let room = BareJid::new(x.attr("jid")?).ok()?;
+        return Some((
+            room,
+            Invitation {
+                inviter: from.to_bare(),
+                password: x.attr("password").map(str::to_owned),
+                mediated: false,
+            },
+        ));
+    }
+    let user = message
+        .payloads
+        .iter()
+        .filter(|p| p.is("x", ns::MUC_USER))
+        .find_map(|p| MucUser::try_from(p.clone()).ok())?;
+    let inviter = user.invite?.from?.to_bare();
+    let password = message
+        .payloads
+        .iter()
+        .filter(|p| p.is("x", ns::MUC_USER))
+        .find_map(|x| x.get_child("password", ns::MUC_USER))
+        .map(|p| p.text());
+    Some((
+        from.to_bare(),
+        Invitation {
+            inviter,
+            password,
+            mediated: true,
+        },
+    ))
+}
+
+impl Session {
+    /// A room as a conversation in the list.
+    pub(crate) fn room_conversation(&self, jid: &BareJid) -> Conversation {
+        let room = self.rooms.get(jid);
+        let name = room
+            .and_then(|r| r.name.clone())
+            .or_else(|| jid.node().map(|n| n.to_string()))
+            .unwrap_or_else(|| jid.to_string());
+        let mut conversation = Conversation::new(jid.as_str(), name, ConversationKind::Group);
+        conversation.encrypted = self.encryption_enabled(jid);
+        if let Some((preview, at)) = room.and_then(|r| r.preview.clone()) {
+            conversation.last_message = Some(preview);
+            conversation.last_activity_ms = Some(at);
+        }
+        if room.is_none()
+            && let Some(invitation) = self.muc.invitations.get(jid)
+        {
+            conversation.invite = Some(Invite {
+                inviter: Some(self.contact_name(&invitation.inviter)),
+            });
+        }
+        conversation
+    }
+
+    pub(crate) fn update_room(&self, jid: &BareJid) {
+        self.ctx.events.send(BackendEvent::ConversationUpserted(
+            self.room_conversation(jid),
+        ));
+    }
+
+    /// The rooms and invitations in the conversation list.
+    pub(crate) fn room_conversations(&self) -> Vec<Conversation> {
+        self.rooms
+            .keys()
+            .chain(
+                self.muc
+                    .invitations
+                    .keys()
+                    .filter(|jid| !self.rooms.contains_key(*jid)),
+            )
+            .map(|jid| self.room_conversation(jid))
+            .collect()
+    }
+
+    pub(crate) fn is_invitation(&self, jid: &BareJid) -> bool {
+        !self.rooms.contains_key(jid) && self.muc.invitations.contains_key(jid)
+    }
+
+    /// The real address of a room occupant, by nickname.
+    pub(crate) fn occupant_jid(&self, room: &BareJid, nick: &str) -> Option<BareJid> {
+        let room = self.rooms.get(room)?;
+        if nick == room.nick {
+            return Some(self.own.clone());
+        }
+        room.occupants.get(nick).cloned().flatten()
+    }
+
+    /// The real address of who sent a message. In a room it comes from
+    /// the occupants' presence; only an archived message, which the room
+    /// stored, may name it itself, as occupants can put anything in theirs.
+    pub(crate) fn real_sender(&self, message: &XmppMessage, archived: bool) -> Option<BareJid> {
+        let Some(from) = &message.from else {
+            return Some(self.own.clone());
+        };
+        let bare = from.to_bare();
+        if message.type_ != MessageType::Groupchat || !self.rooms.contains_key(&bare) {
+            return Some(bare);
+        }
+        if archived && let Some(jid) = message_real_jid(message) {
+            return Some(jid);
+        }
+        self.occupant_jid(&bare, from.resource()?.as_str())
+    }
+
+    /// The rooms an address is a member of.
+    pub(crate) fn rooms_with_member(&self, jid: &BareJid) -> Vec<BareJid> {
+        self.rooms
+            .iter()
+            .filter(|(_, room)| room.members.contains(jid))
+            .map(|(room, _)| room.clone())
+            .collect()
+    }
+
+    async fn send_muc_iq(&mut self, iq: Iq, kind: MucIq) -> Result<()> {
+        let id = match &iq {
+            Iq::Get { id, .. } | Iq::Set { id, .. } => id.clone(),
+            _ => unreachable!(),
+        };
+        self.muc.iqs.insert(id, kind);
+        self.send(iq.into()).await
+    }
+
+    /// Stream setup: join the rooms known here at once, then whatever the
+    /// bookmarks add.
+    pub(crate) async fn rooms_stream_started(&mut self) -> Result<()> {
+        let rooms: Vec<BareJid> = self.rooms.keys().cloned().collect();
+        for jid in rooms {
+            self.join_presence(&jid).await?;
+        }
+        let id = self.next_id("bookmarks");
+        let iq = Iq::Get {
+            from: None,
+            to: None,
+            id,
+            payload: Element::builder("pubsub", ns::PUBSUB)
+                .append(
+                    Element::builder("items", ns::PUBSUB)
+                        .attr(xml_ncname!("node").into(), ns::BOOKMARKS2)
+                        .build(),
+                )
+                .build(),
+        };
+        self.send_muc_iq(iq, MucIq::Bookmarks).await
+    }
+
+    pub(crate) async fn join_presence(&mut self, jid: &BareJid) -> Result<()> {
+        let Some(room) = self.rooms.get(jid) else {
+            return Ok(());
+        };
+        let occupant = jid.with_resource_str(&room.nick)?;
+        let mut muc = Muc::new().with_history(History::new().with_maxstanzas(0));
+        if let Some(password) = &room.password {
+            muc = muc.with_password(password.clone());
+        }
+        let presence = Presence::available().with_to(occupant).with_payload(muc);
+        self.send(presence.into()).await
+    }
+
+    /// Joins a room; `asked` opens it once joined.
+    pub(crate) async fn join_room(
+        &mut self,
+        jid: BareJid,
+        password: Option<String>,
+        asked: bool,
+    ) -> Result<()> {
+        self.muc.invitations.remove(&jid);
+        if let Some(room) = self.rooms.get_mut(&jid) {
+            room.asked |= asked;
+            if room.joined && asked {
+                self.ctx
+                    .events
+                    .send(BackendEvent::ConversationReady(ConversationId(
+                        jid.to_string(),
+                    )));
+            }
+            return Ok(());
+        }
+        let nick = self.own.node().map(|n| n.to_string()).unwrap_or_default();
+        let mut room = Room::new(nick);
+        room.asked = asked;
+        room.password = password;
+        self.rooms.insert(jid.clone(), room);
+        self.join_presence(&jid).await
+    }
+
+    /// Leaves a room here and in the bookmarks.
+    pub(crate) async fn leave_room(&mut self, jid: BareJid) -> Result<()> {
+        let bookmarked = self.rooms.get(&jid).is_some_and(|r| r.bookmarked);
+        self.forget_room(&jid).await?;
+        if bookmarked {
+            let id = self.next_id("bookmark");
+            let iq = Iq::Set {
+                from: None,
+                to: None,
+                id,
+                payload: retract_request(&jid),
+            };
+            self.send_muc_iq(
+                iq,
+                MucIq::Bookmark {
+                    room: jid,
+                    item: None,
+                    with_options: false,
+                },
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Leaves a room on this device only.
+    async fn forget_room(&mut self, jid: &BareJid) -> Result<()> {
+        let Some(room) = self.rooms.remove(jid) else {
+            return Ok(());
+        };
+        self.save_rooms();
+        self.open.remove(jid);
+        self.history.remove(jid);
+        self.ctx
+            .events
+            .send(BackendEvent::ConversationRemoved(ConversationId(
+                jid.to_string(),
+            )));
+        if room.joined {
+            let occupant = jid.with_resource_str(&room.nick)?;
+            self.send(Presence::unavailable().with_to(occupant).into())
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Answers an invitation: joins the room, or declines.
+    pub(crate) async fn answer_invitation(&mut self, jid: BareJid, accept: bool) -> Result<()> {
+        let Some(invitation) = self.muc.invitations.remove(&jid) else {
+            anyhow::bail!("that invitation is no longer open");
+        };
+        if accept {
+            return self.join_room(jid, invitation.password, true).await;
+        }
+        self.ctx
+            .events
+            .send(BackendEvent::ConversationRemoved(ConversationId(
+                jid.to_string(),
+            )));
+        if invitation.mediated {
+            let mut decline = XmppMessage::new(Some(Jid::from(jid)));
+            decline.payloads.push(
+                Element::builder("x", ns::MUC_USER)
+                    .append(
+                        Element::builder("decline", ns::MUC_USER)
+                            .attr(xml_ncname!("to").into(), invitation.inviter.as_str())
+                            .build(),
+                    )
+                    .build(),
+            );
+            self.send(decline.into()).await?;
+        }
+        Ok(())
+    }
+
+    /// Takes in an invitation to a room; `true` if the message was one.
+    pub(crate) fn on_invitation(&mut self, message: &XmppMessage) -> bool {
+        if message.type_ == MessageType::Groupchat {
+            return false;
+        }
+        let Some((room, invitation)) = parse_invitation(message) else {
+            return false;
+        };
+        if !self.rooms.contains_key(&room) {
+            log::info!("{}: invited to {room} by {}", self.own, invitation.inviter);
+            self.muc.invitations.insert(room.clone(), invitation);
+            self.update_room(&room);
+        }
+        true
+    }
+
+    /// A presence from a room or one of its occupants.
+    pub(crate) async fn on_room_presence(
+        &mut self,
+        from: Jid,
+        bare: BareJid,
+        presence: Presence,
+    ) -> Result<()> {
+        let own = self.own.clone();
+        let Some(room) = self.rooms.get_mut(&bare) else {
+            return Ok(());
+        };
+        let nick = from.resource().map(|r| r.to_string());
+        let is_self = presence
+            .payloads
+            .iter()
+            .filter(|p| p.is("x", ns::MUC_USER))
+            .filter_map(|p| MucUser::try_from(p.clone()).ok())
+            .any(|u| u.status.contains(&MucStatus::SelfPresence))
+            || nick.as_deref() == Some(room.nick.as_str());
+        let (real, member) = occupant_item(&presence.payloads);
+        let real = real.filter(|j| *j != own);
+        match presence.type_ {
+            PresenceType::Error => {
+                if !room.joined {
+                    self.rooms.remove(&bare);
+                    self.save_rooms();
+                    self.ctx
+                        .events
+                        .send(BackendEvent::ConversationRemoved(ConversationId(
+                            bare.to_string(),
+                        )));
+                    self.ctx.events.error(format!("Could not join {bare}"));
+                }
+            }
+            PresenceType::None if is_self => {
+                if !room.joined {
+                    room.joined = true;
+                    let asked = std::mem::take(&mut room.asked);
+                    self.save_rooms();
+                    self.update_room(&bare);
+                    if asked {
+                        self.ctx
+                            .events
+                            .send(BackendEvent::ConversationReady(ConversationId(
+                                bare.to_string(),
+                            )));
+                    }
+                    self.room_joined(&bare).await?;
+                }
+            }
+            PresenceType::None => {
+                if let Some(nick) = nick {
+                    room.occupants.insert(nick, real.clone());
+                }
+                if let (Some(jid), Some(true)) = (real, member)
+                    && room.members.insert(jid.clone())
+                {
+                    self.member_joined(&bare, &jid).await?;
+                }
+            }
+            PresenceType::Unavailable if is_self => room.joined = false,
+            PresenceType::Unavailable => {
+                if let Some(nick) = &nick {
+                    room.occupants.remove(nick);
+                }
+                // Their membership ended: kicked, banned or let go.
+                if let (Some(jid), Some(false)) = (real, member)
+                    && room.members.remove(&jid)
+                {
+                    self.security_changed(&jid);
+                }
+                if let Some(nick) = nick {
+                    self.set_typing(&bare, nick, false);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// After joining: learn what the room is like, and keep it in the
+    /// bookmarks.
+    async fn room_joined(&mut self, jid: &BareJid) -> Result<()> {
+        let id = self.next_id("room-info");
+        let iq = Iq::from_get(id, DiscoInfoQuery { node: None }).with_to(Jid::from(jid.clone()));
+        self.send_muc_iq(iq, MucIq::Info(jid.clone())).await?;
+        if self.muc.bookmarks == Some(true) && self.rooms.get(jid).is_some_and(|r| !r.bookmarked) {
+            self.publish_bookmark(jid, true).await?;
+        }
+        Ok(())
+    }
+
+    async fn publish_bookmark(&mut self, jid: &BareJid, with_options: bool) -> Result<()> {
+        let Some(room) = self.rooms.get(jid) else {
+            return Ok(());
+        };
+        let conference = conference_element(room);
+        let id = self.next_id("bookmark");
+        let iq = Iq::Set {
+            from: None,
+            to: None,
+            id,
+            payload: publish_request(jid, conference.clone(), with_options),
+        };
+        self.send_muc_iq(
+            iq,
+            MucIq::Bookmark {
+                room: jid.clone(),
+                item: Some(conference),
+                with_options,
+            },
+        )
+        .await
+    }
+
+    /// Someone became a member of a private room: encrypt for them too.
+    async fn member_joined(&mut self, room: &BareJid, jid: &BareJid) -> Result<()> {
+        if self.rooms.get(room).is_some_and(|r| r.private) {
+            self.prepare_member_keys(jid).await?;
+            self.update_room(room);
+            self.notify_security(room);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn on_muc_iq(
+        &mut self,
+        kind: MucIq,
+        result: Result<Option<Element>, StanzaError>,
+    ) -> Result<()> {
+        match kind {
+            MucIq::Info(jid) => {
+                let Ok(Some(payload)) = result else {
+                    return Ok(());
+                };
+                let info = DiscoInfoResult::try_from(payload)?;
+                let Some(room) = self.rooms.get_mut(&jid) else {
+                    return Ok(());
+                };
+                let has = |feature: &str| info.features.iter().any(|f| f == feature);
+                room.private = has("muc_nonanonymous") && has("muc_membersonly");
+                let name = info
+                    .identities
+                    .iter()
+                    .find(|i| i.category == "conference")
+                    .and_then(|i| i.name.clone())
+                    .filter(|n| {
+                        !n.is_empty() && *n != jid.node().map(|n| n.as_str()).unwrap_or("")
+                    });
+                let renamed = name.is_some() && room.name != name;
+                if renamed {
+                    room.name = name;
+                }
+                let private = room.private;
+                let known: Vec<BareJid> = room.members.iter().cloned().collect();
+                if renamed {
+                    self.save_rooms();
+                }
+                if private {
+                    // Members seen in presence before the room said it was
+                    // private.
+                    for member in known {
+                        self.prepare_member_keys(&member).await?;
+                    }
+                    for affiliation in ["owner", "admin", "member"] {
+                        let id = self.next_id("room-members");
+                        let iq = Iq::Get {
+                            from: None,
+                            to: Some(Jid::from(jid.clone())),
+                            id,
+                            payload: affiliation_request(affiliation),
+                        };
+                        self.send_muc_iq(iq, MucIq::Members(jid.clone())).await?;
+                    }
+                }
+                self.update_room(&jid);
+                if private && self.open.contains(&jid) {
+                    self.conversation_opened(&jid).await?;
+                } else {
+                    self.notify_security(&jid);
+                }
+            }
+            MucIq::Members(jid) => {
+                let members = match result {
+                    Ok(Some(query)) => parse_affiliations(&query),
+                    Ok(None) => Vec::new(),
+                    Err(e) => {
+                        // Rooms may keep the list to their admins; the
+                        // occupants' presence still names who is in.
+                        log::info!("members of {jid}: {:?}", e.defined_condition);
+                        return Ok(());
+                    }
+                };
+                let own = self.own.clone();
+                let mut added = Vec::new();
+                if let Some(room) = self.rooms.get_mut(&jid) {
+                    for member in members.into_iter().filter(|m| *m != own) {
+                        if room.members.insert(member.clone()) {
+                            added.push(member);
+                        }
+                    }
+                }
+                for member in added {
+                    self.member_joined(&jid, &member).await?;
+                }
+            }
+            MucIq::Bookmarks => self.on_bookmarks(result).await?,
+            MucIq::Bookmark {
+                room,
+                item,
+                with_options,
+            } => match (result, item) {
+                (Ok(_), Some(_)) => {
+                    if let Some(r) = self.rooms.get_mut(&room) {
+                        r.bookmarked = true;
+                        self.save_rooms();
+                    }
+                }
+                (Ok(_), None) => {}
+                // Servers without publish options refuse them; publish
+                // without.
+                (Err(e), Some(_)) if with_options => {
+                    log::info!("bookmark with options failed: {:?}", e.defined_condition);
+                    self.publish_bookmark(&room, false).await?;
+                }
+                (Err(e), _) => log::warn!("bookmark of {room}: {:?}", e.defined_condition),
+            },
+        }
+        Ok(())
+    }
+
+    /// The bookmarks as the stream started: join what they add, publish
+    /// rooms only known here, and leave rooms other clients removed.
+    async fn on_bookmarks(&mut self, result: Result<Option<Element>, StanzaError>) -> Result<()> {
+        let bookmarks = match result {
+            Ok(Some(pubsub)) => pubsub
+                .get_child("items", ns::PUBSUB)
+                .map(|items| parse_bookmarks(items, ns::PUBSUB))
+                .unwrap_or_default(),
+            Ok(None) => Vec::new(),
+            Err(e) if e.defined_condition == DefinedCondition::ItemNotFound => Vec::new(),
+            Err(e) => {
+                log::info!("no bookmarks on the server: {:?}", e.defined_condition);
+                self.muc.bookmarks = Some(false);
+                return Ok(());
+            }
+        };
+        self.muc.bookmarks = Some(true);
+        let saved: HashSet<BareJid> = bookmarks.iter().map(|b| b.room.clone()).collect();
+        for bookmark in bookmarks {
+            self.add_bookmark(bookmark).await?;
+        }
+        // Rooms joined before bookmarks were kept, or joined while the
+        // answer was on its way, are published now.
+        let local: Vec<(BareJid, bool, bool)> = self
+            .rooms
+            .iter()
+            .filter(|(jid, _)| !saved.contains(*jid))
+            .map(|(jid, room)| (jid.clone(), room.bookmarked, room.joined))
+            .collect();
+        for (jid, bookmarked, active) in local {
+            if bookmarked {
+                log::info!("{}: {jid} left on another device", self.own);
+                self.forget_room(&jid).await?;
+            } else if active {
+                self.publish_bookmark(&jid, true).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A bookmark fetched or pushed: join its room if it says so.
+    async fn add_bookmark(&mut self, bookmark: Bookmark) -> Result<()> {
+        if let Some(room) = self.rooms.get_mut(&bookmark.room) {
+            let first = !room.bookmarked;
+            room.bookmarked = true;
+            if bookmark.name.is_some() && room.name.is_none() {
+                room.name = bookmark.name;
+            }
+            if first {
+                self.save_rooms();
+            }
+            return Ok(());
+        }
+        if !bookmark.autojoin {
+            return Ok(());
+        }
+        let nick = bookmark
+            .nick
+            .unwrap_or_else(|| self.own.node().map(|n| n.to_string()).unwrap_or_default());
+        let mut room = Room::new(nick);
+        room.name = bookmark.name;
+        room.password = bookmark.password;
+        room.bookmarked = true;
+        self.muc.invitations.remove(&bookmark.room);
+        self.rooms.insert(bookmark.room.clone(), room);
+        self.save_rooms();
+        self.update_room(&bookmark.room);
+        self.join_presence(&bookmark.room).await
+    }
+
+    /// A change to the bookmarks from another client (or this one);
+    /// `true` if the message was one.
+    pub(crate) async fn on_bookmarks_event(&mut self, message: &XmppMessage) -> Result<bool> {
+        let from_own = message
+            .from
+            .as_ref()
+            .is_none_or(|f| f.to_bare() == self.own);
+        let Some(items) = message
+            .payloads
+            .iter()
+            .find(|p| p.is("event", ns::PUBSUB_EVENT))
+            .and_then(|event| event.get_child("items", ns::PUBSUB_EVENT))
+            .filter(|items| items.attr("node") == Some(ns::BOOKMARKS2))
+        else {
+            return Ok(false);
+        };
+        if !from_own {
+            return Ok(true);
+        }
+        for bookmark in parse_bookmarks(items, ns::PUBSUB_EVENT) {
+            self.add_bookmark(bookmark).await?;
+        }
+        for room in parse_retracted(items) {
+            if self.rooms.get(&room).is_some_and(|r| r.bookmarked) {
+                self.forget_room(&room).await?;
+            }
+        }
+        Ok(true)
+    }
+
+    fn rooms_path(&self) -> Option<std::path::PathBuf> {
+        self.ctx
+            .storage
+            .account_dir(&self.ctx.account)
+            .ok()
+            .map(|d| d.join("xmpp-rooms.json"))
+    }
+
+    pub(crate) fn load_rooms(&mut self) {
+        let saved: Vec<SavedRoom> = self
+            .rooms_path()
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        for saved in saved {
+            if let Ok(jid) = BareJid::new(&saved.jid) {
+                let mut room = Room::new(saved.nick);
+                room.name = saved.name;
+                room.password = saved.password;
+                room.bookmarked = saved.bookmarked;
+                self.rooms.insert(jid, room);
+            }
+        }
+    }
+
+    pub(crate) fn save_rooms(&self) {
+        let rooms: Vec<SavedRoom> = self
+            .rooms
+            .iter()
+            .map(|(jid, room)| SavedRoom {
+                jid: jid.to_string(),
+                nick: room.nick.clone(),
+                name: room.name.clone(),
+                password: room.password.clone(),
+                bookmarked: room.bookmarked,
+            })
+            .collect();
+        if let Some(path) = self.rooms_path()
+            && let Err(e) = serde_json::to_vec(&rooms)
+                .map_err(anyhow::Error::from)
+                .and_then(|b| std::fs::write(path, b).map_err(Into::into))
+        {
+            log::error!("saving rooms: {e:#}");
+        }
+    }
+
+    pub(crate) fn require_room(&self, jid: &BareJid) -> Result<&Room> {
+        self.rooms
+            .get(jid)
+            .ok_or_else(|| anyhow!("{jid} is not a group chat"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bookmarks_are_read() {
+        let items: Element = "<items xmlns='http://jabber.org/protocol/pubsub' \
+             node='urn:xmpp:bookmarks:1'>\
+             <item id='club@conference.example.org'>\
+             <conference xmlns='urn:xmpp:bookmarks:1' name='Book club' autojoin='true'>\
+             <nick>juliet</nick></conference></item>\
+             <item id='quiet@conference.example.org'>\
+             <conference xmlns='urn:xmpp:bookmarks:1'/></item>\
+             <item id='not a jid@@'><conference xmlns='urn:xmpp:bookmarks:1'/></item>\
+             </items>"
+            .parse()
+            .unwrap();
+        let bookmarks = parse_bookmarks(&items, ns::PUBSUB);
+        assert_eq!(
+            bookmarks,
+            vec![
+                Bookmark {
+                    room: BareJid::new("club@conference.example.org").unwrap(),
+                    name: Some("Book club".into()),
+                    nick: Some("juliet".into()),
+                    password: None,
+                    autojoin: true,
+                },
+                Bookmark {
+                    room: BareJid::new("quiet@conference.example.org").unwrap(),
+                    name: None,
+                    nick: None,
+                    password: None,
+                    autojoin: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn retractions_are_read() {
+        let items: Element = "<items xmlns='http://jabber.org/protocol/pubsub#event' \
+             node='urn:xmpp:bookmarks:1'><retract id='club@conference.example.org'/></items>"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            parse_retracted(&items),
+            vec![BareJid::new("club@conference.example.org").unwrap()]
+        );
+    }
+
+    #[test]
+    fn a_published_bookmark_joins_and_stays_private() {
+        let mut room = Room::new("romeo".into());
+        room.name = Some("Book club".into());
+        let jid = BareJid::new("club@conference.example.org").unwrap();
+        let xml = String::from(&publish_request(&jid, conference_element(&room), true));
+        assert!(xml.contains("id='club@conference.example.org'"), "{xml}");
+        assert!(xml.contains("autojoin='true'"), "{xml}");
+        assert!(xml.contains("<nick>romeo</nick>"), "{xml}");
+        assert!(xml.contains("whitelist"), "{xml}");
+        let item: Element = format!(
+            "<item xmlns='http://jabber.org/protocol/pubsub' id='{jid}'>{}</item>",
+            String::from(&conference_element(&room))
+        )
+        .parse()
+        .unwrap();
+        let bookmark = Bookmark::parse(&item).unwrap();
+        assert_eq!(bookmark.nick.as_deref(), Some("romeo"));
+        assert!(bookmark.autojoin);
+    }
+
+    #[test]
+    fn member_lists_are_read() {
+        let query: Element = "<query xmlns='http://jabber.org/protocol/muc#admin'>\
+             <item affiliation='member' jid='juliet@example.org' nick='juliet'/>\
+             <item affiliation='member' jid='nurse@example.org/phone'/>\
+             <item affiliation='member'/></query>"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            parse_affiliations(&query),
+            vec![
+                BareJid::new("juliet@example.org").unwrap(),
+                BareJid::new("nurse@example.org").unwrap(),
+            ]
+        );
+    }
+
+    #[test]
+    fn invitations_are_read() {
+        let direct: XmppMessage = "<message xmlns='jabber:client' from='juliet@example.org/phone' \
+             to='romeo@example.org'><x xmlns='jabber:x:conference' \
+             jid='club@conference.example.org' password='secret'/></message>"
+            .parse::<Element>()
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let (room, invitation) = parse_invitation(&direct).unwrap();
+        assert_eq!(room.as_str(), "club@conference.example.org");
+        assert_eq!(invitation.inviter.as_str(), "juliet@example.org");
+        assert_eq!(invitation.password.as_deref(), Some("secret"));
+        assert!(!invitation.mediated);
+
+        let mediated: XmppMessage = "<message xmlns='jabber:client' \
+             from='club@conference.example.org' to='romeo@example.org'>\
+             <x xmlns='http://jabber.org/protocol/muc#user'>\
+             <invite from='juliet@example.org/phone'><reason>Join us</reason></invite>\
+             </x></message>"
+            .parse::<Element>()
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let (room, invitation) = parse_invitation(&mediated).unwrap();
+        assert_eq!(room.as_str(), "club@conference.example.org");
+        assert_eq!(invitation.inviter.as_str(), "juliet@example.org");
+        assert!(invitation.mediated);
+
+        let plain: XmppMessage = "<message xmlns='jabber:client' from='juliet@example.org/phone' \
+             to='romeo@example.org'><body>hi</body></message>"
+            .parse::<Element>()
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert!(parse_invitation(&plain).is_none());
+    }
+
+    #[test]
+    fn occupants_show_their_address_and_membership() {
+        let presence: Element = "<presence xmlns='jabber:client' \
+             from='club@conference.example.org/juliet'>\
+             <x xmlns='http://jabber.org/protocol/muc#user'>\
+             <item affiliation='member' role='participant' jid='juliet@example.org/phone'/>\
+             </x></presence>"
+            .parse()
+            .unwrap();
+        let presence = Presence::try_from(presence).unwrap();
+        let (jid, member) = occupant_item(&presence.payloads);
+        assert_eq!(jid.unwrap().as_str(), "juliet@example.org");
+        assert_eq!(member, Some(true));
+    }
+}

@@ -1102,6 +1102,12 @@ async fn invitations_and_direct_chats() {
     });
     expect_listed(&bob_conflux, "the declined room gone", &group, None).await;
 
+    // Bob leaves the direct chat; it is gone from his list.
+    bob_conflux
+        .handle
+        .send(BackendCommand::LeaveConversation(room.clone()));
+    expect_listed(&bob_conflux, "the left chat gone", &room, None).await;
+
     alice_conflux.stop().await;
     bob_conflux.stop().await;
 }

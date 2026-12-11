@@ -50,6 +50,9 @@ api_permissions:
       - add_rosteritem
       - change_password
       - kick_user
+      - create_room_with_opts
+      - set_room_affiliation
+      - send_direct_invitation
 modules:
   mod_admin_extra: {}
   mod_caps: {}
@@ -63,6 +66,7 @@ modules:
   mod_mam:
     assume_mam_usage: true
     default: always
+  mod_muc_admin: {}
   mod_muc:
     access:
       - allow

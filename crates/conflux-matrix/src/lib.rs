@@ -593,6 +593,16 @@ impl Session {
                 accept,
             } => self.answer_invite(conversation, accept).await?,
             BackendCommand::AddContact(address) => self.start_direct_chat(&address).await?,
+            BackendCommand::LeaveConversation(id) => {
+                let room = self.room(&id)?;
+                self.open_invites.remove(&id);
+                if let Some(open) = self.timelines.remove(&id) {
+                    open.task.abort();
+                    self.update_subscriptions().await;
+                }
+                // The room list drops it once left.
+                room.leave().await.context("leaving the room")?;
+            }
             BackendCommand::SendText {
                 conversation,
                 body,

@@ -69,6 +69,8 @@ pub struct ConfluxApp {
     selected: Option<String>,
     /// The selected message's actions ask to confirm deleting it.
     confirm_delete: bool,
+    /// Asking whether to leave the open group chat.
+    confirm_leave: bool,
     /// The message the composer replies to.
     replying_to: Option<(String, ReplyPreview)>,
     /// The own message whose text the composer is editing.
@@ -207,6 +209,7 @@ impl ConfluxApp {
             confirm_sign_out: false,
             selected: None,
             confirm_delete: false,
+            confirm_leave: false,
             replying_to: None,
             editing: None,
             show_security: false,
@@ -286,6 +289,7 @@ impl ConfluxApp {
     fn clear_conversation_ui(&mut self) {
         self.selected = None;
         self.confirm_delete = false;
+        self.confirm_leave = false;
         self.replying_to = None;
         self.editing = None;
         self.show_security = false;
@@ -997,7 +1001,42 @@ impl ConfluxApp {
         palette: &Palette,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let (text, actions) = if let Some(invite) = &conversation.invite {
+        let (text, actions) = if self.confirm_leave {
+            let elsewhere =
+                if self.chat.read(cx).active().map(|a| a.protocol) == Some(Protocol::Xmpp) {
+                    " Your other devices leave it too."
+                } else {
+                    ""
+                };
+            (
+                format!(
+                    "Leave {}? You will stop getting its messages.{elsewhere}",
+                    conversation.name
+                ),
+                vec![
+                    button(
+                        "leave-cancel",
+                        "Cancel",
+                        ButtonKind::Ghost,
+                        palette,
+                        cx.listener(|this, _, _, cx| {
+                            this.confirm_leave = false;
+                            cx.notify();
+                        }),
+                    ),
+                    button(
+                        "leave-confirm",
+                        "Leave",
+                        ButtonKind::Danger,
+                        palette,
+                        cx.listener(|this, _, _, cx| {
+                            this.confirm_leave = false;
+                            this.chat.update(cx, |chat, _| chat.leave_conversation());
+                        }),
+                    ),
+                ],
+            )
+        } else if let Some(invite) = &conversation.invite {
             let answer = |accept: bool| {
                 cx.listener(move |this: &mut Self, _, _, cx| {
                     this.chat.update(cx, |chat, _| chat.answer_invite(accept))
@@ -1223,28 +1262,44 @@ impl ConfluxApp {
 
     /// The encryption panel under a chat's header: the switch, this
     /// device's fingerprint, and the devices messages are encrypted for.
+    /// `group` for a room, whose members' devices are listed; `own` is the
+    /// user's address.
     fn render_encryption(
         &self,
         security: ConversationSecurity,
         name: &str,
+        group: bool,
+        own: &str,
         palette: &Palette,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let enabled = security.enabled;
-        let status = if enabled && security.available {
-            format!("Messages to {name} are end-to-end encrypted with OMEMO.")
-        } else if enabled {
-            format!(
+        let status = match (enabled, security.available, group) {
+            (true, true, false) => {
+                format!("Messages to {name} are end-to-end encrypted with OMEMO.")
+            }
+            (true, true, true) => {
+                format!("Messages in {name} are end-to-end encrypted with OMEMO for its members.")
+            }
+            (true, false, false) => format!(
                 "Encryption is on, but {name} has no OMEMO devices now, so messages cannot \
                  be sent. Turn it off to send them unencrypted."
-            )
-        } else if security.available {
-            format!("Messages to {name} are not end-to-end encrypted.")
-        } else {
-            format!("{name} has not published OMEMO keys, so messages cannot be encrypted yet.")
+            ),
+            (true, false, true) => format!(
+                "Encryption is on, but no member of {name} has OMEMO devices now, so messages \
+                 cannot be sent. Turn it off to send them unencrypted."
+            ),
+            (false, true, false) => format!("Messages to {name} are not end-to-end encrypted."),
+            (false, true, true) => format!("Messages in {name} are not end-to-end encrypted."),
+            (false, false, false) => {
+                format!("{name} has not published OMEMO keys, so messages cannot be encrypted yet.")
+            }
+            (false, false, true) => format!(
+                "No member of {name} has published OMEMO keys, so messages cannot be encrypted \
+                 yet."
+            ),
         };
         let muted = palette.muted_foreground;
-        let contact = security.conversation.0.clone();
         let mut devices = div().flex().flex_col().gap_2();
         if security.devices.is_empty() {
             devices = devices.child(
@@ -1255,10 +1310,12 @@ impl ConfluxApp {
             );
         }
         for device in security.devices {
-            let owner = if device.owner == contact {
-                format!("{name}'s device")
-            } else {
+            let owner = if device.owner == own {
                 "Your other device".to_owned()
+            } else if group {
+                format!("{}'s device", device.owner)
+            } else {
+                format!("{name}'s device")
             };
             let mut label = format!("{owner} · {}", trust_label(device.trust));
             if !device.active {
@@ -1420,6 +1477,7 @@ impl ConfluxApp {
             }
             _ => address.to_owned(),
         };
+        let own_id = account.user_id.clone();
         let own_verified = account
             .encryption
             .is_some_and(|e| e.device == DeviceTrust::Verified);
@@ -1596,11 +1654,35 @@ impl ConfluxApp {
                                 cx.notify();
                             }),
                         ))
-                    }),
+                    })
+                    .when(
+                        conversation.kind == ConversationKind::Group && invited.is_none(),
+                        |d| {
+                            d.child(icon_button_in(
+                                "leave",
+                                Icon::DoorOpen,
+                                18.,
+                                palette.muted_foreground,
+                                "Leave",
+                                palette,
+                                cx.listener(|this, _, _, cx| {
+                                    this.confirm_leave = true;
+                                    cx.notify();
+                                }),
+                            ))
+                        },
+                    ),
             )
             .children(contact_banner)
             .when_some(security.filter(|_| self.show_security), |d, security| {
-                d.child(self.render_encryption(security, &conversation.name, palette, cx))
+                d.child(self.render_encryption(
+                    security,
+                    &conversation.name,
+                    conversation.kind == ConversationKind::Group,
+                    &own_id,
+                    palette,
+                    cx,
+                ))
             })
             .when_some(
                 conversation.peer.clone().filter(|_| self.show_security),

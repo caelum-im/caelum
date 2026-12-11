@@ -37,7 +37,7 @@
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0045.html"/>
         <xmpp:status>partial</xmpp:status>
         <xmpp:since>0.1.0</xmpp:since>
-        <xmpp:note xml:lang="en">Join, groupchat messages and rejoin; no private messages, invitations, occupants or configuration</xmpp:note>
+        <xmpp:note xml:lang="en">Join, leave, groupchat messages and rejoin; room name and privacy from disco#info; occupants' real JIDs and members; mediated invitations; no private messages, nickname change, room creation or configuration</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>
@@ -207,7 +207,7 @@
         <xmpp:version>0.3.0</xmpp:version>
         <xmpp:status>partial</xmpp:status>
         <xmpp:since>0.1.0</xmpp:since>
-        <xmpp:note xml:lang="en">Legacy OMEMO 0.3 (eu.siacs.conversations.axolotl), one-to-one chats only</xmpp:note>
+        <xmpp:note xml:lang="en">Legacy OMEMO 0.3 (eu.siacs.conversations.axolotl), in one-to-one chats and private (members-only, non-anonymous) rooms</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>
@@ -240,7 +240,16 @@
     <implements>
       <xmpp:SupportedXep>
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0402.html"/>
-        <xmpp:status>planned</xmpp:status>
+        <xmpp:status>complete</xmpp:status>
+        <xmpp:since>0.1.0</xmpp:since>
+      </xmpp:SupportedXep>
+    </implements>
+    <implements>
+      <xmpp:SupportedXep>
+        <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0249.html"/>
+        <xmpp:status>partial</xmpp:status>
+        <xmpp:since>0.1.0</xmpp:since>
+        <xmpp:note xml:lang="en">Received invitations can be accepted or declined; sending is not supported yet</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>

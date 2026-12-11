@@ -100,6 +100,59 @@ impl Server {
             .await;
     }
 
+    /// Creates a private room (members-only, showing addresses to
+    /// members) owned by `owner`, with `members`, and returns its address.
+    async fn private_room(&self, title: &str, owner: &str, members: &[&str]) -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let room = format!("room{nanos:x}");
+        let service = format!("conference.{}", self.domain);
+        let option = |name: &str, value: &str| serde_json::json!({"name": name, "value": value});
+        self.api(
+            "create_room_with_opts",
+            serde_json::json!({
+                "room": room, "service": service, "host": self.domain,
+                "options": [
+                    option("members_only", "true"),
+                    option("anonymous", "false"),
+                    option("persistent", "true"),
+                    option("mam", "true"),
+                    option("title", title),
+                ],
+            }),
+        )
+        .await;
+        let affiliations =
+            std::iter::once((owner, "owner")).chain(members.iter().map(|m| (*m, "member")));
+        for (jid, affiliation) in affiliations {
+            let (user, host) = jid.split_once('@').unwrap();
+            self.api(
+                "set_room_affiliation",
+                serde_json::json!({
+                    "room": room, "service": service, "user": user, "host": host,
+                    "affiliation": affiliation,
+                }),
+            )
+            .await;
+        }
+        format!("{room}@{service}")
+    }
+
+    /// Sends `users` a direct invitation (XEP-0249) to `room`.
+    async fn invite(&self, room: &str, users: &[&str]) {
+        let (name, service) = room.split_once('@').unwrap();
+        self.api(
+            "send_direct_invitation",
+            serde_json::json!({
+                "room": name, "service": service, "password": "", "reason": "",
+                "users": users,
+            }),
+        )
+        .await;
+    }
+
     /// Makes `a` and `b` each other's contacts, with presence both ways.
     async fn befriend(&self, a: &str, b: &str) {
         for (local, other) in [(a, b), (b, a)] {
@@ -683,6 +736,11 @@ struct EchoBot {
 
 impl EchoBot {
     async fn start(server: &Server, python: &str, jid: &str) -> Self {
+        Self::start_in(server, python, jid, None).await
+    }
+
+    /// Starts the bot, in `room` if given.
+    async fn start_in(server: &Server, python: &str, jid: &str, room: Option<&str>) -> Self {
         let (host, port) = server.address.rsplit_once(':').unwrap();
         let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/omemo_echo_bot.py");
         let mut command = tokio::process::Command::new(python);
@@ -692,6 +750,9 @@ impl EchoBot {
             .args([jid, PASSWORD, host, port])
             .stdout(std::process::Stdio::piped())
             .kill_on_drop(true);
+        if let Some(room) = room {
+            command.env("OMEMO_BOT_ROOM", room);
+        }
         if let Ok(ca) = std::env::var("SSL_CERT_FILE") {
             command.arg(ca);
         }
@@ -810,4 +871,156 @@ async fn omemo_with_slixmpp_omemo() {
         session.shutdown().await;
     }
     let _ = bot.child.kill().await;
+}
+
+fn removed(room: &str) -> impl Fn(&BackendEvent) -> Option<()> + '_ {
+    move |e| matches!(e, BackendEvent::ConversationRemoved(c) if c.0 == room).then_some(())
+}
+
+fn ready(room: &str) -> impl Fn(&BackendEvent) -> Option<()> + '_ {
+    move |e| matches!(e, BackendEvent::ConversationReady(c) if c.0 == room).then_some(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a test XMPP server; see the module docs"]
+async fn private_group_chats() {
+    let server = server();
+    let alice_jid = server.register("alice").await;
+    let bob_jid = server.register("bob").await;
+    let room = server
+        .private_room("Book club", &alice_jid, &[&bob_jid])
+        .await;
+    // Bob first, so his keys are published by the time Alice joins.
+    let bob = Conflux::sign_in(&server, &bob_jid);
+    bob.online().await;
+    let alice = Conflux::sign_in(&server, &alice_jid);
+    alice.online().await;
+
+    // Alice joins: the room has its name, and encrypts for Bob.
+    alice.send(BackendCommand::Join(room.clone()));
+    alice.expect("the room joined", ready(&room)).await;
+    alice
+        .contact("the room's name", &room, |c| c.name == "Book club")
+        .await;
+    alice.open(&room);
+    alice
+        .security("encryption for Bob", &room, |s| {
+            s.enabled && !Conflux::devices(s, &bob_jid).is_empty()
+        })
+        .await;
+
+    // Bob accepts an invitation, and his side encrypts for Alice.
+    server.invite(&room, &[&bob_jid]).await;
+    bob.contact("the invitation", &room, |c| c.invite.is_some())
+        .await;
+    bob.send(BackendCommand::AnswerInvite {
+        conversation: conversation(&room),
+        accept: true,
+    });
+    bob.expect("the room joined", ready(&room)).await;
+    bob.open(&room);
+    bob.security("encryption for Alice", &room, |s| {
+        s.enabled && !Conflux::devices(s, &alice_jid).is_empty()
+    })
+    .await;
+
+    // Messages go both ways, encrypted; Alice's own shows once the room
+    // reflects it.
+    alice.say(&room, "Shall we read Dune?");
+    alice
+        .message("the room's reflection", &room, |m| {
+            m.own && m.body == "Shall we read Dune?" && m.encrypted && m.state == MessageState::Sent
+        })
+        .await;
+    bob.message("Alice's message", &room, |m| {
+        readable(m, "Shall we read Dune?")
+    })
+    .await;
+    bob.say(&room, "Yes, the first one");
+    alice
+        .message("Bob's answer", &room, |m| readable(m, "Yes, the first one"))
+        .await;
+
+    // A message sent while Bob is away, by Alice who has gone by the time
+    // he is back, decrypts from the room's archive: it names her address.
+    let (bob_jid, bob_id, bob_dir) = bob.shutdown().await;
+    alice.say(&room, "Chapter one tonight");
+    alice
+        .message("the reflection", &room, |m| {
+            m.own && m.body == "Chapter one tonight" && m.state == MessageState::Sent
+        })
+        .await;
+    let (alice_jid, alice_id, alice_dir) = alice.shutdown().await;
+    let bob = Conflux::start(&bob_jid, bob_id, StartMode::Restore, bob_dir);
+    bob.online().await;
+    bob.contact("the room again", &room, |c| c.name == "Book club")
+        .await;
+    bob.open(&room);
+    bob.message("Alice's message from the archive", &room, |m| {
+        readable(m, "Chapter one tonight")
+    })
+    .await;
+    let alice = Conflux::start(&alice_jid, alice_id, StartMode::Restore, alice_dir);
+    alice.online().await;
+
+    // Alice's second device joins the room from her bookmarks.
+    let alice_phone = Conflux::sign_in(&server, &alice_jid);
+    alice_phone.online().await;
+    alice_phone
+        .contact("the bookmarked room", &room, |c| c.name == "Book club")
+        .await;
+
+    // Leaving on one device leaves on the other.
+    alice_phone.send(BackendCommand::LeaveConversation(conversation(&room)));
+    alice_phone.expect("the room left", removed(&room)).await;
+    alice
+        .expect("the room left on the other device", removed(&room))
+        .await;
+    let alice = alice.restart().await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        !alice.conversations.lock().unwrap().contains_key(&room),
+        "the left room came back"
+    );
+
+    // An invitation can be declined.
+    let chess = server.private_room("Chess", &alice_jid, &[&bob_jid]).await;
+    server.invite(&chess, &[&bob_jid]).await;
+    bob.contact("the second invitation", &chess, |c| c.invite.is_some())
+        .await;
+    bob.send(BackendCommand::AnswerInvite {
+        conversation: conversation(&chess),
+        accept: false,
+    });
+    bob.expect("the invitation declined", removed(&chess)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a test XMPP server and slixmpp-omemo; see the module docs"]
+async fn group_omemo_with_slixmpp_omemo() {
+    let server = server();
+    let python = std::env::var("CONFLUX_OMEMO_PYTHON")
+        .expect("set CONFLUX_OMEMO_PYTHON to a Python with slixmpp-omemo");
+    let me_jid = server.register("me").await;
+    let bot_jid = server.register("bot").await;
+    let room = server.private_room("Echo room", &me_jid, &[&bot_jid]).await;
+    let mut bot = EchoBot::start_in(&server, &python, &bot_jid, Some(&room)).await;
+    let me = Conflux::sign_in(&server, &me_jid);
+    me.online().await;
+    me.send(BackendCommand::Join(room.clone()));
+    me.expect("the room joined", ready(&room)).await;
+    me.open(&room);
+    me.security("encryption for the bot", &room, |s| {
+        s.enabled && !Conflux::devices(s, &bot_jid).is_empty()
+    })
+    .await;
+
+    me.say(&room, "ping the room");
+    let got = bot.expect("GOT-GROUP").await;
+    assert!(got.ends_with("ping the room"), "{got}");
+    bot.expect("SENT-GROUP").await;
+    me.message("the bot's echo", &room, |m| {
+        readable(m, "echo: ping the room")
+    })
+    .await;
 }

@@ -1,6 +1,7 @@
 //! OMEMO for one session (XEP-0384 version 0.3, as Conversations, Dino,
 //! Gajim and Monal speak it): device lists and bundles over PEP,
-//! encrypting one-to-one messages and decrypting incoming ones.
+//! encrypting messages to contacts and to private rooms (XEP-0384 §5.6),
+//! and decrypting incoming ones.
 //!
 //! Sending may have to wait for a contact's device list and bundles, so an
 //! encrypted message is queued until its key fetches finish or time out.
@@ -18,7 +19,7 @@ use tokio_xmpp::jid::{BareJid, Jid};
 use tokio_xmpp::minidom::Element;
 use tokio_xmpp::minidom::rxml::xml_ncname;
 use tokio_xmpp::parsers::iq::Iq;
-use tokio_xmpp::parsers::message::{Lang, Message as XmppMessage, MessageType};
+use tokio_xmpp::parsers::message::{Lang, Message as XmppMessage};
 use tokio_xmpp::parsers::ns;
 use tokio_xmpp::parsers::stanza_error::{DefinedCondition, StanzaError};
 
@@ -261,19 +262,35 @@ impl Session {
     }
 
     /// Whether messages to `jid` are encrypted: as the user chose, or else
-    /// when the contact has OMEMO devices. Never in rooms.
+    /// when the contact, or a member of the private room, has OMEMO
+    /// devices.
     pub(crate) fn encryption_enabled(&self, jid: &BareJid) -> bool {
-        if self.rooms.contains_key(jid) {
-            return false;
-        }
         let Some(omemo) = self.omemo() else {
             return false;
         };
+        if let Some(room) = self.rooms.get(jid)
+            && !room.private
+        {
+            // Turned on in a room that later turned out not to be private:
+            // sending fails, rather than going out in plain text.
+            return omemo.encryption(jid.as_str()) == Some(true);
+        }
         omemo.encryption(jid.as_str()).unwrap_or_else(|| {
-            omemo
-                .device_list(jid.as_str())
-                .is_some_and(|l| !l.is_empty())
+            self.encryption_targets(jid).iter().any(|target| {
+                omemo
+                    .device_list(target.as_str())
+                    .is_some_and(|l| !l.is_empty())
+            })
         })
+    }
+
+    /// Whose devices a message to `jid` is encrypted for, besides our
+    /// own: the contact, or the members of a room.
+    pub(crate) fn encryption_targets(&self, jid: &BareJid) -> Vec<BareJid> {
+        match self.rooms.get(jid) {
+            Some(room) => room.members.iter().cloned().collect(),
+            None => vec![jid.clone()],
+        }
     }
 
     async fn send_iq(&mut self, iq_id: String, iq: Iq, kind: OmemoIq) -> Result<()> {
@@ -357,34 +374,55 @@ impl Session {
         Ok(())
     }
 
+    /// Fetches the keys of a member of a private room.
+    pub(crate) async fn prepare_member_keys(&mut self, jid: &BareJid) -> Result<()> {
+        if self.omemo().is_none() {
+            return Ok(());
+        }
+        self.prepare_keys(jid).await
+    }
+
     /// Starts fetching keys for a conversation as it opens, so the first
     /// message need not wait.
     pub(crate) async fn conversation_opened(&mut self, jid: &BareJid) -> Result<()> {
-        if self.rooms.contains_key(jid) || self.omemo().is_none() {
+        if self.omemo().is_none() || self.rooms.get(jid).is_some_and(|r| !r.private) {
             return Ok(());
         }
         self.notify_security(jid);
-        if self.encryption_enabled(jid) || !self.e2e.fetched_lists.contains(jid) {
-            self.prepare_keys(jid).await?;
-            let own = self.own.clone();
-            self.prepare_keys(&own).await?;
+        let group = self.rooms.contains_key(jid);
+        for target in self.encryption_targets(jid) {
+            let has_devices = self
+                .omemo()
+                .and_then(|o| o.device_list(target.as_str()))
+                .is_some_and(|l| !l.is_empty());
+            let asking = self.e2e.iqs.values().any(|iq| iq.waits_for(&target));
+            if group && !has_devices && !asking {
+                // Members who are not contacts push no device lists to us:
+                // ask again.
+                self.fetch_device_list(&target).await?;
+            } else if self.encryption_enabled(jid) || !self.e2e.fetched_lists.contains(&target) {
+                self.prepare_keys(&target).await?;
+            }
         }
-        Ok(())
+        let own = self.own.clone();
+        self.prepare_keys(&own).await
     }
 
     /// Queues an encrypted message and sends it once its keys are known.
     pub(crate) async fn queue_encrypted(&mut self, send: QueuedSend) -> Result<()> {
-        let to = send.to.clone();
+        let targets = self.encryption_targets(&send.to);
         self.e2e.queue.push(send);
-        // A contact without known devices may have published some since;
-        // ask again rather than fail on a missed push.
-        let no_devices = self
-            .omemo()
-            .is_some_and(|o| o.device_list(to.as_str()).is_none_or(|l| l.is_empty()));
-        if no_devices && !self.e2e.iqs.values().any(|iq| iq.waits_for(&to)) {
-            self.fetch_device_list(&to).await?;
+        for target in targets {
+            // A contact without known devices may have published some
+            // since; ask again rather than fail on a missed push.
+            let no_devices = self
+                .omemo()
+                .is_some_and(|o| o.device_list(target.as_str()).is_none_or(|l| l.is_empty()));
+            if no_devices && !self.e2e.iqs.values().any(|iq| iq.waits_for(&target)) {
+                self.fetch_device_list(&target).await?;
+            }
+            self.prepare_keys(&target).await?;
         }
-        self.prepare_keys(&to).await?;
         let own = self.own.clone();
         self.prepare_keys(&own).await?;
         self.pump_queue().await
@@ -398,11 +436,12 @@ impl Session {
         let mut i = 0;
         while i < self.e2e.queue.len() {
             let send = &self.e2e.queue[i];
+            let targets = self.encryption_targets(&send.to);
             let waiting = self
                 .e2e
                 .iqs
                 .values()
-                .any(|iq| iq.waits_for(&send.to) || iq.waits_for(&own));
+                .any(|iq| targets.iter().any(|t| iq.waits_for(t)) || iq.waits_for(&own));
             if !waiting || now >= send.deadline {
                 ready.push(self.e2e.queue.remove(i));
             } else {
@@ -424,14 +463,27 @@ impl Session {
             ..
         } = send;
         let own = self.own.clone();
+        let group = self.rooms.contains_key(&to);
+        let targets = self.encryption_targets(&to);
         let encrypted = (|| {
             let omemo = self
                 .e2e
                 .omemo
                 .as_mut()
                 .ok_or_else(|| anyhow!("OMEMO is unavailable"))?;
-            let recipients = omemo.recipients(&[to.as_str(), own.as_str()]);
-            if !recipients.iter().any(|(jid, _)| jid == to.as_str()) {
+            let mut jids: Vec<&str> = targets.iter().map(|t| t.as_str()).collect();
+            jids.push(own.as_str());
+            let recipients = omemo.recipients(&jids);
+            if !recipients
+                .iter()
+                .any(|(jid, _)| targets.iter().any(|t| t.as_str() == jid))
+            {
+                if group {
+                    anyhow::bail!(
+                        "No member of {to} has OMEMO keys you trust, so the message cannot \
+                         be encrypted. Check the encryption settings of this chat."
+                    );
+                }
                 anyhow::bail!(
                     "None of {to}'s devices can be encrypted for: they have no OMEMO keys, \
                      or none you trust. Check the encryption settings of this chat."
@@ -465,6 +517,10 @@ impl Session {
         let state = match self.send(stanza.into()).await {
             Ok(()) => {
                 self.pending.insert(id.clone(), to.clone());
+                // Group messages stay "sending" until the room reflects them.
+                if group {
+                    return;
+                }
                 MessageState::Sent
             }
             Err(_) => MessageState::Failed,
@@ -535,7 +591,7 @@ impl Session {
                         {
                             log::warn!("OMEMO session with {jid}/{device}: {e}");
                         }
-                        self.notify_security(&jid);
+                        self.security_changed(&jid);
                     }
                     Err(e) => log::info!("no OMEMO bundle for {jid}/{device}: {e:#}"),
                 }
@@ -602,13 +658,27 @@ impl Session {
             }
         } else {
             self.mark_encrypted(&jid);
-            self.notify_security(&jid);
+            // A member's keys can turn encryption on in their private rooms,
+            // where it then stays on.
+            for room in self.rooms_with_member(&jid) {
+                let private = self.rooms.get(&room).is_some_and(|r| r.private);
+                if let Some(omemo) = self.e2e.omemo.as_mut()
+                    && private
+                    && !list.is_empty()
+                    && omemo.encryption(room.as_str()).is_none()
+                {
+                    omemo.set_encryption(room.as_str(), true)?;
+                    self.update_room(&room);
+                }
+            }
+            self.security_changed(&jid);
         }
-        let waiting = self
-            .e2e
-            .queue
-            .iter()
-            .any(|q| q.to == jid || jid == self.own);
+        let waiting = jid == self.own
+            || self
+                .e2e
+                .queue
+                .iter()
+                .any(|q| self.encryption_targets(&q.to).contains(&jid));
         if waiting {
             self.prepare_keys(&jid).await?;
         }
@@ -651,11 +721,12 @@ impl Session {
     }
 
     /// Decrypts an OMEMO message in place: the body becomes the plaintext,
-    /// or a note on why it cannot be read.
+    /// or a note on why it cannot be read. `sender` is the real address of
+    /// who sent it, unknown for room occupants whose address is hidden.
     pub(crate) async fn decrypt_incoming(
         &mut self,
         message: &mut XmppMessage,
-        sender: &BareJid,
+        sender: Option<&BareJid>,
     ) -> Incoming {
         let Some(index) = message
             .payloads
@@ -669,13 +740,6 @@ impl Session {
             message.bodies.clear();
             message.bodies.insert(Lang(String::new()), body);
         };
-        if message.type_ == MessageType::Groupchat {
-            set_body(
-                message,
-                "Encrypted with OMEMO, which Conflux does not support in group chats yet.".into(),
-            );
-            return Incoming::Failed;
-        }
         let encrypted = match oxml::parse_encrypted(&element) {
             Ok(e) => e,
             Err(e) => {
@@ -699,6 +763,13 @@ impl Session {
             set_body(message, body);
             return Incoming::Decrypted;
         }
+        let Some(sender) = sender else {
+            set_body(
+                message,
+                "Could not tell who sent this encrypted message, so it cannot be decrypted.".into(),
+            );
+            return Incoming::Failed;
+        };
         let own_device = omemo.device_id();
         match omemo.decrypt(sender.as_str(), &encrypted) {
             Ok(decrypted) => {
@@ -769,6 +840,14 @@ impl Session {
 
     fn security(&self, jid: &BareJid) -> Option<ConversationSecurity> {
         let omemo = self.omemo()?;
+        // Rooms that are not private have no OMEMO, unless it was turned on
+        // when they seemed to be.
+        if self.rooms.get(jid).is_some_and(|r| !r.private)
+            && omemo.encryption(jid.as_str()) != Some(true)
+        {
+            return None;
+        }
+        let targets = self.encryption_targets(jid);
         let keys = |owner: &BareJid| -> Vec<DeviceKey> {
             omemo
                 .devices(owner.as_str())
@@ -782,23 +861,25 @@ impl Session {
                 })
                 .collect()
         };
-        let mut devices = keys(jid);
+        let mut devices: Vec<DeviceKey> = targets.iter().flat_map(keys).collect();
         devices.extend(keys(&self.own));
         Some(ConversationSecurity {
             conversation: ConversationId(jid.to_string()),
             enabled: self.encryption_enabled(jid),
-            available: omemo
-                .device_list(jid.as_str())
-                .is_some_and(|l| !l.is_empty()),
+            available: targets.iter().any(|target| {
+                omemo
+                    .device_list(target.as_str())
+                    .is_some_and(|l| !l.is_empty())
+            }),
             own_device: omemo.device_id().to_string(),
             own_fingerprint: omemo.fingerprint(),
             devices,
         })
     }
 
-    /// Tells the UI about a direct conversation's encryption, if it is open.
+    /// Tells the UI about a conversation's encryption, if it is open.
     pub(crate) fn notify_security(&self, jid: &BareJid) {
-        if !self.open.contains(jid) || self.rooms.contains_key(jid) {
+        if !self.open.contains(jid) {
             return;
         }
         if let Some(security) = self.security(jid) {
@@ -806,9 +887,21 @@ impl Session {
         }
     }
 
+    /// Someone's keys changed: update their chat and the rooms they are a
+    /// member of.
+    pub(crate) fn security_changed(&self, jid: &BareJid) {
+        self.notify_security(jid);
+        for room in self.rooms_with_member(jid) {
+            self.notify_security(&room);
+        }
+    }
+
     pub(crate) async fn set_encryption(&mut self, jid: BareJid, enabled: bool) -> Result<()> {
-        if self.rooms.contains_key(&jid) {
-            anyhow::bail!("OMEMO in group chats is not supported yet");
+        if enabled && self.rooms.get(&jid).is_some_and(|r| !r.private) {
+            anyhow::bail!(
+                "OMEMO works only in private rooms: members-only, and showing everyone's \
+                 address to members."
+            );
         }
         let omemo = self
             .e2e
@@ -816,10 +909,16 @@ impl Session {
             .as_mut()
             .ok_or_else(|| anyhow!("OMEMO is unavailable on this device"))?;
         omemo.set_encryption(jid.as_str(), enabled)?;
-        self.mark_encrypted(&jid);
+        if self.rooms.contains_key(&jid) {
+            self.update_room(&jid);
+        } else {
+            self.mark_encrypted(&jid);
+        }
         self.notify_security(&jid);
         if enabled {
-            self.prepare_keys(&jid).await?;
+            for target in self.encryption_targets(&jid) {
+                self.prepare_keys(&target).await?;
+            }
         }
         Ok(())
     }

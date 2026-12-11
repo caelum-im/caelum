@@ -10,6 +10,7 @@
 mod connection;
 mod connector;
 mod media;
+mod muc;
 mod omemo;
 mod parse;
 mod timeline;
@@ -45,8 +46,6 @@ use tokio_xmpp::parsers::iq::Iq;
 use tokio_xmpp::parsers::mam;
 use tokio_xmpp::parsers::message::{Id as MessageId, Lang, Message as XmppMessage, MessageType};
 use tokio_xmpp::parsers::message_correct::Replace;
-use tokio_xmpp::parsers::muc::muc::{History, Muc};
-use tokio_xmpp::parsers::muc::user::{MucUser, Status as MucStatus};
 use tokio_xmpp::parsers::ns;
 use tokio_xmpp::parsers::oob::Oob;
 use tokio_xmpp::parsers::presence::{Presence, Show, Type as PresenceType};
@@ -60,6 +59,7 @@ use tokio_xmpp::{Event, Stanza};
 
 use crate::connection::Connection;
 use crate::connector::{Attempt, ReportingConnector};
+use crate::muc::{MucSession, Room};
 use crate::omemo::{Incoming, OmemoSession, QueuedSend};
 use crate::parse::{
     Action, Envelope, NS_FALLBACK, NS_REPLY, NS_RETRACT, ParseContext, Parsed, ReplyRef,
@@ -101,19 +101,6 @@ pub async fn run(ctx: BackendContext) {
             events.send(BackendEvent::LoginFailed(format!("{e:#}")));
         }
     }
-}
-
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-struct SavedRoom {
-    jid: String,
-    nick: String,
-}
-
-struct Room {
-    nick: String,
-    joined: bool,
-    /// The user asked to join just now: the room opens once joined.
-    asked: bool,
 }
 
 /// Paging state of one conversation's archive.
@@ -226,6 +213,8 @@ struct Session {
     sent_states: HashMap<BareJid, ChatState>,
     /// OMEMO state and the fetches and messages waiting on it.
     e2e: OmemoSession,
+    /// Room lookups, invitations and bookmarks.
+    muc: MucSession,
     counter: u64,
 }
 
@@ -291,23 +280,13 @@ impl Session {
             unmarked: HashMap::new(),
             sent_states: HashMap::new(),
             e2e: OmemoSession::default(),
+            muc: MucSession::default(),
             counter: 0,
         })
     }
 
     async fn run(mut self) {
-        for room in self.load_rooms() {
-            if let Ok(jid) = BareJid::new(&room.jid) {
-                self.rooms.insert(
-                    jid,
-                    Room {
-                        nick: room.nick,
-                        joined: false,
-                        asked: false,
-                    },
-                );
-            }
-        }
+        self.load_rooms();
         let mut tick = tokio::time::interval(Duration::from_secs(5));
         loop {
             tokio::select! {
@@ -431,6 +410,7 @@ impl Session {
     fn forget_stream_state(&mut self) {
         for room in self.rooms.values_mut() {
             room.joined = false;
+            room.occupants.clear();
         }
         self.resources.clear();
         let contacts: Vec<BareJid> = self.roster.keys().cloned().collect();
@@ -504,14 +484,7 @@ impl Session {
         )
         .await?;
         self.probe_upload(domain).await?;
-        let rooms: Vec<(BareJid, String)> = self
-            .rooms
-            .iter()
-            .map(|(jid, room)| (jid.clone(), room.nick.clone()))
-            .collect();
-        for (jid, nick) in rooms {
-            self.join_presence(&jid, &nick).await?;
-        }
+        self.rooms_stream_started().await?;
         self.omemo_stream_started().await
     }
 
@@ -520,7 +493,10 @@ impl Session {
             self.on_message_error(&message);
             return Ok(());
         }
-        if self.on_pep_event(&message).await? {
+        if self.on_bookmarks_event(&message).await? || self.on_pep_event(&message).await? {
+            return Ok(());
+        }
+        if self.on_invitation(&message) {
             return Ok(());
         }
         let mut unwrapped = parse::unwrap(message, &self.own);
@@ -544,13 +520,10 @@ impl Session {
             Envelope::CarbonSent | Envelope::Archive { .. } => {}
         }
         let live = unwrapped.envelope != Envelope::CarbonSent && archive_query.is_none();
-        let sender = unwrapped
-            .message
-            .from
-            .as_ref()
-            .map(|f| f.to_bare())
-            .unwrap_or_else(|| self.own.clone());
-        let incoming = self.decrypt_incoming(&mut unwrapped.message, &sender).await;
+        let sender = self.real_sender(&unwrapped.message, archive_query.is_some());
+        let incoming = self
+            .decrypt_incoming(&mut unwrapped.message, sender.as_ref())
+            .await;
         if incoming == Incoming::KeysOnly {
             return Ok(());
         }
@@ -958,9 +931,11 @@ impl Session {
     fn touch_conversation(&mut self, jid: &BareJid, group: bool, message: &Message, live: bool) {
         let open = self.open.contains(jid);
         let conversation = if group {
-            let mut c = room_conversation(jid);
-            c.last_message = Some(format!("{}: {}", message.sender_name, message.preview()));
-            c
+            let preview = format!("{}: {}", message.sender_name, message.preview());
+            if let Some(room) = self.rooms.get_mut(jid) {
+                room.preview = Some((preview, message.timestamp_ms));
+            }
+            self.room_conversation(jid)
         } else {
             let encrypted = self.encryption_enabled(jid);
             let fresh = self.direct_conversation(jid, jid.as_str());
@@ -987,6 +962,8 @@ impl Session {
             } => {
                 if let Some(kind) = self.e2e.iqs.remove(&id) {
                     self.on_omemo_iq(kind, Ok(payload)).await?;
+                } else if let Some(kind) = self.muc.iqs.remove(&id) {
+                    self.on_muc_iq(kind, Ok(payload)).await?;
                 } else if id == "roster" {
                     if let Some(payload) = payload {
                         self.set_roster(Roster::try_from(payload)?, true);
@@ -1014,6 +991,8 @@ impl Session {
                 self.upload_probes.remove(&id);
                 if let Some(kind) = self.e2e.iqs.remove(&id) {
                     self.on_omemo_iq(kind, Err(error)).await?;
+                } else if let Some(kind) = self.muc.iqs.remove(&id) {
+                    self.on_muc_iq(kind, Err(error)).await?;
                 } else if let Some(upload) = self.slots.remove(&id) {
                     let reason = error
                         .texts
@@ -1455,7 +1434,7 @@ impl Session {
 
     fn publish_conversations(&self) {
         let mut list: Vec<Conversation> = self.roster.values().cloned().collect();
-        list.extend(self.rooms.keys().map(room_conversation));
+        list.extend(self.room_conversations());
         self.ctx.events.send(BackendEvent::ConversationsReset(list));
     }
 
@@ -1465,8 +1444,7 @@ impl Session {
         };
         let bare = from.to_bare();
         if self.rooms.contains_key(&bare) {
-            self.on_room_presence(from, bare, presence);
-            return Ok(());
+            return self.on_room_presence(from, bare, presence).await;
         }
         if bare == self.own {
             return Ok(());
@@ -1593,57 +1571,18 @@ impl Session {
         Ok(())
     }
 
-    fn on_room_presence(&mut self, from: Jid, bare: BareJid, presence: Presence) {
-        let Some(room) = self.rooms.get_mut(&bare) else {
-            return;
-        };
-        let is_self = presence
-            .payloads
-            .iter()
-            .filter(|p| p.is("x", ns::MUC_USER))
-            .filter_map(|p| MucUser::try_from(p.clone()).ok())
-            .any(|u| u.status.contains(&MucStatus::SelfPresence))
-            || from.resource().map(|r| r.as_str()) == Some(room.nick.as_str());
-        match presence.type_ {
-            PresenceType::Error => {
-                if !room.joined {
-                    self.rooms.remove(&bare);
-                    self.save_rooms();
-                    self.ctx
-                        .events
-                        .send(BackendEvent::ConversationRemoved(ConversationId(
-                            bare.to_string(),
-                        )));
-                    self.ctx.events.error(format!("Could not join {bare}"));
-                }
-            }
-            PresenceType::None if is_self && !room.joined => {
-                room.joined = true;
-                let asked = std::mem::take(&mut room.asked);
-                self.save_rooms();
-                self.ctx
-                    .events
-                    .send(BackendEvent::ConversationUpserted(room_conversation(&bare)));
-                if asked {
-                    self.ctx
-                        .events
-                        .send(BackendEvent::ConversationReady(ConversationId(
-                            bare.to_string(),
-                        )));
-                }
-            }
-            PresenceType::Unavailable if is_self => room.joined = false,
-            PresenceType::Unavailable => {
-                if let Some(nick) = from.resource().map(|r| r.to_string()) {
-                    self.set_typing(&bare, nick, false);
-                }
-            }
-            _ => {}
-        }
-    }
-
     async fn handle_command(&mut self, command: BackendCommand) -> Result<()> {
         match command {
+            // An invitation has nothing to show until it is accepted.
+            BackendCommand::OpenConversation(id) if self.is_invitation(&BareJid::new(&id.0)?) => {
+                self.ctx.events.send(BackendEvent::TimelineReset {
+                    conversation: id.clone(),
+                    messages: Vec::new(),
+                });
+                self.ctx.events.send(BackendEvent::HistoryExhausted(id));
+            }
+            BackendCommand::LoadOlder(id) | BackendCommand::MarkRead(id)
+                if self.is_invitation(&BareJid::new(&id.0)?) => {}
             BackendCommand::OpenConversation(id) => {
                 let jid = BareJid::new(&id.0)?;
                 self.open.insert(jid.clone());
@@ -1750,16 +1689,18 @@ impl Session {
             BackendCommand::Join(target) => {
                 let room = BareJid::new(target.trim())
                     .map_err(|_| anyhow!("not a room address: {target}"))?;
-                let nick = self.own.node().map(|n| n.to_string()).unwrap_or_default();
-                self.rooms.insert(
-                    room.clone(),
-                    Room {
-                        nick: nick.clone(),
-                        joined: false,
-                        asked: true,
-                    },
-                );
-                self.join_presence(&room, &nick).await?;
+                if room.node().is_none() {
+                    anyhow::bail!("not a room address: {target}");
+                }
+                self.join_room(room, None, true).await?;
+            }
+            BackendCommand::LeaveConversation(id) => {
+                let room = BareJid::new(&id.0)?;
+                if self.is_invitation(&room) {
+                    return self.answer_invitation(room, false).await;
+                }
+                self.require_room(&room)?;
+                self.leave_room(room).await?;
             }
             BackendCommand::SetEncryption {
                 conversation,
@@ -1783,8 +1724,13 @@ impl Session {
             | BackendCommand::CancelVerification
             | BackendCommand::VerifyUser(_)
             | BackendCommand::WithdrawVerification(_) => {}
-            // No invitations on XMPP yet.
-            BackendCommand::AnswerInvite { .. } => {}
+            BackendCommand::AnswerInvite {
+                conversation,
+                accept,
+            } => {
+                self.answer_invitation(BareJid::new(&conversation.0)?, accept)
+                    .await?
+            }
             BackendCommand::Logout | BackendCommand::Shutdown => unreachable!(),
         }
         Ok(())
@@ -2015,14 +1961,6 @@ impl Session {
         }
     }
 
-    async fn join_presence(&mut self, room: &BareJid, nick: &str) -> Result<()> {
-        let occupant = room.with_resource_str(nick)?;
-        let presence = Presence::available()
-            .with_to(occupant)
-            .with_payload(Muc::new().with_history(History::new().with_maxstanzas(0)));
-        self.send(presence.into()).await
-    }
-
     async fn logout(self) {
         self.client.send_end().await;
         if let Err(e) = self.ctx.storage.remove_account(&self.ctx.account) {
@@ -2041,39 +1979,6 @@ impl Session {
     fn next_id(&mut self, prefix: &str) -> String {
         self.counter += 1;
         format!("conflux-{prefix}-{:x}-{}", now_ms(), self.counter)
-    }
-
-    fn rooms_path(&self) -> Option<std::path::PathBuf> {
-        self.ctx
-            .storage
-            .account_dir(&self.ctx.account)
-            .ok()
-            .map(|d| d.join("xmpp-rooms.json"))
-    }
-
-    fn load_rooms(&self) -> Vec<SavedRoom> {
-        self.rooms_path()
-            .and_then(|p| std::fs::read(p).ok())
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
-    }
-
-    fn save_rooms(&self) {
-        let rooms: Vec<SavedRoom> = self
-            .rooms
-            .iter()
-            .map(|(jid, room)| SavedRoom {
-                jid: jid.to_string(),
-                nick: room.nick.clone(),
-            })
-            .collect();
-        if let Some(path) = self.rooms_path()
-            && let Err(e) = serde_json::to_vec(&rooms)
-                .map_err(anyhow::Error::from)
-                .and_then(|b| std::fs::write(path, b).map_err(Into::into))
-        {
-            log::error!("saving rooms: {e:#}");
-        }
     }
 }
 
@@ -2121,14 +2026,6 @@ fn quote_fallback(original: &str) -> String {
 /// A Message Processing Hint (XEP-0334) such as `store` or `no-store`.
 fn hint(name: &str) -> Element {
     Element::builder(name, NS_HINTS).build()
-}
-
-fn room_conversation(jid: &BareJid) -> Conversation {
-    let name = jid
-        .node()
-        .map(|n| n.to_string())
-        .unwrap_or_else(|| jid.to_string());
-    Conversation::new(jid.as_str(), name, ConversationKind::Group)
 }
 
 fn result_to(to: Option<Jid>, id: String) -> Stanza {
@@ -2180,6 +2077,7 @@ fn disco_info(node: Option<String>) -> DiscoInfoResult {
             NS_REACTIONS,
             NS_REPLY,
             omemo::DEVICE_LIST_NOTIFY,
+            muc::BOOKMARKS_NOTIFY,
         ]
         .into_iter()
         .map(String::from)

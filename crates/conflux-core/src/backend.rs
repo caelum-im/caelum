@@ -183,6 +183,9 @@ pub enum BackendCommand {
         conversation: ConversationId,
         accept: bool,
     },
+    /// Leave a group conversation, and stop joining it on other devices
+    /// (XMPP bookmarks).
+    LeaveConversation(ConversationId),
     /// Unlock secret storage with a recovery key or passphrase, which also
     /// verifies this device (Matrix).
     Recover(String),

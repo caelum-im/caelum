@@ -574,6 +574,16 @@ impl ChatState {
         }
     }
 
+    /// Leaves the open group conversation.
+    pub fn leave_conversation(&mut self) {
+        let Some(conversation) = self.active_conversation.clone() else {
+            return;
+        };
+        if let Some(account) = self.active() {
+            account.send(BackendCommand::LeaveConversation(conversation));
+        }
+    }
+
     /// Opens the conversation the backend reported ready, once it is listed
     /// and its account is the active one.
     fn open_ready_conversation(&mut self, cx: &mut Context<Self>) {
