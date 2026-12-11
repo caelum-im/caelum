@@ -27,6 +27,9 @@ pub enum BackendEvent {
     },
     /// Login failed; the backend task has ended.
     LoginFailed(String),
+    /// Sign-in continues on this web page, which the UI opens in the
+    /// browser. The backend waits until the browser returns.
+    ContinueInBrowser(String),
     /// The connection dropped; the backend keeps retrying.
     Disconnected(String),
     /// Replace the whole conversation list.

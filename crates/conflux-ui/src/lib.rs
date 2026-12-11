@@ -36,6 +36,9 @@ pub struct Insets {
     pub right: f32,
 }
 
+/// Opens a web page in the browser.
+pub type UrlOpener = Arc<dyn Fn(&str)>;
+
 /// Callbacks into the platform layer. Desktop leaves them unset.
 #[derive(Clone, Default)]
 pub struct PlatformHooks {
@@ -43,9 +46,19 @@ pub struct PlatformHooks {
     pub keyboard_height: Option<Arc<dyn Fn() -> f32>>,
     /// Enter pressed on the soft keyboard, which reaches GPUI only as text.
     pub soft_enter: Option<async_channel::Receiver<()>>,
+    /// Opens a web page in the browser, where GPUI's `open_url` cannot.
+    pub open_url: Option<UrlOpener>,
 }
 
 impl PlatformHooks {
+    /// Opens a web page in the user's browser.
+    pub fn open_url(&self, url: &str, cx: &App) {
+        match &self.open_url {
+            Some(open) => open(url),
+            None => cx.open_url(url),
+        }
+    }
+
     pub fn safe_area(&self) -> Insets {
         self.safe_area.as_ref().map(|f| f()).unwrap_or_default()
     }

@@ -1,24 +1,50 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package im.conflux.app;
 
+import android.content.ActivityNotFoundException;
+import android.content.Intent;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.util.Log;
 import android.view.View;
 import android.view.WindowInsets;
+
+import java.lang.ref.WeakReference;
 
 import dev.gpui.mobile.GpuiInputActivity;
 
 /**
  * The Conflux activity: gpui-mobile's input activity plus soft-keyboard
- * height reporting and Enter handling. gpui-mobile reports the keyboard height on iOS only, so
- * this listens for IME insets and hands the height, above the navigation bar
- * and in density-independent pixels, to the Rust side.
+ * height reporting, Enter handling and opening web pages. gpui-mobile reports
+ * the keyboard height on iOS only, so this listens for IME insets and hands
+ * the height, above the navigation bar and in density-independent pixels, to
+ * the Rust side.
  */
 public class ConfluxActivity extends GpuiInputActivity {
+    private static WeakReference<ConfluxActivity> current = new WeakReference<>(null);
+
     private float lastKeyboard = -1f;
+
+    /** Opens a web page in the browser. Called from Rust on any thread. */
+    public static void openUrl(String url) {
+        ConfluxActivity activity = current.get();
+        if (activity == null) {
+            Log.w("conflux", "no activity to open a page from");
+            return;
+        }
+        activity.runOnUiThread(() -> {
+            try {
+                activity.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+            } catch (ActivityNotFoundException e) {
+                Log.w("conflux", "no app opens web pages", e);
+            }
+        });
+    }
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
+        current = new WeakReference<>(this);
         View decor = getWindow().getDecorView();
         decor.setOnApplyWindowInsetsListener((view, insets) -> {
             reportKeyboard(insets);

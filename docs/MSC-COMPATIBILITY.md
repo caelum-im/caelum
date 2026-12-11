@@ -52,7 +52,12 @@ because the SDK could.
 | [MSC2781](https://github.com/matrix-org/matrix-spec-proposals/pull/2781) | Remove reply fallbacks (rich replies) | ✅ | 0.1.0 | Replies are sent without a fallback. The SDK strips fallbacks from replies other clients send. |
 | [MSC3440](https://github.com/matrix-org/matrix-spec-proposals/pull/3440) | Threading | 📅 | | |
 | [MSC3245](https://github.com/matrix-org/matrix-spec-proposals/pull/3245) | Voice messages | 📅 | | |
-| [MSC3861](https://github.com/matrix-org/matrix-spec-proposals/pull/3861) | Next-generation auth (OAuth 2.0 / OIDC) | 📅 | | Includes MSC2964, MSC2965, MSC2966 and MSC2967. Needed for matrix.org-style MAS servers that have no password login. |
+| [MSC3861](https://github.com/matrix-org/matrix-spec-proposals/pull/3861) | Next-generation auth (OAuth 2.0 / OIDC) | 🟡 | 0.1.0 | "Sign in with the browser" on the sign-in form, through the SDK's OAuth 2.0 API. Conflux registers as a native client and gets the redirect on a loopback server at `127.0.0.1` (RFC 8252), on desktop and Android. A full user ID is passed as a hint (MSC4198). Sessions are saved with their refreshed tokens and restored, and signing out revokes the token. Not yet: managing the account on the server's page, and re-authenticating to reset the encryption identity. |
+| [MSC2964](https://github.com/matrix-org/matrix-spec-proposals/pull/2964) | OAuth 2.0 authorization code grant | ✅ | 0.1.0 | With PKCE, through the SDK. |
+| [MSC2965](https://github.com/matrix-org/matrix-spec-proposals/pull/2965) | OAuth 2.0 server metadata discovery | ✅ | 0.1.0 | Decides whether a server offers browser sign-in. |
+| [MSC2966](https://github.com/matrix-org/matrix-spec-proposals/pull/2966) | OAuth 2.0 dynamic client registration | ✅ | 0.1.0 | Registers at each sign-in, as a native application named Conflux. |
+| [MSC2967](https://github.com/matrix-org/matrix-spec-proposals/pull/2967) | API scopes | ✅ | 0.1.0 | Requests the client API scope and a device scope, through the SDK. |
+| [MSC4198](https://github.com/matrix-org/matrix-spec-proposals/pull/4198) | `login_hint` with a Matrix ID | ✅ | 0.1.0 | Sent when the user ID field holds a full user ID. |
 | [MSC4108](https://github.com/matrix-org/matrix-spec-proposals/pull/4108) | Sign in with a QR code | 📅 | | Depends on MSC3861. |
 | [MSC3401](https://github.com/matrix-org/matrix-spec-proposals/pull/3401) / [MSC4143](https://github.com/matrix-org/matrix-spec-proposals/pull/4143) | MatrixRTC group calls | 📅 | | |
 | [MSC1767](https://github.com/matrix-org/matrix-spec-proposals/pull/1767) | Extensible events | ❌ | | Not until servers and other clients adopt it. |

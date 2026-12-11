@@ -22,7 +22,8 @@ and Android. Written in Rust with [GPUI](https://www.gpui.rs/),
 - Several accounts at once, from either network, with one conversation list
   per account.
 - **Matrix:**
-  - Password login.
+  - Password login, or signing in with the browser on servers that use
+    OAuth 2.0 (the Matrix Authentication Service, MSC3861).
   - Simplified Sliding Sync (MSC4186) room list.
   - Timelines with scroll-back.
   - Start direct chats by user ID, join rooms by alias or ID, and accept
@@ -146,8 +147,10 @@ reporting.
 - Set `RUST_LOG=info` (or `debug`) for logs on desktop. On Android, run
   `adb logcat -s conflux`.
 - For Matrix, enter a full ID like `@you:matrix.org`, or a username plus a
-  homeserver. The homeserver must support Simplified Sliding Sync.
-  Servers that only allow OIDC (MSC3861) logins are not supported yet.
+  homeserver. The homeserver must support Simplified Sliding Sync. On a
+  server that signs in through the Matrix Authentication Service, such as
+  matrix.org, choose "Sign in with the browser": only the homeserver (or
+  your full ID) is needed, and the server's page opens in your browser.
 - For XMPP, enter a JID like `you@example.org`. Set the server field only if
   SRV records are missing, as `host` or `host:port`.
 
@@ -216,6 +219,39 @@ SSL_CERT_FILE=/path/to/test-ca.pem CONFLUX_TEST_XMPP=127.0.0.1:5222 \
 
 The server listens on loopback only (5222 for XMPP, 5443 for its HTTP API
 and uploads).
+
+### Live Matrix sign-in tests
+
+`crates/conflux-matrix/tests/oauth.rs` signs in with the browser against a
+Synapse that delegates sign-in to the
+[Matrix Authentication Service](https://github.com/element-hq/matrix-authentication-service)
+(MAS). A cookie-keeping HTTP client fills in MAS's sign-in and consent
+pages. The test then waits for the access token to expire, checks that
+the refreshed tokens were saved, restores the session and signs out. To
+set it up with Podman:
+
+1. Run PostgreSQL for MAS, for example `postgres:17-alpine` with
+   `--network host -e PGPORT=5433` and `-c listen_addresses=localhost`.
+2. Write a config with `mas-cli config generate`. Bind it to loopback, set
+   `http.public_base` and `http.issuer` to `http://localhost:8080/`, point
+   `database.uri` at PostgreSQL, set `matrix.homeserver: localhost` and
+   `matrix.endpoint` to Synapse, and set `experimental.access_token_ttl: 60`
+   so the token expires during the test.
+3. Give Synapse (here on port 8018) a `matrix_authentication_service`
+   section with `enabled: true`, the MAS `endpoint` and the same `secret`,
+   and turn off `enable_registration`.
+4. Run `mas-cli database migrate`, then `mas-cli server`, both with
+   `--network host`, then
+   `mas-cli manage register-user --yes -p conflux-test-password oidcuser`.
+
+```sh
+CONFLUX_TEST_OAUTH_HOMESERVER=http://localhost:8018 \
+  CONFLUX_TEST_HOMESERVER=http://localhost:8008 \
+  cargo test -p conflux-matrix --test oauth -- --ignored
+```
+
+`CONFLUX_TEST_HOMESERVER` (a server without MAS) is only needed by the test
+that expects a refusal there.
 
 ## Known limitations
 

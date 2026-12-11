@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::pin::pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow};
 use conflux_core::{
@@ -22,6 +23,10 @@ use eyeball_im::Vector;
 use futures_util::StreamExt as _;
 use matrix_sdk::attachment::{AttachmentInfo, BaseFileInfo, BaseImageInfo};
 use matrix_sdk::authentication::matrix::MatrixSession;
+use matrix_sdk::authentication::oauth::OAuthSession;
+use matrix_sdk::authentication::oauth::registration::{
+    ApplicationType, ClientMetadata, Localized, OAuthGrantType,
+};
 use matrix_sdk::encryption::recovery::RecoveryError;
 use matrix_sdk::encryption::secret_storage::SecretStorageError;
 use matrix_sdk::encryption::verification::{VerificationRequest, VerificationRequestState};
@@ -34,7 +39,12 @@ use matrix_sdk::ruma::events::key::verification::request::ToDeviceKeyVerificatio
 use matrix_sdk::ruma::events::room::message::{
     MessageType, RoomMessageEventContent, RoomMessageEventContentWithoutRelation,
 };
+use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{OwnedRoomId, OwnedUserId, RoomOrAliasId, UInt, UserId};
+use matrix_sdk::utils::UrlOrQuery;
+use matrix_sdk::utils::local_server::{
+    LocalServerBuilder, LocalServerIpAddress, LocalServerResponse,
+};
 use matrix_sdk::{Client, Room, RoomState};
 use matrix_sdk_ui::room_list_service::filters::new_filter_non_left;
 use matrix_sdk_ui::sync_service::{self, SyncService};
@@ -50,6 +60,42 @@ const ROOM_PAGE_SIZE: usize = 200;
 const BACK_PAGINATION: u16 = 30;
 /// Pages fetched at most for one "load older" that turns up no messages.
 const MAX_EMPTY_PAGES: usize = 10;
+/// The name this device gets on the server.
+const DEVICE_NAME: &str = "Conflux";
+/// The homepage Conflux registers with OAuth 2.0 servers, which may show it
+/// on their consent page. A placeholder until Conflux has a public one.
+const CLIENT_URI: &str = "https://conflux.invalid/";
+/// The page the browser shows once it hands the sign-in back to Conflux.
+const SIGNED_IN_PAGE: &str = "<!DOCTYPE html><html><head><meta charset=\"utf-8\">\
+<meta name=\"viewport\" content=\"width=device-width\"><title>Conflux</title></head>\
+<body style=\"font-family:sans-serif;text-align:center;margin-top:20vh\">\
+<h1>Back to Conflux</h1><p>You can close this page.</p></body></html>";
+
+/// A stored session: from a password login, or from OAuth 2.0.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum StoredSession {
+    // First: an OAuth session has a client ID, which a Matrix one lacks.
+    OAuth(OAuthSession),
+    Matrix(MatrixSession),
+}
+
+impl StoredSession {
+    fn of(client: &Client) -> Option<Self> {
+        client
+            .oauth()
+            .full_session()
+            .map(Self::OAuth)
+            .or_else(|| client.matrix_auth().session().map(Self::Matrix))
+    }
+
+    fn user_id(&self) -> &UserId {
+        match self {
+            Self::OAuth(s) => &s.user.meta.user_id,
+            Self::Matrix(s) => &s.meta.user_id,
+        }
+    }
+}
 
 /// Runs one Matrix account until it logs out, shuts down or the UI goes away.
 pub async fn run(ctx: BackendContext) {
@@ -85,16 +131,18 @@ async fn connect(ctx: &BackendContext) -> Result<Client> {
                 std::fs::remove_dir_all(&store_dir)?;
             }
             let client = build_client(&request_server(request)?, &store_dir, &passphrase).await?;
-            client
-                .matrix_auth()
-                .login_username(&request.user, &request.password)
-                .initial_device_display_name("Conflux")
-                .await
-                .context("login rejected")?;
-            let session = client
-                .matrix_auth()
-                .session()
-                .ok_or_else(|| anyhow!("no session after login"))?;
+            if request.browser {
+                sign_in_with_browser(&client, ctx, request).await?;
+            } else {
+                client
+                    .matrix_auth()
+                    .login_username(&request.user, &request.password)
+                    .initial_device_display_name(DEVICE_NAME)
+                    .await
+                    .context("login rejected")?;
+            }
+            let session =
+                StoredSession::of(&client).ok_or_else(|| anyhow!("no session after login"))?;
             storage.set_secret(
                 &ctx.account,
                 secret_keys::MATRIX_SESSION,
@@ -103,7 +151,7 @@ async fn connect(ctx: &BackendContext) -> Result<Client> {
             storage.save_account(StoredAccount {
                 id: ctx.account.clone(),
                 protocol: Protocol::Matrix,
-                user_id: session.meta.user_id.to_string(),
+                user_id: session.user_id().to_string(),
                 server: client.homeserver().to_string(),
             })?;
             Ok(client)
@@ -116,14 +164,106 @@ async fn connect(ctx: &BackendContext) -> Result<Client> {
                 .into_iter()
                 .find(|a| a.id == ctx.account)
                 .ok_or_else(|| anyhow!("account not found"))?;
-            let session: MatrixSession = serde_json::from_str(
+            let session: StoredSession = serde_json::from_str(
                 &storage
                     .secret(&ctx.account, secret_keys::MATRIX_SESSION)
                     .ok_or_else(|| anyhow!("no stored session; sign in again"))?,
             )?;
             let client = build_client(&account.server, &store_dir, &passphrase).await?;
-            client.restore_session(session).await?;
+            match session {
+                StoredSession::OAuth(session) => client.restore_session(session).await?,
+                StoredSession::Matrix(session) => client.restore_session(session).await?,
+            }
             Ok(client)
+        }
+    }
+}
+
+/// Signs in on the homeserver's web page (OAuth 2.0, MSC3861): registers
+/// Conflux as a native client whose redirect goes to a server on 127.0.0.1
+/// (RFC 8252), has the UI open the page, and waits for the browser to come
+/// back, or for the user to cancel.
+async fn sign_in_with_browser(
+    client: &Client,
+    ctx: &BackendContext,
+    request: &LoginRequest,
+) -> Result<()> {
+    let oauth = client.oauth();
+    if let Err(e) = oauth.server_metadata().await {
+        log::info!("no OAuth 2.0 server: {e}");
+        anyhow::bail!(
+            "{} does not offer signing in with the browser. Sign in with a password.",
+            client.homeserver()
+        );
+    }
+    let (redirect_uri, redirected) = LocalServerBuilder::new()
+        .ip_address(LocalServerIpAddress::Localhostv4)
+        .response(LocalServerResponse::Html(SIGNED_IN_PAGE.into()))
+        .spawn()
+        .await
+        .context("listening for the browser")?;
+    let mut metadata = ClientMetadata::new(
+        ApplicationType::Native,
+        vec![OAuthGrantType::AuthorizationCode {
+            redirect_uris: vec![redirect_uri.clone()],
+        }],
+        Localized::new(CLIENT_URI.parse()?, []),
+    );
+    metadata.client_name = Some(Localized::new("Conflux".to_owned(), []));
+    let mut login = oauth.login(redirect_uri, None, Some(Raw::new(&metadata)?.into()), None);
+    if let Ok(user_id) = <&UserId>::try_from(request.user.trim()) {
+        login = login.user_id_hint(user_id);
+    }
+    let auth = login
+        .build()
+        .await
+        .context("registering with the sign-in service")?;
+    ctx.events
+        .send(BackendEvent::ContinueInBrowser(auth.url.to_string()));
+    ctx.events
+        .send(BackendEvent::Status("Continue in your browser…".into()));
+    let query = tokio::select! {
+        query = redirected => query,
+        () = cancelled(ctx) => None,
+    };
+    let Some(query) = query else {
+        oauth.abort_login(&auth.state).await;
+        anyhow::bail!("Sign-in cancelled.");
+    };
+    ctx.events.send(BackendEvent::Status("Signing in…".into()));
+    // The code can be exchanged only once. Android cuts the network of apps
+    // in the background, where Conflux is while the browser has the
+    // redirect, so first wait until the server can be reached.
+    let mut delay = Duration::from_millis(500);
+    while let Err(e) = oauth.server_metadata().await {
+        log::info!("waiting for the server before finishing the sign-in: {e}");
+        tokio::select! {
+            () = tokio::time::sleep(delay) => {}
+            () = cancelled(ctx) => {
+                oauth.abort_login(&auth.state).await;
+                anyhow::bail!("Sign-in cancelled.");
+            }
+        }
+        delay = (delay * 2).min(Duration::from_secs(5));
+    }
+    oauth
+        .finish_login(UrlOrQuery::Query(query.0))
+        .await
+        .context("finishing the sign-in")?;
+    if let Some(device) = client.device_id()
+        && let Err(e) = client.rename_device(device, DEVICE_NAME).await
+    {
+        log::warn!("naming this device: {e}");
+    }
+    Ok(())
+}
+
+/// Resolves once the UI asks the backend to stop or goes away.
+async fn cancelled(ctx: &BackendContext) {
+    loop {
+        match ctx.commands.recv().await {
+            Ok(BackendCommand::Shutdown | BackendCommand::Logout) | Err(_) => return,
+            Ok(other) => log::debug!("ignoring {other:?} while signing in"),
         }
     }
 }
@@ -690,7 +830,7 @@ impl Session {
 
     /// Stores the current tokens so a restart can restore the session.
     fn save_session(&self) {
-        let Some(session) = self.client.matrix_auth().session() else {
+        let Some(session) = StoredSession::of(&self.client) else {
             return;
         };
         let saved = serde_json::to_string(&session)
@@ -831,7 +971,7 @@ impl Session {
             .remove_event_handler(self.incoming_handler.clone());
         self.close_timelines();
         self.sync.stop().await;
-        if let Err(e) = self.client.matrix_auth().logout().await {
+        if let Err(e) = self.client.logout().await {
             log::warn!("server logout failed, removing local data anyway: {e}");
         }
         if let Err(e) = self.ctx.storage.remove_account(&self.ctx.account) {
@@ -960,12 +1100,38 @@ fn send_timeline(
 mod tests {
     use super::*;
 
+    #[test]
+    fn stored_sessions_of_both_kinds_load() {
+        // As saved before browser sign-in existed.
+        let password = r#"{"user_id":"@a:example.org","device_id":"DEV","access_token":"at","refresh_token":"rt"}"#;
+        let StoredSession::Matrix(session) = serde_json::from_str(password).unwrap() else {
+            panic!("a password session loads as one");
+        };
+        assert_eq!(session.meta.device_id.as_str(), "DEV");
+
+        let oauth = r#"{"client_id":"01CLIENT","user_id":"@a:example.org","device_id":"DEV","access_token":"at","refresh_token":"rt"}"#;
+        let loaded: StoredSession = serde_json::from_str(oauth).unwrap();
+        assert_eq!(loaded.user_id().as_str(), "@a:example.org");
+        let StoredSession::OAuth(session) = loaded else {
+            panic!("an OAuth session loads as one");
+        };
+        assert_eq!(session.client_id.as_str(), "01CLIENT");
+        assert_eq!(session.user.tokens.refresh_token.as_deref(), Some("rt"));
+        // And saves the same way.
+        let saved = serde_json::to_value(StoredSession::OAuth(session)).unwrap();
+        assert_eq!(
+            saved,
+            serde_json::from_str::<serde_json::Value>(oauth).unwrap()
+        );
+    }
+
     fn request(user: &str, server: &str) -> LoginRequest {
         LoginRequest {
             protocol: Protocol::Matrix,
             user: user.into(),
             server: server.into(),
             password: String::new(),
+            browser: false,
         }
     }
 

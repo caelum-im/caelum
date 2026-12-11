@@ -377,6 +377,9 @@ pub struct LoginRequest {
     /// XMPP: optional host override; empty means SRV lookup on the JID domain.
     pub server: String,
     pub password: String,
+    /// Matrix: sign in on the homeserver's web page (OAuth 2.0, MSC3861)
+    /// instead of with the password.
+    pub browser: bool,
 }
 
 /// Returns the current time in milliseconds since the Unix epoch.

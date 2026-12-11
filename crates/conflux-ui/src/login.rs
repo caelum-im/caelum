@@ -2,12 +2,13 @@
 
 use conflux_core::{LoginRequest, Protocol};
 use gpui::{
-    AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
+    AnyElement, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     div, prelude::FluentBuilder as _, px,
 };
 use gpui_base::input::{InputEvent, InputState};
 
+use crate::PlatformHooks;
 use crate::state::{ChatEvent, ChatState};
 use crate::theme::Palette;
 use crate::widgets::{ButtonKind, button, text_field};
@@ -19,6 +20,9 @@ pub struct LoginView {
     server: Entity<InputState>,
     password: Entity<InputState>,
     pending: bool,
+    /// The sign-in page open in the browser, while the backend waits for it.
+    browser_url: Option<String>,
+    hooks: PlatformHooks,
     error: Option<String>,
     /// Whether a "Cancel" button is shown (accounts already exist).
     pub can_cancel: bool,
@@ -27,7 +31,12 @@ pub struct LoginView {
 }
 
 impl LoginView {
-    pub fn new(chat: Entity<ChatState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        chat: Entity<ChatState>,
+        hooks: PlatformHooks,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let user = cx.new(|cx| InputState::new(window, cx));
         let server = cx.new(|cx| InputState::new(window, cx));
         let password = cx.new(|cx| InputState::new(window, cx).masked(true));
@@ -37,13 +46,22 @@ impl LoginView {
                 cx.subscribe(&chat, |this, _, event: &ChatEvent, cx| match event {
                     ChatEvent::LoginFailed(reason) => {
                         this.pending = false;
+                        this.browser_url = None;
                         this.error = Some(reason.clone());
                         cx.notify();
                     }
                     ChatEvent::LoginSucceeded(_) => {
                         this.pending = false;
+                        this.browser_url = None;
                         this.error = None;
                         cx.notify();
+                    }
+                    ChatEvent::ContinueInBrowser(url) => {
+                        if this.pending {
+                            this.hooks.open_url(url, cx);
+                            this.browser_url = Some(url.clone());
+                            cx.notify();
+                        }
                     }
                     ChatEvent::TimelineChanged(..) | ChatEvent::PreviewChanged(..) => {}
                 }),
@@ -66,6 +84,8 @@ impl LoginView {
             server,
             password,
             pending: false,
+            browser_url: None,
+            hooks,
             error: None,
             can_cancel: false,
             cancelled: false,
@@ -82,7 +102,18 @@ impl LoginView {
         }
         self.error = None;
         self.pending = false;
+        self.browser_url = None;
         self.cancelled = false;
+        cx.notify();
+    }
+
+    /// Stops a sign-in in progress and returns to the form.
+    fn cancel_pending(&mut self, cx: &mut Context<Self>) {
+        if self.pending {
+            self.chat.update(cx, |chat, cx| chat.cancel_sign_in(cx));
+        }
+        self.pending = false;
+        self.browser_url = None;
         cx.notify();
     }
 
@@ -105,12 +136,23 @@ impl LoginView {
     }
 
     fn submit(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.sign_in(false, cx);
+    }
+
+    /// Signs in with the password, or on the homeserver's web page.
+    fn sign_in(&mut self, browser: bool, cx: &mut Context<Self>) {
         if self.pending {
             return;
         }
         let user = self.user.read(cx).value().trim().to_string();
+        let server = self.server.read(cx).value().trim().to_string();
         let password = self.password.read(cx).value().to_string();
-        if user.is_empty() || password.is_empty() {
+        if browser && user.is_empty() && server.is_empty() {
+            self.error = Some("Enter your homeserver, or your full user ID.".into());
+            cx.notify();
+            return;
+        }
+        if !browser && (user.is_empty() || password.is_empty()) {
             self.error = Some("Enter your user name and password.".into());
             cx.notify();
             return;
@@ -118,8 +160,9 @@ impl LoginView {
         let request = LoginRequest {
             protocol: self.protocol,
             user,
-            server: self.server.read(cx).value().trim().to_string(),
-            password,
+            server,
+            password: if browser { String::new() } else { password },
+            browser,
         };
         self.pending = true;
         self.error = None;
@@ -131,6 +174,9 @@ impl LoginView {
 impl Render for LoginView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::get(cx);
+        if let Some(url) = self.browser_url.clone() {
+            return self.render_browser_wait(url, &palette, cx);
+        }
         let protocol = self.protocol;
         let tab = |id: &'static str, p: Protocol, cx: &mut Context<Self>| {
             let selected = protocol == p;
@@ -258,6 +304,7 @@ impl Render for LoginView {
                                                 ButtonKind::Secondary,
                                                 &palette,
                                                 cx.listener(|this, _, _, cx| {
+                                                    this.cancel_pending(cx);
                                                     this.cancelled = true;
                                                     cx.notify();
                                                 }),
@@ -282,8 +329,108 @@ impl Render for LoginView {
                                         .disabled(self.pending)
                                         .flex_1(),
                                     ),
+                            )
+                            .when(protocol == Protocol::Matrix, |d| {
+                                d.child(
+                                    button(
+                                        "login-browser",
+                                        "Sign in with the browser",
+                                        ButtonKind::Ghost,
+                                        &palette,
+                                        cx.listener(|this, _, _, cx| this.sign_in(true, cx)),
+                                    )
+                                    .disabled(self.pending),
+                                )
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+impl LoginView {
+    /// While the user signs in on the homeserver's page in the browser.
+    fn render_browser_wait(
+        &self,
+        url: String,
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let open_url = url.clone();
+        div()
+            .id("login-browser-wait")
+            .size_full()
+            .overflow_y_scroll()
+            .bg(palette.background)
+            .child(
+                div()
+                    .min_h_full()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p_4()
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(400.))
+                            .flex()
+                            .flex_col()
+                            .gap_4()
+                            .p_6()
+                            .rounded(px(16.))
+                            .border_1()
+                            .border_color(palette.border)
+                            .bg(palette.surface)
+                            .child(
+                                div()
+                                    .text_xl()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(palette.foreground)
+                                    .child("Continue in your browser"),
+                            )
+                            .child(div().text_sm().text_color(palette.foreground).child(
+                                "Sign in on your homeserver's page, which opened in \
+                                         your browser. Conflux carries on once you are done.",
+                            ))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.muted_foreground)
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .child(url),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .child(
+                                        button(
+                                            "login-browser-cancel",
+                                            "Cancel",
+                                            ButtonKind::Secondary,
+                                            palette,
+                                            cx.listener(|this, _, _, cx| this.cancel_pending(cx)),
+                                        )
+                                        .flex_1(),
+                                    )
+                                    .child(
+                                        button(
+                                            "login-browser-open",
+                                            "Open the page again",
+                                            ButtonKind::Primary,
+                                            palette,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.hooks.open_url(&open_url, cx)
+                                            }),
+                                        )
+                                        .flex_1(),
+                                    ),
                             ),
                     ),
             )
+            .into_any_element()
     }
 }

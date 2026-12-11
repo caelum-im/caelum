@@ -73,6 +73,8 @@ pub enum ChatEvent {
     PreviewChanged(AccountId, ConversationId, String),
     LoginSucceeded(AccountId),
     LoginFailed(String),
+    /// Sign-in continues on this web page.
+    ContinueInBrowser(String),
 }
 
 /// The image of a message, as shown in its bubble.
@@ -192,6 +194,23 @@ impl ChatState {
         let protocol = request.protocol;
         let user = request.user.trim().to_owned();
         self.start(id, protocol, user, StartMode::Login(request));
+        cx.notify();
+    }
+
+    /// Stops the sign-in in progress, if any.
+    pub fn cancel_sign_in(&mut self, cx: &mut Context<Self>) {
+        let pending: Vec<AccountId> = self
+            .accounts
+            .iter()
+            .filter(|a| a.signing_in)
+            .map(|a| a.id.clone())
+            .collect();
+        for id in pending {
+            if let Some(account) = self.account(&id) {
+                account.send(BackendCommand::Shutdown);
+            }
+            self.remove_account(&id);
+        }
         cx.notify();
     }
 
@@ -836,6 +855,11 @@ impl ChatState {
                 } else {
                     account.connection = Connection::Offline(reason.clone());
                     self.error = Some(format!("{}: {reason}", account.user_id));
+                }
+            }
+            BackendEvent::ContinueInBrowser(url) => {
+                if account.signing_in {
+                    cx.emit(ChatEvent::ContinueInBrowser(url));
                 }
             }
             BackendEvent::Disconnected(reason) => account.connection = Connection::Offline(reason),

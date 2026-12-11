@@ -201,6 +201,7 @@ impl Conflux {
             user: user.into(),
             server: hs.into(),
             password: PASSWORD.into(),
+            browser: false,
         });
         let (handle, ctx) =
             account_channels(AccountId::generate(Protocol::Matrix), mode, tx, storage);

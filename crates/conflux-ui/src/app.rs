@@ -90,7 +90,7 @@ impl ConfluxApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let login = cx.new(|cx| LoginView::new(chat.clone(), window, cx));
+        let login = cx.new(|cx| LoginView::new(chat.clone(), hooks.clone(), window, cx));
         let security = cx.new(|cx| SecurityPanel::new(chat.clone(), hooks.clone(), window, cx));
         let composer = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -152,7 +152,7 @@ impl ConfluxApp {
                     this.adding_account = false;
                     this.sync_timeline(cx);
                 }
-                ChatEvent::LoginFailed(_) => {}
+                ChatEvent::LoginFailed(_) | ChatEvent::ContinueInBrowser(_) => {}
             }),
             cx.subscribe_in(
                 &composer,

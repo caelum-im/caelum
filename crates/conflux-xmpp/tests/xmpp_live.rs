@@ -141,6 +141,7 @@ impl Conflux {
             user: jid.into(),
             server: server.address.clone(),
             password: PASSWORD.into(),
+            browser: false,
         });
         Self::start(jid, id, mode, dir)
     }

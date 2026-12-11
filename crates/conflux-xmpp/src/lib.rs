@@ -2211,6 +2211,7 @@ mod tests {
             user: "alice@example.org".into(),
             server: format!("127.0.0.1:{port}"),
             password: "secret".into(),
+            browser: false,
         });
         let (_handle, ctx) =
             account_channels(AccountId::generate(Protocol::Xmpp), mode, tx, storage);

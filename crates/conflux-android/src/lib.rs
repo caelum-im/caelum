@@ -109,6 +109,33 @@ mod android {
             })),
             keyboard_height: Some(Arc::new(gpui_mobile::keyboard_height)),
             soft_enter: Some(soft_enter),
+            open_url: Some(Arc::new(|url: &str| {
+                if let Err(e) = open_url(url) {
+                    log::error!("opening {url}: {e}");
+                }
+            })),
         }
+    }
+
+    /// Opens a web page through `ConfluxActivity.openUrl`, as gpui-mobile's
+    /// `open_url` only logs on Android.
+    fn open_url(url: &str) -> Result<(), String> {
+        use ::jni::objects::JValue;
+        jni::with_env(|env| {
+            let class = jni::find_app_class(env, "im.conflux.app.ConfluxActivity")?;
+            let url = env.new_string(url).map_err(|e| e.to_string())?;
+            env.call_static_method(
+                &class,
+                ::jni::jni_str!("openUrl"),
+                ::jni::jni_sig!("(Ljava/lang/String;)V"),
+                &[JValue::Object(&url)],
+            )
+            .map_err(|e| {
+                env.exception_describe();
+                env.exception_clear();
+                e.to_string()
+            })?;
+            Ok(())
+        })
     }
 }
