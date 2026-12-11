@@ -1485,12 +1485,12 @@ dependencies = [
  "conflux-xmpp",
  "fontconfig",
  "gpui-base",
+ "gpui-icons",
  "gpui-pre",
  "gpui-pre-platform",
  "gpui-pre-wgpu",
  "log",
  "tempfile",
- "usvg",
 ]
 
 [[package]]
@@ -3111,6 +3111,15 @@ dependencies = [
  "unicode-segmentation",
  "web-time",
  "windows 0.58.0",
+]
+
+[[package]]
+name = "gpui-icons"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ebf65b76fb26085fca04b59bdb8cf73f0e212540ac8fcefab48525f9154e020e"
+dependencies = [
+ "gpui-pre",
 ]
 
 [[package]]

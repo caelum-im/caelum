@@ -187,3 +187,5 @@ Conflux is licensed under the [GNU General Public License v3.0 or later](LICENSE
 The vendored `GpuiInputActivity.java` comes from gpui-mobile, which offers
 GPL-3.0-or-later among its licences. Conflux uses it under that licence, with
 the changes listed in the header of that file.
+Icons are from [Lucide](https://lucide.dev) (ISC licence), embedded through
+[gpui-icons](https://github.com/karyalabs/gpui-icons) (MIT).

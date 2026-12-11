@@ -406,7 +406,7 @@ impl ConfluxApp {
                             ))
                             .child(icon_button(
                                 "sign-out",
-                                Icon::SignOut,
+                                Icon::LogOut,
                                 "Sign out",
                                 palette,
                                 cx.listener(|this, _, _, cx| {
@@ -708,7 +708,7 @@ impl ConfluxApp {
                     .when(narrow, |d| {
                         d.child(icon_button(
                             "back",
-                            Icon::Back,
+                            Icon::ArrowLeft,
                             "Back",
                             palette,
                             cx.listener(|this, _, _, cx| this.back(cx)),
@@ -968,7 +968,7 @@ impl ConfluxApp {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.chat.update(cx, |chat, cx| chat.dismiss_error(cx));
                                 }))
-                                .child(icon(Icon::Close, 16., palette.destructive_foreground)),
+                                .child(icon(Icon::X, 16., palette.destructive_foreground)),
                         ),
                 ),
         )

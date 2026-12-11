@@ -7,6 +7,8 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+# Lucide icons. 0.7.0 is the release built on gpui-pre 0.3.12; see the pins.
+gpui-icons = "=0.7.0"
 conflux-core.workspace = true
 conflux-matrix.workspace = true
 conflux-xmpp.workspace = true
@@ -30,8 +32,6 @@ gpui = { workspace = true, features = ["test-support"] }
 gpui_platform = { workspace = true, features = ["test-support"] }
 gpui_wgpu = { package = "gpui-pre-wgpu", version = "=0.3.12", features = ["test-support"] }
 tempfile = "3"
-# The SVG parser GPUI uses, to check the icons.
-usvg = "0.46"
 
 [[example]]
 name = "screenshots"
