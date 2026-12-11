@@ -12,7 +12,7 @@ use async_channel::{Receiver, Sender};
 
 use crate::model::{
     AccountId, Conversation, ConversationId, ConversationSecurity, EncryptionStatus, KeyTrust,
-    Message, MessageState, VerificationPeer, VerificationStage,
+    Message, MessageState, Notification, NotifyLevel, VerificationPeer, VerificationStage,
 };
 use crate::storage::Storage;
 
@@ -90,6 +90,9 @@ pub enum BackendEvent {
     /// A conversation's end-to-end encryption changed (XMPP OMEMO), or was
     /// asked for by opening it.
     Security(ConversationSecurity),
+    /// Something to tell the user about, as the account's notification
+    /// settings decide. The UI shows it unless the conversation is in front.
+    Notify(Notification),
     /// The account logged out; the backend task has ended.
     LoggedOut,
 }
@@ -135,6 +138,11 @@ pub enum BackendCommand {
     SetEncryption {
         conversation: ConversationId,
         enabled: bool,
+    },
+    /// Choose what in a conversation notifies the user.
+    SetNotify {
+        conversation: ConversationId,
+        level: NotifyLevel,
     },
     /// Trust or distrust one device's key (XMPP OMEMO).
     SetKeyTrust {

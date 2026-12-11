@@ -11,6 +11,7 @@ mod connection;
 mod connector;
 mod media;
 mod muc;
+mod notify;
 mod omemo;
 mod parse;
 mod timeline;
@@ -23,8 +24,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, anyhow};
 use conflux_core::{
     Attachment, BackendCommand, BackendContext, BackendEvent, ContactStatus, Conversation,
-    ConversationId, ConversationKind, LocalFile, Message, MessageState, Presence as Availability,
-    Protocol, StartMode, StoredAccount, format_size, now_ms, secret_keys,
+    ConversationId, ConversationKind, LocalFile, Message, MessageState, NotifyLevel,
+    Presence as Availability, Protocol, StartMode, StoredAccount, format_size, now_ms, secret_keys,
 };
 use futures_util::StreamExt as _;
 use tokio::sync::mpsc;
@@ -215,6 +216,10 @@ struct Session {
     e2e: OmemoSession,
     /// Room lookups, invitations and bookmarks.
     muc: MucSession,
+    /// Notification levels the user chose, by conversation.
+    notify_levels: HashMap<BareJid, NotifyLevel>,
+    /// When this session started, in milliseconds since the Unix epoch.
+    started_ms: i64,
     counter: u64,
 }
 
@@ -281,11 +286,14 @@ impl Session {
             sent_states: HashMap::new(),
             e2e: OmemoSession::default(),
             muc: MucSession::default(),
+            notify_levels: HashMap::new(),
+            started_ms: now_ms(),
             counter: 0,
         })
     }
 
     async fn run(mut self) {
+        self.load_notify_levels();
         self.load_rooms();
         let mut tick = tokio::time::interval(Duration::from_secs(5));
         loop {
@@ -554,7 +562,14 @@ impl Session {
         }
         self.pending.remove(&parsed.message.id);
         if archive_query.is_none() && parsed.action == Action::New {
+            let seen = self
+                .timelines
+                .get(&parsed.conversation, &parsed.message.id)
+                .is_some();
             self.touch_conversation(&parsed.conversation, parsed.group, &parsed.message, live);
+            if live && !seen {
+                self.notify_message(&parsed.conversation, parsed.group, &parsed.message);
+            }
         }
         self.apply(parsed);
         Ok(())
@@ -887,6 +902,7 @@ impl Session {
         conversation.contact = Some(self.contact_status(jid));
         conversation.contact_request = self.requests.contains(jid);
         conversation.encrypted = self.encryption_enabled(jid);
+        conversation.notify = self.notify_level(jid);
         conversation
     }
 
@@ -1491,15 +1507,18 @@ impl Session {
         if self.contact_status(&jid) != ContactStatus::NotAdded || self.shares_presence(&jid) {
             return self.send(Presence::subscribed().with_to(jid).into()).await;
         }
-        self.requests.insert(jid.clone());
+        let new = self.requests.insert(jid.clone());
         if self.roster.contains_key(&jid) {
             self.update_contact(&jid);
         } else {
             let conversation = self.direct_conversation(&jid, jid.as_str());
-            self.roster.insert(jid, conversation.clone());
+            self.roster.insert(jid.clone(), conversation.clone());
             self.ctx
                 .events
                 .send(BackendEvent::ConversationUpserted(conversation));
+        }
+        if new {
+            self.notify_contact_request(&jid);
         }
         Ok(())
     }
@@ -1702,6 +1721,10 @@ impl Session {
                 self.require_room(&room)?;
                 self.leave_room(room).await?;
             }
+            BackendCommand::SetNotify {
+                conversation,
+                level,
+            } => self.set_notify(&conversation, level)?,
             BackendCommand::SetEncryption {
                 conversation,
                 enabled,

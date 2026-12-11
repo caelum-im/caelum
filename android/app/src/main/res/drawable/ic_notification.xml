@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The launcher's two speech bubbles as a status bar icon, which Android
+     draws from the alpha channel alone. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="80"
+    android:viewportHeight="80">
+    <group android:translateX="-14" android:translateY="-18.5">
+        <path android:fillColor="#FFFFFF" android:fillAlpha="0.6"
+            android:pathData="M24,28h40a8,8 0,0 1,8 8v22a8,8 0,0 1,-8 8h-26l-10,9v-9h-4a8,8 0,0 1,-8 -8v-22a8,8 0,0 1,8 -8z" />
+        <path android:fillColor="#FFFFFF"
+            android:pathData="M48,46h36a8,8 0,0 1,8 8v18a8,8 0,0 1,-8 8h-2v9l-10,-9h-24a8,8 0,0 1,-8 -8v-18a8,8 0,0 1,8 -8z" />
+    </group>
+</vector>

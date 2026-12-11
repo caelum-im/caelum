@@ -1,5 +1,6 @@
 //! Recovery, device verification, history, reactions, replies, typing, read
-//! receipts, invitations and direct chats against a real homeserver.
+//! receipts, invitations, direct chats and notifications against a real
+//! homeserver.
 //!
 //! These tests need a homeserver with open registration, so they are ignored
 //! by default. Run them against one with
@@ -15,8 +16,9 @@ use std::time::Duration;
 use async_channel::Receiver;
 use conflux_core::{
     AccountId, AttachmentKind, BackendCommand, BackendEvent, ConversationId, DeviceTrust,
-    IdentityTrust, LoginRequest, Message, MessageKind, MessageState, Protocol, Reaction,
-    RecoveryStatus, StartMode, Storage, VerificationPeer, VerificationStage, account_channels,
+    IdentityTrust, LoginRequest, Message, MessageKind, MessageState, Notification, NotifyLevel,
+    Protocol, Reaction, RecoveryStatus, StartMode, Storage, VerificationPeer, VerificationStage,
+    account_channels,
 };
 use futures_util::StreamExt as _;
 use matrix_sdk::Client;
@@ -31,6 +33,7 @@ use matrix_sdk::ruma::api::client::account::register;
 use matrix_sdk::ruma::api::client::receipt::create_receipt::v3::ReceiptType;
 use matrix_sdk::ruma::api::client::room::create_room;
 use matrix_sdk::ruma::api::client::uiaa::{AuthData, Dummy};
+use matrix_sdk::ruma::events::Mentions;
 use matrix_sdk::ruma::events::key::verification::request::ToDeviceKeyVerificationRequestEvent;
 use matrix_sdk::ruma::events::receipt::ReceiptThread;
 use matrix_sdk::ruma::events::room::message::{Relation, RoomMessageEventContent};
@@ -1107,6 +1110,171 @@ async fn invitations_and_direct_chats() {
         .handle
         .send(BackendCommand::LeaveConversation(room.clone()));
     expect_listed(&bob_conflux, "the left chat gone", &room, None).await;
+
+    alice_conflux.stop().await;
+    bob_conflux.stop().await;
+}
+
+/// Waits for a notification from `room`, failing on any with the text
+/// `unwanted`.
+async fn expect_notification(
+    conflux: &Conflux,
+    what: &str,
+    room: &ConversationId,
+    unwanted: Option<&str>,
+) -> Notification {
+    conflux
+        .expect(what, |e| match e {
+            BackendEvent::Notify(n) if Some(n.text.as_str()) == unwanted => {
+                panic!("{what}: notified of {n:?}")
+            }
+            BackendEvent::Notify(n) if n.conversation == *room => Some(n.clone()),
+            _ => None,
+        })
+        .await
+}
+
+fn set_notify(conflux: &Conflux, room: &ConversationId, level: NotifyLevel) {
+    conflux.handle.send(BackendCommand::SetNotify {
+        conversation: room.clone(),
+        level,
+    });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs CONFLUX_TEST_HOMESERVER"]
+async fn notifications_follow_push_rules() {
+    let hs = homeserver();
+    let alice = unique("alice");
+    let bob = unique("bob");
+    let carol = unique("carol");
+    for user in [&alice, &bob, &carol] {
+        register(&hs, user).await;
+    }
+    let carol_client = OtherDevice::sign_in(&hs, &carol).await.client;
+    let server = carol_client.user_id().unwrap().server_name().to_owned();
+    let alice_id = format!("@{alice}:{server}");
+    let alice_conflux = Conflux::sign_in(&hs, &alice);
+    let bob_conflux = Conflux::sign_in(&hs, &bob);
+
+    // Carol's invitation notifies Alice.
+    let mut create = create_room::v3::Request::new();
+    create.name = Some("Plans".into());
+    create.invite = vec![alice_id.as_str().try_into().unwrap()];
+    let plans = carol_client.create_room(create).await.unwrap();
+    let plans_id = ConversationId(plans.room_id().to_string());
+    let n = expect_notification(&alice_conflux, "the invitation", &plans_id, None).await;
+    assert!(n.text.contains("invited you"), "{n:?}");
+    alice_conflux.handle.send(BackendCommand::AnswerInvite {
+        conversation: plans_id.clone(),
+        accept: true,
+    });
+    expect_listed(
+        &alice_conflux,
+        "the joined room",
+        &plans_id,
+        Some(&|c| c.invite.is_none()),
+    )
+    .await;
+
+    // A group message notifies her under the room's name, from Carol.
+    let say = |content: RoomMessageEventContent| {
+        let plans = plans.clone();
+        async move { plans.send(content).await.unwrap() }
+    };
+    say(RoomMessageEventContent::text_plain("Who is coming?")).await;
+    let n = expect_notification(&alice_conflux, "Carol's message", &plans_id, None).await;
+    assert_eq!(n.title, "Plans");
+    assert_eq!(n.sender.as_deref(), Some(carol.as_str()));
+    assert_eq!((n.text.as_str(), n.mention), ("Who is coming?", false));
+
+    // With Mentions, only the message mentioning her does. Synapse's push
+    // rules count only intentional mentions (`m.mentions`), not her name in
+    // the text.
+    set_notify(&alice_conflux, &plans_id, NotifyLevel::Mentions);
+    expect_listed(
+        &alice_conflux,
+        "mentions only",
+        &plans_id,
+        Some(&|c| c.notify == NotifyLevel::Mentions),
+    )
+    .await;
+    say(RoomMessageEventContent::text_plain("Anyone?")).await;
+    let mention =
+        RoomMessageEventContent::text_plain(format!("{alice}, are you coming?")).add_mentions(
+            Mentions::with_user_ids([alice_id.as_str().try_into().unwrap()]),
+        );
+    say(mention).await;
+    let n = expect_notification(&alice_conflux, "the mention", &plans_id, Some("Anyone?")).await;
+    assert!(n.mention, "{n:?}");
+
+    // Bob's encrypted direct messages notify her with his name alone.
+    bob_conflux
+        .handle
+        .send(BackendCommand::AddContact(alice_id.clone()));
+    let dm = bob_conflux
+        .expect("the new chat", |e| match e {
+            BackendEvent::ConversationReady(id) => Some(id.clone()),
+            _ => None,
+        })
+        .await;
+    expect_notification(&alice_conflux, "the chat invitation", &dm, None).await;
+    alice_conflux.handle.send(BackendCommand::AnswerInvite {
+        conversation: dm.clone(),
+        accept: true,
+    });
+    alice_conflux
+        .expect("joined", |e| match e {
+            BackendEvent::ConversationReady(id) if *id == dm => Some(()),
+            _ => None,
+        })
+        .await;
+    alice_conflux
+        .handle
+        .send(BackendCommand::OpenConversation(dm.clone()));
+    let bob_says = |body: &str| {
+        bob_conflux.handle.send(BackendCommand::SendText {
+            conversation: dm.clone(),
+            body: body.into(),
+            reply_to: None,
+        })
+    };
+    bob_says("Lunch?");
+    let n = expect_notification(&alice_conflux, "Bob's message", &dm, None).await;
+    assert_eq!(n.title, bob);
+    assert_eq!((n.sender.as_deref(), n.text.as_str()), (None, "Lunch?"));
+
+    // Off silences the chat, and Default brings it back.
+    set_notify(&alice_conflux, &dm, NotifyLevel::Off);
+    expect_listed(
+        &alice_conflux,
+        "notifications off",
+        &dm,
+        Some(&|c| c.notify == NotifyLevel::Off),
+    )
+    .await;
+    bob_says("Pizza?");
+    alice_conflux
+        .expect("the silenced message", |e| match e {
+            BackendEvent::Notify(n) => panic!("notified of {n:?}"),
+            BackendEvent::TimelineReset {
+                conversation,
+                messages,
+            } if *conversation == dm => messages.iter().any(|m| m.body == "Pizza?").then_some(()),
+            _ => None,
+        })
+        .await;
+    set_notify(&alice_conflux, &dm, NotifyLevel::Default);
+    expect_listed(
+        &alice_conflux,
+        "notifications back",
+        &dm,
+        Some(&|c| c.notify == NotifyLevel::Default),
+    )
+    .await;
+    bob_says("Pasta?");
+    let n = expect_notification(&alice_conflux, "the next message", &dm, Some("Pizza?")).await;
+    assert_eq!(n.text, "Pasta?");
 
     alice_conflux.stop().await;
     bob_conflux.stop().await;

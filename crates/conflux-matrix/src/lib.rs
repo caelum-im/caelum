@@ -6,6 +6,7 @@
 
 mod convert;
 mod crypto;
+mod notify;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -16,8 +17,8 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, anyhow};
 use conflux_core::{
     AttachmentKind, BackendCommand, BackendContext, BackendEvent, Conversation, ConversationId,
-    EncryptionStatus, EventSink, IdentityTrust, LocalFile, LoginRequest, Protocol, StartMode,
-    Storage, StoredAccount, VerificationPeer, VerificationStage, secret_keys,
+    EncryptionStatus, EventSink, IdentityTrust, LocalFile, LoginRequest, NotifyLevel, Protocol,
+    StartMode, Storage, StoredAccount, VerificationPeer, VerificationStage, secret_keys,
 };
 use eyeball_im::Vector;
 use futures_util::StreamExt as _;
@@ -349,6 +350,8 @@ struct Session {
     /// Rooms the user is invited to and has open in the UI, which get a
     /// timeline once joined.
     open_invites: HashSet<ConversationId>,
+    /// The push rules, read for each room's notification level.
+    notify_settings: matrix_sdk::notification_settings::NotificationSettings,
 }
 
 impl Session {
@@ -420,6 +423,34 @@ impl Session {
             },
         );
         let incoming_handlers = [to_device, in_room, steps];
+        // What the push rules say notifies, as it syncs. Invitations
+        // already known were notified in an earlier session.
+        let own = client.user_id().context("no user id")?.to_owned();
+        let started_ms = conflux_core::now_ms();
+        let known_invites: Arc<HashSet<OwnedRoomId>> = Arc::new(
+            client
+                .invited_rooms()
+                .iter()
+                .map(|r| r.room_id().to_owned())
+                .collect(),
+        );
+        let notify_events = ctx.events.clone();
+        client
+            .register_notification_handler(move |notification, room: Room, _| {
+                let events = notify_events.clone();
+                let own = own.clone();
+                let known_invites = known_invites.clone();
+                async move {
+                    let described =
+                        notify::describe(&notification, &room, &own, started_ms, &known_invites)
+                            .await;
+                    if let Some(notification) = described {
+                        events.send(BackendEvent::Notify(notification));
+                    }
+                }
+            })
+            .await;
+        let notify_settings = client.notification_settings().await;
         Ok(Self {
             client,
             ctx,
@@ -430,6 +461,7 @@ impl Session {
             incoming,
             incoming_handlers,
             open_invites: HashSet::new(),
+            notify_settings,
         })
     }
 
@@ -467,6 +499,11 @@ impl Session {
         let mut peers: HashMap<OwnedUserId, Option<IdentityTrust>> = HashMap::new();
         let mut identity_updates = pin!(encryption.user_identities_stream().await?);
 
+        // Each room's notification level, from the push rules; read again
+        // when they change, here or in another client.
+        let mut levels: HashMap<OwnedRoomId, NotifyLevel> = HashMap::new();
+        let mut rule_changes = self.notify_settings.subscribe_to_changes();
+        let mut rules_open = true;
         loop {
             tokio::select! {
                 diffs = room_stream.next() => {
@@ -487,9 +524,24 @@ impl Session {
                             peers.insert(user, trust);
                         }
                     }
-                    if !events.send(BackendEvent::ConversationsReset(conversations(&rooms, &invites, &peers))) {
+                    let unknown: Vec<OwnedRoomId> = rooms
+                        .iter()
+                        .map(|r| r.room_id().to_owned())
+                        .filter(|id| !levels.contains_key(id))
+                        .collect();
+                    levels.extend(notify::levels(&self.notify_settings, &unknown).await);
+                    if !events.send(BackendEvent::ConversationsReset(conversations(&rooms, &invites, &peers, &levels))) {
                         break;
                     }
+                }
+                changed = rule_changes.recv(), if rules_open => {
+                    if let Err(tokio::sync::broadcast::error::RecvError::Closed) = changed {
+                        rules_open = false;
+                        continue;
+                    }
+                    let listed: Vec<OwnedRoomId> = rooms.iter().map(|r| r.room_id().to_owned()).collect();
+                    levels = notify::levels(&self.notify_settings, &listed).await;
+                    events.send(BackendEvent::ConversationsReset(conversations(&rooms, &invites, &peers, &levels)));
                 }
                 Some(updates) = identity_updates.next() => {
                     let mut listed = false;
@@ -500,7 +552,7 @@ impl Session {
                         }
                     }
                     if listed {
-                        events.send(BackendEvent::ConversationsReset(conversations(&rooms, &invites, &peers)));
+                        events.send(BackendEvent::ConversationsReset(conversations(&rooms, &invites, &peers, &levels)));
                     }
                 }
                 state = sync_state.next() => {
@@ -869,6 +921,13 @@ impl Session {
                 }
             }
             BackendCommand::CancelVerification => self.cancel_verification().await,
+            BackendCommand::SetNotify {
+                conversation,
+                level,
+            } => {
+                let room = self.room(&conversation)?;
+                notify::set_level(&self.notify_settings, room.room_id(), level).await?;
+            }
             // Matrix rooms encrypt as their settings say, and device trust
             // goes through verification instead. Matrix has no contact list.
             BackendCommand::SetEncryption { .. }
@@ -1183,17 +1242,20 @@ fn conversations(
     rooms: &Vector<matrix_sdk_ui::room_list_service::RoomListItem>,
     invites: &HashMap<OwnedRoomId, convert::InviteInfo>,
     peers: &HashMap<OwnedUserId, Option<IdentityTrust>>,
+    levels: &HashMap<OwnedRoomId, NotifyLevel>,
 ) -> Vec<Conversation> {
     rooms
         .iter()
         .map(|room| {
             let peer = convert::direct_peer(room)
                 .and_then(|user| Some((user.clone(), (*peers.get(&user)?)?)));
-            convert::conversation(
+            let mut conversation = convert::conversation(
                 room,
                 invites.get(room.room_id()),
                 peer.as_ref().map(|(user, trust)| (user.as_ref(), *trust)),
-            )
+            );
+            conversation.notify = levels.get(room.room_id()).copied().unwrap_or_default();
+            conversation
         })
         .collect()
 }

@@ -1512,12 +1512,16 @@ name = "conflux-desktop"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-channel",
+ "async-io",
  "conflux-core",
  "conflux-ui",
  "env_logger",
+ "futures-util",
  "gpui-pre",
  "gpui-pre-platform",
  "log",
+ "zbus 5.19.0",
 ]
 
 [[package]]

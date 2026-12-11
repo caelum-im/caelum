@@ -1,7 +1,7 @@
 //! Application state: accounts, their conversations and timelines, fed by
 //! backend events.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -9,8 +9,8 @@ use async_channel::Sender;
 use conflux_core::{
     AccountHandle, AccountId, AttachmentKind, BackendCommand, BackendEvent, BackendTask,
     ConversationId, ConversationList, ConversationSecurity, EncryptionStatus, KeyTrust,
-    LoginRequest, MessageState, Protocol, Runtime, StartMode, Storage, Timeline, Timelines,
-    VerificationPeer, VerificationStage, account_channels,
+    LoginRequest, MessageState, Notification, NotifyLevel, Protocol, Runtime, StartMode, Storage,
+    Timeline, Timelines, VerificationPeer, VerificationStage, account_channels,
 };
 use gpui::{Context, EventEmitter, ImageFormat, Task};
 
@@ -77,6 +77,11 @@ pub enum ChatEvent {
     LoginFailed(String),
     /// Sign-in continues on this web page.
     ContinueInBrowser(String),
+    /// Show a system notification for this conversation, replacing the one
+    /// it has.
+    Notify(AccountId, Notification),
+    /// Remove the conversation's system notification: it was read.
+    DismissNotification(AccountId, ConversationId),
 }
 
 /// The image of a message, as shown in its bubble.
@@ -136,6 +141,8 @@ pub struct ChatState {
     open_when_listed: Option<(AccountId, ConversationId)>,
     /// Image previews of the open conversation's messages, by message id.
     previews: HashMap<String, Preview>,
+    /// Conversations with a system notification showing.
+    notified: HashSet<(AccountId, ConversationId)>,
     _pump: Task<()>,
 }
 
@@ -176,6 +183,7 @@ impl ChatState {
             window_active: true,
             open_when_listed: None,
             previews: HashMap::new(),
+            notified: HashSet::new(),
             _pump: pump,
         };
         for stored in state.storage.load_accounts() {
@@ -211,7 +219,7 @@ impl ChatState {
             if let Some(account) = self.account(&id) {
                 account.send(BackendCommand::Shutdown);
             }
-            self.remove_account(&id);
+            self.remove_account(&id, cx);
         }
         cx.notify();
     }
@@ -289,6 +297,7 @@ impl ChatState {
         if window_active {
             account.send(BackendCommand::MarkRead(conversation.clone()));
         }
+        let shown = window_active.then(|| (account_id.clone(), conversation.clone()));
         let timeline = account.timelines.entry(conversation.clone());
         if account.protocol == Protocol::Matrix && !timeline.at_start && !timeline.loading_older {
             // The live timeline starts with only what sync delivered; fetch a
@@ -311,8 +320,71 @@ impl ChatState {
             .map(|m| m.id.clone());
         self.active_conversation = Some(conversation.clone());
         self.request_previews(&account_id, &conversation);
+        if let Some((account, conversation)) = shown {
+            self.dismiss_notification(&account, &conversation, cx);
+        }
         cx.emit(ChatEvent::TimelineChanged(account_id, conversation));
         cx.notify();
+    }
+
+    /// The user activated a notification: open its conversation.
+    pub fn notification_opened(
+        &mut self,
+        account: AccountId,
+        conversation: ConversationId,
+        cx: &mut Context<Self>,
+    ) {
+        if self.account(&account).is_none() {
+            return;
+        }
+        if self.active_account.as_ref() != Some(&account) {
+            self.select_account(account, cx);
+        }
+        self.open_conversation(conversation, cx);
+    }
+
+    /// Chooses what in the open conversation notifies the user.
+    pub fn set_notify(&mut self, level: NotifyLevel) {
+        self.send_to_open(|conversation| BackendCommand::SetNotify {
+            conversation,
+            level,
+        });
+    }
+
+    /// Shows a notification, unless its conversation is in front.
+    fn notify(&mut self, account: AccountId, notification: Notification, cx: &mut Context<Self>) {
+        let in_front = self.window_active
+            && self.active_account.as_ref() == Some(&account)
+            && self.active_conversation.as_ref() == Some(&notification.conversation);
+        if in_front {
+            return;
+        }
+        self.notified
+            .insert((account.clone(), notification.conversation.clone()));
+        cx.emit(ChatEvent::Notify(account, notification));
+    }
+
+    fn dismiss_notification(
+        &mut self,
+        account: &AccountId,
+        conversation: &ConversationId,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .notified
+            .remove(&(account.clone(), conversation.clone()))
+        {
+            cx.emit(ChatEvent::DismissNotification(
+                account.clone(),
+                conversation.clone(),
+            ));
+        }
+    }
+
+    /// The conversations with a notification showing, which the platform
+    /// should remove as the app quits.
+    pub fn take_notified(&mut self) -> Vec<(AccountId, ConversationId)> {
+        self.notified.drain().collect()
     }
 
     pub fn close_conversation(&mut self, cx: &mut Context<Self>) {
@@ -490,7 +562,7 @@ impl ChatState {
     /// arrived since it was last marked.
     /// The window gained or lost focus. Regaining it marks what arrived in
     /// the open conversation meanwhile as read.
-    pub fn set_window_active(&mut self, active: bool) {
+    pub fn set_window_active(&mut self, active: bool, cx: &mut Context<Self>) {
         if self.window_active == active {
             return;
         }
@@ -500,6 +572,9 @@ impl ChatState {
             self.active_conversation.clone(),
         ) {
             self.mark_new_messages_read(&account, &conversation);
+            if active {
+                self.dismiss_notification(&account, &conversation, cx);
+            }
         }
     }
 
@@ -856,7 +931,16 @@ impl ChatState {
         (id, ctx.commands)
     }
 
-    fn remove_account(&mut self, id: &AccountId) {
+    fn remove_account(&mut self, id: &AccountId, cx: &mut Context<Self>) {
+        let notified: Vec<ConversationId> = self
+            .notified
+            .iter()
+            .filter(|(account, _)| account == id)
+            .map(|(_, conversation)| conversation.clone())
+            .collect();
+        for conversation in notified {
+            self.dismiss_notification(id, &conversation, cx);
+        }
         self.accounts.retain(|a| &a.id != id);
         if self.active_account.as_ref() == Some(id) {
             let next = self.signed_in().next().map(|a| a.id.clone());
@@ -891,7 +975,7 @@ impl ChatState {
             }
             BackendEvent::LoginFailed(reason) => {
                 if account.signing_in {
-                    self.remove_account(&id);
+                    self.remove_account(&id, cx);
                     cx.emit(ChatEvent::LoginFailed(reason));
                 } else {
                     account.connection = Connection::Offline(reason.clone());
@@ -907,7 +991,11 @@ impl ChatState {
             BackendEvent::ConversationsReset(list) => {
                 account.connection = Connection::Online;
                 let invited = invited(account);
+                let read = read_since(account, &list);
                 account.conversations.reset(list);
+                for conversation in read {
+                    self.dismiss_notification(&id, &conversation, cx);
+                }
                 self.joined_from_invites(&id, invited);
                 self.open_ready_conversation(cx);
             }
@@ -920,7 +1008,11 @@ impl ChatState {
                     conversation.unread = 0;
                 }
                 let invited = invited(account);
+                let read = read_since(account, std::slice::from_ref(&conversation));
                 account.conversations.upsert(conversation);
+                for conversation in read {
+                    self.dismiss_notification(&id, &conversation, cx);
+                }
                 self.joined_from_invites(&id, invited);
                 self.open_ready_conversation(cx);
             }
@@ -1013,12 +1105,29 @@ impl ChatState {
             BackendEvent::RecoveryKey(key) => account.recovery = RecoveryTask::NewKey(key),
             BackendEvent::RecoveryUnlocked => account.recovery = RecoveryTask::Unlocked,
             BackendEvent::RecoveryFailed(reason) => account.recovery = RecoveryTask::Failed(reason),
-            BackendEvent::LoggedOut => self.remove_account(&id),
+            BackendEvent::LoggedOut => self.remove_account(&id, cx),
+            BackendEvent::Notify(notification) => self.notify(id, notification, cx),
         }
     }
 }
 
 /// The account's conversations with an invitation not yet answered.
+/// Conversations in `updated` that had unread messages and have none now:
+/// read here or on another device.
+fn read_since(account: &Account, updated: &[conflux_core::Conversation]) -> Vec<ConversationId> {
+    updated
+        .iter()
+        .filter(|c| c.unread == 0)
+        .filter(|c| {
+            account
+                .conversations
+                .get(&c.id)
+                .is_some_and(|old| old.unread > 0)
+        })
+        .map(|c| c.id.clone())
+        .collect()
+}
+
 fn invited(account: &Account) -> Vec<ConversationId> {
     account
         .conversations
@@ -1032,6 +1141,9 @@ fn invited(account: &Account) -> Vec<ConversationId> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
     use conflux_core::{DeviceTrust, EncryptionStatus, RecoveryStatus};
     use gpui::{AppContext as _, TestAppContext};
 
@@ -1165,25 +1277,117 @@ mod tests {
 
             // In the background, opening a chat and receiving messages
             // marks nothing read.
-            chat.set_window_active(false);
+            chat.set_window_active(false, cx);
             chat.open_conversation(juliet.clone(), cx);
             message(chat, 1, false, cx);
             assert_eq!(marks(), 0);
 
             // Focus marks what arrived meanwhile, and later messages too.
-            chat.set_window_active(true);
+            chat.set_window_active(true, cx);
             assert_eq!(marks(), 1);
             message(chat, 2, false, cx);
             assert_eq!(marks(), 1);
             // Own messages need no marking, and regaining focus with nothing
             // new marks nothing.
             message(chat, 3, true, cx);
-            chat.set_window_active(false);
-            chat.set_window_active(true);
+            chat.set_window_active(false, cx);
+            chat.set_window_active(true, cx);
             assert_eq!(marks(), 0);
         });
     }
 
+    #[gpui::test]
+    fn notifications_show_for_chats_out_of_sight_and_go_once_read(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path(), false).unwrap();
+        let chat = cx.new(|cx| ChatState::new(storage, cx));
+        let seen = Rc::new(RefCell::new(Vec::<String>::new()));
+        let record = seen.clone();
+        cx.update(|cx| {
+            cx.subscribe(&chat, move |_, event: &ChatEvent, _| match event {
+                ChatEvent::Notify(_, n) => record
+                    .borrow_mut()
+                    .push(format!("show {}", n.conversation.0)),
+                ChatEvent::DismissNotification(_, c) => {
+                    record.borrow_mut().push(format!("dismiss {}", c.0))
+                }
+                _ => {}
+            })
+            .detach()
+        });
+        let take = || std::mem::take(&mut *seen.borrow_mut());
+        let juliet = ConversationId("juliet@example.net".into());
+        let romeo = ConversationId("romeo@example.net".into());
+        let (id, _commands) = chat.update(cx, |chat, cx| {
+            chat.add_offline_account(
+                Protocol::Xmpp,
+                "me@example.net",
+                vec![listed(&juliet.0), listed(&romeo.0)],
+                cx,
+            )
+        });
+        let notify = |cx: &mut TestAppContext, conversation: &ConversationId| {
+            let n = Notification::new(conversation.clone(), "Someone", None, "hi", false);
+            chat.update(cx, |chat, cx| {
+                chat.apply(id.clone(), BackendEvent::Notify(n), cx)
+            });
+        };
+        let unread = |cx: &mut TestAppContext, conversation: &ConversationId, count: u64| {
+            let mut c = conflux_core::Conversation::new(
+                conversation.0.clone(),
+                conversation.0.clone(),
+                conflux_core::ConversationKind::Direct,
+            );
+            c.unread = count;
+            chat.update(cx, |chat, cx| {
+                chat.apply(id.clone(), BackendEvent::ConversationUpserted(c), cx)
+            });
+        };
+
+        // With Juliet open in front, only Romeo's message notifies.
+        chat.update(cx, |chat, cx| {
+            chat.set_window_active(true, cx);
+            chat.open_conversation(juliet.clone(), cx);
+        });
+        notify(cx, &juliet);
+        notify(cx, &romeo);
+        assert_eq!(take(), ["show romeo@example.net"]);
+
+        // In the background Juliet's notifies too, and focus on her chat
+        // removes it.
+        chat.update(cx, |chat, cx| chat.set_window_active(false, cx));
+        notify(cx, &juliet);
+        assert_eq!(take(), ["show juliet@example.net"]);
+        chat.update(cx, |chat, cx| chat.set_window_active(true, cx));
+        assert_eq!(take(), ["dismiss juliet@example.net"]);
+
+        // Reading Romeo's chat elsewhere removes his, once.
+        unread(cx, &romeo, 2);
+        unread(cx, &romeo, 0);
+        unread(cx, &romeo, 0);
+        assert_eq!(take(), ["dismiss romeo@example.net"]);
+
+        // Opening a notified chat with focus removes its notification.
+        notify(cx, &romeo);
+        chat.update(cx, |chat, cx| {
+            chat.notification_opened(id.clone(), romeo.clone(), cx)
+        });
+        assert_eq!(
+            take(),
+            ["show romeo@example.net", "dismiss romeo@example.net"]
+        );
+
+        // Signing out removes what the account had showing.
+        notify(cx, &juliet);
+        chat.update(cx, |chat, cx| {
+            chat.apply(id.clone(), BackendEvent::LoggedOut, cx)
+        });
+        assert_eq!(
+            take(),
+            ["show juliet@example.net", "dismiss juliet@example.net"]
+        );
+        chat.update(cx, |chat, _| assert!(chat.take_notified().is_empty()));
+    }
     fn listed(jid: &str) -> BackendEvent {
         BackendEvent::ConversationUpserted(conflux_core::Conversation::new(
             jid,

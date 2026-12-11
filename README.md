@@ -68,6 +68,17 @@ and Android. Written in Rust with [GPUI](https://www.gpui.rs/),
   - Message Carbons, so messages sent from other clients show up too.
   - History from the server archive (MAM).
   - Stream Management.
+- Notifications for new messages in chats you are not looking at, with the
+  sender and the start of the message. Clicking one opens the chat, and
+  reading the chat, here or on another device, removes it. The bell in a
+  chat's header sets what notifies you there: the default, every message,
+  only mentions, or nothing. On Matrix these are the account's push rules,
+  which your other clients share; on XMPP they are kept on this device, and
+  the default is every message in one-to-one chats and private group chats,
+  and messages naming your nickname in public rooms.
+- On Android, Conflux stays connected in the background while an account is
+  signed in, through a foreground service with a silent "Connected"
+  notification.
 - Sessions persist. Passwords, tokens and store keys go in the OS keyring:
   Secret Service on Linux, Credential Manager on Windows. On Android they are
   encrypted with a key held in the Android Keystore.
@@ -278,6 +289,13 @@ that expects a refusal there.
   member.
   Rooms cannot be created or configured from Conflux, nor invitations
   sent. Contacts can be added, but not renamed or removed.
+- **Notifications:** there is no push: notifications come only while
+  Conflux runs. On Android, removing Conflux from the recent apps quits it
+  until it is opened again, and Doze may delay messages. Windows
+  notifications are silent. On Wayland, clicking a notification may not
+  bring the window forward, as the compositor decides. On Matrix, current
+  servers count only mentions that the sender's client marks
+  (`m.mentions`), and Conflux does not mark the mentions it sends yet.
 - **Media:** images show in the timeline, but video and audio do not play,
   and there are no voice messages. On Android, received files cannot be
   saved yet, because gpui-mobile has no save dialog there.

@@ -3,6 +3,10 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- The foreground service that keeps chats connected in the background. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
 
     <!-- wgpu prefers Vulkan and falls back to OpenGL ES 3.0. -->
     <uses-feature android:name="android.hardware.vulkan.level" android:required="false" android:version="0" />
@@ -32,6 +36,18 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- Keeps the process and its connections alive while the activity is
+             in the background, as the chat protocols need a connection held
+             open to receive messages. -->
+        <service
+            android:name=".ConnectionService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keeps Matrix and XMPP connections open to receive chat messages" />
+        </service>
 
         <!-- gpui-mobile's file picker for GPUI's prompt_for_paths: opens the
              system document picker and copies the chosen files into the

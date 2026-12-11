@@ -8,7 +8,8 @@ use chrono::{Datelike as _, Local, TimeZone as _};
 use conflux_core::{
     Attachment, AttachmentKind, ContactStatus, Conversation, ConversationKind,
     ConversationSecurity, DeviceTrust, Features, IdentityTrust, KeyTrust, Message, MessageKind,
-    MessageState, PeerIdentity, Protocol, ReplyPreview, format_size, group_fingerprint,
+    MessageState, NotifyLevel, PeerIdentity, Protocol, ReplyPreview, format_size,
+    group_fingerprint,
 };
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, FollowMode, FontWeight, Hsla,
@@ -77,6 +78,11 @@ pub struct ConfluxApp {
     editing: Option<String>,
     /// The open conversation's encryption panel is showing.
     show_security: bool,
+    /// The open conversation's notification settings are showing.
+    show_notify: bool,
+    /// Whether the platform was last asked to keep the app connected in
+    /// the background.
+    kept_alive: Option<bool>,
     /// Ends "typing" after a pause in keystrokes.
     typing_idle: Option<Task<()>>,
     /// Ids of the messages the list currently shows, to compute splices.
@@ -107,7 +113,29 @@ impl ConfluxApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("friend@example.org"));
         // Messages count as read only while the window has focus.
         let active = window.is_window_active();
-        chat.update(cx, |chat, _| chat.set_window_active(active));
+        chat.update(cx, |chat, cx| chat.set_window_active(active, cx));
+        // Activating a notification opens its conversation.
+        if let Some(opened) = hooks.notification_opened.clone() {
+            cx.spawn_in(window, async move |this, cx| {
+                while let Ok(tag) = opened.recv().await {
+                    let Some((account, conversation)) = crate::parse_notification_tag(&tag) else {
+                        continue;
+                    };
+                    let alive = this.update_in(cx, |this, window, cx| {
+                        this.show_security = false;
+                        this.show_notify = false;
+                        this.chat.update(cx, |chat, cx| {
+                            chat.notification_opened(account, conversation, cx)
+                        });
+                        window.activate_window();
+                    });
+                    if alive.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
 
         let timeline = ListState::new(0, ListAlignment::Bottom, px(800.));
         timeline.set_follow_mode(FollowMode::Tail);
@@ -123,7 +151,15 @@ impl ConfluxApp {
         });
 
         let subscriptions = vec![
-            cx.observe(&chat, |_, _, cx| cx.notify()),
+            cx.observe(&chat, |this, chat, cx| {
+                // Stay connected in the background while signed in.
+                let signed_in = chat.read(cx).signed_in().next().is_some();
+                if this.kept_alive != Some(signed_in) {
+                    this.kept_alive = Some(signed_in);
+                    this.hooks.keep_alive(signed_in);
+                }
+                cx.notify()
+            }),
             cx.observe(&login, |this, login, cx| {
                 if login.read(cx).cancelled {
                     this.adding_account = false;
@@ -155,6 +191,17 @@ impl ConfluxApp {
                     this.sync_timeline(cx);
                 }
                 ChatEvent::LoginFailed(_) | ChatEvent::ContinueInBrowser(_) => {}
+                ChatEvent::Notify(account, notification) => {
+                    if let Some(notifier) = this.hooks.notifier.clone() {
+                        let tag = crate::notification_tag(account, &notification.conversation);
+                        notifier.show(&tag, notification, cx);
+                    }
+                }
+                ChatEvent::DismissNotification(account, conversation) => {
+                    if let Some(notifier) = this.hooks.notifier.clone() {
+                        notifier.dismiss(&crate::notification_tag(account, conversation), cx);
+                    }
+                }
             }),
             cx.subscribe_in(
                 &composer,
@@ -189,7 +236,7 @@ impl ConfluxApp {
             cx.observe_window_activation(window, |this, window, cx| {
                 let active = window.is_window_active();
                 this.chat
-                    .update(cx, |chat, _| chat.set_window_active(active));
+                    .update(cx, |chat, cx| chat.set_window_active(active, cx));
             }),
             cx.observe_window_appearance(window, |_, window, cx| {
                 crate::theme::apply(window.appearance(), cx);
@@ -213,6 +260,8 @@ impl ConfluxApp {
             replying_to: None,
             editing: None,
             show_security: false,
+            show_notify: false,
+            kept_alive: None,
             typing_idle: None,
             shown: Vec::new(),
             timeline,
@@ -293,6 +342,7 @@ impl ConfluxApp {
         self.replying_to = None;
         self.editing = None;
         self.show_security = false;
+        self.show_notify = false;
         self.typing_idle = None;
     }
 
@@ -964,6 +1014,9 @@ impl ConfluxApp {
                                 .text_color(palette.foreground)
                                 .child(conversation.name.clone()),
                         )
+                        .when(conversation.notify == NotifyLevel::Off, |d| {
+                            d.child(icon(Icon::BellOff, 12., palette.muted_foreground))
+                        })
                         .when(conversation.encrypted, |d| {
                             d.child(icon(Icon::Lock, 12., palette.muted_foreground))
                         }),
@@ -1260,6 +1313,80 @@ impl ConfluxApp {
             })
     }
 
+    /// The open conversation's notification level, to choose from.
+    fn render_notify(
+        &self,
+        conversation: &Conversation,
+        protocol: Protocol,
+        palette: &Palette,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let group = conversation.kind == ConversationKind::Group;
+        let explanation = match (conversation.notify, protocol) {
+            (NotifyLevel::Default, Protocol::Matrix) => {
+                "Follows your account's notification settings."
+            }
+            (NotifyLevel::Default, Protocol::Xmpp) if group => {
+                "Every message in private group chats; in public ones, only messages that \
+                 mention you."
+            }
+            (NotifyLevel::Default, Protocol::Xmpp) | (NotifyLevel::All, _) => {
+                "Every new message notifies you."
+            }
+            (NotifyLevel::Mentions, Protocol::Matrix) => {
+                "Only messages that mention you or one of your keywords notify you."
+            }
+            (NotifyLevel::Mentions, Protocol::Xmpp) => {
+                "Only messages that mention your nickname notify you."
+            }
+            (NotifyLevel::Off, _) => "Nothing here notifies you.",
+        };
+        let mut choices = div().flex().flex_wrap().gap_2();
+        for (level, label) in [
+            (NotifyLevel::Default, "Default"),
+            (NotifyLevel::All, "All messages"),
+            (NotifyLevel::Mentions, "Mentions"),
+            (NotifyLevel::Off, "Off"),
+        ] {
+            let chosen = conversation.notify == level;
+            let mut chip = action_chip(format!("notify-{label}"), label, None, palette);
+            if chosen {
+                chip = chip
+                    .bg(palette.primary)
+                    .text_color(palette.primary_foreground);
+            }
+            choices = choices.child(chip.on_click(cx.listener(move |this, _, _, cx| {
+                this.chat.update(cx, |chat, _| chat.set_notify(level));
+                cx.notify();
+            })));
+        }
+        div()
+            .id("notify-panel")
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap_3()
+            .px_4()
+            .py_3()
+            .border_b_1()
+            .border_color(palette.border)
+            .bg(palette.muted.opacity(0.5))
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette.foreground)
+                    .child("Notifications"),
+            )
+            .child(choices)
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(palette.muted_foreground)
+                    .child(explanation),
+            )
+    }
+
     /// The encryption panel under a chat's header: the switch, this
     /// device's fingerprint, and the devices messages are encrypted for.
     /// `group` for a room, whose members' devices are listed; `own` is the
@@ -1478,6 +1605,7 @@ impl ConfluxApp {
             _ => address.to_owned(),
         };
         let own_id = account.user_id.clone();
+        let protocol = account.protocol;
         let own_verified = account
             .encryption
             .is_some_and(|e| e.device == DeviceTrust::Verified);
@@ -1655,6 +1783,26 @@ impl ConfluxApp {
                             }),
                         ))
                     })
+                    .when(invited.is_none(), |d| {
+                        let glyph = match conversation.notify {
+                            NotifyLevel::Off => Icon::BellOff,
+                            NotifyLevel::Mentions => Icon::AtSign,
+                            NotifyLevel::Default | NotifyLevel::All => Icon::Bell,
+                        };
+                        d.child(icon_button_in(
+                            "notifications",
+                            glyph,
+                            18.,
+                            palette.muted_foreground,
+                            "Notifications",
+                            palette,
+                            cx.listener(|this, _, _, cx| {
+                                this.show_notify = !this.show_notify;
+                                this.show_security = false;
+                                cx.notify();
+                            }),
+                        ))
+                    })
                     .when(
                         conversation.kind == ConversationKind::Group && invited.is_none(),
                         |d| {
@@ -1674,6 +1822,9 @@ impl ConfluxApp {
                     ),
             )
             .children(contact_banner)
+            .when(self.show_notify && invited.is_none(), |d| {
+                d.child(self.render_notify(&conversation, protocol, palette, cx))
+            })
             .when_some(security.filter(|_| self.show_security), |d, security| {
                 d.child(self.render_encryption(
                     security,

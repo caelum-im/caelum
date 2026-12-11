@@ -1,5 +1,5 @@
 //! Conflux against a real XMPP server: contact requests, presence after a
-//! reconnect, and OMEMO. OMEMO between Conflux sessions covers sessions,
+//! reconnect, notifications, and OMEMO. OMEMO between Conflux sessions covers sessions,
 //! replies, corrections, encrypted files, history after a restart, several
 //! devices, carbons, and blind trust before verification; and with another
 //! implementation, slixmpp-omemo (python-omemo), through the echo bot in
@@ -29,7 +29,8 @@ use async_channel::Receiver;
 use conflux_core::{
     AccountHandle, AccountId, BackendCommand, BackendEvent, ContactStatus, Conversation,
     ConversationId, ConversationSecurity, KeyTrust, LoginRequest, Message, MessageKind,
-    MessageState, Presence, Protocol, StartMode, Storage, account_channels,
+    MessageState, Notification, NotifyLevel, Presence, Protocol, StartMode, Storage,
+    account_channels,
 };
 
 const STEP: Duration = Duration::from_secs(60);
@@ -348,6 +349,40 @@ impl Conflux {
             _ => None,
         })
         .await
+    }
+
+    /// Waits for a notification from `conversation`.
+    async fn notification(&self, what: &str, conversation: &str) -> Notification {
+        self.expect(what, |e| match e {
+            BackendEvent::Notify(n) if n.conversation.0 == conversation => Some(n.clone()),
+            _ => None,
+        })
+        .await
+    }
+
+    /// Waits for a message with `body` in `conversation`, failing on any
+    /// notification before it: the backend notifies before it lists the
+    /// message.
+    async fn quietly(&self, what: &str, conversation: &str, body: &str) {
+        self.expect(what, |e| match e {
+            BackendEvent::Notify(n) => panic!("{}: {what}: notified of {n:?}", self.jid),
+            BackendEvent::MessagesUpserted {
+                conversation: c,
+                messages,
+            } if c.0 == conversation => messages
+                .iter()
+                .any(|m| !m.own && m.body == body)
+                .then_some(()),
+            _ => None,
+        })
+        .await
+    }
+
+    fn set_notify(&self, conversation: &str, level: NotifyLevel) {
+        self.send(BackendCommand::SetNotify {
+            conversation: self::conversation(conversation),
+            level,
+        });
     }
 
     fn open(&self, peer: &str) {
@@ -899,6 +934,92 @@ async fn omemo_with_python(legacy_only: bool) {
         session.shutdown().await;
     }
     let _ = bot.child.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a test XMPP server; see the module docs"]
+async fn notifications() {
+    let server = server();
+    let alice_jid = server.register("alice").await;
+    let bob_jid = server.register("bob").await;
+    server.befriend(&alice_jid, &bob_jid).await;
+    let room = server.private_room("Plans", &alice_jid, &[&bob_jid]).await;
+    let local = |jid: &str| jid.split_once('@').unwrap().0.to_owned();
+    let bob = Conflux::sign_in(&server, &bob_jid);
+    bob.online().await;
+    let alice = Conflux::sign_in(&server, &alice_jid);
+    alice.online().await;
+
+    // A message from Bob notifies Alice, under his name.
+    alice
+        .contact("Bob in the roster", &bob_jid, |c| c.name == local(&bob_jid))
+        .await;
+    bob.say(&alice_jid, "Lunch?");
+    let n = alice.notification("Bob's message", &bob_jid).await;
+    assert_eq!(n.title, local(&bob_jid));
+    assert_eq!((n.sender.as_deref(), n.text.as_str()), (None, "Lunch?"));
+
+    // Off silences his chat, also after a restart.
+    alice.set_notify(&bob_jid, NotifyLevel::Off);
+    alice
+        .contact("notifications off", &bob_jid, |c| {
+            c.notify == NotifyLevel::Off
+        })
+        .await;
+    let alice = alice.restart().await;
+    alice
+        .contact("still off", &bob_jid, |c| c.notify == NotifyLevel::Off)
+        .await;
+    bob.say(&alice_jid, "Pizza?");
+    alice
+        .quietly("the silenced message", &bob_jid, "Pizza?")
+        .await;
+    alice.set_notify(&bob_jid, NotifyLevel::Default);
+    alice
+        .contact("notifications back", &bob_jid, |c| {
+            c.notify == NotifyLevel::Default
+        })
+        .await;
+    bob.say(&alice_jid, "Pasta?");
+    let n = alice.notification("the next message", &bob_jid).await;
+    assert_eq!(n.text, "Pasta?");
+
+    // An invitation notifies Bob.
+    alice.send(BackendCommand::Join(room.clone()));
+    alice.expect("the room joined", ready(&room)).await;
+    server.invite(&room, &[&bob_jid]).await;
+    let n = bob.notification("the invitation", &room).await;
+    assert!(n.text.contains("invited you"), "{n:?}");
+    bob.send(BackendCommand::AnswerInvite {
+        conversation: conversation(&room),
+        accept: true,
+    });
+    bob.expect("the room joined", ready(&room)).await;
+    bob.open(&room);
+    bob.security("encryption for Alice", &room, |s| {
+        s.enabled && !Conflux::devices(s, &alice_jid).is_empty()
+    })
+    .await;
+
+    // With Mentions, only a message naming Alice's nickname notifies her,
+    // as Bob in the room's name.
+    alice.set_notify(&room, NotifyLevel::Mentions);
+    alice
+        .contact("mentions only", &room, |c| {
+            c.notify == NotifyLevel::Mentions
+        })
+        .await;
+    bob.say(&room, "Who is coming?");
+    alice
+        .quietly("the message without a mention", &room, "Who is coming?")
+        .await;
+    let mention = format!("{}, are you coming?", local(&alice_jid).to_uppercase());
+    bob.say(&room, &mention);
+    let n = alice.notification("the mention", &room).await;
+    assert!(n.mention, "{n:?}");
+    assert_eq!(n.title, "Plans");
+    assert_eq!(n.sender.as_deref(), Some(local(&bob_jid).as_str()));
+    assert_eq!(n.text, mention);
 }
 
 fn removed(room: &str) -> impl Fn(&BackendEvent) -> Option<()> + '_ {

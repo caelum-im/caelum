@@ -1,4 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Conflux</string>
+    <string name="channel_messages">Messages</string>
+    <string name="channel_messages_description">New messages in your chats</string>
+    <string name="channel_connection">Connection</string>
+    <string name="channel_connection_description">Shown while Conflux stays connected in the background</string>
+    <string name="connected">Connected</string>
+    <string name="connected_detail">Conflux stays connected to receive messages</string>
 </resources>

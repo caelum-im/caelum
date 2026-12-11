@@ -131,8 +131,94 @@ pub struct Conversation {
     /// The other person in a direct chat and how far they are trusted, when
     /// they have a cross-signing identity (Matrix).
     pub peer: Option<PeerIdentity>,
+    /// What in this conversation notifies the user.
+    pub notify: NotifyLevel,
 }
 
+/// What in a conversation notifies the user. Matrix keeps it in the
+/// account's push rules, so it follows the user to other clients; XMPP keeps
+/// it on this device.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum NotifyLevel {
+    /// The account's default for this kind of conversation: on XMPP every
+    /// message in one-to-one chats and private group chats, and mentions in
+    /// public ones; on Matrix what the push rules say.
+    #[default]
+    Default,
+    /// Every new message.
+    All,
+    /// Messages that mention the user (and, on Matrix, their keywords).
+    Mentions,
+    /// Nothing.
+    Off,
+}
+
+/// Something new that the account's notification settings say the user
+/// should hear about: a message from someone else, an invitation or a
+/// contact request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Notification {
+    pub conversation: ConversationId,
+    /// The conversation's name.
+    pub title: String,
+    /// Who sent it, in group conversations; in a one-to-one chat the title
+    /// already names them.
+    pub sender: Option<String>,
+    /// What it says, short enough for a notification.
+    pub text: String,
+    /// It mentions the user.
+    pub mention: bool,
+}
+
+impl Notification {
+    /// The longest text a notification shows, in characters.
+    pub const MAX_TEXT: usize = 300;
+
+    /// A notification with `text` cut to [`Self::MAX_TEXT`] characters.
+    pub fn new(
+        conversation: ConversationId,
+        title: impl Into<String>,
+        sender: Option<String>,
+        text: &str,
+        mention: bool,
+    ) -> Self {
+        let mut text = text.trim().to_owned();
+        if let Some((cut, _)) = text.char_indices().nth(Self::MAX_TEXT) {
+            text.truncate(cut);
+            text.push('…');
+        }
+        Self {
+            conversation,
+            title: title.into(),
+            sender,
+            text,
+            mention,
+        }
+    }
+
+    /// The text with its sender in front, for platforms that show one line.
+    pub fn body(&self) -> String {
+        match &self.sender {
+            Some(sender) => format!("{sender}: {}", self.text),
+            None => self.text.clone(),
+        }
+    }
+}
+
+/// Whether `text` mentions `name`: the name as a whole word, ignoring case.
+/// Used for nicknames in XMPP group chats.
+pub fn mentions(text: &str, name: &str) -> bool {
+    let name = name.trim();
+    if name.is_empty() {
+        return false;
+    }
+    let text = text.to_lowercase();
+    let name = name.to_lowercase();
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    text.match_indices(&name).any(|(at, found)| {
+        !word(text[..at].chars().next_back()) && !word(text[at + found.len()..].chars().next())
+    })
+}
 /// The other person in a direct chat, as far as verification goes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PeerIdentity {
@@ -171,6 +257,7 @@ impl Conversation {
             contact_request: false,
             invite: None,
             peer: None,
+            notify: NotifyLevel::Default,
         }
     }
 }
@@ -537,5 +624,35 @@ impl VerificationStage {
     /// `true` once the flow has ended either way.
     pub fn is_finished(&self) -> bool {
         matches!(self, Self::Done | Self::Cancelled(_))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mentions_are_whole_words_in_any_case() {
+        assert!(mentions("hey Ann, look", "ann"));
+        assert!(mentions("@ann: hi", "Ann"));
+        assert!(mentions("ANN", "ann"));
+        assert!(mentions("ann_is not here but ann is", "ann"));
+        assert!(!mentions("Anna said", "ann"));
+        assert!(!mentions("joann", "ann"));
+        assert!(!mentions("anything", ""));
+        assert!(mentions("ping Zoë!", "zoë"));
+    }
+
+    #[test]
+    fn notification_text_is_trimmed_and_cut() {
+        let id = ConversationId("c".into());
+        let short = Notification::new(id.clone(), "Room", Some("Ann".into()), "  hi \n", true);
+        assert_eq!(short.text, "hi");
+        assert_eq!(short.body(), "Ann: hi");
+        let long = "é".repeat(Notification::MAX_TEXT + 10);
+        let cut = Notification::new(id, "Bob", None, &long, false);
+        assert_eq!(cut.text.chars().count(), Notification::MAX_TEXT + 1);
+        assert!(cut.text.ends_with('…'));
+        assert_eq!(cut.body(), cut.text);
     }
 }

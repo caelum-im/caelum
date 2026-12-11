@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package rocks.conflux.app;
 
+import android.Manifest;
 import android.content.ActivityNotFoundException;
+import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -19,10 +22,11 @@ import dev.gpui.mobile.GpuiInputActivity;
  * height reporting, Enter handling and opening web pages. gpui-mobile reports
  * the keyboard height on iOS only, so this listens for IME insets and hands
  * the height, above the navigation bar and in density-independent pixels, to
- * the Rust side.
+ * the Rust side. Notifications open it with their tag, which goes to Rust.
  */
 public class ConfluxActivity extends GpuiInputActivity {
     private static WeakReference<ConfluxActivity> current = new WeakReference<>(null);
+    private static volatile Context appContext;
 
     private float lastKeyboard = -1f;
 
@@ -42,9 +46,33 @@ public class ConfluxActivity extends GpuiInputActivity {
         });
     }
 
+    /** The application's context, for notifications and the service. */
+    static Context appContext() {
+        return appContext;
+    }
+
+    /**
+     * Asks for permission to post notifications, which Android 13 and later
+     * want at run time. Android stops asking once the user declined twice.
+     */
+    static void requestNotificationPermission() {
+        ConfluxActivity activity = current.get();
+        if (activity == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return;
+        activity.runOnUiThread(() -> {
+            if (activity.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                    != PackageManager.PERMISSION_GRANTED) {
+                activity.requestPermissions(
+                        new String[] {Manifest.permission.POST_NOTIFICATIONS}, 1);
+            }
+        });
+    }
+
     @Override protected void onCreate(Bundle state) {
+        // Rust may notify as soon as the library runs in super.onCreate.
+        appContext = getApplicationContext();
         super.onCreate(state);
         current = new WeakReference<>(this);
+        notificationOpened(getIntent());
         View decor = getWindow().getDecorView();
         decor.setOnApplyWindowInsetsListener((view, insets) -> {
             reportKeyboard(insets);
@@ -69,6 +97,21 @@ public class ConfluxActivity extends GpuiInputActivity {
         }
     }
 
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        notificationOpened(intent);
+    }
+
+    private void notificationOpened(Intent intent) {
+        String tag = intent == null ? null : intent.getStringExtra(Notifications.EXTRA_TAG);
+        if (tag != null) {
+            // Only once, though the activity may see this intent again.
+            intent.removeExtra(Notifications.EXTRA_TAG);
+            nativeNotificationOpened(tag);
+        }
+    }
+
     /** Enter also becomes a key press in the UI, so single-line fields can submit. */
     @Override protected boolean handlesSoftEnter() {
         return true;
@@ -81,4 +124,6 @@ public class ConfluxActivity extends GpuiInputActivity {
     private static native void nativeKeyboardHeight(float height);
 
     private static native void nativeSoftEnter();
+
+    private static native void nativeNotificationOpened(String tag);
 }

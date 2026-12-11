@@ -14,9 +14,10 @@ mod state;
 mod theme;
 mod widgets;
 
+use std::rc::Rc;
 use std::sync::Arc;
 
-use conflux_core::Storage;
+use conflux_core::{AccountId, ConversationId, Notification, Storage};
 use gpui::{App, AppContext as _, Bounds, WindowBounds, WindowOptions, px, size};
 
 pub use app::ConfluxApp;
@@ -39,6 +40,53 @@ pub struct Insets {
 /// Opens a web page in the browser.
 pub type UrlOpener = Arc<dyn Fn(&str)>;
 
+/// The application's identity towards the operating system: its desktop
+/// entry, Windows AppUserModelID and notification source.
+pub const APP_ID: &str = "rocks.conflux.Conflux";
+
+/// Shows and removes system notifications. Each conversation has at most
+/// one, under its `tag`; activating it sends the tag back through
+/// [`PlatformHooks::notification_opened`].
+pub trait Notifier {
+    /// Shows `notification`, replacing the one under the same tag.
+    fn show(&self, tag: &str, notification: &Notification, cx: &mut App);
+    /// Removes the notification under `tag`, if one is showing.
+    fn dismiss(&self, tag: &str, cx: &mut App);
+}
+
+/// GPUI's own notifications (Windows toasts), for platforms whose hooks
+/// bring no notifier.
+struct GpuiNotifier;
+
+impl Notifier for GpuiNotifier {
+    fn show(&self, tag: &str, notification: &Notification, cx: &mut App) {
+        cx.show_system_notification(gpui::SystemNotification {
+            tag: tag.to_owned().into(),
+            title: notification.title.clone().into(),
+            body: notification.body().into(),
+            actions: Vec::new(),
+        });
+    }
+
+    fn dismiss(&self, tag: &str, cx: &mut App) {
+        cx.dismiss_system_notification(tag);
+    }
+}
+
+/// The tag of a conversation's notification.
+pub fn notification_tag(account: &AccountId, conversation: &ConversationId) -> String {
+    format!("{}\n{}", account.0, conversation.0)
+}
+
+/// The account and conversation a notification tag names.
+pub fn parse_notification_tag(tag: &str) -> Option<(AccountId, ConversationId)> {
+    let (account, conversation) = tag.split_once('\n')?;
+    Some((
+        AccountId(account.to_owned()),
+        ConversationId(conversation.to_owned()),
+    ))
+}
+
 /// Callbacks into the platform layer. Desktop leaves them unset.
 #[derive(Clone, Default)]
 pub struct PlatformHooks {
@@ -48,6 +96,13 @@ pub struct PlatformHooks {
     pub soft_enter: Option<async_channel::Receiver<()>>,
     /// Opens a web page in the browser, where GPUI's `open_url` cannot.
     pub open_url: Option<UrlOpener>,
+    /// Shows system notifications, where GPUI's do not fit the platform.
+    pub notifier: Option<Rc<dyn Notifier>>,
+    /// Tags of the notifications the user activated.
+    pub notification_opened: Option<async_channel::Receiver<String>>,
+    /// Keeps the app connected while it is in the background, with `true`
+    /// while any account is signed in (Android's foreground service).
+    pub keep_alive: Option<Arc<dyn Fn(bool)>>,
 }
 
 impl PlatformHooks {
@@ -65,6 +120,12 @@ impl PlatformHooks {
 
     pub fn keyboard_height(&self) -> f32 {
         self.keyboard_height.as_ref().map(|f| f()).unwrap_or(0.)
+    }
+
+    pub fn keep_alive(&self, on: bool) {
+        if let Some(keep_alive) = &self.keep_alive {
+            keep_alive(on);
+        }
     }
 }
 
@@ -84,10 +145,19 @@ pub fn init(cx: &mut App) {
 /// the window size.
 pub fn open_main_window(
     storage: Storage,
-    hooks: PlatformHooks,
+    mut hooks: PlatformHooks,
     fullscreen: bool,
     cx: &mut App,
 ) -> anyhow::Result<()> {
+    cx.set_app_identity(APP_ID, "Conflux");
+    if hooks.notifier.is_none() {
+        hooks.notifier = Some(Rc::new(GpuiNotifier));
+        let (opened_tx, opened) = async_channel::unbounded();
+        cx.on_system_notification_response(move |response, _| {
+            opened_tx.try_send(response.tag.to_string()).ok();
+        });
+        hooks.notification_opened = Some(opened);
+    }
     let chat = cx.new(|cx| ChatState::new(storage, cx));
     let options = if fullscreen {
         WindowOptions {
@@ -102,7 +172,7 @@ pub fn open_main_window(
                 cx,
             ))),
             window_min_size: Some(size(px(360.), px(480.))),
-            app_id: Some("rocks.conflux.Conflux".into()),
+            app_id: Some(APP_ID.into()),
             titlebar: Some(gpui::TitlebarOptions {
                 title: Some("Conflux".into()),
                 ..Default::default()
@@ -111,9 +181,20 @@ pub fn open_main_window(
         }
     };
     let shutdown_chat = chat.clone();
+    let quit_hooks = hooks.clone();
     // GPUI waits up to its SHUTDOWN_TIMEOUT (200 ms) for this.
-    cx.on_app_quit(move |cx| shutdown_chat.update(cx, |chat, _| chat.shutdown()))
-        .detach();
+    cx.on_app_quit(move |cx| {
+        // Notifications would outlive the app that opens their chats.
+        let notified = shutdown_chat.update(cx, |chat, _| chat.take_notified());
+        if let Some(notifier) = &quit_hooks.notifier {
+            for (account, conversation) in notified {
+                notifier.dismiss(&notification_tag(&account, &conversation), cx);
+            }
+        }
+        quit_hooks.keep_alive(false);
+        shutdown_chat.update(cx, |chat, _| chat.shutdown())
+    })
+    .detach();
     // Everything in the window, overlays included, inherits the root's font.
     let font = gpui_base::Theme::global(cx).tokens.typography.sans;
     let soft_enter = hooks.soft_enter.clone();
@@ -124,4 +205,18 @@ pub fn open_main_window(
     keys::install(window.into(), soft_enter, cx);
     cx.activate(true);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notification_tags_name_their_conversation() {
+        let account = AccountId("xmpp-1".into());
+        let conversation = ConversationId("room@conference.example.org".into());
+        let tag = notification_tag(&account, &conversation);
+        assert_eq!(parse_notification_tag(&tag), Some((account, conversation)));
+        assert_eq!(parse_notification_tag("no separator"), None);
+    }
 }

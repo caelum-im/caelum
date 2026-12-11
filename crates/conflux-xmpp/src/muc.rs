@@ -336,6 +336,7 @@ impl Session {
             .unwrap_or_else(|| jid.to_string());
         let mut conversation = Conversation::new(jid.as_str(), name, ConversationKind::Group);
         conversation.encrypted = self.encryption_enabled(jid);
+        conversation.notify = self.notify_level(jid);
         if let Some((preview, at)) = room.and_then(|r| r.preview.clone()) {
             conversation.last_message = Some(preview);
             conversation.last_activity_ms = Some(at);
@@ -566,8 +567,16 @@ impl Session {
         };
         if !self.rooms.contains_key(&room) {
             log::info!("{}: invited to {room} by {}", self.own, invitation.inviter);
-            self.muc.invitations.insert(room.clone(), invitation);
+            let inviter = invitation.inviter.clone();
+            let new = self
+                .muc
+                .invitations
+                .insert(room.clone(), invitation)
+                .is_none();
             self.update_room(&room);
+            if new {
+                self.notify_invitation(&room, &inviter);
+            }
         }
         true
     }
