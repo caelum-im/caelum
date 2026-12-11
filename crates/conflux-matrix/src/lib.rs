@@ -15,9 +15,9 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow};
 use conflux_core::{
-    AttachmentKind, BackendCommand, BackendContext, BackendEvent, ConversationId, EncryptionStatus,
-    EventSink, LocalFile, LoginRequest, Protocol, StartMode, Storage, StoredAccount,
-    VerificationStage, secret_keys,
+    AttachmentKind, BackendCommand, BackendContext, BackendEvent, Conversation, ConversationId,
+    EncryptionStatus, EventSink, IdentityTrust, LocalFile, LoginRequest, Protocol, StartMode,
+    Storage, StoredAccount, VerificationPeer, VerificationStage, secret_keys,
 };
 use eyeball_im::Vector;
 use futures_util::StreamExt as _;
@@ -35,12 +35,14 @@ use matrix_sdk::event_handler::EventHandlerHandle;
 use matrix_sdk::media::MediaRequestParameters;
 use matrix_sdk::room::edit::EditedContent;
 use matrix_sdk::ruma::api::client::receipt::create_receipt::v3::ReceiptType;
+use matrix_sdk::ruma::events::AnySyncMessageLikeEvent;
 use matrix_sdk::ruma::events::key::verification::request::ToDeviceKeyVerificationRequestEvent;
 use matrix_sdk::ruma::events::room::message::{
-    MessageType, RoomMessageEventContent, RoomMessageEventContentWithoutRelation,
+    MessageType, OriginalSyncRoomMessageEvent, RoomMessageEventContent,
+    RoomMessageEventContentWithoutRelation,
 };
 use matrix_sdk::ruma::serde::Raw;
-use matrix_sdk::ruma::{OwnedRoomId, OwnedUserId, RoomOrAliasId, UInt, UserId};
+use matrix_sdk::ruma::{OwnedRoomId, OwnedUserId, RoomId, RoomOrAliasId, UInt, UserId};
 use matrix_sdk::utils::UrlOrQuery;
 use matrix_sdk::utils::local_server::{
     LocalServerBuilder, LocalServerIpAddress, LocalServerResponse,
@@ -343,7 +345,7 @@ struct Session {
     verification: Option<Flow>,
     /// Verification requests other devices sent to this one.
     incoming: mpsc::UnboundedReceiver<VerificationRequest>,
-    incoming_handler: EventHandlerHandle,
+    incoming_handlers: [EventHandlerHandle; 3],
     /// Rooms the user is invited to and has open in the UI, which get a
     /// timeline once joined.
     open_invites: HashSet<ConversationId>,
@@ -359,9 +361,10 @@ impl Session {
             .await
             .context("starting sync")?;
         let (incoming_tx, incoming) = mpsc::unbounded_channel();
-        let incoming_handler = client.add_event_handler(
+        let to_device_tx = incoming_tx.clone();
+        let to_device = client.add_event_handler(
             move |event: ToDeviceKeyVerificationRequestEvent, client: Client| {
-                let incoming = incoming_tx.clone();
+                let incoming = to_device_tx.clone();
                 async move {
                     let request = client
                         .encryption()
@@ -373,6 +376,50 @@ impl Session {
                 }
             },
         );
+        // Other people ask in a room, usually the direct chat, with a
+        // message addressed to the user.
+        let in_room =
+            client.add_event_handler(move |event: OriginalSyncRoomMessageEvent, client: Client| {
+                let incoming = incoming_tx.clone();
+                async move {
+                    let MessageType::VerificationRequest(content) = &event.content.msgtype else {
+                        return;
+                    };
+                    if Some(content.to.as_ref()) != client.user_id() {
+                        return;
+                    }
+                    let request = client
+                        .encryption()
+                        .get_verification_request(&event.sender, &event.event_id)
+                        .await;
+                    // Old requests the crypto store let lapse come back as None.
+                    if let Some(request) = request.filter(|r| !r.is_done() && !r.is_cancelled()) {
+                        let _ = incoming.send(request);
+                    }
+                }
+            });
+        // The SDK queues its answers to verification steps that arrive in a
+        // room, but sends that queue only when the encryption sync gets a
+        // response, which can take its whole long poll of 30 seconds. A
+        // message to this device ends the poll at once.
+        let steps = client.add_event_handler(
+            |event: AnySyncMessageLikeEvent, client: Client| async move {
+                use AnySyncMessageLikeEvent::*;
+                let step = matches!(
+                    event,
+                    KeyVerificationReady(_)
+                        | KeyVerificationStart(_)
+                        | KeyVerificationAccept(_)
+                        | KeyVerificationKey(_)
+                        | KeyVerificationMac(_)
+                        | KeyVerificationDone(_)
+                );
+                if step && Some(event.sender()) != client.user_id() {
+                    wake_encryption_sync(&client).await;
+                }
+            },
+        );
+        let incoming_handlers = [to_device, in_room, steps];
         Ok(Self {
             client,
             ctx,
@@ -381,7 +428,7 @@ impl Session {
             encryption: EncryptionStatus::default(),
             verification: None,
             incoming,
-            incoming_handler,
+            incoming_handlers,
             open_invites: HashSet::new(),
         })
     }
@@ -415,6 +462,10 @@ impl Session {
         // What each invitation says. Read again on each change, as an
         // invitation's state may sync after the room is listed.
         let mut invites: HashMap<OwnedRoomId, convert::InviteInfo> = HashMap::new();
+        // The trust of direct chat peers; `None` for those without an
+        // identity. Read once, then kept current by the identity stream.
+        let mut peers: HashMap<OwnedUserId, Option<IdentityTrust>> = HashMap::new();
+        let mut identity_updates = pin!(encryption.user_identities_stream().await?);
 
         loop {
             tokio::select! {
@@ -429,13 +480,27 @@ impl Session {
                             let info = convert::InviteInfo::of(room).await;
                             invites.insert(room.room_id().to_owned(), info);
                         }
+                        if let Some(user) = convert::direct_peer(room)
+                            && !peers.contains_key(&user)
+                        {
+                            let trust = self.peer_trust(&user).await;
+                            peers.insert(user, trust);
+                        }
                     }
-                    let list = rooms
-                        .iter()
-                        .map(|r| convert::conversation(r, invites.get(r.room_id())))
-                        .collect();
-                    if !events.send(BackendEvent::ConversationsReset(list)) {
+                    if !events.send(BackendEvent::ConversationsReset(conversations(&rooms, &invites, &peers))) {
                         break;
+                    }
+                }
+                Some(updates) = identity_updates.next() => {
+                    let mut listed = false;
+                    for (user, identity) in updates.new.iter().chain(&updates.changed) {
+                        if let Some(trust) = peers.get_mut(user) {
+                            *trust = Some(convert::identity_trust(identity));
+                            listed = true;
+                        }
+                    }
+                    if listed {
+                        events.send(BackendEvent::ConversationsReset(conversations(&rooms, &invites, &peers)));
                     }
                 }
                 state = sync_state.next() => {
@@ -477,14 +542,7 @@ impl Session {
                     self.encryption.recovery = crypto::recovery_status(state);
                     events.send(BackendEvent::Encryption(self.encryption));
                 }
-                Some(request) = self.incoming.recv() => {
-                    if request.is_self_verification() {
-                        self.follow(request);
-                    } else {
-                        // Verifying other users is not supported yet.
-                        log::info!("ignoring verification request from {}", request.other_user_id());
-                    }
-                }
+                Some(request) = self.incoming.recv() => self.follow(request).await,
                 command = self.ctx.commands.recv() => {
                     let Ok(command) = command else { break };
                     match command {
@@ -527,6 +585,7 @@ impl Session {
                 self.open_invites.remove(&id);
                 if let Some(open) = self.timelines.remove(&id) {
                     open.task.abort();
+                    self.update_subscriptions().await;
                 }
             }
             BackendCommand::AnswerInvite {
@@ -754,7 +813,28 @@ impl Session {
                     anyhow!("this account has no cross-signing identity yet; set up recovery first")
                 })?;
                 let request = identity.request_verification().await?;
-                self.follow(request);
+                self.follow(request).await;
+            }
+            BackendCommand::VerifyUser(user) => {
+                let user = <&UserId>::try_from(user.as_str())
+                    .map_err(|_| anyhow!("not a user ID: {user}"))?;
+                let identity = self
+                    .client
+                    .encryption()
+                    .request_user_identity(user)
+                    .await?
+                    .ok_or_else(|| anyhow!("{user} has not set up encryption keys to verify"))?;
+                // Sent into the direct chat with them, which the SDK creates
+                // if there is none.
+                let request = identity.request_verification().await?;
+                self.follow(request).await;
+            }
+            BackendCommand::WithdrawVerification(user) => {
+                let user = <&UserId>::try_from(user.as_str())
+                    .map_err(|_| anyhow!("not a user ID: {user}"))?;
+                if let Some(identity) = self.client.encryption().get_user_identity(user).await? {
+                    identity.withdraw_verification().await?;
+                }
             }
             BackendCommand::AcceptVerification => {
                 if let Some(flow) = &self.verification {
@@ -790,7 +870,14 @@ impl Session {
     }
 
     /// Makes `request` the current verification, replacing any earlier one.
-    fn follow(&mut self, request: VerificationRequest) {
+    async fn follow(&mut self, request: VerificationRequest) {
+        // A room's events can sync again, such as when it is subscribed to.
+        if self.verification.as_ref().is_some_and(|f| {
+            f.request.flow_id() == request.flow_id()
+                && f.request.other_user_id() == request.other_user_id()
+        }) {
+            return;
+        }
         if let Some(old) = self.verification.take() {
             old.task.abort();
             if !old.request.is_done() && !old.request.is_cancelled() {
@@ -800,8 +887,63 @@ impl Session {
                 });
             }
         }
-        let task = tokio::spawn(crypto::drive(request.clone(), self.ctx.events.clone()));
+        let peer = if request.is_self_verification() {
+            VerificationPeer::OwnDevice
+        } else {
+            VerificationPeer::User(self.display_name(request.other_user_id()).await)
+        };
+        let other = match &peer {
+            VerificationPeer::OwnDevice => "The other device".to_owned(),
+            VerificationPeer::User(name) => name.clone(),
+        };
+        self.ctx.events.send(BackendEvent::VerificationWith(peer));
+        let task = tokio::spawn(crypto::drive(
+            request.clone(),
+            self.ctx.events.clone(),
+            other,
+        ));
         self.verification = Some(Flow { request, task });
+        self.update_subscriptions().await;
+    }
+
+    /// Syncs every event of the open rooms and of the room a verification
+    /// runs in. The room list alone syncs only each room's latest event,
+    /// which would skip messages and verification steps that arrive together.
+    async fn update_subscriptions(&self) {
+        let mut rooms: Vec<OwnedRoomId> = self
+            .timelines
+            .keys()
+            .filter_map(|id| OwnedRoomId::try_from(id.0.as_str()).ok())
+            .collect();
+        if let Some(room) = self.verification.as_ref().and_then(|f| f.request.room_id()) {
+            rooms.push(room.to_owned());
+        }
+        let rooms: Vec<&RoomId> = rooms.iter().map(|r| r.as_ref()).collect();
+        self.sync
+            .room_list_service()
+            .set_room_subscriptions(&rooms)
+            .await;
+    }
+
+    /// A user's display name in the direct chat with them, or their ID.
+    async fn display_name(&self, user: &UserId) -> String {
+        if let Some(room) = self.client.get_dm_room(user)
+            && let Ok(Some(member)) = room.get_member_no_sync(user).await
+        {
+            return member.name().to_owned();
+        }
+        user.to_string()
+    }
+
+    /// How far a direct chat peer is trusted, or `None` without an identity.
+    async fn peer_trust(&self, user: &UserId) -> Option<IdentityTrust> {
+        match self.client.encryption().get_user_identity(user).await {
+            Ok(identity) => identity.as_ref().map(convert::identity_trust),
+            Err(e) => {
+                log::warn!("identity of {user}: {e}");
+                None
+            }
+        }
     }
 
     async fn cancel_verification(&mut self) {
@@ -962,13 +1104,15 @@ impl Session {
             }
         });
         self.timelines.insert(id, OpenTimeline { timeline, task });
+        self.update_subscriptions().await;
         Ok(())
     }
 
     async fn logout(mut self) {
         self.cancel_verification().await;
-        self.client
-            .remove_event_handler(self.incoming_handler.clone());
+        for handler in &self.incoming_handlers {
+            self.client.remove_event_handler(handler.clone());
+        }
         self.close_timelines();
         self.sync.stop().await;
         if let Err(e) = self.client.logout().await {
@@ -984,8 +1128,9 @@ impl Session {
         if let Some(flow) = self.verification.take() {
             flow.task.abort();
         }
-        self.client
-            .remove_event_handler(self.incoming_handler.clone());
+        for handler in &self.incoming_handlers {
+            self.client.remove_event_handler(handler.clone());
+        }
         self.close_timelines();
         self.sync.stop().await;
     }
@@ -995,6 +1140,52 @@ impl Session {
             open.task.abort();
         }
     }
+}
+
+/// Ends the encryption sync's long poll by sending this device an empty
+/// message, so the SDK sends what it queued.
+async fn wake_encryption_sync(client: &Client) {
+    use matrix_sdk::ruma::api::client::to_device::send_event_to_device::v3::Request;
+    use matrix_sdk::ruma::{TransactionId, serde::Raw, to_device::DeviceIdOrAllDevices};
+    let (Some(user), Some(device)) = (client.user_id(), client.device_id()) else {
+        return;
+    };
+    let Ok(content) = Raw::new(&serde_json::json!({})) else {
+        return;
+    };
+    let mut messages = std::collections::BTreeMap::new();
+    messages.insert(
+        user.to_owned(),
+        [(
+            DeviceIdOrAllDevices::DeviceId(device.to_owned()),
+            content.cast_unchecked(),
+        )]
+        .into(),
+    );
+    let request = Request::new_raw("im.conflux.wake".into(), TransactionId::new(), messages);
+    if let Err(e) = client.send(request).await {
+        log::warn!("waking the encryption sync: {e}");
+    }
+}
+
+/// The room list as conversations.
+fn conversations(
+    rooms: &Vector<matrix_sdk_ui::room_list_service::RoomListItem>,
+    invites: &HashMap<OwnedRoomId, convert::InviteInfo>,
+    peers: &HashMap<OwnedUserId, Option<IdentityTrust>>,
+) -> Vec<Conversation> {
+    rooms
+        .iter()
+        .map(|room| {
+            let peer = convert::direct_peer(room)
+                .and_then(|user| Some((user.clone(), (*peers.get(&user)?)?)));
+            convert::conversation(
+                room,
+                invites.get(room.room_id()),
+                peer.as_ref().map(|(user, trust)| (user.as_ref(), *trust)),
+            )
+        })
+        .collect()
 }
 
 /// A user-facing explanation of a failed recovery step.

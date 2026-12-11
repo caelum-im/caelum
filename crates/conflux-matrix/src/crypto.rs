@@ -36,7 +36,9 @@ pub fn recovery_status(state: RecoveryState) -> RecoveryStatus {
 }
 
 /// Follows one verification request to its end, reporting each stage.
-pub async fn drive(request: VerificationRequest, events: EventSink) {
+/// `other` names the other side at the start of messages, such as "The
+/// other device".
+pub async fn drive(request: VerificationRequest, events: EventSink, other: String) {
     let stage = |stage| events.send(BackendEvent::Verification(stage));
     let mut changes = request.changes();
     let mut state = request.state();
@@ -70,18 +72,17 @@ pub async fn drive(request: VerificationRequest, events: EventSink) {
             VerificationRequestState::Transitioned { verification, .. } => {
                 let Some(sas) = verification.sas() else {
                     let _ = request.cancel().await;
-                    stage(VerificationStage::Cancelled(
-                        "The other device chose a method Conflux does not support. \
-                         Choose emoji verification there."
-                            .into(),
-                    ));
+                    stage(VerificationStage::Cancelled(format!(
+                        "{other} chose a method Conflux does not support. Choose emoji \
+                         verification there."
+                    )));
                     return;
                 };
                 // Keep watching the request: when both devices start an emoji
                 // exchange at once, the protocol keeps one of them and the
                 // request moves to a new `Transitioned` state with it.
                 tokio::select! {
-                    () = drive_sas(sas, &events) => return,
+                    () = drive_sas(sas, &events, &other) => return,
                     next = changes.next() => match next {
                         Some(next) => {
                             state = next;
@@ -96,7 +97,7 @@ pub async fn drive(request: VerificationRequest, events: EventSink) {
                 return;
             }
             VerificationRequestState::Cancelled(info) => {
-                stage(VerificationStage::Cancelled(cancel_text(&info)));
+                stage(VerificationStage::Cancelled(cancel_text(&info, &other)));
                 return;
             }
         }
@@ -125,7 +126,7 @@ async fn start_sas(request: &VerificationRequest) {
     }
 }
 
-async fn drive_sas(sas: SasVerification, events: &EventSink) {
+async fn drive_sas(sas: SasVerification, events: &EventSink, other: &str) {
     let stage = |stage| events.send(BackendEvent::Verification(stage));
     let mut changes = sas.changes();
     let mut state = sas.state();
@@ -165,7 +166,7 @@ async fn drive_sas(sas: SasVerification, events: &EventSink) {
                 return;
             }
             SasState::Cancelled(info) => {
-                stage(VerificationStage::Cancelled(cancel_text(&info)));
+                stage(VerificationStage::Cancelled(cancel_text(&info, other)));
                 return;
             }
             _ => {}
@@ -177,16 +178,16 @@ async fn drive_sas(sas: SasVerification, events: &EventSink) {
     }
 }
 
-fn cancel_text(info: &CancelInfo) -> String {
+fn cancel_text(info: &CancelInfo, other: &str) -> String {
     match (info.cancelled_by_us(), info.cancel_code()) {
         (_, CancelCode::MismatchedSas) => {
-            "The emojis did not match, so this device was not verified.".into()
+            "The emojis did not match, so nothing was verified.".into()
         }
         (true, CancelCode::User) => "Verification cancelled.".into(),
-        (false, CancelCode::User) => "The other device cancelled the verification.".into(),
+        (false, CancelCode::User) => format!("{other} cancelled the verification."),
         (_, CancelCode::Timeout) => "The verification timed out.".into(),
-        (_, CancelCode::Accepted) => "Another device answered this request.".into(),
+        (_, CancelCode::Accepted) => "Another of your devices answered this request.".into(),
         (true, _) => format!("Verification cancelled: {}", info.reason()),
-        (false, _) => format!("The other device cancelled: {}", info.reason()),
+        (false, _) => format!("{other} cancelled: {}", info.reason()),
     }
 }

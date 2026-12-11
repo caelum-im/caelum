@@ -1,7 +1,9 @@
 //! Encryption setup: the sidebar banner that asks to verify this device or
 //! set up recovery, and the dialogs for recovery keys and emoji verification.
 
-use conflux_core::{AccountId, DeviceTrust, EncryptionStatus, RecoveryStatus, VerificationStage};
+use conflux_core::{
+    AccountId, DeviceTrust, EncryptionStatus, RecoveryStatus, VerificationPeer, VerificationStage,
+};
 use gpui::{
     AnyElement, AppContext as _, ClipboardItem, Context, Entity, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
@@ -181,9 +183,19 @@ impl SecurityPanel {
         &self,
         account: &AccountId,
         stage: &VerificationStage,
+        peer: &VerificationPeer,
         palette: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        // Another person, or the user's other device.
+        let person = match peer {
+            VerificationPeer::User(name) => Some(name.as_str()),
+            VerificationPeer::OwnDevice => None,
+        };
+        let other = match person {
+            Some(name) => name.to_owned(),
+            None => "the other device".to_owned(),
+        };
         let chat = self.chat.clone();
         let id = account.clone();
         let action = move |f: fn(&mut ChatState, &AccountId, &mut Context<ChatState>)| {
@@ -207,10 +219,17 @@ impl SecurityPanel {
             VerificationStage::Incoming { device } => card(
                 palette,
                 "Verification request",
-                format!(
-                    "“{device}” wants to verify this device. Accept only if you started this \
-                     on your other device."
-                ),
+                match person {
+                    Some(name) => format!(
+                        "{name} wants to verify you, so each of you knows the other's messages \
+                         really come from them. Accept if you are in touch with {name} now, \
+                         in person or on a call."
+                    ),
+                    None => format!(
+                        "“{device}” wants to verify this device. Accept only if you started \
+                         this on your other device."
+                    ),
+                },
                 None,
                 vec![
                     cancel_button("Decline").into_any_element(),
@@ -226,16 +245,26 @@ impl SecurityPanel {
             ),
             VerificationStage::Waiting => card(
                 palette,
-                "Waiting for your other device",
-                "Open a client that is already signed in, such as Element, and accept the \
-                 verification request there.",
+                match person {
+                    Some(name) => format!("Waiting for {name}"),
+                    None => "Waiting for your other device".to_owned(),
+                },
+                match person {
+                    Some(name) => format!(
+                        "{name} needs to accept the request in their app. Stay in touch while \
+                         you compare emojis, in person or on a call."
+                    ),
+                    None => "Open a client that is already signed in, such as Element, and \
+                             accept the verification request there."
+                        .to_owned(),
+                },
                 None,
                 vec![cancel_button("Cancel").into_any_element()],
             ),
             VerificationStage::Starting => card(
                 palette,
                 "Starting verification…",
-                "Exchanging keys with the other device.",
+                format!("Exchanging keys with {other}."),
                 None,
                 vec![cancel_button("Cancel").into_any_element()],
             ),
@@ -283,10 +312,19 @@ impl SecurityPanel {
                 card(
                     palette,
                     "Compare emojis",
-                    if emojis.is_empty() {
-                        "Check that the other device shows the same numbers."
-                    } else {
-                        "Check that the other device shows the same emojis in the same order."
+                    match (person, emojis.is_empty()) {
+                        (Some(name), true) => {
+                            format!("Check that {name} sees the same numbers.")
+                        }
+                        (Some(name), false) => {
+                            format!("Check that {name} sees the same emojis in the same order.")
+                        }
+                        (None, true) => {
+                            "Check that the other device shows the same numbers.".into()
+                        }
+                        (None, false) => "Check that the other device shows the same emojis in \
+                                          the same order."
+                            .into(),
                     },
                     Some(body),
                     vec![
@@ -311,8 +349,11 @@ impl SecurityPanel {
             }
             VerificationStage::Confirmed => card(
                 palette,
-                "Waiting for the other device",
-                "Confirm that the emojis match on the other device too.",
+                format!("Waiting for {other}"),
+                match person {
+                    Some(name) => format!("{name} needs to confirm that the emojis match too."),
+                    None => "Confirm that the emojis match on the other device too.".to_owned(),
+                },
                 None,
                 vec![cancel_button("Cancel").into_any_element()],
             ),
@@ -320,8 +361,18 @@ impl SecurityPanel {
                 let panel = cx.entity();
                 card(
                     palette,
-                    "Device verified",
-                    "Older encrypted messages become readable as their keys arrive.",
+                    match person {
+                        Some(name) => format!("{name} is verified"),
+                        None => "Device verified".to_owned(),
+                    },
+                    match person {
+                        Some(name) => format!(
+                            "Conflux will warn you if {name}'s identity changes from now on."
+                        ),
+                        None => {
+                            "Older encrypted messages become readable as their keys arrive.".into()
+                        }
+                    },
                     None,
                     vec![
                         button(
@@ -513,10 +564,11 @@ impl Render for SecurityPanel {
         let chat = self.chat.read(cx);
         // A running verification wins, then a key to save, then the dialog
         // the user opened.
-        let verification = chat
-            .accounts
-            .iter()
-            .find_map(|a| a.verification.clone().map(|stage| (a.id.clone(), stage)));
+        let verification = chat.accounts.iter().find_map(|a| {
+            a.verification
+                .clone()
+                .map(|stage| (a.id.clone(), stage, a.verification_with.clone()))
+        });
         let new_key = chat.accounts.iter().find_map(|a| match &a.recovery {
             RecoveryTask::NewKey(key) => Some((a.id.clone(), key.clone())),
             _ => None,
@@ -526,8 +578,8 @@ impl Render for SecurityPanel {
             .as_ref()
             .and_then(|id| chat.account(id))
             .map(|a| (a.id.clone(), a.recovery.clone(), a.encryption));
-        let dialog = if let Some((account, stage)) = verification {
-            Some(self.render_verification(&account, &stage, &palette, cx))
+        let dialog = if let Some((account, stage, peer)) = verification {
+            Some(self.render_verification(&account, &stage, &peer, &palette, cx))
         } else if let Some((account, key)) = new_key {
             Some(self.render_new_key(&account, &key, &palette, cx))
         } else if let Some((account, recovery, encryption)) = opened {

@@ -2,8 +2,8 @@
 
 use conflux_core::{
     Attachment, AttachmentKind, BackendEvent, ContactStatus, Conversation, ConversationId,
-    ConversationKind, ConversationSecurity, DeviceKey, Invite, KeyTrust, Message, MessageKind,
-    MessageState, Presence, Protocol, Reaction, ReplyPreview, now_ms,
+    ConversationKind, ConversationSecurity, DeviceKey, IdentityTrust, Invite, KeyTrust, Message,
+    MessageKind, MessageState, PeerIdentity, Presence, Protocol, Reaction, ReplyPreview, now_ms,
 };
 use gpui::{App, Entity};
 
@@ -64,6 +64,25 @@ pub fn sample_image() -> Vec<u8> {
 }
 
 /// Adds a Matrix and an XMPP account. Returns the conversation to open.
+/// The direct chat with Ana, a verified Matrix user.
+pub fn ana() -> Conversation {
+    let mut ana = conversation(
+        "!ana:example.org",
+        "Ana",
+        ConversationKind::Direct,
+        2,
+        "See you at 3?",
+        25,
+    );
+    ana.presence = Some(Presence::Online);
+    ana.encrypted = true;
+    ana.peer = Some(PeerIdentity {
+        user_id: "@ana:example.org".into(),
+        trust: IdentityTrust::Verified,
+    });
+    ana
+}
+
 pub fn populate(chat: &Entity<ChatState>, cx: &mut App) -> ConversationId {
     let room = ConversationId("!design:example.org".into());
     let mut timeline = vec![
@@ -178,15 +197,7 @@ pub fn populate(chat: &Entity<ChatState>, cx: &mut App) -> ConversationId {
     sending.state = MessageState::Sending;
     timeline.push(sending);
 
-    let mut ana = conversation(
-        "!ana:example.org",
-        "Ana",
-        ConversationKind::Direct,
-        2,
-        "See you at 3?",
-        25,
-    );
-    ana.presence = Some(Presence::Online);
+    let ana = ana();
     let mut juliet = conversation(
         "juliet@example.net",
         "Juliet",

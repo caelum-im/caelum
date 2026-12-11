@@ -10,7 +10,7 @@ use conflux_core::{
     AccountHandle, AccountId, AttachmentKind, BackendCommand, BackendEvent, BackendTask,
     ConversationId, ConversationList, ConversationSecurity, EncryptionStatus, KeyTrust,
     LoginRequest, MessageState, Protocol, Runtime, StartMode, Storage, Timeline, Timelines,
-    VerificationStage, account_channels,
+    VerificationPeer, VerificationStage, account_channels,
 };
 use gpui::{Context, EventEmitter, ImageFormat, Task};
 
@@ -50,6 +50,8 @@ pub struct Account {
     pub encryption: Option<EncryptionStatus>,
     /// The device verification being shown, if any.
     pub verification: Option<VerificationStage>,
+    /// Who the verification is with.
+    pub verification_with: VerificationPeer,
     pub recovery: RecoveryTask,
     /// End-to-end encryption of open conversations, where the protocol
     /// reports it per conversation (XMPP OMEMO).
@@ -233,6 +235,7 @@ impl ChatState {
             timelines: Timelines::default(),
             encryption: None,
             verification: None,
+            verification_with: VerificationPeer::OwnDevice,
             recovery: RecoveryTask::Idle,
             security: HashMap::new(),
             handle,
@@ -679,9 +682,36 @@ impl ChatState {
         self.command(
             account,
             Some(BackendCommand::StartVerification),
-            |a| a.verification = Some(VerificationStage::Waiting),
+            |a| {
+                a.verification = Some(VerificationStage::Waiting);
+                a.verification_with = VerificationPeer::OwnDevice;
+            },
             cx,
         );
+    }
+
+    /// Asks `user_id`, named `name`, to verify each other by comparing
+    /// emojis (Matrix).
+    pub fn verify_user(&mut self, user_id: String, name: String, cx: &mut Context<Self>) {
+        let Some(account) = self.active_account.clone() else {
+            return;
+        };
+        self.command(
+            &account,
+            Some(BackendCommand::VerifyUser(user_id)),
+            |a| {
+                a.verification = Some(VerificationStage::Waiting);
+                a.verification_with = VerificationPeer::User(name);
+            },
+            cx,
+        );
+    }
+
+    /// Treats a person whose verified identity changed as unverified.
+    pub fn withdraw_verification(&mut self, user_id: String) {
+        if let Some(account) = self.active() {
+            account.send(BackendCommand::WithdrawVerification(user_id));
+        }
     }
 
     pub fn accept_verification(&mut self, account: &AccountId, cx: &mut Context<Self>) {
@@ -800,6 +830,7 @@ impl ChatState {
             timelines: Timelines::default(),
             encryption: None,
             verification: None,
+            verification_with: VerificationPeer::OwnDevice,
             recovery: RecoveryTask::Idle,
             security: HashMap::new(),
             handle,
@@ -962,6 +993,7 @@ impl ChatState {
                     .security
                     .insert(security.conversation.clone(), security);
             }
+            BackendEvent::VerificationWith(peer) => account.verification_with = peer,
             BackendEvent::Verification(stage) => {
                 // The end of a flow the user already closed needs no dialog.
                 if !(stage.is_finished() && account.verification.is_none()) {
@@ -1016,7 +1048,7 @@ mod tests {
                 device: "Phone".into(),
             };
             chat.apply(id.clone(), BackendEvent::Verification(incoming.clone()), cx);
-            assert_eq!(stage(chat, &id), Some(incoming));
+            assert_eq!(stage(chat, &id), Some(incoming.clone()));
 
             // Declining closes the dialog, and the cancellation the backend
             // then reports does not reopen it.
@@ -1046,6 +1078,37 @@ mod tests {
             chat.apply(id.clone(), BackendEvent::Error("no identity".into()), cx);
             assert_eq!(stage(chat, &id), None);
             assert_eq!(chat.error.as_deref(), Some("no identity"));
+
+            // Verifying a person names them in the dialog; verifying this
+            // device again names no one.
+            chat.verify_user("@bob:example.org".into(), "Bob".into(), cx);
+            let account = chat.account(&id).unwrap();
+            assert_eq!(account.verification, Some(VerificationStage::Waiting));
+            assert_eq!(
+                account.verification_with,
+                VerificationPeer::User("Bob".into())
+            );
+            chat.close_verification(&id, cx);
+            chat.start_verification(&id, cx);
+            assert_eq!(
+                chat.account(&id).unwrap().verification_with,
+                VerificationPeer::OwnDevice
+            );
+            chat.close_verification(&id, cx);
+
+            // A person's request says who they are before it shows.
+            chat.apply(
+                id.clone(),
+                BackendEvent::VerificationWith(VerificationPeer::User("Carol".into())),
+                cx,
+            );
+            chat.apply(id.clone(), BackendEvent::Verification(incoming.clone()), cx);
+            let account = chat.account(&id).unwrap();
+            assert_eq!(account.verification, Some(incoming));
+            assert_eq!(
+                account.verification_with,
+                VerificationPeer::User("Carol".into())
+            );
         });
     }
 

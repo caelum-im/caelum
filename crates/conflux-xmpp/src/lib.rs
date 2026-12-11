@@ -1774,13 +1774,15 @@ impl Session {
                 device,
                 trust,
             } => self.set_key_trust(BareJid::new(&conversation.0)?, &owner, &device, trust)?,
-            // Matrix device verification and recovery.
+            // Matrix verification and recovery; OMEMO trust is per device.
             BackendCommand::Recover(_)
             | BackendCommand::EnableRecovery
             | BackendCommand::StartVerification
             | BackendCommand::AcceptVerification
             | BackendCommand::ConfirmVerification(_)
-            | BackendCommand::CancelVerification => {}
+            | BackendCommand::CancelVerification
+            | BackendCommand::VerifyUser(_)
+            | BackendCommand::WithdrawVerification(_) => {}
             // No invitations on XMPP yet.
             BackendCommand::AnswerInvite { .. } => {}
             BackendCommand::Logout | BackendCommand::Shutdown => unreachable!(),

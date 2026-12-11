@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use conflux_core::{
-    BackendEvent, DeviceTrust, EncryptionStatus, Protocol, RecoveryStatus, SasEmoji, Storage,
-    VerificationStage,
+    BackendEvent, DeviceTrust, EncryptionStatus, IdentityTrust, Protocol, RecoveryStatus, SasEmoji,
+    Storage, VerificationPeer, VerificationStage,
 };
 use conflux_ui::{ChatState, ConfluxApp, PlatformHooks};
 use gpui::{AppContext as _, HeadlessAppContext, WindowAppearance, px, size};
@@ -36,6 +36,10 @@ enum Security {
     NewKey,
     /// An XMPP chat's OMEMO panel.
     Omemo,
+    /// Comparing emojis with another person.
+    PersonEmojis,
+    /// A direct chat whose verified peer changed their identity.
+    IdentityChanged,
 }
 
 const SHOTS: &[Shot] = &[
@@ -112,6 +116,24 @@ const SHOTS: &[Shot] = &[
         security: Security::NewKey,
     },
     Shot {
+        name: "identity-changed",
+        width: 1100.,
+        height: 700.,
+        dark: false,
+        demo: true,
+        open: false,
+        security: Security::IdentityChanged,
+    },
+    Shot {
+        name: "phone-verify-person",
+        width: 390.,
+        height: 800.,
+        dark: true,
+        demo: true,
+        open: false,
+        security: Security::PersonEmojis,
+    },
+    Shot {
         name: "omemo",
         width: 1100.,
         height: 700.,
@@ -131,13 +153,37 @@ fn security_events(security: Security) -> Vec<BackendEvent> {
             status(DeviceTrust::Unverified, RecoveryStatus::Incomplete),
             BackendEvent::RecoveryFailed("That recovery key or passphrase is not correct.".into()),
         ],
-        Security::Emojis => {
+        Security::IdentityChanged => {
+            let mut ana = conflux_ui::demo::ana();
+            if let Some(peer) = &mut ana.peer {
+                peer.trust = IdentityTrust::Changed;
+            }
+            vec![
+                status(DeviceTrust::Verified, RecoveryStatus::Enabled),
+                BackendEvent::ConversationUpserted(ana),
+            ]
+        }
+        Security::Emojis | Security::PersonEmojis => {
             let emoji = |symbol: &str, name: &str| SasEmoji {
                 symbol: symbol.into(),
                 name: name.into(),
             };
+            let (device, recovery, with) = if security == Security::PersonEmojis {
+                (
+                    DeviceTrust::Verified,
+                    RecoveryStatus::Enabled,
+                    VerificationPeer::User("Ana".into()),
+                )
+            } else {
+                (
+                    DeviceTrust::Unverified,
+                    RecoveryStatus::Disabled,
+                    VerificationPeer::OwnDevice,
+                )
+            };
             vec![
-                status(DeviceTrust::Unverified, RecoveryStatus::Disabled),
+                status(device, recovery),
+                BackendEvent::VerificationWith(with),
                 BackendEvent::Verification(VerificationStage::Compare {
                     emojis: vec![
                         emoji("🐶", "Dog"),
@@ -202,6 +248,10 @@ fn main() -> anyhow::Result<()> {
             }
             if shot.security == Security::Omemo {
                 view.update(cx, |view, cx| view.demo_encryption(cx));
+            }
+            if shot.security == Security::IdentityChanged {
+                let ana = conflux_ui::demo::ana().id;
+                view.update(cx, |view, cx| view.demo_open(ana, cx));
             }
             cx.new(|cx| gpui_base::Root::new(view, window, cx))
         })?;

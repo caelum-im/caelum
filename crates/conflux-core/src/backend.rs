@@ -12,7 +12,7 @@ use async_channel::{Receiver, Sender};
 
 use crate::model::{
     AccountId, Conversation, ConversationId, ConversationSecurity, EncryptionStatus, KeyTrust,
-    Message, MessageState, VerificationStage,
+    Message, MessageState, VerificationPeer, VerificationStage,
 };
 use crate::storage::Storage;
 
@@ -30,6 +30,8 @@ pub enum BackendEvent {
     /// Sign-in continues on this web page, which the UI opens in the
     /// browser. The backend waits until the browser returns.
     ContinueInBrowser(String),
+    /// Who the verification whose stages follow is with.
+    VerificationWith(VerificationPeer),
     /// The connection dropped; the backend keeps retrying.
     Disconnected(String),
     /// Replace the whole conversation list.
@@ -170,6 +172,12 @@ pub enum BackendCommand {
         conversation: ConversationId,
         accept: bool,
     },
+    /// Verify another person by comparing emojis, from a direct chat with
+    /// them (Matrix user ID).
+    VerifyUser(String),
+    /// Accept that a person verified earlier changed their identity, and
+    /// treat them as unverified (Matrix user ID).
+    WithdrawVerification(String),
     /// Join a conversation the user was invited to, or decline.
     AnswerInvite {
         conversation: ConversationId,

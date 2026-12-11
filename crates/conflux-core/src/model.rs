@@ -128,6 +128,25 @@ pub struct Conversation {
     pub contact_request: bool,
     /// The user was invited here and has not answered yet.
     pub invite: Option<Invite>,
+    /// The other person in a direct chat and how far they are trusted, when
+    /// they have a cross-signing identity (Matrix).
+    pub peer: Option<PeerIdentity>,
+}
+
+/// The other person in a direct chat, as far as verification goes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerIdentity {
+    pub user_id: String,
+    pub trust: IdentityTrust,
+}
+
+/// Whether the user verified another person's identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdentityTrust {
+    Unverified,
+    Verified,
+    /// Verified once, but their identity changed since.
+    Changed,
 }
 
 /// An invitation to a conversation.
@@ -151,6 +170,7 @@ impl Conversation {
             contact: None,
             contact_request: false,
             invite: None,
+            peer: None,
         }
     }
 }
@@ -478,18 +498,30 @@ pub struct SasEmoji {
     pub name: String,
 }
 
-/// One step of verifying this device with another of the user's devices.
+/// Who a verification is with.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum VerificationPeer {
+    /// Another of the user's own devices: verifies this device.
+    #[default]
+    OwnDevice,
+    /// Another person, by display name or user ID: verifies them.
+    User(String),
+}
+
+/// One step of a verification, with another of the user's devices or with
+/// another person.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VerificationStage {
-    /// Another device asked to verify this one; accept or decline.
+    /// The other side asked to verify; accept or decline. `device` names the
+    /// device that asked.
     Incoming {
         device: String,
     },
-    /// This device asked; waiting for another device to accept.
+    /// This side asked; waiting for the other side to accept.
     Waiting,
     /// Both sides agreed; the emoji exchange is starting.
     Starting,
-    /// Compare these with the other device. `emojis` is empty when the other
+    /// Compare these with the other side. `emojis` is empty when the other
     /// device only supports numbers.
     Compare {
         emojis: Vec<SasEmoji>,

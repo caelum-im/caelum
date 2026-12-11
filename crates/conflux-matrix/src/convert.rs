@@ -3,13 +3,14 @@
 use std::sync::Arc;
 
 use conflux_core::{
-    Attachment, AttachmentKind, Conversation, ConversationKind, Invite, Message, MessageKind,
-    MessageState, Reaction, ReplyPreview,
+    Attachment, AttachmentKind, Conversation, ConversationKind, IdentityTrust, Invite, Message,
+    MessageKind, MessageState, PeerIdentity, Reaction, ReplyPreview,
 };
+use matrix_sdk::encryption::identities::UserIdentity;
 use matrix_sdk::media::{MediaFormat, MediaRequestParameters, MediaThumbnailSettings};
 use matrix_sdk::ruma::events::room::MediaSource;
 use matrix_sdk::ruma::events::room::message::MessageType;
-use matrix_sdk::ruma::{OwnedEventId, UInt, UserId};
+use matrix_sdk::ruma::{OwnedEventId, OwnedUserId, UInt, UserId};
 use matrix_sdk::{Room, RoomState};
 use matrix_sdk_ui::timeline::{
     EventSendState, EventTimelineItem, MsgLikeKind, Profile, TimelineDetails, TimelineItem,
@@ -43,9 +44,35 @@ impl InviteInfo {
     }
 }
 
+/// The other person of a direct chat with exactly one.
+pub fn direct_peer(room: &Room) -> Option<OwnedUserId> {
+    let targets = room.direct_targets();
+    let mut users = targets.iter().filter_map(|t| t.as_user_id());
+    match (users.next(), users.next()) {
+        (Some(user), None) => Some(user.to_owned()),
+        _ => None,
+    }
+}
+
+/// How far the user trusts `identity`.
+pub fn identity_trust(identity: &UserIdentity) -> IdentityTrust {
+    if identity.is_verified() {
+        IdentityTrust::Verified
+    } else if identity.has_verification_violation() {
+        IdentityTrust::Changed
+    } else {
+        IdentityTrust::Unverified
+    }
+}
+
 /// A room as a conversation. `invite` says what its invitation says, for a
-/// room the user is invited to.
-pub fn conversation(room: &Room, invite: Option<&InviteInfo>) -> Conversation {
+/// room the user is invited to; `peer` is the other person of a direct chat
+/// with their trust, when they have an identity.
+pub fn conversation(
+    room: &Room,
+    invite: Option<&InviteInfo>,
+    peer: Option<(&UserId, IdentityTrust)>,
+) -> Conversation {
     let name = room
         .cached_display_name()
         .map(|n| n.to_string())
@@ -60,6 +87,10 @@ pub fn conversation(room: &Room, invite: Option<&InviteInfo>) -> Conversation {
     c.unread = room.num_unread_messages();
     c.last_activity_ms = room.latest_event_timestamp().map(|ts| i64::from(ts.0));
     c.encrypted = room.encryption_state().is_encrypted();
+    c.peer = peer.map(|(user, trust)| PeerIdentity {
+        user_id: user.to_string(),
+        trust,
+    });
     if room.state() == RoomState::Invited {
         let invite = invite.cloned().unwrap_or_default();
         if invite.direct {
@@ -289,6 +320,12 @@ pub fn message_type(msgtype: &MessageType) -> (MessageKind, String, Option<Attac
         MessageType::Location(l) => (
             MessageKind::Unsupported,
             format!("Location: {}", l.body),
+            None,
+        ),
+        // Its body is a fallback saying the client cannot verify in chats.
+        MessageType::VerificationRequest(_) => (
+            MessageKind::Notice,
+            "Asked to verify each other.".to_owned(),
             None,
         ),
         other => (MessageKind::Unsupported, other.body().to_owned(), None),

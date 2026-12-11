@@ -15,12 +15,13 @@ use std::time::Duration;
 use async_channel::Receiver;
 use conflux_core::{
     AccountId, AttachmentKind, BackendCommand, BackendEvent, ConversationId, DeviceTrust,
-    LoginRequest, Message, MessageKind, MessageState, Protocol, Reaction, RecoveryStatus,
-    StartMode, Storage, VerificationStage, account_channels,
+    IdentityTrust, LoginRequest, Message, MessageKind, MessageState, Protocol, Reaction,
+    RecoveryStatus, StartMode, Storage, VerificationPeer, VerificationStage, account_channels,
 };
 use futures_util::StreamExt as _;
 use matrix_sdk::Client;
 use matrix_sdk::config::SyncSettings;
+use matrix_sdk::encryption::CrossSigningResetAuthType;
 use matrix_sdk::encryption::EncryptionSettings;
 use matrix_sdk::encryption::verification::{
     SasState, SasVerification, VerificationRequest, VerificationRequestState,
@@ -1103,4 +1104,183 @@ async fn invitations_and_direct_chats() {
 
     alice_conflux.stop().await;
     bob_conflux.stop().await;
+}
+
+/// Waits for a room list in which `room`'s other person has `trust`.
+async fn expect_peer(
+    conflux: &Conflux,
+    what: &str,
+    room: &ConversationId,
+    user: &str,
+    trust: IdentityTrust,
+) {
+    expect_listed(
+        conflux,
+        what,
+        room,
+        Some(&|c| {
+            c.peer
+                .as_ref()
+                .is_some_and(|p| p.user_id == user && p.trust == trust)
+        }),
+    )
+    .await
+}
+
+async fn expect_with(conflux: &Conflux, name: &str) {
+    conflux
+        .expect("who the verification is with", |e| match e {
+            BackendEvent::VerificationWith(VerificationPeer::User(n)) if n.contains(name) => {
+                Some(())
+            }
+            _ => None,
+        })
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs CONFLUX_TEST_HOMESERVER"]
+async fn people_verify_each_other_and_see_identity_changes() {
+    let hs = homeserver();
+    let alice = unique("alice");
+    let bob = unique("bob");
+    register(&hs, &alice).await;
+    register(&hs, &bob).await;
+    let alice_conflux = Conflux::sign_in(&hs, &alice);
+    let bob_conflux = Conflux::sign_in(&hs, &bob);
+    // Signing in sets up cross-signing, which verifies each first device.
+    for conflux in [&alice_conflux, &bob_conflux] {
+        conflux
+            .expect("a verified device", |e| match e {
+                BackendEvent::Encryption(s) if s.device == DeviceTrust::Verified => Some(()),
+                _ => None,
+            })
+            .await;
+    }
+    let bob_id = format!("@{bob}:{}", hs_name(&hs).await);
+
+    // A direct chat, joined by both, with a message so keys are exchanged.
+    alice_conflux
+        .handle
+        .send(BackendCommand::AddContact(bob_id.clone()));
+    let room = alice_conflux
+        .expect("the chat", |e| match e {
+            BackendEvent::ConversationReady(id) => Some(id.clone()),
+            _ => None,
+        })
+        .await;
+    expect_listed(
+        &bob_conflux,
+        "the invitation",
+        &room,
+        Some(&|c| c.invite.is_some()),
+    )
+    .await;
+    bob_conflux.handle.send(BackendCommand::AnswerInvite {
+        conversation: room.clone(),
+        accept: true,
+    });
+    alice_conflux.handle.send(BackendCommand::SendText {
+        conversation: room.clone(),
+        body: "shall we verify?".into(),
+        reply_to: None,
+    });
+    expect_peer(
+        &alice_conflux,
+        "Bob unverified",
+        &room,
+        &bob_id,
+        IdentityTrust::Unverified,
+    )
+    .await;
+
+    // Alice asks; Bob accepts; both compare and confirm.
+    alice_conflux
+        .handle
+        .send(BackendCommand::VerifyUser(bob_id.clone()));
+    expect_with(&alice_conflux, &bob).await;
+    expect_with(&bob_conflux, &alice).await;
+    bob_conflux
+        .stage("Alice's request", |s| {
+            matches!(s, VerificationStage::Incoming { .. })
+        })
+        .await;
+    bob_conflux.handle.send(BackendCommand::AcceptVerification);
+    let compare = |s: &VerificationStage| matches!(s, VerificationStage::Compare { .. });
+    let alice_sees = alice_conflux.stage("emojis for Alice", compare).await;
+    let bob_sees = bob_conflux.stage("emojis for Bob", compare).await;
+    assert_eq!(emoji_symbols(&alice_sees), emoji_symbols(&bob_sees));
+    alice_conflux
+        .handle
+        .send(BackendCommand::ConfirmVerification(true));
+    bob_conflux
+        .handle
+        .send(BackendCommand::ConfirmVerification(true));
+    let done = |s: &VerificationStage| *s == VerificationStage::Done;
+    alice_conflux.stage("verified for Alice", done).await;
+    bob_conflux.stage("verified for Bob", done).await;
+    expect_peer(
+        &alice_conflux,
+        "Bob verified",
+        &room,
+        &bob_id,
+        IdentityTrust::Verified,
+    )
+    .await;
+
+    // Bob resets his identity on another device: Alice is told it changed.
+    let other = OtherDevice::sign_in(&hs, &bob).await;
+    let reset = other
+        .client
+        .encryption()
+        .recovery()
+        .reset_identity()
+        .await
+        .unwrap()
+        .expect("a reset to authorize");
+    let CrossSigningResetAuthType::Uiaa(uiaa) = reset.auth_type() else {
+        panic!("expected password authorization");
+    };
+    let auth = uiaa.as_password_auth_data(
+        other.client.user_id().unwrap().to_owned().into(),
+        PASSWORD.into(),
+    );
+    reset.reset(auth).await.unwrap();
+    expect_peer(
+        &alice_conflux,
+        "Bob changed",
+        &room,
+        &bob_id,
+        IdentityTrust::Changed,
+    )
+    .await;
+
+    // Alice withdraws the verification and keeps chatting unverified.
+    alice_conflux
+        .handle
+        .send(BackendCommand::WithdrawVerification(bob_id.clone()));
+    expect_peer(
+        &alice_conflux,
+        "Bob unverified again",
+        &room,
+        &bob_id,
+        IdentityTrust::Unverified,
+    )
+    .await;
+
+    alice_conflux.stop().await;
+    bob_conflux.stop().await;
+}
+
+/// The server name of the homeserver at `hs`.
+async fn hs_name(hs: &str) -> String {
+    let client = Client::builder().homeserver_url(hs).build().await.unwrap();
+    let probe = unique("probe");
+    register(hs, &probe).await;
+    client
+        .matrix_auth()
+        .login_username(&probe, PASSWORD)
+        .await
+        .unwrap();
+    client.user_id().unwrap().server_name().to_string()
 }

@@ -11,10 +11,11 @@ and Android. Written in Rust with [GPUI](https://www.gpui.rs/),
 | ![Desktop, dark](docs/screenshots/desktop-dark.png) | ![Phone, conversations](docs/screenshots/phone-list.png) |
 | ![Verifying a device](docs/screenshots/verify-device.png) | ![Comparing emojis](docs/screenshots/phone-emojis.png) |
 | ![OMEMO fingerprints in an XMPP chat](docs/screenshots/omemo.png) | ![A new recovery key](docs/screenshots/recovery-key.png) |
+| ![A verified person's identity changed](docs/screenshots/identity-changed.png) | ![Comparing emojis with another person](docs/screenshots/phone-verify-person.png) |
 
 > **Status: early MVP.** Text chat and media work on both networks, with
-> end-to-end encryption: Matrix's, including device verification and
-> recovery, and OMEMO on XMPP. Calls are not there yet. See the
+> end-to-end encryption: on Matrix with verification of devices and people
+> and with recovery, on XMPP with OMEMO. Calls are not there yet. See the
 > compatibility lists below.
 
 ## Features
@@ -40,6 +41,9 @@ and Android. Written in Rust with [GPUI](https://www.gpui.rs/),
   - Device verification by comparing emojis with another of your devices,
     or with your recovery key. Recovery setup and server-side key backup,
     so a new device can read your earlier encrypted messages.
+  - Verify the people you chat with by comparing emojis, from the shield
+    in a direct chat's header. Conflux warns when someone you verified
+    changes their identity.
 - **XMPP:**
   - Roster, with each contact's availability. Add contacts with the
     person icon, and accept or decline requests from others in their chat.
@@ -255,9 +259,10 @@ that expects a refusal there.
 
 ## Known limitations
 
-- **Matrix encryption:** you can verify your own devices, but not other
-  people's, and not by QR code. A lost recovery key cannot be reset from
-  Conflux yet; use another client.
+- **Matrix encryption:** verification works by comparing emojis, not by QR
+  code. Conflux warns when someone you verified changes their identity, but
+  not yet when someone you never verified does. A lost recovery key cannot
+  be reset from Conflux yet; use another client.
 - **XMPP:** group chats are not end-to-end encrypted (no OMEMO in MUC),
   and only legacy OMEMO is spoken, not OMEMO 2 (`urn:xmpp:omemo:2`).
   Contacts can be added, but not renamed or removed. Room bookmarks are

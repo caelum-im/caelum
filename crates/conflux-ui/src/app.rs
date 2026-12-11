@@ -7,8 +7,8 @@ use std::time::Duration;
 use chrono::{Datelike as _, Local, TimeZone as _};
 use conflux_core::{
     Attachment, AttachmentKind, ContactStatus, Conversation, ConversationKind,
-    ConversationSecurity, Features, KeyTrust, Message, MessageKind, MessageState, Protocol,
-    ReplyPreview, format_size, group_fingerprint,
+    ConversationSecurity, DeviceTrust, Features, IdentityTrust, KeyTrust, Message, MessageKind,
+    MessageState, PeerIdentity, Protocol, ReplyPreview, format_size, group_fingerprint,
 };
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, FollowMode, FontWeight, Hsla,
@@ -989,9 +989,11 @@ impl ConfluxApp {
 
     /// Under a one-to-one chat's header: the contact's request to add the
     /// user, or an offer to add them (XMPP).
+    /// `own_verified` says whether this device may verify other people.
     fn render_contact_banner(
         &self,
         conversation: &Conversation,
+        own_verified: bool,
         palette: &Palette,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -1058,6 +1060,19 @@ impl ConfluxApp {
                     ),
                 ],
             )
+        } else if let Some(peer) = conversation
+            .peer
+            .as_ref()
+            .filter(|p| p.trust == IdentityTrust::Changed)
+        {
+            (
+                format!(
+                    "{}'s identity changed since you verified them. Verify them again, or \
+                     withdraw the verification to keep chatting unverified.",
+                    conversation.name
+                ),
+                self.identity_actions(peer, &conversation.name, own_verified, palette, cx),
+            )
         } else if conversation.contact == Some(ContactStatus::NotAdded) {
             let address = conversation.id.0.clone();
             (
@@ -1098,6 +1113,112 @@ impl ConfluxApp {
                 .children(actions)
                 .into_any_element(),
         )
+    }
+
+    /// What can be done about a direct chat peer's identity: verify them,
+    /// once this device is verified, or withdraw a verification their
+    /// changed identity broke.
+    fn identity_actions(
+        &self,
+        peer: &PeerIdentity,
+        name: &str,
+        can_verify: bool,
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Vec<Button> {
+        let mut actions = Vec::new();
+        if peer.trust == IdentityTrust::Changed {
+            let user = peer.user_id.clone();
+            actions.push(button(
+                "identity-withdraw",
+                "Withdraw verification",
+                ButtonKind::Secondary,
+                palette,
+                cx.listener(move |this, _, _, cx| {
+                    let user = user.clone();
+                    this.chat
+                        .update(cx, |chat, _| chat.withdraw_verification(user))
+                }),
+            ));
+        }
+        if can_verify && peer.trust != IdentityTrust::Verified {
+            let (user, name) = (peer.user_id.clone(), name.to_owned());
+            actions.push(button(
+                "identity-verify",
+                if peer.trust == IdentityTrust::Changed {
+                    "Verify again".to_owned()
+                } else {
+                    format!("Verify {name}")
+                },
+                ButtonKind::Primary,
+                palette,
+                cx.listener(move |this, _, _, cx| {
+                    let (user, name) = (user.clone(), name.clone());
+                    this.chat
+                        .update(cx, |chat, cx| chat.verify_user(user, name, cx))
+                }),
+            ));
+        }
+        actions
+    }
+
+    /// The identity panel under a Matrix direct chat's header.
+    fn render_identity(
+        &self,
+        peer: &PeerIdentity,
+        name: &str,
+        own_verified: bool,
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let status = match peer.trust {
+            IdentityTrust::Verified => format!(
+                "You verified {name} ({}). Conflux will warn you if their identity changes.",
+                peer.user_id
+            ),
+            IdentityTrust::Unverified => format!(
+                "{name} ({}) is not verified. Compare emojis with them, in person or on a \
+                 call, to make sure your messages reach them and no one else.",
+                peer.user_id
+            ),
+            IdentityTrust::Changed => format!(
+                "{name}'s identity ({}) changed since you verified them. This happens when \
+                 they reset their encryption, or when someone tries to read their messages.",
+                peer.user_id
+            ),
+        };
+        // A changed identity's banner has the actions already.
+        let actions = if peer.trust == IdentityTrust::Changed {
+            Vec::new()
+        } else {
+            self.identity_actions(peer, name, own_verified, palette, cx)
+        };
+        div()
+            .id("identity-panel")
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap_3()
+            .px_4()
+            .py_3()
+            .border_b_1()
+            .border_color(palette.border)
+            .bg(palette.muted.opacity(0.5))
+            .child(div().text_sm().text_color(palette.foreground).child(status))
+            .when(
+                !own_verified && peer.trust != IdentityTrust::Verified,
+                |d| {
+                    d.child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.muted_foreground)
+                            .child("Verify this device first; then you can verify others."),
+                    )
+                },
+            )
+            .when(!actions.is_empty(), |d| {
+                d.child(div().flex().justify_end().gap_2().children(actions))
+            })
     }
 
     /// The encryption panel under a chat's header: the switch, this
@@ -1285,16 +1406,24 @@ impl ConfluxApp {
         let typing = timeline.and_then(|t| typing_line(&t.typing));
         let security = chat.open_security().cloned();
         let keyboard = self.hooks.keyboard_height();
+        // A Matrix direct chat shows the person's ID rather than the room's.
+        let address = conversation
+            .peer
+            .as_ref()
+            .map_or(conversation.id.0.as_str(), |p| p.user_id.as_str());
         let subtitle = match (conversation.presence, conversation.contact) {
             (Some(presence), _) if conversation.kind == ConversationKind::Direct => {
-                format!("{} · {}", presence.label(), conversation.id)
+                format!("{} · {address}", presence.label())
             }
             (None, Some(ContactStatus::Requested)) => {
-                format!("Contact request sent · {}", conversation.id)
+                format!("Contact request sent · {address}")
             }
-            _ => conversation.id.0.clone(),
+            _ => address.to_owned(),
         };
-        let contact_banner = self.render_contact_banner(&conversation, palette, cx);
+        let own_verified = account
+            .encryption
+            .is_some_and(|e| e.device == DeviceTrust::Verified);
+        let contact_banner = self.render_contact_banner(&conversation, own_verified, palette, cx);
         // Until the user answers an invitation there is nothing to show or
         // send.
         let invited = conversation.invite.clone();
@@ -1424,6 +1553,31 @@ impl ConfluxApp {
                                     .child(subtitle),
                             ),
                     )
+                    .when_some(conversation.peer.as_ref(), |d, peer| {
+                        let (glyph, color, label) = match peer.trust {
+                            IdentityTrust::Verified => {
+                                (Icon::ShieldCheck, palette.foreground, "Verified")
+                            }
+                            IdentityTrust::Unverified => {
+                                (Icon::Shield, palette.muted_foreground, "Not verified")
+                            }
+                            IdentityTrust::Changed => {
+                                (Icon::ShieldAlert, palette.destructive, "Identity changed")
+                            }
+                        };
+                        d.child(icon_button_in(
+                            "identity",
+                            glyph,
+                            18.,
+                            color,
+                            label,
+                            palette,
+                            cx.listener(|this, _, _, cx| {
+                                this.show_security = !this.show_security;
+                                cx.notify();
+                            }),
+                        ))
+                    })
                     .when_some(security.as_ref(), |d, security| {
                         let (glyph, color) = if security.enabled {
                             (Icon::Lock, palette.foreground)
@@ -1448,6 +1602,18 @@ impl ConfluxApp {
             .when_some(security.filter(|_| self.show_security), |d, security| {
                 d.child(self.render_encryption(security, &conversation.name, palette, cx))
             })
+            .when_some(
+                conversation.peer.clone().filter(|_| self.show_security),
+                |d, peer| {
+                    d.child(self.render_identity(
+                        &peer,
+                        &conversation.name,
+                        own_verified,
+                        palette,
+                        cx,
+                    ))
+                },
+            )
             .child(
                 div()
                     .relative()
