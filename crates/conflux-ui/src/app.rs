@@ -15,11 +15,14 @@ use gpui_base::input::{InputEvent, InputState, TextareaState};
 use gpui_base::{Button, v_virtual_list};
 
 use crate::PlatformHooks;
+use crate::icons::{Icon, icon};
 use crate::login::LoginView;
 use crate::security::SecurityPanel;
 use crate::state::{ChatEvent, ChatState, Connection};
 use crate::theme::Palette;
-use crate::widgets::{ButtonKind, avatar, badge, button, composer_field, icon_button, text_field};
+use crate::widgets::{
+    ButtonKind, avatar, badge, button, composer_field, icon_button, icon_button_in, text_field,
+};
 
 /// Windows narrower than this use the stacked phone layout.
 const WIDE_LAYOUT: f32 = 720.;
@@ -285,14 +288,15 @@ impl ConfluxApp {
             );
         }
         rail.child(
-            icon_button(
+            icon_button_in(
                 "add-account",
-                "+",
+                Icon::Plus,
+                22.,
+                palette.foreground,
                 "Add account",
                 palette,
                 cx.listener(|this, _, window, cx| this.start_adding_account(window, cx)),
             )
-            .text_xl()
             .size(px(44.))
             .rounded_full()
             .bg(palette.background),
@@ -389,7 +393,7 @@ impl ConfluxApp {
                             )
                             .child(icon_button(
                                 "join",
-                                "#",
+                                Icon::Hash,
                                 "Join a room",
                                 palette,
                                 cx.listener(|this, _, window, cx| {
@@ -402,7 +406,7 @@ impl ConfluxApp {
                             ))
                             .child(icon_button(
                                 "sign-out",
-                                "⏻",
+                                Icon::SignOut,
                                 "Sign out",
                                 palette,
                                 cx.listener(|this, _, _, cx| {
@@ -553,9 +557,11 @@ impl ConfluxApp {
             );
         }
         strip.child(
-            icon_button(
+            icon_button_in(
                 "strip-add",
-                "+",
+                Icon::Plus,
+                16.,
+                palette.foreground,
                 "Add account",
                 palette,
                 cx.listener(|this, _, window, cx| this.start_adding_account(window, cx)),
@@ -630,12 +636,7 @@ impl ConfluxApp {
                                 .child(conversation.name.clone()),
                         )
                         .when(conversation.encrypted, |d| {
-                            d.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(palette.muted_foreground)
-                                    .child("🔒"),
-                            )
+                            d.child(icon(Icon::Lock, 12., palette.muted_foreground))
                         }),
                 )
                 .child(
@@ -664,6 +665,7 @@ impl ConfluxApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let send_hover = palette.primary.opacity(0.85);
         let chat = self.chat.read(cx);
         let Some(account) = chat.active() else {
             return self
@@ -706,7 +708,7 @@ impl ConfluxApp {
                     .when(narrow, |d| {
                         d.child(icon_button(
                             "back",
-                            "←",
+                            Icon::Back,
                             "Back",
                             palette,
                             cx.listener(|this, _, _, cx| this.back(cx)),
@@ -791,9 +793,11 @@ impl ConfluxApp {
                     .border_color(palette.border)
                     .child(composer_field(&self.composer, palette, window, cx))
                     .child(
-                        icon_button(
+                        icon_button_in(
                             "send",
-                            "➤",
+                            Icon::Send,
+                            18.,
+                            palette.primary_foreground,
                             "Send",
                             palette,
                             cx.listener(|this, _, window, cx| this.send(window, cx)),
@@ -801,7 +805,7 @@ impl ConfluxApp {
                         .size(px(40.))
                         .rounded_full()
                         .bg(palette.primary)
-                        .text_color(palette.primary_foreground),
+                        .hover(move |s| s.bg(send_hover)),
                     ),
             )
             .into_any_element()
@@ -895,10 +899,13 @@ impl ConfluxApp {
                             div()
                                 .flex()
                                 .justify_end()
+                                .items_center()
                                 .gap_1()
                                 .text_xs()
                                 .opacity(0.7)
-                                .when(message.encrypted, |d| d.child("🔒"))
+                                .when(message.encrypted, |d| {
+                                    d.child(icon(Icon::Lock, 11., bubble_fg))
+                                })
                                 .child(meta),
                         ),
                 ),
@@ -918,14 +925,21 @@ impl ConfluxApp {
             .child(text)
     }
 
-    fn render_error(&self, palette: &Palette, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    /// The error banner. It floats over the content, so it keeps clear of
+    /// the status bar itself, and wraps to the window's width.
+    fn render_error(
+        &self,
+        palette: &Palette,
+        insets: crate::Insets,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
         let error = self.chat.read(cx).error.clone()?;
         Some(
             div()
                 .absolute()
-                .top_3()
-                .left_0()
-                .right_0()
+                .top(px(insets.top + 12.))
+                .left(px(insets.left))
+                .right(px(insets.right))
                 .flex()
                 .justify_center()
                 .px_3()
@@ -935,6 +949,7 @@ impl ConfluxApp {
                         .flex()
                         .items_center()
                         .gap_3()
+                        .w_full()
                         .max_w(px(560.))
                         .px_4()
                         .py_2()
@@ -943,16 +958,17 @@ impl ConfluxApp {
                         .text_color(palette.destructive_foreground)
                         .text_sm()
                         .shadow_md()
-                        .child(div().flex_1().child(error))
+                        .child(div().flex_1().min_w_0().child(error))
                         .child(
                             div()
                                 .id("error-dismiss")
+                                .flex_none()
+                                .p_1()
                                 .cursor_pointer()
-                                .font_weight(FontWeight::BOLD)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.chat.update(cx, |chat, cx| chat.dismiss_error(cx));
                                 }))
-                                .child("✕"),
+                                .child(icon(Icon::Close, 16., palette.destructive_foreground)),
                         ),
                 ),
         )
@@ -1008,7 +1024,7 @@ impl Render for ConfluxApp {
             .pr(px(insets.right))
             .child(div().flex_1().min_h_0().child(content))
             .when(has_accounts, |d| d.child(self.security.clone()))
-            .children(self.render_error(&palette, cx))
+            .children(self.render_error(&palette, insets, cx))
     }
 }
 

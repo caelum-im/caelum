@@ -6,6 +6,7 @@
 //! [`PlatformHooks`], so this crate does not depend on gpui-mobile.
 
 mod app;
+mod icons;
 mod keys;
 mod login;
 mod security;
@@ -19,6 +20,7 @@ use conflux_core::Storage;
 use gpui::{App, AppContext as _, Bounds, WindowBounds, WindowOptions, px, size};
 
 pub use app::ConfluxApp;
+pub use icons::Assets;
 pub use state::ChatState;
 
 #[cfg(feature = "demo")]

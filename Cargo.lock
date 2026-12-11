@@ -1490,6 +1490,7 @@ dependencies = [
  "gpui-pre-wgpu",
  "log",
  "tempfile",
+ "usvg",
 ]
 
 [[package]]

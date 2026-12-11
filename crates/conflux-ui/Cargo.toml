@@ -30,6 +30,8 @@ gpui = { workspace = true, features = ["test-support"] }
 gpui_platform = { workspace = true, features = ["test-support"] }
 gpui_wgpu = { package = "gpui-pre-wgpu", version = "=0.3.12", features = ["test-support"] }
 tempfile = "3"
+# The SVG parser GPUI uses, to check the icons.
+usvg = "0.46"
 
 [[example]]
 name = "screenshots"

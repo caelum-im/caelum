@@ -8,6 +8,7 @@ use gpui::{
 use gpui_base::input::{Input, InputState, Textarea, TextareaState};
 use gpui_base::{Button, InputBase};
 
+use crate::icons::{self, Icon};
 use crate::theme::Palette;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -66,9 +67,31 @@ pub fn button(
 }
 
 /// A square icon-sized button with a short glyph label.
+/// A square button showing `icon` in the foreground color.
 pub fn icon_button(
     id: impl Into<ElementId>,
-    glyph: &'static str,
+    icon: Icon,
+    accessibility: &'static str,
+    palette: &Palette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Button {
+    icon_button_in(
+        id,
+        icon,
+        18.,
+        palette.foreground,
+        accessibility,
+        palette,
+        on_click,
+    )
+}
+
+/// [`icon_button`] with the icon's size and color given.
+pub fn icon_button_in(
+    id: impl Into<ElementId>,
+    icon: Icon,
+    icon_size: f32,
+    color: Hsla,
     accessibility: &'static str,
     palette: &Palette,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -86,7 +109,7 @@ pub fn icon_button(
         .cursor_pointer()
         .hover(move |s| s.bg(hover))
         .on_click(on_click)
-        .child(glyph)
+        .child(icons::icon(icon, icon_size, color))
 }
 
 /// A labelled single-line text field.

@@ -16,14 +16,19 @@ fn main() -> anyhow::Result<()> {
     let storage = Storage::new(&root, true)?;
     log::info!("data directory: {}", root.display());
 
-    gpui_platform::application().run(move |cx| {
-        conflux_ui::init(cx);
-        if let Err(e) =
-            conflux_ui::open_main_window(storage, conflux_ui::PlatformHooks::default(), false, cx)
-        {
-            log::error!("cannot open window: {e:#}");
-            cx.quit();
-        }
-    });
+    gpui_platform::application()
+        .with_assets(conflux_ui::Assets)
+        .run(move |cx| {
+            conflux_ui::init(cx);
+            if let Err(e) = conflux_ui::open_main_window(
+                storage,
+                conflux_ui::PlatformHooks::default(),
+                false,
+                cx,
+            ) {
+                log::error!("cannot open window: {e:#}");
+                cx.quit();
+            }
+        });
     Ok(())
 }

@@ -1,4 +1,4 @@
-//! Recovery and device verification against a real homeserver.
+//! Recovery, device verification and history against a real homeserver.
 //!
 //! These tests need a homeserver with open registration, so they are ignored
 //! by default. Run them against one with
@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use async_channel::Receiver;
 use conflux_core::{
-    AccountId, BackendCommand, BackendEvent, DeviceTrust, LoginRequest, Protocol, RecoveryStatus,
-    StartMode, Storage, VerificationStage, account_channels,
+    AccountId, BackendCommand, BackendEvent, ConversationId, DeviceTrust, LoginRequest, Protocol,
+    RecoveryStatus, StartMode, Storage, VerificationStage, account_channels,
 };
 use futures_util::StreamExt as _;
 use matrix_sdk::Client;
@@ -501,5 +501,49 @@ async fn mismatched_emojis_cancel_the_verification() {
         })
         .await;
     assert!(reason.contains("did not match"), "{reason}");
+    conflux.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs CONFLUX_TEST_HOMESERVER"]
+async fn a_room_without_messages_reaches_the_start_of_history() {
+    let hs = homeserver();
+    let user = unique("history");
+    register(&hs, &user).await;
+    let other = OtherDevice::sign_in(&hs, &user).await;
+    let room = other
+        .client
+        .create_room(Default::default())
+        .await
+        .unwrap()
+        .room_id()
+        .to_owned();
+    let id = ConversationId(room.to_string());
+
+    let conflux = Conflux::sign_in(&hs, &user);
+    conflux
+        .expect("the room", |e| match e {
+            BackendEvent::ConversationsReset(list) if list.iter().any(|c| c.id == id) => Some(()),
+            BackendEvent::ConversationUpserted(c) if c.id == id => Some(()),
+            _ => None,
+        })
+        .await;
+    conflux
+        .handle
+        .send(BackendCommand::OpenConversation(id.clone()));
+    conflux.handle.send(BackendCommand::LoadOlder(id.clone()));
+    conflux
+        .expect("start of history", |e| match e {
+            BackendEvent::HistoryExhausted(c) if *c == id => Some(()),
+            BackendEvent::TimelineReset {
+                conversation,
+                messages,
+            } if *conversation == id => {
+                assert!(messages.is_empty(), "the room has no messages");
+                None
+            }
+            _ => None,
+        })
+        .await;
     conflux.stop().await;
 }

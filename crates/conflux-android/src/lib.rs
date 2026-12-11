@@ -47,12 +47,14 @@ mod android {
 
         // Blocks until the activity is destroyed. The closure runs once the
         // native window exists.
-        Application::with_platform(shared.into_rc()).run(move |cx: &mut App| {
-            conflux_ui::init(cx);
-            if let Err(e) = conflux_ui::open_main_window(storage, hooks(), true, cx) {
-                log::error!("cannot open window: {e:#}");
-            }
-        });
+        Application::with_platform(shared.into_rc())
+            .with_assets(conflux_ui::Assets)
+            .run(move |cx: &mut App| {
+                conflux_ui::init(cx);
+                if let Err(e) = conflux_ui::open_main_window(storage, hooks(), true, cx) {
+                    log::error!("cannot open window: {e:#}");
+                }
+            });
     }
 
     /// Called by `im.conflux.app.ConfluxActivity` on the UI thread whenever

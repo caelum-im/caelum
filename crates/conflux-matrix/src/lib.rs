@@ -40,6 +40,8 @@ use tokio::task::JoinHandle;
 const ROOM_PAGE_SIZE: usize = 200;
 /// Events requested per "load older" step.
 const BACK_PAGINATION: u16 = 30;
+/// Pages fetched at most for one "load older" that turns up no messages.
+const MAX_EMPTY_PAGES: usize = 10;
 
 /// Runs one Matrix account until it logs out, shuts down or the UI goes away.
 pub async fn run(ctx: BackendContext) {
@@ -357,13 +359,22 @@ impl Session {
                 let timeline = self.timeline(&id).await?;
                 let events = self.ctx.events.clone();
                 tokio::spawn(async move {
-                    match timeline.paginate_backwards(BACK_PAGINATION).await {
-                        Ok(true) => {
-                            events.send(BackendEvent::HistoryExhausted(id));
-                        }
-                        Ok(false) => {}
-                        Err(e) => {
-                            events.error(format!("Loading history failed: {e}"));
+                    // A page can hold only state events, such as a new
+                    // room's setup. Keep going until a message shows up, or
+                    // the view stays empty without being at the start.
+                    let before = message_count(&timeline).await;
+                    for _ in 0..MAX_EMPTY_PAGES {
+                        match timeline.paginate_backwards(BACK_PAGINATION).await {
+                            Ok(true) => {
+                                events.send(BackendEvent::HistoryExhausted(id));
+                                return;
+                            }
+                            Ok(false) if message_count(&timeline).await > before => return,
+                            Ok(false) => {}
+                            Err(e) => {
+                                events.error(format!("Loading history failed: {e}"));
+                                return;
+                            }
                         }
                     }
                 });
@@ -589,6 +600,15 @@ fn recovery_error(error: &RecoveryError) -> String {
             .into(),
         other => other.to_string(),
     }
+}
+
+async fn message_count(timeline: &Timeline) -> usize {
+    timeline
+        .items()
+        .await
+        .iter()
+        .filter(|item| convert::message(item).is_some())
+        .count()
 }
 
 fn send_timeline(

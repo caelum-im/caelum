@@ -159,9 +159,10 @@ fn main() -> anyhow::Result<()> {
     std::fs::create_dir_all(&out)?;
     for shot in SHOTS {
         let text_system = Arc::new(gpui_wgpu::CosmicTextSystem::new("Noto Sans"));
-        let mut cx = HeadlessAppContext::with_platform(text_system, Arc::new(()), || {
-            gpui_platform::current_headless_renderer()
-        });
+        let mut cx =
+            HeadlessAppContext::with_platform(text_system, Arc::new(conflux_ui::Assets), || {
+                gpui_platform::current_headless_renderer()
+            });
         let data = tempfile::tempdir()?;
         let storage = Storage::new(data.path(), false)?;
         cx.update(|cx| {
