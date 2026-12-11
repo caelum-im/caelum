@@ -35,7 +35,7 @@ use matrix_sdk::ruma::events::room::message::{
     MessageType, RoomMessageEventContent, RoomMessageEventContentWithoutRelation,
 };
 use matrix_sdk::ruma::{OwnedRoomId, OwnedUserId, RoomOrAliasId, UInt, UserId};
-use matrix_sdk::{Client, Room};
+use matrix_sdk::{Client, Room, RoomState};
 use matrix_sdk_ui::room_list_service::filters::new_filter_non_left;
 use matrix_sdk_ui::sync_service::{self, SyncService};
 use matrix_sdk_ui::timeline::{
@@ -204,6 +204,9 @@ struct Session {
     /// Verification requests other devices sent to this one.
     incoming: mpsc::UnboundedReceiver<VerificationRequest>,
     incoming_handler: EventHandlerHandle,
+    /// Rooms the user is invited to and has open in the UI, which get a
+    /// timeline once joined.
+    open_invites: HashSet<ConversationId>,
 }
 
 impl Session {
@@ -239,6 +242,7 @@ impl Session {
             verification: None,
             incoming,
             incoming_handler,
+            open_invites: HashSet::new(),
         })
     }
 
@@ -268,6 +272,9 @@ impl Session {
         controller.set_filter(Box::new(new_filter_non_left()));
         let mut room_stream = pin!(room_stream);
         let mut rooms: Vector<matrix_sdk_ui::room_list_service::RoomListItem> = Vector::new();
+        // What each invitation says. Read again on each change, as an
+        // invitation's state may sync after the room is listed.
+        let mut invites: HashMap<OwnedRoomId, convert::InviteInfo> = HashMap::new();
 
         loop {
             tokio::select! {
@@ -276,7 +283,17 @@ impl Session {
                     for diff in diffs {
                         diff.apply(&mut rooms);
                     }
-                    let list = rooms.iter().map(|r| convert::conversation(r)).collect();
+                    invites.clear();
+                    for room in rooms.iter() {
+                        if room.state() == RoomState::Invited {
+                            let info = convert::InviteInfo::of(room).await;
+                            invites.insert(room.room_id().to_owned(), info);
+                        }
+                    }
+                    let list = rooms
+                        .iter()
+                        .map(|r| convert::conversation(r, invites.get(r.room_id())))
+                        .collect();
                     if !events.send(BackendEvent::ConversationsReset(list)) {
                         break;
                     }
@@ -351,12 +368,32 @@ impl Session {
 
     async fn handle(&mut self, command: BackendCommand) -> Result<()> {
         match command {
+            // An invited room has no timeline until the user joins.
+            BackendCommand::OpenConversation(id) if self.is_invite(&id) => {
+                self.ctx.events.send(BackendEvent::TimelineReset {
+                    conversation: id.clone(),
+                    messages: Vec::new(),
+                });
+                self.ctx
+                    .events
+                    .send(BackendEvent::HistoryExhausted(id.clone()));
+                self.open_invites.insert(id);
+            }
+            BackendCommand::LoadOlder(id) | BackendCommand::MarkRead(id) if self.is_invite(&id) => {
+            }
+            BackendCommand::SetTyping { conversation, .. } if self.is_invite(&conversation) => {}
             BackendCommand::OpenConversation(id) => self.open(id).await?,
             BackendCommand::CloseConversation(id) => {
+                self.open_invites.remove(&id);
                 if let Some(open) = self.timelines.remove(&id) {
                     open.task.abort();
                 }
             }
+            BackendCommand::AnswerInvite {
+                conversation,
+                accept,
+            } => self.answer_invite(conversation, accept).await?,
+            BackendCommand::AddContact(address) => self.start_direct_chat(&address).await?,
             BackendCommand::SendText {
                 conversation,
                 body,
@@ -534,7 +571,12 @@ impl Session {
             BackendCommand::Join(target) => {
                 let target = <&RoomOrAliasId>::try_from(target.trim())
                     .map_err(|_| anyhow!("not a room ID or alias: {target}"))?;
-                self.client.join_room_by_id_or_alias(target, &[]).await?;
+                let room = self.client.join_room_by_id_or_alias(target, &[]).await?;
+                self.ctx
+                    .events
+                    .send(BackendEvent::ConversationReady(ConversationId(
+                        room.room_id().to_string(),
+                    )));
             }
             BackendCommand::Recover(key) => {
                 let client = self.client.clone();
@@ -601,7 +643,6 @@ impl Session {
             // goes through verification instead. Matrix has no contact list.
             BackendCommand::SetEncryption { .. }
             | BackendCommand::SetKeyTrust { .. }
-            | BackendCommand::AddContact(_)
             | BackendCommand::AnswerContactRequest { .. } => {}
             BackendCommand::Logout | BackendCommand::Shutdown => unreachable!(),
         }
@@ -662,6 +703,51 @@ impl Session {
         if let Err(e) = saved {
             log::error!("saving refreshed session: {e:#}");
         }
+    }
+
+    fn is_invite(&self, id: &ConversationId) -> bool {
+        self.room(id)
+            .is_ok_and(|room| room.state() == RoomState::Invited)
+    }
+
+    /// Joins a room the user was invited to, or declines the invitation.
+    async fn answer_invite(&mut self, id: ConversationId, accept: bool) -> Result<()> {
+        let room = self.room(&id)?;
+        if !accept {
+            self.open_invites.remove(&id);
+            room.leave().await.context("declining the invitation")?;
+            return Ok(());
+        }
+        room.join().await.context("joining")?;
+        if self.open_invites.remove(&id) {
+            self.open(id.clone()).await?;
+        }
+        self.ctx.events.send(BackendEvent::ConversationReady(id));
+        Ok(())
+    }
+
+    /// Opens the direct chat with a user, creating it (and inviting them)
+    /// if there is none.
+    async fn start_direct_chat(&mut self, address: &str) -> Result<()> {
+        let user = <&UserId>::try_from(address.trim())
+            .map_err(|_| anyhow!("enter a user ID like @friend:example.org"))?;
+        if Some(user) == self.client.user_id() {
+            anyhow::bail!("that is your own user ID");
+        }
+        let room = match self.client.get_dm_room(user) {
+            Some(room) => room,
+            None => self
+                .client
+                .create_dm(user)
+                .await
+                .with_context(|| format!("starting a chat with {user}"))?,
+        };
+        self.ctx
+            .events
+            .send(BackendEvent::ConversationReady(ConversationId(
+                room.room_id().to_string(),
+            )));
+        Ok(())
     }
 
     fn room(&self, id: &ConversationId) -> Result<Room> {

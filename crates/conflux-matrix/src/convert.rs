@@ -3,20 +3,49 @@
 use std::sync::Arc;
 
 use conflux_core::{
-    Attachment, AttachmentKind, Conversation, ConversationKind, Message, MessageKind, MessageState,
-    Reaction, ReplyPreview,
+    Attachment, AttachmentKind, Conversation, ConversationKind, Invite, Message, MessageKind,
+    MessageState, Reaction, ReplyPreview,
 };
-use matrix_sdk::Room;
 use matrix_sdk::media::{MediaFormat, MediaRequestParameters, MediaThumbnailSettings};
 use matrix_sdk::ruma::events::room::MediaSource;
 use matrix_sdk::ruma::events::room::message::MessageType;
 use matrix_sdk::ruma::{OwnedEventId, UInt, UserId};
+use matrix_sdk::{Room, RoomState};
 use matrix_sdk_ui::timeline::{
     EventSendState, EventTimelineItem, MsgLikeKind, Profile, TimelineDetails, TimelineItem,
     TimelineItemContent,
 };
 
-pub fn conversation(room: &Room) -> Conversation {
+/// What an invitation says, read once from the store.
+#[derive(Clone, Debug, Default)]
+pub struct InviteInfo {
+    pub inviter: Option<String>,
+    /// The inviter marked it a direct chat.
+    pub direct: bool,
+}
+
+impl InviteInfo {
+    pub async fn of(room: &Room) -> Self {
+        let inviter = match room.invite_details().await {
+            Ok(invite) => Some(
+                invite
+                    .inviter
+                    .map(|member| member.name().to_owned())
+                    .unwrap_or_else(|| invite.inviter_id.to_string()),
+            ),
+            Err(e) => {
+                log::warn!("invitation to {}: {e}", room.room_id());
+                None
+            }
+        };
+        let direct = room.is_direct().await.unwrap_or(false);
+        Self { inviter, direct }
+    }
+}
+
+/// A room as a conversation. `invite` says what its invitation says, for a
+/// room the user is invited to.
+pub fn conversation(room: &Room, invite: Option<&InviteInfo>) -> Conversation {
     let name = room
         .cached_display_name()
         .map(|n| n.to_string())
@@ -31,6 +60,15 @@ pub fn conversation(room: &Room) -> Conversation {
     c.unread = room.num_unread_messages();
     c.last_activity_ms = room.latest_event_timestamp().map(|ts| i64::from(ts.0));
     c.encrypted = room.encryption_state().is_encrypted();
+    if room.state() == RoomState::Invited {
+        let invite = invite.cloned().unwrap_or_default();
+        if invite.direct {
+            c.kind = ConversationKind::Direct;
+        }
+        c.invite = Some(Invite {
+            inviter: invite.inviter,
+        });
+    }
     c
 }
 

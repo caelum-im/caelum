@@ -127,9 +127,9 @@ pub struct ChatState {
     /// Whether the window has focus (on Android: the app is in front).
     /// Messages count as read only while it does.
     window_active: bool,
-    /// A contact just added, by account and address as typed, whose
-    /// conversation opens once the backend lists it.
-    open_when_listed: Option<(AccountId, String)>,
+    /// A conversation the backend reported ready, which opens once it is
+    /// listed.
+    open_when_listed: Option<(AccountId, ConversationId)>,
     /// Image previews of the open conversation's messages, by message id.
     previews: HashMap<String, Preview>,
     _pump: Task<()>,
@@ -531,12 +531,68 @@ impl ChatState {
         }
     }
 
-    /// Adds a contact to the active account, and opens the conversation
-    /// with them once the backend lists it (XMPP).
+    /// Adds a contact (XMPP) or starts a direct chat (Matrix) on the
+    /// active account. The backend reports the conversation ready.
     pub fn add_contact(&mut self, address: String) {
         if let Some(account) = self.active() {
-            account.send(BackendCommand::AddContact(address.clone()));
-            self.open_when_listed = Some((account.id.clone(), address));
+            account.send(BackendCommand::AddContact(address));
+        }
+    }
+
+    /// Joins or declines the open conversation's invitation.
+    pub fn answer_invite(&mut self, accept: bool) {
+        let Some(conversation) = self.active_conversation.clone() else {
+            return;
+        };
+        if let Some(account) = self.active() {
+            account.send(BackendCommand::AnswerInvite {
+                conversation,
+                accept,
+            });
+        }
+    }
+
+    /// Opens the conversation the backend reported ready, once it is listed
+    /// and its account is the active one.
+    fn open_ready_conversation(&mut self, cx: &mut Context<Self>) {
+        let Some((account_id, conversation)) = self.open_when_listed.clone() else {
+            return;
+        };
+        let listed = self
+            .account(&account_id)
+            .is_some_and(|a| a.conversations.get(&conversation).is_some());
+        if !listed {
+            return;
+        }
+        self.open_when_listed = None;
+        if self.active_account.as_ref() == Some(&account_id) {
+            self.open_conversation(conversation, cx);
+        }
+    }
+
+    /// After the user joined conversations they were invited to: their
+    /// timelines start over, so history can load, and the open one loads it.
+    fn joined_from_invites(&mut self, account_id: &AccountId, invited: Vec<ConversationId>) {
+        let active = (self.active_account.as_ref() == Some(account_id))
+            .then(|| self.active_conversation.clone())
+            .flatten();
+        let Some(account) = self.account_mut(account_id) else {
+            return;
+        };
+        for id in invited {
+            if account
+                .conversations
+                .get(&id)
+                .is_none_or(|c| c.invite.is_some())
+            {
+                continue;
+            }
+            let timeline = account.timelines.entry(id.clone());
+            timeline.at_start = false;
+            if active.as_ref() == Some(&id) && account.protocol == Protocol::Matrix {
+                timeline.loading_older = true;
+                account.send(BackendCommand::LoadOlder(id));
+            }
         }
     }
 
@@ -785,28 +841,23 @@ impl ChatState {
             BackendEvent::Disconnected(reason) => account.connection = Connection::Offline(reason),
             BackendEvent::ConversationsReset(list) => {
                 account.connection = Connection::Online;
+                let invited = invited(account);
                 account.conversations.reset(list);
+                self.joined_from_invites(&id, invited);
+                self.open_ready_conversation(cx);
+            }
+            BackendEvent::ConversationReady(conversation) => {
+                self.open_when_listed = Some((id.clone(), conversation));
+                self.open_ready_conversation(cx);
             }
             BackendEvent::ConversationUpserted(mut conversation) => {
                 if is_active && active_conversation.as_ref() == Some(&conversation.id) {
                     conversation.unread = 0;
                 }
-                let listed = conversation.id.clone();
+                let invited = invited(account);
                 account.conversations.upsert(conversation);
-                // The backend's address is normalized; what was typed may
-                // differ in case.
-                let added = self
-                    .open_when_listed
-                    .as_ref()
-                    .is_some_and(|(account, address)| {
-                        *account == id && listed.0.eq_ignore_ascii_case(address.trim())
-                    });
-                if added {
-                    self.open_when_listed = None;
-                    if is_active {
-                        self.open_conversation(listed, cx);
-                    }
-                }
+                self.joined_from_invites(&id, invited);
+                self.open_ready_conversation(cx);
             }
             BackendEvent::ConversationRemoved(conversation) => {
                 account.conversations.remove(&conversation);
@@ -899,6 +950,17 @@ impl ChatState {
             BackendEvent::LoggedOut => self.remove_account(&id),
         }
     }
+}
+
+/// The account's conversations with an invitation not yet answered.
+fn invited(account: &Account) -> Vec<ConversationId> {
+    account
+        .conversations
+        .items()
+        .iter()
+        .filter(|c| c.invite.is_some())
+        .map(|c| c.id.clone())
+        .collect()
 }
 
 #[cfg(test)]
@@ -1025,45 +1087,107 @@ mod tests {
         });
     }
 
+    fn listed(jid: &str) -> BackendEvent {
+        BackendEvent::ConversationUpserted(conflux_core::Conversation::new(
+            jid,
+            jid,
+            conflux_core::ConversationKind::Direct,
+        ))
+    }
+
     #[gpui::test]
-    fn an_added_contact_opens_once_listed(cx: &mut TestAppContext) {
+    fn a_ready_conversation_opens_once_listed(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let storage = Storage::new(dir.path(), false).unwrap();
         let chat = cx.new(|cx| ChatState::new(storage, cx));
         chat.update(cx, |chat, cx| {
             let (id, commands) =
                 chat.add_offline_account(Protocol::Xmpp, "me@example.net", vec![], cx);
-            chat.add_contact(" Romeo@Example.net ".into());
+            chat.add_contact("Romeo@Example.net".into());
             assert!(matches!(
                 commands.try_recv(),
-                Ok(BackendCommand::AddContact(address)) if address == " Romeo@Example.net "
+                Ok(BackendCommand::AddContact(address)) if address == "Romeo@Example.net"
             ));
-            // Another conversation changing opens nothing.
-            let listed = |jid: &str| {
-                BackendEvent::ConversationUpserted(conflux_core::Conversation::new(
-                    jid,
-                    jid,
-                    conflux_core::ConversationKind::Direct,
-                ))
-            };
+            // Reported ready before it is listed: it opens once listed, and
+            // another conversation changing opens nothing.
+            let romeo = ConversationId("romeo@example.net".into());
+            chat.apply(
+                id.clone(),
+                BackendEvent::ConversationReady(romeo.clone()),
+                cx,
+            );
+            assert_eq!(chat.active_conversation, None);
             chat.apply(id.clone(), listed("juliet@example.net"), cx);
             assert_eq!(chat.active_conversation, None);
-            // The backend lists the contact under its normalized address.
             chat.apply(id.clone(), listed("romeo@example.net"), cx);
-            let romeo = ConversationId("romeo@example.net".into());
             assert_eq!(chat.active_conversation, Some(romeo.clone()));
             // Once only.
             chat.close_conversation(cx);
             chat.apply(id.clone(), listed("romeo@example.net"), cx);
             assert_eq!(chat.active_conversation, None);
+            // Ready when listed already: it opens at once.
+            let juliet = ConversationId("juliet@example.net".into());
+            chat.apply(
+                id.clone(),
+                BackendEvent::ConversationReady(juliet.clone()),
+                cx,
+            );
+            assert_eq!(chat.active_conversation, Some(juliet.clone()));
 
-            chat.open_conversation(romeo.clone(), cx);
             while commands.try_recv().is_ok() {}
             chat.answer_contact_request(true);
             assert!(matches!(
                 commands.try_recv(),
                 Ok(BackendCommand::AnswerContactRequest { conversation, accept: true })
-                    if conversation == romeo
+                    if conversation == juliet
+            ));
+            chat.answer_invite(false);
+            assert!(matches!(
+                commands.try_recv(),
+                Ok(BackendCommand::AnswerInvite { conversation, accept: false })
+                    if conversation == juliet
+            ));
+        });
+    }
+
+    #[gpui::test]
+    fn a_joined_invitation_loads_its_history(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path(), false).unwrap();
+        let chat = cx.new(|cx| ChatState::new(storage, cx));
+        chat.update(cx, |chat, cx| {
+            let room = ConversationId("!room:example.org".into());
+            let mut invited = conflux_core::Conversation::new(
+                room.0.clone(),
+                "Room",
+                conflux_core::ConversationKind::Group,
+            );
+            invited.invite = Some(conflux_core::Invite {
+                inviter: Some("Ana".into()),
+            });
+            let (id, commands) = chat.add_offline_account(
+                Protocol::Matrix,
+                "@me:example.org",
+                vec![BackendEvent::ConversationsReset(vec![invited.clone()])],
+                cx,
+            );
+            chat.open_conversation(room.clone(), cx);
+            // What the backend answers for an invitation.
+            chat.apply(id.clone(), BackendEvent::HistoryExhausted(room.clone()), cx);
+            while commands.try_recv().is_ok() {}
+
+            let mut joined = invited;
+            joined.invite = None;
+            chat.apply(
+                id.clone(),
+                BackendEvent::ConversationsReset(vec![joined]),
+                cx,
+            );
+            let timeline = chat.account(&id).unwrap().timelines.get(&room).unwrap();
+            assert!(!timeline.at_start && timeline.loading_older);
+            assert!(matches!(
+                commands.try_recv(),
+                Ok(BackendCommand::LoadOlder(c)) if c == room
             ));
         });
     }

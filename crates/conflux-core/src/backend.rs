@@ -34,6 +34,10 @@ pub enum BackendEvent {
     /// Insert or update one conversation.
     ConversationUpserted(Conversation),
     ConversationRemoved(ConversationId),
+    /// A conversation the user asked for is ready: a contact added, a
+    /// direct chat started, a room joined or an invitation accepted. The UI
+    /// opens it once it is listed.
+    ConversationReady(ConversationId),
     /// Replace a conversation's timeline, already in display order.
     TimelineReset {
         conversation: ConversationId,
@@ -154,11 +158,17 @@ pub enum BackendCommand {
     MarkRead(ConversationId),
     /// Join a Matrix room (id or alias) or an XMPP MUC (bare JID).
     Join(String),
-    /// Add a contact by address, asking to see their presence (XMPP).
+    /// Add a contact by address, asking to see their presence (XMPP), or
+    /// start a direct chat with a user, reusing one there is (Matrix).
     AddContact(String),
     /// Accept or decline a contact's request to add the user (XMPP).
     /// Accepting also asks to add them back.
     AnswerContactRequest {
+        conversation: ConversationId,
+        accept: bool,
+    },
+    /// Join a conversation the user was invited to, or decline.
+    AnswerInvite {
         conversation: ConversationId,
         accept: bool,
     },

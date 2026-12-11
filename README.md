@@ -25,6 +25,8 @@ and Android. Written in Rust with [GPUI](https://www.gpui.rs/),
   - Password login.
   - Simplified Sliding Sync (MSC4186) room list.
   - Timelines with scroll-back.
+  - Start direct chats by user ID, join rooms by alias or ID, and accept
+    or decline invitations.
   - Markdown sending.
   - Images in the timeline, and sending files and images (encrypted in
     encrypted rooms).

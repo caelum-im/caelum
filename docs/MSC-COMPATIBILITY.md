@@ -34,7 +34,8 @@ because the SDK could.
 | Read receipts (`m.read`) | ✅ | 0.1.0 | Sent when a room is opened, and again when someone else's message arrives while it is open. Once another member's receipt reaches an own message, that message and the ones before it show a blue double tick. |
 | Typing notifications (`m.typing`) | ✅ | 0.1.0 | Shows who is typing in the open room. Sends typing while the composer has text, and stops after 5 s without a keystroke, on send, or when the room closes. |
 | Rich replies (`m.in_reply_to`) | ✅ | 0.1.0 | Shows the quoted sender and text above a reply, and fetches the original when it is not loaded. Reply from a message's actions (tap or click the message). |
-| Room membership | 🟡 | 0.1.0 | Joined rooms are listed. Joins by alias or ID. No invites, leave or knock. |
+| Room membership | 🟡 | 0.1.0 | Joined rooms are listed. Joins by alias or ID. Invitations are listed with who sent them, and can be accepted (joined) or declined (left). No leaving a joined room, inviting others, or knocking. |
+| Direct messages (`m.direct`) | ✅ | 0.1.0 | Starts a direct chat with a user ID, reusing an existing one: an encrypted room with the trusted private chat preset, marked direct. An invitation marked `is_direct` shows as a direct chat. |
 | Media (`m.image`, `m.file`, `m.video`, `m.audio`) | 🟡 | 0.1.0 | Images show in the timeline, from a server thumbnail, or from the sender's thumbnail or the whole file when encrypted. Other files show their name and size and can be saved (not yet on Android). Sending picks a file and uploads it through the send queue, encrypted in encrypted rooms, with the size and an image's dimensions. Not yet: playing video or audio, voice messages, captions on sent files, or thumbnails for sent images. |
 
 ## MSCs

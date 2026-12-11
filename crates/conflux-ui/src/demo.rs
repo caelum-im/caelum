@@ -2,7 +2,7 @@
 
 use conflux_core::{
     Attachment, AttachmentKind, BackendEvent, ContactStatus, Conversation, ConversationId,
-    ConversationKind, ConversationSecurity, DeviceKey, KeyTrust, Message, MessageKind,
+    ConversationKind, ConversationSecurity, DeviceKey, Invite, KeyTrust, Message, MessageKind,
     MessageState, Presence, Protocol, Reaction, ReplyPreview, now_ms,
 };
 use gpui::{App, Entity};
@@ -282,6 +282,18 @@ pub fn populate(chat: &Entity<ChatState>, cx: &mut App) -> ConversationId {
         1,
     );
     design.encrypted = true;
+    let mut film = conversation(
+        "!film:example.org",
+        "Film night",
+        ConversationKind::Group,
+        0,
+        "",
+        20,
+    );
+    film.last_message = None;
+    film.invite = Some(Invite {
+        inviter: Some("Kofi".into()),
+    });
 
     let matrix_events = vec![
         BackendEvent::LoggedIn {
@@ -290,6 +302,7 @@ pub fn populate(chat: &Entity<ChatState>, cx: &mut App) -> ConversationId {
         BackendEvent::ConversationsReset(vec![
             design,
             ana,
+            film,
             conversation(
                 "!rust:example.org",
                 "Rust GUI",

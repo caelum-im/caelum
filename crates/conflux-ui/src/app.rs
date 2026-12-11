@@ -474,6 +474,14 @@ impl ConfluxApp {
     fn toggle_add_box(&mut self, kind: AddBox, window: &mut Window, cx: &mut Context<Self>) {
         self.add_box = (self.add_box != Some(kind)).then_some(kind);
         if self.add_box.is_some() {
+            if kind == AddBox::Contact {
+                let hint = match self.chat.read(cx).active().map(|a| a.protocol) {
+                    Some(Protocol::Matrix) => "@friend:example.org",
+                    _ => "friend@example.org",
+                };
+                self.contact_input
+                    .update(cx, |s, cx| s.set_placeholder(hint, window, cx));
+            }
             self.add_box_input(kind)
                 .update(cx, |s, cx| s.focus(window, cx));
         }
@@ -674,17 +682,18 @@ impl ConfluxApp {
                                             .child(status),
                                     ),
                             )
-                            .when(protocol == Protocol::Xmpp, |d| {
-                                d.child(icon_button(
-                                    "add-contact",
-                                    Icon::UserPlus,
-                                    "Add a contact",
-                                    palette,
-                                    cx.listener(|this, _, window, cx| {
-                                        this.toggle_add_box(AddBox::Contact, window, cx)
-                                    }),
-                                ))
-                            })
+                            .child(icon_button(
+                                "add-contact",
+                                Icon::UserPlus,
+                                match protocol {
+                                    Protocol::Matrix => "Start a chat",
+                                    Protocol::Xmpp => "Add a contact",
+                                },
+                                palette,
+                                cx.listener(|this, _, window, cx| {
+                                    this.toggle_add_box(AddBox::Contact, window, cx)
+                                }),
+                            ))
                             .child(icon_button(
                                 "join",
                                 Icon::Hash,
@@ -762,7 +771,8 @@ impl ConfluxApp {
                         let (label, action) = match (kind, protocol) {
                             (AddBox::Room, Protocol::Matrix) => ("Room ID or alias", "Join"),
                             (AddBox::Room, Protocol::Xmpp) => ("Room address", "Join"),
-                            (AddBox::Contact, _) => ("Contact's address", "Add"),
+                            (AddBox::Contact, Protocol::Matrix) => ("User ID", "Chat"),
+                            (AddBox::Contact, Protocol::Xmpp) => ("Contact's address", "Add"),
                         };
                         d.child(
                             div()
@@ -804,7 +814,7 @@ impl ConfluxApp {
                     } else if protocol == Protocol::Xmpp {
                         "No conversations yet. Add a contact, or join a room with #."
                     } else {
-                        "No conversations yet. Join a room with #."
+                        "No conversations yet. Start a chat, or join a room with #."
                     })
                     .into_any_element()
             } else {
@@ -884,8 +894,14 @@ impl ConfluxApp {
         let selected = chat.active_conversation.as_ref() == Some(&conversation.id);
         let id = conversation.id.clone();
         let hover = palette.accent;
-        let request = conversation.contact_request;
-        let preview = if request {
+        let request = conversation.contact_request || conversation.invite.is_some();
+        let preview = if let Some(invite) = &conversation.invite {
+            match (conversation.kind, &invite.inviter) {
+                (ConversationKind::Direct, _) => "Wants to chat with you".to_owned(),
+                (ConversationKind::Group, Some(inviter)) => format!("Invitation from {inviter}"),
+                (ConversationKind::Group, None) => "Invitation".to_owned(),
+            }
+        } else if conversation.contact_request {
             "Wants to add you as a contact".to_owned()
         } else {
             conversation
@@ -979,7 +995,41 @@ impl ConfluxApp {
         palette: &Palette,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let (text, actions) = if conversation.contact_request {
+        let (text, actions) = if let Some(invite) = &conversation.invite {
+            let answer = |accept: bool| {
+                cx.listener(move |this: &mut Self, _, _, cx| {
+                    this.chat.update(cx, |chat, _| chat.answer_invite(accept))
+                })
+            };
+            let direct = conversation.kind == ConversationKind::Direct;
+            let text = match (&invite.inviter, direct) {
+                (Some(inviter), true) => format!("{inviter} wants to chat with you."),
+                (None, true) => format!("{} wants to chat with you.", conversation.name),
+                (Some(inviter), false) => {
+                    format!("{inviter} invited you to join {}.", conversation.name)
+                }
+                (None, false) => format!("You are invited to join {}.", conversation.name),
+            };
+            (
+                text,
+                vec![
+                    button(
+                        "invite-decline",
+                        "Decline",
+                        ButtonKind::Secondary,
+                        palette,
+                        answer(false),
+                    ),
+                    button(
+                        "invite-accept",
+                        if direct { "Accept" } else { "Join" },
+                        ButtonKind::Primary,
+                        palette,
+                        answer(true),
+                    ),
+                ],
+            )
+        } else if conversation.contact_request {
             let answer = |accept: bool| {
                 cx.listener(move |this: &mut Self, _, _, cx| {
                     this.chat
@@ -1245,6 +1295,9 @@ impl ConfluxApp {
             _ => conversation.id.0.clone(),
         };
         let contact_banner = self.render_contact_banner(&conversation, palette, cx);
+        // Until the user answers an invitation there is nothing to show or
+        // send.
+        let invited = conversation.invite.clone();
         let reply_bar = self.replying_to.as_ref().map(|(_, preview)| {
             div()
                 .flex()
@@ -1410,7 +1463,7 @@ impl ConfluxApp {
                         .size_full()
                         .px_3(),
                     )
-                    .when(loading || empty, |d| {
+                    .when((loading || empty) && invited.is_none(), |d| {
                         let note = if loading {
                             "Loading history…"
                         } else if at_start {
@@ -1452,54 +1505,56 @@ impl ConfluxApp {
                         .child(typing),
                 )
             })
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .p_3()
-                    .pb(px(12. + keyboard))
-                    .flex_none()
-                    .border_t_1()
-                    .border_color(palette.border)
-                    .children(reply_bar)
-                    .children(edit_bar)
-                    .child(
-                        div()
-                            .flex()
-                            .items_end()
-                            .gap_2()
-                            .child(
-                                icon_button_in(
-                                    "attach",
-                                    Icon::Paperclip,
-                                    18.,
-                                    palette.muted_foreground,
-                                    "Send a file",
-                                    palette,
-                                    cx.listener(|this, _, _, cx| this.attach(cx)),
+            .when(invited.is_none(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .p_3()
+                        .pb(px(12. + keyboard))
+                        .flex_none()
+                        .border_t_1()
+                        .border_color(palette.border)
+                        .children(reply_bar)
+                        .children(edit_bar)
+                        .child(
+                            div()
+                                .flex()
+                                .items_end()
+                                .gap_2()
+                                .child(
+                                    icon_button_in(
+                                        "attach",
+                                        Icon::Paperclip,
+                                        18.,
+                                        palette.muted_foreground,
+                                        "Send a file",
+                                        palette,
+                                        cx.listener(|this, _, _, cx| this.attach(cx)),
+                                    )
+                                    .size(px(40.))
+                                    .rounded_full(),
                                 )
-                                .size(px(40.))
-                                .rounded_full(),
-                            )
-                            .child(composer_field(&self.composer, palette, window, cx))
-                            .child(
-                                icon_button_in(
-                                    "send",
-                                    Icon::Send,
-                                    18.,
-                                    palette.primary_foreground,
-                                    "Send",
-                                    palette,
-                                    cx.listener(|this, _, window, cx| this.send(window, cx)),
-                                )
-                                .size(px(40.))
-                                .rounded_full()
-                                .bg(palette.primary)
-                                .hover(move |s| s.bg(send_hover)),
-                            ),
-                    ),
-            )
+                                .child(composer_field(&self.composer, palette, window, cx))
+                                .child(
+                                    icon_button_in(
+                                        "send",
+                                        Icon::Send,
+                                        18.,
+                                        palette.primary_foreground,
+                                        "Send",
+                                        palette,
+                                        cx.listener(|this, _, window, cx| this.send(window, cx)),
+                                    )
+                                    .size(px(40.))
+                                    .rounded_full()
+                                    .bg(palette.primary)
+                                    .hover(move |s| s.bg(send_hover)),
+                                ),
+                        ),
+                )
+            })
             .into_any_element()
     }
 

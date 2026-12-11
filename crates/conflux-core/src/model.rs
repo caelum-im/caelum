@@ -126,6 +126,15 @@ pub struct Conversation {
     pub contact: Option<ContactStatus>,
     /// The contact asked to add the user, and waits for an answer (XMPP).
     pub contact_request: bool,
+    /// The user was invited here and has not answered yet.
+    pub invite: Option<Invite>,
+}
+
+/// An invitation to a conversation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Invite {
+    /// Who sent it, by display name or address, when known.
+    pub inviter: Option<String>,
 }
 
 impl Conversation {
@@ -141,6 +150,7 @@ impl Conversation {
             presence: None,
             contact: None,
             contact_request: false,
+            invite: None,
         }
     }
 }

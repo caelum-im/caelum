@@ -112,6 +112,8 @@ struct SavedRoom {
 struct Room {
     nick: String,
     joined: bool,
+    /// The user asked to join just now: the room opens once joined.
+    asked: bool,
 }
 
 /// Paging state of one conversation's archive.
@@ -301,6 +303,7 @@ impl Session {
                     Room {
                         nick: room.nick,
                         joined: false,
+                        asked: false,
                     },
                 );
             }
@@ -1564,6 +1567,11 @@ impl Session {
                 .await?;
         }
         self.update_contact(&jid);
+        self.ctx
+            .events
+            .send(BackendEvent::ConversationReady(ConversationId(
+                jid.to_string(),
+            )));
         Ok(())
     }
 
@@ -1611,10 +1619,18 @@ impl Session {
             }
             PresenceType::None if is_self && !room.joined => {
                 room.joined = true;
+                let asked = std::mem::take(&mut room.asked);
                 self.save_rooms();
                 self.ctx
                     .events
                     .send(BackendEvent::ConversationUpserted(room_conversation(&bare)));
+                if asked {
+                    self.ctx
+                        .events
+                        .send(BackendEvent::ConversationReady(ConversationId(
+                            bare.to_string(),
+                        )));
+                }
             }
             PresenceType::Unavailable if is_self => room.joined = false,
             PresenceType::Unavailable => {
@@ -1740,6 +1756,7 @@ impl Session {
                     Room {
                         nick: nick.clone(),
                         joined: false,
+                        asked: true,
                     },
                 );
                 self.join_presence(&room, &nick).await?;
@@ -1764,6 +1781,8 @@ impl Session {
             | BackendCommand::AcceptVerification
             | BackendCommand::ConfirmVerification(_)
             | BackendCommand::CancelVerification => {}
+            // No invitations on XMPP yet.
+            BackendCommand::AnswerInvite { .. } => {}
             BackendCommand::Logout | BackendCommand::Shutdown => unreachable!(),
         }
         Ok(())

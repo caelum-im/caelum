@@ -1,5 +1,5 @@
-//! Recovery, device verification, history, reactions, replies, typing and
-//! read receipts against a real homeserver.
+//! Recovery, device verification, history, reactions, replies, typing, read
+//! receipts, invitations and direct chats against a real homeserver.
 //!
 //! These tests need a homeserver with open registration, so they are ignored
 //! by default. Run them against one with
@@ -219,11 +219,12 @@ impl Conflux {
         let found = tokio::time::timeout(STEP, async {
             loop {
                 let (_, event) = self.events.recv().await.expect("backend ended");
-                if let BackendEvent::LoginFailed(reason) | BackendEvent::Error(reason) = &event {
-                    panic!("{what}: backend reported {reason:?}");
-                }
+                // An expected error is wanted before it counts as a failure.
                 if let Some(value) = want(&event) {
                     return value;
+                }
+                if let BackendEvent::LoginFailed(reason) | BackendEvent::Error(reason) = &event {
+                    panic!("{what}: backend reported {reason:?}");
                 }
                 seen.push(format!("{event:?}").chars().take(600).collect::<String>());
             }
@@ -920,3 +921,185 @@ const PNG: &[u8] = &[
     0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99, 0x3d, 0x1d, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
     0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
 ];
+
+/// Waits for a room list in which `room` is listed and `want` accepts it, or
+/// for one without it when `want` is `None`.
+async fn expect_listed(
+    conflux: &Conflux,
+    what: &str,
+    room: &ConversationId,
+    want: Option<&dyn Fn(&conflux_core::Conversation) -> bool>,
+) {
+    conflux
+        .expect(what, |e| {
+            let BackendEvent::ConversationsReset(list) = e else {
+                return None;
+            };
+            let found = list.iter().find(|c| c.id == *room);
+            match (found, want) {
+                (Some(c), Some(want)) if want(c) => Some(()),
+                (None, None) => Some(()),
+                _ => None,
+            }
+        })
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs CONFLUX_TEST_HOMESERVER"]
+async fn invitations_and_direct_chats() {
+    let hs = homeserver();
+    let alice = unique("alice");
+    let bob = unique("bob");
+    let carol = unique("carol");
+    for user in [&alice, &bob, &carol] {
+        register(&hs, user).await;
+    }
+    let carol_client = OtherDevice::sign_in(&hs, &carol).await.client;
+    let server = carol_client.user_id().unwrap().server_name().to_owned();
+    let bob_id = format!("@{bob}:{server}");
+    let alice_conflux = Conflux::sign_in(&hs, &alice);
+    let bob_conflux = Conflux::sign_in(&hs, &bob);
+
+    // A user ID that is not one is refused before anything is sent.
+    alice_conflux
+        .handle
+        .send(BackendCommand::AddContact("bob".into()));
+    alice_conflux
+        .expect("the refusal", |e| match e {
+            BackendEvent::Error(message) => Some(message.clone()),
+            _ => None,
+        })
+        .await;
+
+    // Alice starts a direct chat; it is ready once created.
+    alice_conflux
+        .handle
+        .send(BackendCommand::AddContact(format!(" {bob_id} ")));
+    let room = alice_conflux
+        .expect("the new chat", |e| match e {
+            BackendEvent::ConversationReady(id) => Some(id.clone()),
+            _ => None,
+        })
+        .await;
+    expect_listed(&alice_conflux, "the chat listed", &room, Some(&|_| true)).await;
+
+    // Bob sees an invitation from Alice to a direct chat, with nothing to
+    // show until he answers.
+    expect_listed(
+        &bob_conflux,
+        "the invitation",
+        &room,
+        Some(&|c| {
+            c.kind == conflux_core::ConversationKind::Direct
+                && c.invite
+                    .as_ref()
+                    .is_some_and(|i| i.inviter.as_deref().is_some_and(|n| n.contains(&alice)))
+        }),
+    )
+    .await;
+    bob_conflux
+        .handle
+        .send(BackendCommand::OpenConversation(room.clone()));
+    bob_conflux
+        .expect("an empty timeline", |e| match e {
+            BackendEvent::HistoryExhausted(c) if *c == room => Some(()),
+            BackendEvent::TimelineReset {
+                conversation,
+                messages,
+            } if *conversation == room => {
+                assert!(messages.is_empty());
+                None
+            }
+            _ => None,
+        })
+        .await;
+    bob_conflux
+        .handle
+        .send(BackendCommand::MarkRead(room.clone()));
+
+    // He accepts: the chat is ready and no longer an invitation.
+    bob_conflux.handle.send(BackendCommand::AnswerInvite {
+        conversation: room.clone(),
+        accept: true,
+    });
+    bob_conflux
+        .expect("joined", |e| match e {
+            BackendEvent::ConversationReady(id) if *id == room => Some(()),
+            _ => None,
+        })
+        .await;
+    expect_listed(
+        &bob_conflux,
+        "the joined chat",
+        &room,
+        Some(&|c| c.invite.is_none()),
+    )
+    .await;
+
+    // Messages go both ways in the room he joined from the open invitation.
+    alice_conflux
+        .handle
+        .send(BackendCommand::OpenConversation(room.clone()));
+    alice_conflux.handle.send(BackendCommand::SendText {
+        conversation: room.clone(),
+        body: "hello bob".into(),
+        reply_to: None,
+    });
+    expect_timeline(&bob_conflux, "Alice's message", &room, |messages| {
+        messages.iter().any(|m| m.body == "hello bob").then_some(())
+    })
+    .await;
+    bob_conflux.handle.send(BackendCommand::SendText {
+        conversation: room.clone(),
+        body: "hi alice".into(),
+        reply_to: None,
+    });
+    expect_timeline(&alice_conflux, "Bob's answer", &room, |messages| {
+        messages
+            .iter()
+            .any(|m| m.body == "hi alice" && m.state != MessageState::Sending)
+            .then_some(())
+    })
+    .await;
+
+    // Starting a chat with Bob again opens the same one.
+    alice_conflux
+        .handle
+        .send(BackendCommand::AddContact(bob_id.clone()));
+    let again = alice_conflux
+        .expect("the same chat", |e| match e {
+            BackendEvent::ConversationReady(id) => Some(id.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(again, room);
+
+    // Carol invites Bob to a group room, and he declines.
+    let mut create = create_room::v3::Request::new();
+    create.name = Some("Book club".into());
+    create.invite = vec![bob_id.as_str().try_into().unwrap()];
+    let group = carol_client.create_room(create).await.unwrap();
+    let group = ConversationId(group.room_id().to_string());
+    expect_listed(
+        &bob_conflux,
+        "the group invitation",
+        &group,
+        Some(&|c| {
+            c.kind == conflux_core::ConversationKind::Group
+                && c.name == "Book club"
+                && c.invite
+                    .as_ref()
+                    .is_some_and(|i| i.inviter.as_deref().is_some_and(|n| n.contains(&carol)))
+        }),
+    )
+    .await;
+    bob_conflux.handle.send(BackendCommand::AnswerInvite {
+        conversation: group.clone(),
+        accept: false,
+    });
+    expect_listed(&bob_conflux, "the declined room gone", &group, None).await;
+
+    alice_conflux.stop().await;
+    bob_conflux.stop().await;
+}
