@@ -91,6 +91,12 @@ and Android. Written in Rust with [GPUI](https://www.gpui.rs/),
 - On Android, Conflux stays connected in the background while an account is
   signed in, through a foreground service with a silent "Connected"
   notification.
+- Push notifications for Matrix on Android through
+  [UnifiedPush](https://unifiedpush.org), with a distributor app such as
+  ntfy: once Conflux is closed, the homeserver still tells the phone of
+  each message that notifies, and Conflux starts in the background to fetch
+  and decrypt it and show the notification. Pushes carry only the event's
+  ID, so no message content passes through the push servers.
 - Sessions persist. Passwords, tokens and store keys go in the OS keyring:
   Secret Service on Linux, Credential Manager on Windows. On Android they are
   encrypted with a key held in the Android Keystore.
@@ -169,6 +175,14 @@ It extends gpui-mobile's `GpuiInputActivity`, which is vendored under
 `android/app/src/main/java/dev/gpui/mobile/`, and adds soft-keyboard height
 reporting.
 
+Push uses the UnifiedPush connector library
+(`org.unifiedpush.android:connector`), which Gradle fetches from Maven
+Central. When a push arrives and Conflux is not running,
+`rocks.conflux.app.ConnectionService` loads the Rust library and runs the
+account without the UI (`crates/conflux-android/src/wake.rs`) for 30
+seconds after the last push. If the app is opened meanwhile, that run stops
+before the UI starts the account.
+
 ## Running
 
 - Data lives in the platform data directory:
@@ -186,6 +200,12 @@ reporting.
   your full ID) is needed, and the server's page opens in your browser.
 - For XMPP, enter a JID like `you@example.org`. Set the server field only if
   SRV records are missing, as `host` or `host:port`.
+- For push on Android, install a UnifiedPush distributor, such as
+  [ntfy](https://ntfy.sh), before or after signing in; Conflux uses the one
+  set as default, or asks which one when there are several. Conflux sets a
+  pusher on the homeserver for the endpoint the distributor gives it, through
+  the Matrix gateway of the push server when it has one (ntfy does), or else
+  UnifiedPush's public gateway at `matrix.gateway.unifiedpush.org`.
 
 ## Project layout
 
@@ -220,7 +240,8 @@ cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 # Matrix tests against a server need one with open registration, such as a
-# local Synapse with enable_registration_without_verification:
+# local Synapse with enable_registration_without_verification (and, for the
+# push test's gateway on this machine, ip_range_whitelist: ["127.0.0.0/8"]):
 CONFLUX_TEST_HOMESERVER=http://localhost:8008 cargo test -p conflux-matrix --test e2ee -- --ignored
 # OMEMO interop tests against python-omemo (legacy OMEMO and OMEMO 2), from a
 # Python with `pip install 'oldmemo[xml]' 'twomemo[xml]'`
@@ -302,10 +323,11 @@ that expects a refusal there.
   member. A room's configuration beyond its name and privacy, and who
   is a moderator or banned, cannot be changed from Conflux. Contacts'
   roster groups cannot be edited.
-- **Notifications:** there is no push: notifications come only while
-  Conflux runs. On Android, removing Conflux from the recent apps quits it
-  until it is opened again, and Doze may delay messages. Windows
-  notifications are silent. On Wayland, clicking a notification may not
+- **Notifications:** without a UnifiedPush distributor, and for XMPP
+  accounts, there is no push: notifications come only while Conflux runs.
+  On Android, removing Conflux from the recent apps then quits it until it
+  is opened again, and Doze may delay messages. Windows notifications are
+  silent. On Wayland, clicking a notification may not
   bring the window forward, as the compositor decides.
 - **Media:** images show in the timeline, but video and audio do not play,
   and there are no voice messages. On Android, saved files go to Downloads

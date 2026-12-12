@@ -49,6 +49,15 @@
                 android:value="Keeps Matrix and XMPP connections open to receive chat messages" />
         </service>
 
+        <!-- Endpoints and pushes from the UnifiedPush distributor. -->
+        <service
+            android:name=".PushReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="org.unifiedpush.android.connector.PUSH_EVENT" />
+            </intent-filter>
+        </service>
+
         <!-- gpui-mobile's file picker for GPUI's prompt_for_paths: opens the
              system document picker and copies the chosen files into the
              app's cache. -->

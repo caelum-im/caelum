@@ -10,6 +10,7 @@ mod identity;
 mod manage;
 mod mention;
 mod notify;
+mod push;
 mod recovery;
 
 use std::collections::{HashMap, HashSet};
@@ -32,6 +33,7 @@ use matrix_sdk::authentication::oauth::OAuthSession;
 use matrix_sdk::authentication::oauth::registration::{
     ApplicationType, ClientMetadata, Localized, OAuthGrantType,
 };
+use matrix_sdk::deserialized_responses::RawAnySyncOrStrippedTimelineEvent;
 use matrix_sdk::encryption::recovery::RecoveryError;
 use matrix_sdk::encryption::secret_storage::SecretStorageError;
 use matrix_sdk::encryption::verification::{VerificationRequest, VerificationRequestState};
@@ -46,7 +48,9 @@ use matrix_sdk::ruma::events::room::message::{
     MessageType, OriginalSyncRoomMessageEvent, RoomMessageEventContentWithoutRelation,
 };
 use matrix_sdk::ruma::serde::Raw;
-use matrix_sdk::ruma::{OwnedRoomId, OwnedUserId, RoomId, RoomOrAliasId, UInt, UserId};
+use matrix_sdk::ruma::{
+    OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, RoomOrAliasId, UInt, UserId,
+};
 use matrix_sdk::utils::UrlOrQuery;
 use matrix_sdk::utils::local_server::{
     LocalServerBuilder, LocalServerIpAddress, LocalServerResponse,
@@ -358,6 +362,8 @@ struct Session {
     open_invites: HashSet<ConversationId>,
     /// The push rules, read for each room's notification level.
     notify_settings: matrix_sdk::notification_settings::NotificationSettings,
+    /// Events notified, from the sync or from pushes.
+    notified: push::Notified,
 }
 
 impl Session {
@@ -441,17 +447,28 @@ impl Session {
                 .collect(),
         );
         let notify_events = ctx.events.clone();
+        let notified = push::Notified::default();
+        let handler_notified = notified.clone();
         client
             .register_notification_handler(move |notification, room: Room, _| {
                 let events = notify_events.clone();
                 let own = own.clone();
                 let known_invites = known_invites.clone();
+                let notified = handler_notified.clone();
                 async move {
                     let described =
                         notify::describe(&notification, &room, &own, started_ms, &known_invites)
                             .await;
-                    if let Some(notification) = described {
-                        events.send(BackendEvent::Notify(notification));
+                    let event_id = match &notification.event {
+                        RawAnySyncOrStrippedTimelineEvent::Sync(raw) => {
+                            raw.get_field::<OwnedEventId>("event_id").ok().flatten()
+                        }
+                        RawAnySyncOrStrippedTimelineEvent::Stripped(_) => None,
+                    };
+                    if let Some(described) = described
+                        && event_id.is_none_or(|id| notified.first_time(&id))
+                    {
+                        events.send(BackendEvent::Notify(described));
                     }
                 }
             })
@@ -469,6 +486,7 @@ impl Session {
             incoming_handlers,
             open_invites: HashSet::new(),
             notify_settings,
+            notified,
         })
     }
 
@@ -706,6 +724,25 @@ impl Session {
                         timeline.send_reply(content, event_id.to_owned()).await?;
                     }
                 }
+            }
+            BackendCommand::SetPush(endpoint) => {
+                let dir = self.ctx.storage.account_dir(&self.ctx.account)?;
+                push::set_pusher(&self.client, &dir, endpoint).await?;
+            }
+            BackendCommand::Pushed(content) => {
+                let Some((room, event)) = push::pushed_event(&content) else {
+                    return Ok(());
+                };
+                let own = self.client.user_id().context("no user id")?.to_owned();
+                // Fetching may wait for the sync; commands go on meanwhile.
+                tokio::spawn(push::notify_pushed(
+                    self.client.clone(),
+                    room,
+                    event,
+                    own,
+                    self.notified.clone(),
+                    self.ctx.events.clone(),
+                ));
             }
             BackendCommand::FindMembers {
                 conversation,

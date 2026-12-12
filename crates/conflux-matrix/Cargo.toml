@@ -30,6 +30,8 @@ webpki-root-certs = "1"
 
 [dev-dependencies]
 async-channel.workspace = true
+# The test push gateway.
+tokio = { workspace = true, features = ["net", "io-util"] }
 tempfile = "3"
 env_logger = "0.11"
 # Plays the browser in the OAuth 2.0 sign-in test.

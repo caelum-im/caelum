@@ -273,6 +273,33 @@ impl Conflux {
             .expect("backend did not stop")
             .unwrap();
     }
+
+    /// Stops the backend but keeps its data, to start it again with
+    /// [`Conflux::restore`].
+    async fn stop_keeping_data(self) -> (tempfile::TempDir, AccountId) {
+        let account = self.handle.account.clone();
+        self.handle.send(BackendCommand::Shutdown);
+        tokio::time::timeout(STEP, self.task)
+            .await
+            .expect("backend did not stop")
+            .unwrap();
+        (self._dir, account)
+    }
+
+    /// Starts an account stopped with [`Conflux::stop_keeping_data`] again,
+    /// as the app does after a restart.
+    fn restore(dir: tempfile::TempDir, account: AccountId) -> Self {
+        let storage = Storage::new(dir.path(), false).unwrap();
+        let (tx, events) = async_channel::unbounded();
+        let (handle, ctx) = account_channels(account, StartMode::Restore, tx, storage);
+        let task = tokio::spawn(conflux_matrix::run(ctx));
+        Self {
+            events,
+            handle,
+            task,
+            _dir: dir,
+        }
+    }
 }
 
 fn emoji_symbols(stage: &VerificationStage) -> Vec<String> {
@@ -2057,4 +2084,205 @@ fn read_qr(width: usize, modules: &[bool]) -> Vec<u8> {
     let mut bytes = Vec::new();
     grids[0].decode_to(&mut bytes).expect("a readable QR code");
     bytes
+}
+
+/// A Matrix push gateway on this machine, as a UnifiedPush server has: it
+/// answers discovery and hands over the pushes the homeserver sends it.
+async fn push_gateway() -> (String, mpsc::UnboundedReceiver<serde_json::Value>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (tx, pushes) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            tokio::spawn(serve_gateway(stream, tx.clone()));
+        }
+    });
+    (base, pushes)
+}
+
+async fn serve_gateway(
+    stream: tokio::net::TcpStream,
+    pushes: mpsc::UnboundedSender<serde_json::Value>,
+) {
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
+    let mut stream = tokio::io::BufReader::new(stream);
+    loop {
+        let mut request = String::new();
+        if stream.read_line(&mut request).await.unwrap_or(0) == 0 {
+            return;
+        }
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
+                return;
+            }
+            let line = line.trim_end();
+            if line.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; length];
+        stream.read_exact(&mut body).await.unwrap();
+        let answer = if request.starts_with("POST") {
+            let _ = pushes.send(serde_json::from_slice(&body).unwrap());
+            r#"{"rejected":[]}"#
+        } else {
+            r#"{"unifiedpush":{"gateway":"matrix"}}"#
+        };
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{answer}",
+            answer.len()
+        );
+        stream
+            .get_mut()
+            .write_all(response.as_bytes())
+            .await
+            .unwrap();
+    }
+}
+
+/// Waits until the user's pushers include one for `endpoint` (or, with
+/// `None`, none of Conflux's), and returns it.
+async fn expect_pusher(client: &Client, endpoint: Option<&str>) -> Option<serde_json::Value> {
+    use matrix_sdk::ruma::api::client::push::get_pushers;
+    tokio::time::timeout(STEP, async {
+        loop {
+            let pushers = client
+                .send(get_pushers::v3::Request::new())
+                .await
+                .unwrap()
+                .pushers;
+            let ours = pushers
+                .iter()
+                .find(|p| p.ids.app_id == "rocks.conflux.app")
+                .map(|p| serde_json::to_value(p).unwrap());
+            match (endpoint, ours) {
+                (Some(endpoint), Some(p)) if p["pushkey"] == endpoint => return Some(p),
+                (None, None) => return None,
+                _ => tokio::time::sleep(Duration::from_millis(300)).await,
+            }
+        }
+    })
+    .await
+    .expect("the pusher")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs CONFLUX_TEST_HOMESERVER"]
+async fn pushes_name_what_notified_while_away() {
+    let hs = homeserver();
+    let alice = unique("alice");
+    let bob = unique("bob");
+    for user in [&alice, &bob] {
+        register(&hs, user).await;
+    }
+    let (gateway, mut pushes) = push_gateway().await;
+    // The endpoint's host has its own gateway, which discovery finds.
+    let endpoint = format!("{gateway}/up/{alice}?up=1");
+    let alice_conflux = Conflux::sign_in(&hs, &alice);
+    let bob_conflux = Conflux::sign_in(&hs, &bob);
+    alice_conflux
+        .handle
+        .send(BackendCommand::SetPush(Some(endpoint.clone())));
+    // Another of Alice's devices lists her pushers.
+    let alice_other = Client::builder().homeserver_url(&hs).build().await.unwrap();
+    alice_other
+        .matrix_auth()
+        .login_username(&alice, PASSWORD)
+        .await
+        .unwrap();
+    let alice_id = alice_other.user_id().unwrap().to_string();
+    let pusher = expect_pusher(&alice_other, Some(&endpoint)).await.unwrap();
+    assert_eq!(pusher["kind"], "http", "{pusher}");
+    assert_eq!(
+        pusher["data"]["url"],
+        format!("{gateway}/_matrix/push/v1/notify"),
+        "{pusher}"
+    );
+    assert_eq!(pusher["data"]["format"], "event_id_only", "{pusher}");
+
+    // Bob makes a private, encrypted room for Alice, and she joins.
+    bob_conflux.handle.send(BackendCommand::CreateRoom {
+        name: "Night owls".into(),
+        private: true,
+        invite: vec![alice_id],
+    });
+    let room = bob_conflux
+        .expect("the new room", |e| match e {
+            BackendEvent::ConversationReady(id) => Some(id.clone()),
+            _ => None,
+        })
+        .await;
+    expect_listed(
+        &alice_conflux,
+        "the invitation",
+        &room,
+        Some(&|c| c.invite.is_some()),
+    )
+    .await;
+    alice_conflux.handle.send(BackendCommand::AnswerInvite {
+        conversation: room.clone(),
+        accept: true,
+    });
+    expect_listed(
+        &alice_conflux,
+        "joined",
+        &room,
+        Some(&|c| c.invite.is_none()),
+    )
+    .await;
+
+    // Alice's app is closed when Bob writes; her server pushes.
+    let (alice_dir, alice_account) = alice_conflux.stop_keeping_data().await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    while pushes.try_recv().is_ok() {}
+    bob_conflux.handle.send(BackendCommand::SendText {
+        conversation: room.clone(),
+        body: "Are you awake?".into(),
+        reply_to: None,
+        mentions: Vec::new(),
+    });
+    let push = tokio::time::timeout(STEP, async {
+        loop {
+            let push = pushes.recv().await.unwrap();
+            if push["notification"]["room_id"] == room.0.as_str()
+                && push["notification"]["event_id"].is_string()
+            {
+                return push;
+            }
+        }
+    })
+    .await
+    .expect("the push");
+    let notification = &push["notification"];
+    assert_eq!(notification["devices"][0]["pushkey"], endpoint, "{push}");
+    // Only the IDs: nothing of the message reaches the gateway.
+    for field in ["content", "sender", "type", "room_name"] {
+        assert!(notification.get(field).is_none(), "{field} in {push}");
+    }
+
+    // The push wakes the app long after the message, too late for the
+    // sync to notify it: only the push can.
+    tokio::time::sleep(Duration::from_secs(62)).await;
+    let alice_conflux = Conflux::restore(alice_dir, alice_account);
+    alice_conflux
+        .handle
+        .send(BackendCommand::Pushed(serde_json::to_vec(&push).unwrap()));
+    let notified = expect_notification(&alice_conflux, "the pushed message", &room, None).await;
+    assert_eq!(notified.text, "Are you awake?");
+    assert_eq!(notified.title, "Night owls");
+    assert_eq!(notified.sender.as_deref(), Some(bob.as_str()));
+
+    // Push stops when asked.
+    alice_conflux.handle.send(BackendCommand::SetPush(None));
+    assert_eq!(expect_pusher(&alice_other, None).await, None);
+    alice_conflux.stop().await;
+    bob_conflux.stop().await;
 }

@@ -12,6 +12,7 @@ use matrix_sdk::ruma::events::room::message::Relation;
 use matrix_sdk::ruma::events::{
     AnyStrippedStateEvent, AnySyncMessageLikeEvent, AnySyncTimelineEvent,
 };
+use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{OwnedRoomId, RoomId, UserId};
 use matrix_sdk::{Room, RoomState};
 
@@ -83,23 +84,7 @@ pub async fn describe(
     let id = ConversationId(room.room_id().to_string());
     match &notification.event {
         RawAnySyncOrStrippedTimelineEvent::Sync(raw) => {
-            let event = raw.deserialize().ok()?;
-            if event.sender() == own
-                || i64::from(event.origin_server_ts().0) < started_ms - CATCH_UP_GRACE_MS
-            {
-                return None;
-            }
-            let text = event_text(&event)?;
-            let sender = member_name(room, event.sender()).await;
-            let direct = room.direct_targets_length() > 0;
-            let title = room_name(room).unwrap_or_else(|| sender.clone());
-            Some(Notification::new(
-                id,
-                title,
-                (!direct).then_some(sender),
-                &text,
-                mention,
-            ))
+            describe_event(raw, mention, room, own, started_ms - CATCH_UP_GRACE_MS).await
         }
         RawAnySyncOrStrippedTimelineEvent::Stripped(raw) => {
             let AnyStrippedStateEvent::RoomMember(member) = raw.deserialize().ok()? else {
@@ -123,6 +108,33 @@ pub async fn describe(
             ))
         }
     }
+}
+
+/// What the user should be told about a room event that notifies, `mention`
+/// if it mentions them: `None` for their own events, edits, events sent
+/// before `since_ms`, and kinds of event with nothing worth saying.
+pub async fn describe_event(
+    raw: &Raw<AnySyncTimelineEvent>,
+    mention: bool,
+    room: &Room,
+    own: &UserId,
+    since_ms: i64,
+) -> Option<Notification> {
+    let event = raw.deserialize().ok()?;
+    if event.sender() == own || i64::from(event.origin_server_ts().0) < since_ms {
+        return None;
+    }
+    let text = event_text(&event)?;
+    let sender = member_name(room, event.sender()).await;
+    let direct = room.direct_targets_length() > 0;
+    let title = room_name(room).unwrap_or_else(|| sender.clone());
+    Some(Notification::new(
+        ConversationId(room.room_id().to_string()),
+        title,
+        (!direct).then_some(sender),
+        &text,
+        mention,
+    ))
 }
 
 /// What a notifying event says, or `None` to stay quiet about it.

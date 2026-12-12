@@ -1483,11 +1483,14 @@ dependencies = [
  "anyhow",
  "async-channel",
  "conflux-core",
+ "conflux-matrix",
  "conflux-ui",
+ "conflux-xmpp",
  "gpui-mobile",
  "gpui-pre",
  "jni 0.22.4",
  "log",
+ "tokio",
 ]
 
 [[package]]

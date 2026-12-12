@@ -51,6 +51,17 @@ public class ConfluxActivity extends GpuiInputActivity {
         return appContext;
     }
 
+    /** Sets the context where the process runs without the activity. */
+    static void useContext(Context context) {
+        if (appContext == null) appContext = context.getApplicationContext();
+    }
+
+    /** The activity, while it exists; the app then runs and is connected. */
+    static ConfluxActivity current() {
+        ConfluxActivity activity = current.get();
+        return activity == null || activity.isDestroyed() ? null : activity;
+    }
+
     /**
      * Asks for permission to post notifications, which Android 13 and later
      * want at run time. Android stops asking once the user declined twice.
@@ -71,6 +82,8 @@ public class ConfluxActivity extends GpuiInputActivity {
         // Rust may notify as soon as the library runs in super.onCreate.
         appContext = getApplicationContext();
         super.onCreate(state);
+        // super.onCreate loaded the library.
+        Push.nativeLoaded = true;
         current = new WeakReference<>(this);
         notificationOpened(getIntent());
         View decor = getWindow().getDecorView();

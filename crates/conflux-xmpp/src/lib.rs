@@ -1824,6 +1824,8 @@ impl Session {
                 self.answer_invitation(BareJid::new(&conversation.0)?, accept)
                     .await?
             }
+            // No XMPP push yet: the connection stays open instead.
+            BackendCommand::SetPush(_) | BackendCommand::Pushed(_) => {}
             BackendCommand::Logout | BackendCommand::Shutdown => unreachable!(),
         }
         Ok(())

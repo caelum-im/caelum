@@ -393,6 +393,13 @@ impl ChatState {
         cx.notify();
     }
 
+    /// Has the account's server push to `endpoint`, or stop with `None`.
+    pub fn set_push(&self, account: &AccountId, endpoint: Option<String>) {
+        if let Some(account) = self.account(account) {
+            account.handle.send(BackendCommand::SetPush(endpoint));
+        }
+    }
+
     /// The user activated a notification: open its conversation.
     pub fn notification_opened(
         &mut self,

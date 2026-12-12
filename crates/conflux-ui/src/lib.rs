@@ -107,6 +107,23 @@ pub struct PlatformHooks {
     /// Puts a file saved at the path into the device's downloads under the
     /// name, and says where it went, where no dialog asks (Android).
     pub save_download: Option<DownloadSaver>,
+    /// Wakes the app through UnifiedPush when something notifies while it
+    /// does not run (Android).
+    pub push: Option<PushHooks>,
+}
+
+/// See [`PushHooks::register`].
+pub type PushRegistrar = Arc<dyn Fn(&str, bool)>;
+
+/// See [`PlatformHooks::push`].
+#[derive(Clone)]
+pub struct PushHooks {
+    /// Asks for a push endpoint for the account (`true`), or gives its
+    /// endpoint up (`false`).
+    pub register: PushRegistrar,
+    /// Endpoints as the platform gets them: the account, and its endpoint or
+    /// `None` once it has none.
+    pub endpoints: async_channel::Receiver<(String, Option<String>)>,
 }
 
 /// See [`PlatformHooks::save_download`].

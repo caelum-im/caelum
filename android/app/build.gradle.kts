@@ -50,3 +50,9 @@ android {
         abortOnError = false
     }
 }
+
+dependencies {
+    // UnifiedPush: wakes the app for Matrix notifications through the push
+    // service the user chose (https://unifiedpush.org).
+    implementation("org.unifiedpush.android:connector:3.3.6")
+}

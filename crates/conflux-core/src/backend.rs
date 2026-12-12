@@ -283,6 +283,12 @@ pub enum BackendCommand {
     Logout,
     /// Stop the task but keep the session for the next start.
     Shutdown,
+    /// Have the server wake this device through the UnifiedPush endpoint at
+    /// this URL when something notifies, or stop with `None`.
+    SetPush(Option<String>),
+    /// A push for this account arrived with this content while the app ran
+    /// in the background: notify what it is about.
+    Pushed(Vec<u8>),
 }
 
 /// How a backend task should start.
@@ -350,6 +356,18 @@ impl Runtime {
 
     pub fn handle(&self) -> tokio::runtime::Handle {
         self.runtime.handle().clone()
+    }
+
+    /// Runs a future to completion on this thread, which must not be one of
+    /// the runtime's.
+    pub fn block_on<F: Future>(&self, future: F) -> F::Output {
+        self.runtime.block_on(future)
+    }
+
+    /// Stops the runtime, waiting up to `timeout` for blocking work, such as
+    /// database writes, to finish.
+    pub fn shutdown(self, timeout: std::time::Duration) {
+        self.runtime.shutdown_timeout(timeout);
     }
 }
 

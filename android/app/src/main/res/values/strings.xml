@@ -7,4 +7,6 @@
     <string name="channel_connection_description">Shown while Conflux stays connected in the background</string>
     <string name="connected">Connected</string>
     <string name="connected_detail">Conflux stays connected to receive messages</string>
+    <string name="checking">Checking for messages</string>
+    <string name="checking_detail">Conflux was told of a new message</string>
 </resources>

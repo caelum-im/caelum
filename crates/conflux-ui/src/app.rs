@@ -1,17 +1,17 @@
 //! The root view: account rail, conversation list, timeline and composer,
 //! laid out in three panes on wide windows and as a stack on phones.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
 use chrono::{Datelike as _, Local, TimeZone as _};
 use conflux_core::{
-    Attachment, AttachmentKind, ContactStatus, Conversation, ConversationDetails, ConversationKind,
-    ConversationSecurity, DeviceTrust, Features, IdentityChange, IdentityTrust, KeyTrust, Member,
-    Message, MessageKind, MessageState, NotifyLevel, PeerIdentity, Protocol, ReplyPreview,
-    format_size, group_fingerprint,
+    AccountId, Attachment, AttachmentKind, ContactStatus, Conversation, ConversationDetails,
+    ConversationKind, ConversationSecurity, DeviceTrust, Features, IdentityChange, IdentityTrust,
+    KeyTrust, Member, Message, MessageKind, MessageState, NotifyLevel, PeerIdentity, Protocol,
+    ReplyPreview, format_size, group_fingerprint,
 };
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, FollowMode, FontWeight, Hsla,
@@ -103,6 +103,8 @@ pub struct ConfluxApp {
     mention_at: Option<(std::ops::Range<usize>, String)>,
     /// Members picked to mention in the message being written.
     mentions: Vec<Member>,
+    /// Accounts with a push endpoint asked for.
+    pushing: HashSet<AccountId>,
     /// Files being saved for the platform to move into the user's
     /// downloads, with the names they get there (Android).
     downloads: HashMap<PathBuf, String>,
@@ -155,6 +157,21 @@ impl ConfluxApp {
         // Messages count as read only while the window has focus.
         let active = window.is_window_active();
         chat.update(cx, |chat, cx| chat.set_window_active(active, cx));
+        // Endpoints go to their accounts' servers.
+        if let Some(push) = &hooks.push {
+            let endpoints = push.endpoints.clone();
+            cx.spawn(async move |this, cx| {
+                while let Ok((account, endpoint)) = endpoints.recv().await {
+                    let alive = this.update(cx, |this, cx| {
+                        this.chat.read(cx).set_push(&AccountId(account), endpoint);
+                    });
+                    if alive.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         // Activating a notification opens its conversation.
         if let Some(opened) = hooks.notification_opened.clone() {
             cx.spawn_in(window, async move |this, cx| {
@@ -200,6 +217,7 @@ impl ConfluxApp {
                     this.kept_alive = Some(signed_in);
                     this.hooks.keep_alive(signed_in);
                 }
+                this.update_push(cx);
                 cx.notify()
             }),
             cx.observe(&login, |this, login, cx| {
@@ -361,6 +379,7 @@ impl ConfluxApp {
             mention_at: None,
             mentions: Vec::new(),
             downloads: HashMap::new(),
+            pushing: HashSet::new(),
             show_security: false,
             show_notify: false,
             show_details: false,
@@ -565,6 +584,28 @@ impl ConfluxApp {
             }
         })
         .detach();
+    }
+
+    /// Asks for push endpoints for the signed-in accounts whose servers can
+    /// push, and gives up those of accounts signed out.
+    fn update_push(&mut self, cx: &mut Context<Self>) {
+        let Some(push) = &self.hooks.push else {
+            return;
+        };
+        let wanted: HashSet<AccountId> = self
+            .chat
+            .read(cx)
+            .signed_in()
+            .filter(|a| a.protocol == Protocol::Matrix)
+            .map(|a| a.id.clone())
+            .collect();
+        for account in wanted.difference(&self.pushing) {
+            (push.register)(&account.0, true);
+        }
+        for account in self.pushing.difference(&wanted) {
+            (push.register)(&account.0, false);
+        }
+        self.pushing = wanted;
     }
 
     /// A file is saved: tells the user, once on Android it is in the

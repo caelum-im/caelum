@@ -1,0 +1,249 @@
+//! Waking for a push while the app does not run. Android starts the process
+//! for the push, `rocks.conflux.app.ConnectionService` hands it here, and the
+//! pushed account starts without the UI, notifies what the push was about
+//! and stops again a little later. An account's stores take one user at a
+//! time, so when the activity opens meanwhile, the background run stops
+//! before the UI starts its accounts.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use conflux_core::{
+    AccountHandle, AccountId, BackendCommand, BackendEvent, BackendTask, Protocol, Runtime,
+    StartMode, Storage, account_channels,
+};
+
+/// How long accounts run after the latest push: time to restore the session,
+/// catch up and fetch what the push named, waiting for its key if need be.
+const LINGER: Duration = Duration::from_secs(30);
+/// How long stopping waits for the accounts to finish.
+const STOPPING: Duration = Duration::from_secs(10);
+
+struct State {
+    /// The UI runs, and has the accounts.
+    ui: bool,
+    /// Accounts running for pushes.
+    background: Option<Background>,
+    /// The thread that hands their events on and stops them when no push
+    /// came for a while.
+    thread: Option<JoinHandle<()>>,
+}
+
+static STATE: Mutex<State> = Mutex::new(State {
+    ui: false,
+    background: None,
+    thread: None,
+});
+
+fn state() -> std::sync::MutexGuard<'static, State> {
+    STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+struct Background {
+    storage: Storage,
+    runtime: Runtime,
+    events: async_channel::Sender<(AccountId, BackendEvent)>,
+    accounts: HashMap<AccountId, (AccountHandle, BackendTask)>,
+    until: Arc<Mutex<Instant>>,
+    stop: async_channel::Sender<()>,
+}
+
+impl Background {
+    /// The handle of a stored account, started if it is not running yet.
+    fn account(&mut self, id: &str) -> Option<&AccountHandle> {
+        let id = AccountId(id.to_owned());
+        if !self.accounts.contains_key(&id) {
+            let Some(stored) = self
+                .storage
+                .load_accounts()
+                .into_iter()
+                .find(|a| a.id == id)
+            else {
+                log::warn!("push for an unknown account");
+                return None;
+            };
+            let (handle, ctx) = account_channels(
+                stored.id,
+                StartMode::Restore,
+                self.events.clone(),
+                self.storage.clone(),
+            );
+            let task = match stored.protocol {
+                Protocol::Matrix => self.runtime.spawn(conflux_matrix::run(ctx)),
+                Protocol::Xmpp => self.runtime.spawn(conflux_xmpp::run(ctx)),
+            };
+            self.accounts.insert(id.clone(), (handle, task));
+        }
+        self.accounts.get(&id).map(|(handle, _)| handle)
+    }
+
+    /// Stops the accounts, keeping their sessions, and waits for them.
+    fn shut_down(self) {
+        let _ = self.stop.try_send(());
+        let mut tasks = Vec::new();
+        for (handle, task) in self.accounts.into_values() {
+            handle.send(BackendCommand::Shutdown);
+            tasks.push(task);
+        }
+        self.runtime.block_on(async {
+            // All stop at once; waiting for each in turn waits for the last.
+            let finished = async {
+                for task in tasks {
+                    task.finished().await;
+                }
+            };
+            if tokio::time::timeout(STOPPING, finished).await.is_err() {
+                log::warn!("accounts did not stop in time");
+            }
+        });
+        self.runtime.shutdown(Duration::from_secs(2));
+        log::info!("background run stopped");
+    }
+}
+
+/// A push for the account `instance` arrived with `content`. Runs on a
+/// thread of its own: it may wait for an earlier run to finish stopping.
+pub fn push(files_dir: PathBuf, instance: String, content: Vec<u8>) {
+    let mut state = state();
+    loop {
+        if state.ui {
+            // The app is open and connected; it hears of the event itself.
+            log::info!("push while the app runs");
+            return;
+        }
+        if state.background.is_some() {
+            break;
+        }
+        // An earlier run may still be stopping; it must finish first.
+        if let Some(thread) = state.thread.take() {
+            drop(state);
+            let _ = thread.join();
+            state = self::state();
+            continue;
+        }
+        match start(files_dir.clone()) {
+            Ok((background, thread)) => {
+                state.background = Some(background);
+                state.thread = Some(thread);
+            }
+            Err(e) => {
+                log::error!("cannot wake for a push: {e:#}");
+                return;
+            }
+        }
+    }
+    let Some(background) = state.background.as_mut() else {
+        return;
+    };
+    *background.until.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now() + LINGER;
+    if let Some(account) = background.account(&instance) {
+        account.send(BackendCommand::Pushed(content));
+    }
+}
+
+fn start(files_dir: PathBuf) -> anyhow::Result<(Background, JoinHandle<()>)> {
+    log::info!("waking for a push");
+    let sealer = Arc::new(crate::keystore::KeystoreSealer);
+    let storage = Storage::sealed(files_dir.join("conflux"), sealer)?;
+    let runtime = Runtime::new()?;
+    let (events, received) = async_channel::unbounded();
+    let (stop, stopped) = async_channel::bounded(1);
+    let until = Arc::new(Mutex::new(Instant::now() + LINGER));
+    let handle = runtime.handle();
+    let thread_until = until.clone();
+    let thread = std::thread::Builder::new()
+        .name("conflux-wake".into())
+        .spawn(move || run(handle, received, stopped, thread_until))?;
+    Ok((
+        Background {
+            storage,
+            runtime,
+            events,
+            accounts: HashMap::new(),
+            until,
+            stop,
+        },
+        thread,
+    ))
+}
+
+/// Shows what the accounts notify until no push came for [`LINGER`], then
+/// stops them, unless the UI took them over first.
+fn run(
+    runtime: tokio::runtime::Handle,
+    events: async_channel::Receiver<(AccountId, BackendEvent)>,
+    stop: async_channel::Receiver<()>,
+    until: Arc<Mutex<Instant>>,
+) {
+    let left = || {
+        until
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .saturating_duration_since(Instant::now())
+    };
+    let background = loop {
+        let stopped = runtime.block_on(async {
+            loop {
+                let left = left();
+                if left.is_zero() {
+                    return false;
+                }
+                tokio::select! {
+                    _ = stop.recv() => return true,
+                    _ = tokio::time::sleep(left) => {}
+                    event = events.recv() => match event {
+                        Ok((account, BackendEvent::Notify(notification))) => {
+                            let tag =
+                                conflux_ui::notification_tag(&account, &notification.conversation);
+                            crate::android::show_notification(&tag, &notification);
+                        }
+                        Ok((_, BackendEvent::Error(e) | BackendEvent::LoginFailed(e))) => {
+                            log::warn!("in the background: {e}");
+                        }
+                        Ok(_) => {}
+                        Err(_) => return true,
+                    },
+                }
+            }
+        });
+        if stopped {
+            // The UI took the accounts over.
+            return;
+        }
+        // Pushes extend the time under this lock: one may just have come.
+        let mut state = state();
+        if left().is_zero() {
+            break state.background.take();
+        }
+    };
+    if let Some(background) = background {
+        background.shut_down();
+        // Nothing runs now, unless the UI or another push started meanwhile.
+        let state = state();
+        if !state.ui && state.background.is_none() {
+            crate::android::keep_alive(false);
+        }
+    }
+}
+
+/// The UI is starting: stops a background run, and keeps pushes from
+/// starting another, before the UI starts the accounts.
+pub fn ui_started() {
+    let (background, thread) = {
+        let mut state = state();
+        state.ui = true;
+        (state.background.take(), state.thread.take())
+    };
+    if let Some(background) = &background {
+        let _ = background.stop.try_send(());
+    }
+    if let Some(thread) = thread {
+        let _ = thread.join();
+    }
+    if let Some(background) = background {
+        background.shut_down();
+    }
+}

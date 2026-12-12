@@ -6,6 +6,8 @@
 
 #[cfg(target_os = "android")]
 mod keystore;
+#[cfg(target_os = "android")]
+mod wake;
 
 #[cfg(target_os = "android")]
 mod android {
@@ -14,23 +16,29 @@ mod android {
 
     use ::jni::objects::JValue;
     use conflux_core::{Notification, Storage};
-    use conflux_ui::{Insets, Notifier, PlatformHooks};
+    use conflux_ui::{Insets, Notifier, PlatformHooks, PushHooks};
     use gpui::{App, Application};
     use gpui_mobile::android::jni;
 
-    #[unsafe(no_mangle)]
-    fn android_main(app: android_activity::AndroidApp) {
+    fn init_logging() {
         android_logger::init_once(
             android_logger::Config::default()
                 .with_max_level(log::LevelFilter::Info)
                 .with_tag("conflux"),
         );
+    }
+
+    #[unsafe(no_mangle)]
+    fn android_main(app: android_activity::AndroidApp) {
+        init_logging();
         jni::install_panic_hook();
 
         let Some(data_dir) = app.internal_data_path() else {
             log::error!("no internal data path");
             return;
         };
+        // Accounts running for a push stop before the UI starts them.
+        crate::wake::ui_started();
         let _platform = jni::init_platform(&app);
         // Secrets are sealed with a key in the Android Keystore.
         let sealer = Arc::new(crate::keystore::KeystoreSealer);
@@ -130,20 +138,26 @@ mod android {
         }
     }
 
+    /// Shows a message notification through
+    /// `rocks.conflux.app.Notifications`, replacing the one under `tag`.
+    pub(crate) fn show_notification(tag: &str, notification: &Notification) {
+        let result = call_static(
+            "rocks.conflux.app.Notifications",
+            ::jni::jni_str!("show"),
+            ::jni::jni_sig!("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V"),
+            &[tag, &notification.title, &notification.body()],
+        );
+        if let Err(e) = result {
+            log::warn!("showing a notification: {e}");
+        }
+    }
+
     /// Message notifications through `rocks.conflux.app.Notifications`.
     struct AndroidNotifier;
 
     impl Notifier for AndroidNotifier {
         fn show(&self, tag: &str, notification: &Notification, _: &mut App) {
-            let result = call_static(
-                "rocks.conflux.app.Notifications",
-                ::jni::jni_str!("show"),
-                ::jni::jni_sig!("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V"),
-                &[tag, &notification.title, &notification.body()],
-            );
-            if let Err(e) = result {
-                log::warn!("showing a notification: {e}");
-            }
+            show_notification(tag, notification);
         }
 
         fn dismiss(&self, tag: &str, _: &mut App) {
@@ -184,7 +198,7 @@ mod android {
     }
 
     /// Starts or stops `rocks.conflux.app.ConnectionService`.
-    fn keep_alive(running: bool) {
+    pub(crate) fn keep_alive(running: bool) {
         let result = jni::with_env(|env| {
             let class = jni::find_app_class(env, "rocks.conflux.app.ConnectionService")?;
             env.call_static_method(
@@ -245,6 +259,104 @@ mod android {
             notification_opened: Some(notification_opened),
             keep_alive: Some(Arc::new(keep_alive)),
             save_download: Some(Arc::new(save_download)),
+            push: Some(push_hooks()),
+        }
+    }
+
+    /// Push endpoints for the window, as `rocks.conflux.app.Push` gets them.
+    /// An account and its push endpoint, or `None` once it has none.
+    type Endpoint = (String, Option<String>);
+
+    static PUSH_ENDPOINTS: Mutex<Option<async_channel::Sender<Endpoint>>> = Mutex::new(None);
+
+    fn push_hooks() -> PushHooks {
+        let (sender, endpoints) = async_channel::unbounded();
+        // A recreated activity runs android_main again and replaces this.
+        *PUSH_ENDPOINTS.lock().unwrap_or_else(|e| e.into_inner()) = Some(sender);
+        PushHooks {
+            register: Arc::new(|account: &str, on: bool| {
+                let method = if on {
+                    ::jni::jni_str!("register")
+                } else {
+                    ::jni::jni_str!("unregister")
+                };
+                let result = call_static(
+                    "rocks.conflux.app.Push",
+                    method,
+                    ::jni::jni_sig!("(Ljava/lang/String;)V"),
+                    &[account],
+                );
+                if let Err(e) = result {
+                    log::warn!("registering for push: {e}");
+                }
+            }),
+            endpoints,
+        }
+    }
+
+    /// Called by `rocks.conflux.app.Push` with an account's new push
+    /// endpoint, or a null one once it has none.
+    #[unsafe(no_mangle)]
+    extern "system" fn Java_rocks_conflux_app_Push_nativeEndpoint<'local>(
+        mut env: ::jni::EnvUnowned<'local>,
+        _class: ::jni::objects::JClass<'local>,
+        account: ::jni::objects::JString<'local>,
+        endpoint: ::jni::objects::JString<'local>,
+    ) {
+        let got = env
+            .with_env(|env| -> ::jni::errors::Result<_> {
+                let endpoint = match endpoint.is_null() {
+                    true => None,
+                    false => Some(endpoint.try_to_string(env)?),
+                };
+                Ok(Some((account.try_to_string(env)?, endpoint)))
+            })
+            .resolve::<::jni::errors::LogErrorAndDefault>();
+        if let Some(got) = got
+            && let Some(sender) = PUSH_ENDPOINTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+        {
+            sender.try_send(got).ok();
+        }
+    }
+
+    /// Called by `rocks.conflux.app.ConnectionService` when a push arrived
+    /// for an account while the app did not run, with the service as the
+    /// context for calls into Java.
+    #[unsafe(no_mangle)]
+    extern "system" fn Java_rocks_conflux_app_ConnectionService_nativeWake<'local>(
+        mut env: ::jni::EnvUnowned<'local>,
+        _class: ::jni::objects::JClass<'local>,
+        context: ::jni::objects::JObject<'local>,
+        files_dir: ::jni::objects::JString<'local>,
+        account: ::jni::objects::JString<'local>,
+        content: ::jni::objects::JByteArray<'local>,
+    ) {
+        init_logging();
+        let got = env
+            .with_env(|env| -> ::jni::errors::Result<_> {
+                // Without an activity, the JNI helpers find app classes
+                // through the service. A no-op once the activity runs.
+                if let Err(e) = jni::set_host_activity(env, &context) {
+                    log::warn!("no context for Java calls: {e}");
+                }
+                Ok(Some((
+                    files_dir.try_to_string(env)?,
+                    account.try_to_string(env)?,
+                    env.convert_byte_array(&content)?,
+                )))
+            })
+            .resolve::<::jni::errors::LogErrorAndDefault>();
+        let Some((files_dir, account, content)) = got else {
+            return;
+        };
+        let started = std::thread::Builder::new()
+            .name("conflux-push".into())
+            .spawn(move || crate::wake::push(files_dir.into(), account, content));
+        if let Err(e) = started {
+            log::error!("handling a push: {e}");
         }
     }
 
