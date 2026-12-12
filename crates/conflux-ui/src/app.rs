@@ -1298,13 +1298,18 @@ impl ConfluxApp {
                     .p_6()
                     .text_sm()
                     .text_color(palette.muted_foreground)
-                    .child(if !matches!(account.connection, Connection::Online) {
-                        "Loading conversations…"
-                    } else if protocol == Protocol::Xmpp {
-                        "No conversations yet. Add a contact, or join or create a group chat with #."
-                    } else {
-                        "No conversations yet. Start a chat, or join or create a group chat with #."
-                    })
+                    // The text needs a box of the list's width to wrap in;
+                    // on its own it is laid out on one line and centered,
+                    // which cuts off both ends on a phone.
+                    .child(div().w_full().text_center().child(
+                        if !matches!(account.connection, Connection::Online) {
+                            "Loading conversations…"
+                        } else if protocol == Protocol::Xmpp {
+                            "No conversations yet. Add a contact, or join or create a group chat with #."
+                        } else {
+                            "No conversations yet. Start a chat, or join or create a group chat with #."
+                        },
+                    ))
                     .into_any_element()
             } else {
                 v_virtual_list(

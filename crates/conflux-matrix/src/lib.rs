@@ -58,6 +58,7 @@ use matrix_sdk::utils::local_server::{
     LocalServerBuilder, LocalServerIpAddress, LocalServerResponse,
 };
 use matrix_sdk::{Client, Room, RoomState, ThreadingSupport};
+use matrix_sdk_ui::room_list_service::RoomListLoadingState;
 use matrix_sdk_ui::room_list_service::filters::new_filter_non_left;
 use matrix_sdk_ui::sync_service::{self, SyncService};
 use matrix_sdk_ui::timeline::{
@@ -538,6 +539,11 @@ impl Session {
         let (room_stream, controller) = all_rooms.entries_with_dynamic_adapters(ROOM_PAGE_SIZE);
         controller.set_filter(Box::new(new_filter_non_left()));
         let mut room_stream = pin!(room_stream);
+        // "Syncing…" lasts until the room list first loads, as it does for an
+        // account without rooms too. `start` has already set the service to
+        // running, so its state stream reports only later changes.
+        let mut loading = all_rooms.loading_state();
+        let mut loaded = false;
         let mut rooms: Vector<matrix_sdk_ui::room_list_service::RoomListItem> = Vector::new();
         // What each invitation says. Read again on each change, as an
         // invitation's state may sync after the room is listed.
@@ -609,6 +615,18 @@ impl Session {
                     }
                     if listed {
                         events.send(BackendEvent::ConversationsReset(conversations(&rooms, &invites, &peers, &levels)));
+                    }
+                }
+                state = loading.next(), if !loaded => {
+                    match state {
+                        Some(RoomListLoadingState::Loaded { .. }) => {
+                            loaded = true;
+                            if matches!(self.sync.state().get(), sync_service::State::Running) {
+                                events.send(BackendEvent::Status(String::new()));
+                            }
+                        }
+                        Some(RoomListLoadingState::NotLoaded) => {}
+                        None => loaded = true,
                     }
                 }
                 state = sync_state.next() => {

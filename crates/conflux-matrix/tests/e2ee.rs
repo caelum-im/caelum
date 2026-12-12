@@ -563,6 +563,32 @@ async fn mismatched_emojis_cancel_the_verification() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs CONFLUX_TEST_HOMESERVER"]
+async fn an_account_without_rooms_finishes_syncing() {
+    let hs = homeserver();
+    let user = unique("empty");
+    register(&hs, &user).await;
+    let conflux = Conflux::sign_in(&hs, &user);
+    conflux
+        .expect("syncing", |e| match e {
+            BackendEvent::Status(s) if s == "Syncing…" => Some(()),
+            _ => None,
+        })
+        .await;
+    conflux
+        .expect("the end of syncing", |e| match e {
+            BackendEvent::Status(s) if s.is_empty() => Some(()),
+            BackendEvent::ConversationsReset(list) => {
+                assert!(list.is_empty(), "a new account has no rooms");
+                None
+            }
+            _ => None,
+        })
+        .await;
+    conflux.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs CONFLUX_TEST_HOMESERVER"]
 async fn a_room_without_messages_reaches_the_start_of_history() {
     let hs = homeserver();
     let user = unique("history");
