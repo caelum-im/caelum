@@ -8,9 +8,9 @@ use std::sync::Arc;
 use async_channel::Sender;
 use conflux_core::{
     AccountHandle, AccountId, AttachmentKind, BackendCommand, BackendEvent, BackendTask,
-    ConversationId, ConversationList, ConversationSecurity, EncryptionStatus, KeyTrust,
-    LoginRequest, MessageState, Notification, NotifyLevel, Protocol, Runtime, StartMode, Storage,
-    Timeline, Timelines, VerificationPeer, VerificationStage, account_channels,
+    ConversationDetails, ConversationId, ConversationList, ConversationSecurity, EncryptionStatus,
+    KeyTrust, LoginRequest, MessageState, Notification, NotifyLevel, Protocol, Runtime, StartMode,
+    Storage, Timeline, Timelines, VerificationPeer, VerificationStage, account_channels,
 };
 use gpui::{Context, EventEmitter, ImageFormat, Task};
 
@@ -56,6 +56,8 @@ pub struct Account {
     /// End-to-end encryption of open conversations, where the protocol
     /// reports it per conversation (XMPP OMEMO).
     pub security: HashMap<ConversationId, ConversationSecurity>,
+    /// Topic and rights of open conversations.
+    pub details: HashMap<ConversationId, ConversationDetails>,
     handle: AccountHandle,
     /// The backend task; `None` for demo accounts, or once shutdown took it.
     task: Option<BackendTask>,
@@ -246,6 +248,7 @@ impl ChatState {
             verification_with: VerificationPeer::OwnDevice,
             recovery: RecoveryTask::Idle,
             security: HashMap::new(),
+            details: HashMap::new(),
             handle,
             task: Some(task),
         });
@@ -520,6 +523,46 @@ impl ChatState {
     }
 
     /// The open conversation's encryption, if its protocol reports it.
+    pub fn open_details(&self) -> Option<&ConversationDetails> {
+        self.active()?
+            .details
+            .get(self.active_conversation.as_ref()?)
+    }
+
+    /// Creates a group chat on the active account; the backend reports it
+    /// ready, and it opens.
+    pub fn create_room(&mut self, name: String, private: bool, invite: Vec<String>) {
+        if let Some(account) = self.active() {
+            account.send(BackendCommand::CreateRoom {
+                name,
+                private,
+                invite,
+            });
+        }
+    }
+
+    pub fn invite(&mut self, address: String) {
+        self.send_to_open(|conversation| BackendCommand::Invite {
+            conversation,
+            address,
+        });
+    }
+
+    pub fn rename(&mut self, name: String) {
+        self.send_to_open(|conversation| BackendCommand::Rename { conversation, name });
+    }
+
+    pub fn set_topic(&mut self, topic: String) {
+        self.send_to_open(|conversation| BackendCommand::SetTopic {
+            conversation,
+            topic,
+        });
+    }
+
+    pub fn remove_contact(&mut self) {
+        self.send_to_open(BackendCommand::RemoveContact);
+    }
+
     pub fn open_security(&self) -> Option<&ConversationSecurity> {
         self.active()?
             .security
@@ -918,6 +961,7 @@ impl ChatState {
             verification_with: VerificationPeer::OwnDevice,
             recovery: RecoveryTask::Idle,
             security: HashMap::new(),
+            details: HashMap::new(),
             handle,
             task: None,
         });
@@ -1090,6 +1134,11 @@ impl ChatState {
                 self.error = Some(message);
             }
             BackendEvent::Encryption(status) => account.encryption = Some(status),
+            BackendEvent::Details(details) => {
+                account
+                    .details
+                    .insert(details.conversation.clone(), details);
+            }
             BackendEvent::Security(security) => {
                 account
                     .security
@@ -1514,6 +1563,57 @@ mod tests {
             assert_eq!(recovery(chat), RecoveryTask::NewKey("EsT".into()));
             chat.clear_recovery(&id, cx);
             assert_eq!(recovery(chat), RecoveryTask::Idle);
+        });
+    }
+
+    #[gpui::test]
+    fn details_belong_to_the_open_conversation_and_changes_go_to_it(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path(), false).unwrap();
+        let chat = cx.new(|cx| ChatState::new(storage, cx));
+        chat.update(cx, |chat, cx| {
+            let room = ConversationId("garden@rooms.example.net".into());
+            let (id, commands) = chat.add_offline_account(
+                Protocol::Xmpp,
+                "me@example.net",
+                vec![listed(&room.0)],
+                cx,
+            );
+            chat.create_room("Garden".into(), true, vec!["romeo@example.net".into()]);
+            assert!(matches!(
+                commands.try_recv(),
+                Ok(BackendCommand::CreateRoom { name, private: true, invite })
+                    if name == "Garden" && invite == ["romeo@example.net"]
+            ));
+            let details = ConversationDetails {
+                conversation: room.clone(),
+                topic: Some("Beans".into()),
+                can_rename: true,
+                can_set_topic: true,
+                can_invite: true,
+                can_remove: false,
+            };
+            chat.apply(id.clone(), BackendEvent::Details(details.clone()), cx);
+            assert_eq!(chat.open_details(), None);
+            chat.open_conversation(room.clone(), cx);
+            assert_eq!(chat.open_details(), Some(&details));
+
+            while commands.try_recv().is_ok() {}
+            chat.rename("Allotment".into());
+            chat.set_topic("Tomatoes".into());
+            chat.invite("juliet@example.net".into());
+            let sent: Vec<_> = std::iter::from_fn(|| commands.try_recv().ok()).collect();
+            assert!(matches!(
+                &sent[..],
+                [
+                    BackendCommand::Rename { conversation: a, name },
+                    BackendCommand::SetTopic { conversation: b, topic },
+                    BackendCommand::Invite { conversation: c, address },
+                ] if [a, b, c].iter().all(|c| **c == room)
+                    && name == "Allotment"
+                    && topic == "Tomatoes"
+                    && address == "juliet@example.net"
+            ));
         });
     }
 }

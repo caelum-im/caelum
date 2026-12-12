@@ -555,6 +555,22 @@ pub struct DeviceKey {
     pub active: bool,
 }
 
+/// What the user can see and change about a conversation beyond its list
+/// entry, for its details panel. Sent while the conversation is open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConversationDetails {
+    pub conversation: ConversationId,
+    /// A room's topic (Matrix) or subject (XMPP).
+    pub topic: Option<String>,
+    /// The user may rename it: a room, or a contact in the roster (XMPP).
+    pub can_rename: bool,
+    pub can_set_topic: bool,
+    /// The user may invite people to it.
+    pub can_invite: bool,
+    /// A contact the user may remove from the roster (XMPP).
+    pub can_remove: bool,
+}
+
 /// End-to-end encryption of one conversation, for the security panel.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConversationSecurity {

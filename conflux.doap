@@ -26,10 +26,18 @@
 
     <implements>
       <xmpp:SupportedXep>
+        <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0004.html"/>
+        <xmpp:status>partial</xmpp:status>
+        <xmpp:since>0.1.0</xmpp:since>
+        <xmpp:note xml:lang="en">Forms for archive queries, publish options and room configuration; none shown to the user</xmpp:note>
+      </xmpp:SupportedXep>
+    </implements>
+    <implements>
+      <xmpp:SupportedXep>
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0030.html"/>
         <xmpp:status>partial</xmpp:status>
         <xmpp:since>0.1.0</xmpp:since>
-        <xmpp:note xml:lang="en">disco#info responder only</xmpp:note>
+        <xmpp:note xml:lang="en">Answers disco#info; finds the upload and group chat services and rooms' details</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>
@@ -37,7 +45,7 @@
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0045.html"/>
         <xmpp:status>partial</xmpp:status>
         <xmpp:since>0.1.0</xmpp:since>
-        <xmpp:note xml:lang="en">Join, leave, groupchat messages and rejoin; room name and privacy from disco#info; occupants' real JIDs and members; mediated invitations; no private messages, nickname change, room creation or configuration</xmpp:note>
+        <xmpp:note xml:lang="en">Join, leave, groupchat messages and rejoin; room name and privacy from disco#info; occupants' real JIDs and members; mediated invitations received and sent; room creation, renaming and subject; no private messages, nickname change or moderation</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>
@@ -257,7 +265,7 @@
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0249.html"/>
         <xmpp:status>partial</xmpp:status>
         <xmpp:since>0.1.0</xmpp:since>
-        <xmpp:note xml:lang="en">Received invitations can be accepted or declined; sending is not supported yet</xmpp:note>
+        <xmpp:note xml:lang="en">Received invitations can be accepted or declined; sent when inviting people to rooms</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>

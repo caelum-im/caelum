@@ -6,6 +6,7 @@
 
 mod convert;
 mod crypto;
+mod manage;
 mod notify;
 
 use std::collections::{HashMap, HashSet};
@@ -533,6 +534,14 @@ impl Session {
                     if !events.send(BackendEvent::ConversationsReset(conversations(&rooms, &invites, &peers, &levels))) {
                         break;
                     }
+                    // A name, topic or power level of an open room may have
+                    // changed.
+                    let open: Vec<ConversationId> = self.timelines.keys().cloned().collect();
+                    for id in open {
+                        if let Ok(room) = self.room(&id) {
+                            self.send_details(&room).await;
+                        }
+                    }
                 }
                 changed = rule_changes.recv(), if rules_open => {
                     if let Err(tokio::sync::broadcast::error::RecvError::Closed) = changed {
@@ -645,6 +654,22 @@ impl Session {
                 accept,
             } => self.answer_invite(conversation, accept).await?,
             BackendCommand::AddContact(address) => self.start_direct_chat(&address).await?,
+            BackendCommand::CreateRoom {
+                name,
+                private,
+                invite,
+            } => self.create_room(&name, private, &invite).await?,
+            BackendCommand::Invite {
+                conversation,
+                address,
+            } => self.invite(&conversation, &address).await?,
+            BackendCommand::Rename { conversation, name } => {
+                self.rename(&conversation, &name).await?
+            }
+            BackendCommand::SetTopic {
+                conversation,
+                topic,
+            } => self.set_topic(&conversation, &topic).await?,
             BackendCommand::LeaveConversation(id) => {
                 let room = self.room(&id)?;
                 self.open_invites.remove(&id);
@@ -932,7 +957,8 @@ impl Session {
             // goes through verification instead. Matrix has no contact list.
             BackendCommand::SetEncryption { .. }
             | BackendCommand::SetKeyTrust { .. }
-            | BackendCommand::AnswerContactRequest { .. } => {}
+            | BackendCommand::AnswerContactRequest { .. }
+            | BackendCommand::RemoveContact(_) => {}
             BackendCommand::Logout | BackendCommand::Shutdown => unreachable!(),
         }
         Ok(())
@@ -1172,8 +1198,10 @@ impl Session {
                 }
             }
         });
-        self.timelines.insert(id, OpenTimeline { timeline, task });
+        self.timelines
+            .insert(id.clone(), OpenTimeline { timeline, task });
         self.update_subscriptions().await;
+        self.send_details(&self.room(&id)?).await;
         Ok(())
     }
 

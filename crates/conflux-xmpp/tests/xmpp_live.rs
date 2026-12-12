@@ -28,8 +28,8 @@ use std::time::Duration;
 use async_channel::Receiver;
 use conflux_core::{
     AccountHandle, AccountId, BackendCommand, BackendEvent, ContactStatus, Conversation,
-    ConversationId, ConversationSecurity, KeyTrust, LoginRequest, Message, MessageKind,
-    MessageState, Notification, NotifyLevel, Presence, Protocol, StartMode, Storage,
+    ConversationDetails, ConversationId, ConversationSecurity, KeyTrust, LoginRequest, Message,
+    MessageKind, MessageState, Notification, NotifyLevel, Presence, Protocol, StartMode, Storage,
     account_channels,
 };
 
@@ -57,7 +57,7 @@ fn server() -> Server {
 }
 
 impl Server {
-    async fn api(&self, command: &str, body: serde_json::Value) {
+    async fn api(&self, command: &str, body: serde_json::Value) -> String {
         let response = reqwest::Client::new()
             .post(format!("{}/{command}", self.api))
             .header("content-type", "application/json")
@@ -68,6 +68,7 @@ impl Server {
         let status = response.status();
         let text = response.text().await.unwrap();
         assert!(status.is_success(), "{command}: {status} {text}");
+        text
     }
 
     /// Registers a new user and returns their JID.
@@ -156,6 +157,11 @@ impl Server {
 
     /// Makes `a` and `b` each other's contacts, with presence both ways.
     async fn befriend(&self, a: &str, b: &str) {
+        self.befriend_in(a, b, &[]).await;
+    }
+
+    /// Like `befriend`, with each in the other's roster `groups`.
+    async fn befriend_in(&self, a: &str, b: &str, groups: &[&str]) {
         for (local, other) in [(a, b), (b, a)] {
             let (lu, lh) = local.split_once('@').unwrap();
             let (ou, oh) = other.split_once('@').unwrap();
@@ -163,7 +169,7 @@ impl Server {
                 "add_rosteritem",
                 serde_json::json!({
                     "localuser": lu, "localhost": lh, "user": ou, "host": oh,
-                    "nick": ou, "groups": [], "subs": "both",
+                    "nick": ou, "groups": groups, "subs": "both",
                 }),
             )
             .await;
@@ -184,6 +190,8 @@ struct Conflux {
     security: Mutex<HashMap<String, ConversationSecurity>>,
     /// The latest state of each conversation in the list, likewise.
     conversations: Mutex<HashMap<String, Conversation>>,
+    /// The latest details of each open conversation, likewise.
+    details: Mutex<HashMap<String, ConversationDetails>>,
 }
 
 impl Conflux {
@@ -214,6 +222,7 @@ impl Conflux {
             dir,
             security: Mutex::default(),
             conversations: Mutex::default(),
+            details: Mutex::default(),
         }
     }
 
@@ -252,6 +261,12 @@ impl Conflux {
                         .insert(s.conversation.0.clone(), s.clone());
                 }
                 match &event {
+                    BackendEvent::Details(d) => {
+                        self.details
+                            .lock()
+                            .unwrap()
+                            .insert(d.conversation.0.clone(), d.clone());
+                    }
                     BackendEvent::ConversationUpserted(c) => {
                         self.conversations
                             .lock()
@@ -324,6 +339,26 @@ impl Conflux {
         }
         self.expect(what, |e| match e {
             BackendEvent::Security(s) if s.conversation.0 == peer && want(s) => Some(s.clone()),
+            _ => None,
+        })
+        .await
+    }
+
+    /// Waits for details of `conversation` that `want` accepts.
+    async fn details(
+        &self,
+        what: &str,
+        conversation: &str,
+        mut want: impl FnMut(&ConversationDetails) -> bool,
+    ) -> ConversationDetails {
+        let latest = self.details.lock().unwrap().get(conversation).cloned();
+        if let Some(latest) = latest.filter(|d| want(d)) {
+            return latest;
+        }
+        self.expect(what, |e| match e {
+            BackendEvent::Details(d) if d.conversation.0 == conversation && want(d) => {
+                Some(d.clone())
+            }
             _ => None,
         })
         .await
@@ -1179,4 +1214,164 @@ async fn group_omemo_with_python(legacy_only: bool) {
         readable(m, "echo: ping the room")
     })
     .await;
+}
+
+/// Alice creates a private room for Bob, names it, gives it a topic, and
+/// invites Carol to it; then she renames Bob in her contacts and removes
+/// him.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a test XMPP server; see the module docs"]
+async fn managing_rooms_and_contacts() {
+    let server = server();
+    let alice_jid = server.register("alice").await;
+    let bob_jid = server.register("bob").await;
+    let carol_jid = server.register("carol").await;
+    server.befriend_in(&alice_jid, &bob_jid, &["Friends"]).await;
+    // Carol and Bob first, so their keys are published when Alice makes
+    // them members.
+    let carol = Conflux::sign_in(&server, &carol_jid);
+    carol.online().await;
+    let bob = Conflux::sign_in(&server, &bob_jid);
+    bob.online().await;
+    let alice = Conflux::sign_in(&server, &alice_jid);
+    alice.online().await;
+    alice
+        .contact("Bob in the roster", &bob_jid, |c| {
+            bob_jid.starts_with(&c.name)
+        })
+        .await;
+
+    // Alice creates the room, inviting Bob, and it opens.
+    alice.send(BackendCommand::CreateRoom {
+        name: "Garden club".into(),
+        private: true,
+        invite: vec![bob_jid.clone()],
+    });
+    let room = alice
+        .expect("the room created", |e| match e {
+            BackendEvent::ConversationReady(c) if c.0.starts_with("garden-club-") => {
+                Some(c.0.clone())
+            }
+            _ => None,
+        })
+        .await;
+    assert!(
+        room.ends_with(&format!("@conference.{}", server.domain)),
+        "{room}"
+    );
+    alice.open(&room);
+    alice
+        .details("Alice's rights", &room, |d| {
+            d.can_rename && d.can_set_topic && d.can_invite && !d.can_remove
+        })
+        .await;
+    // It is private, so it encrypts for Bob, its member.
+    alice
+        .security("encryption for Bob", &room, |s| {
+            s.enabled && !Conflux::devices(s, &bob_jid).is_empty()
+        })
+        .await;
+
+    // Bob is invited, joins, and finds the room's name.
+    bob.contact("the invitation", &room, |c| c.invite.is_some())
+        .await;
+    bob.send(BackendCommand::AnswerInvite {
+        conversation: conversation(&room),
+        accept: true,
+    });
+    bob.expect("the room joined", ready(&room)).await;
+    bob.contact("the room's name", &room, |c| c.name == "Garden club")
+        .await;
+    bob.open(&room);
+    bob.details("Bob's rights", &room, |d| !d.can_rename && !d.can_invite)
+        .await;
+
+    // Alice gives it a topic and a new name, which Bob sees.
+    alice.send(BackendCommand::SetTopic {
+        conversation: conversation(&room),
+        topic: "Tomatoes and beans".into(),
+    });
+    bob.details("the topic", &room, |d| {
+        d.topic.as_deref() == Some("Tomatoes and beans")
+    })
+    .await;
+    alice.send(BackendCommand::Rename {
+        conversation: conversation(&room),
+        name: "Allotment".into(),
+    });
+    bob.contact("the new name", &room, |c| c.name == "Allotment")
+        .await;
+    alice
+        .contact("the new name", &room, |c| c.name == "Allotment")
+        .await;
+
+    // Alice invites Carol, who joins; messages to the room are encrypted
+    // for her too.
+    alice.send(BackendCommand::Invite {
+        conversation: conversation(&room),
+        address: carol_jid.clone(),
+    });
+    carol
+        .contact("the invitation", &room, |c| c.invite.is_some())
+        .await;
+    carol.send(BackendCommand::AnswerInvite {
+        conversation: conversation(&room),
+        accept: true,
+    });
+    carol.expect("the room joined", ready(&room)).await;
+    carol
+        .contact("the room's name", &room, |c| c.name == "Allotment")
+        .await;
+    alice
+        .security("encryption for Carol", &room, |s| {
+            !Conflux::devices(s, &carol_jid).is_empty()
+        })
+        .await;
+    alice.say(&room, "Seedlings on Sunday");
+    carol
+        .message("Alice's message", &room, |m| {
+            readable(m, "Seedlings on Sunday")
+        })
+        .await;
+
+    // Alice renames Bob in her contacts, which keeps his group.
+    alice.open(&bob_jid);
+    alice
+        .details("Bob's details", &bob_jid, |d| d.can_rename && d.can_remove)
+        .await;
+    alice.send(BackendCommand::Rename {
+        conversation: conversation(&bob_jid),
+        name: "Bobby".into(),
+    });
+    alice
+        .contact("Bob renamed", &bob_jid, |c| c.name == "Bobby")
+        .await;
+    let (user, host) = alice_jid.split_once('@').unwrap();
+    let roster = server
+        .api(
+            "get_roster",
+            serde_json::json!({"user": user, "host": host}),
+        )
+        .await;
+    let roster: serde_json::Value = serde_json::from_str(&roster).unwrap();
+    let item = roster
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["jid"] == bob_jid.as_str())
+        .unwrap_or_else(|| panic!("Bob is not in {roster}"));
+    assert_eq!(item["nick"], "Bobby", "{item}");
+    assert_eq!(item["groups"], serde_json::json!(["Friends"]), "{item}");
+
+    // Then removes him, which ends the subscriptions both ways.
+    alice.send(BackendCommand::RemoveContact(conversation(&bob_jid)));
+    alice.expect("Bob removed", removed(&bob_jid)).await;
+    bob.contact("Alice gone", &alice_jid, |c| {
+        c.contact != Some(ContactStatus::Added) && c.presence.is_none()
+    })
+    .await;
+
+    for session in [alice, bob, carol] {
+        session.shutdown().await;
+    }
 }

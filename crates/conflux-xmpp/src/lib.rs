@@ -9,6 +9,7 @@
 
 mod connection;
 mod connector;
+mod manage;
 mod media;
 mod muc;
 mod notify;
@@ -189,6 +190,8 @@ struct Session {
     upload: Option<UploadService>,
     /// disco#info queries looking for an upload service.
     upload_probes: HashSet<String>,
+    /// The server has not yet said what services it offers.
+    awaiting_items: bool,
     /// Uploads waiting for a slot, by IQ id.
     slots: HashMap<String, PendingUpload>,
     /// The local file of each own upload, by message id, so it shows
@@ -198,6 +201,8 @@ struct Session {
     internal: mpsc::UnboundedReceiver<Internal>,
     /// Roster subscription of each contact.
     subscriptions: HashMap<BareJid, Subscription>,
+    /// The roster groups of each contact, kept when renaming them.
+    roster_groups: HashMap<BareJid, Vec<tokio_xmpp::parsers::roster::Group>>,
     /// Contacts we asked to see the presence of, who have not answered.
     asking: HashSet<BareJid>,
     /// Who asked to see our presence and waits for the user's answer. The
@@ -273,11 +278,13 @@ impl Session {
             http: media::client(),
             upload: None,
             upload_probes: HashSet::new(),
+            awaiting_items: false,
             slots: HashMap::new(),
             uploads: HashMap::new(),
             internal_tx,
             internal,
             subscriptions: HashMap::new(),
+            roster_groups: HashMap::new(),
             asking: HashSet::new(),
             requests: HashSet::new(),
             resources: HashMap::new(),
@@ -479,6 +486,7 @@ impl Session {
         // Look for an HTTP File Upload service: the server itself, or one
         // of its items (XEP-0363 §2).
         let domain = Jid::from(BareJid::from_parts(None, self.own.domain()));
+        self.awaiting_items = true;
         self.send(
             Iq::from_get(
                 UPLOAD_ITEMS,
@@ -504,7 +512,7 @@ impl Session {
         if self.on_bookmarks_event(&message).await? || self.on_pep_event(&message).await? {
             return Ok(());
         }
-        if self.on_invitation(&message) {
+        if self.on_invitation(&message) || self.on_room_notice(&message).await? {
             return Ok(());
         }
         let mut unwrapped = parse::unwrap(message, &self.own);
@@ -985,6 +993,7 @@ impl Session {
                         self.set_roster(Roster::try_from(payload)?, true);
                     }
                 } else if id == UPLOAD_ITEMS {
+                    self.awaiting_items = false;
                     if let Some(items) = payload.and_then(|p| DiscoItemsResult::try_from(p).ok()) {
                         for item in items.items {
                             self.probe_upload(item.jid).await?;
@@ -1005,6 +1014,9 @@ impl Session {
             }
             Iq::Error { id, error, .. } => {
                 self.upload_probes.remove(&id);
+                if id == UPLOAD_ITEMS {
+                    self.awaiting_items = false;
+                }
                 if let Some(kind) = self.e2e.iqs.remove(&id) {
                     self.on_omemo_iq(kind, Err(error)).await?;
                 } else if let Some(kind) = self.muc.iqs.remove(&id) {
@@ -1067,7 +1079,15 @@ impl Session {
                 }
             }
         }
+        if !self.discovering() {
+            self.create_waiting_rooms().await?;
+        }
         Ok(())
+    }
+
+    /// The server's services are still being looked for.
+    fn discovering(&self) -> bool {
+        self.awaiting_items || !self.upload_probes.is_empty()
     }
 
     async fn probe_upload(&mut self, jid: Jid) -> Result<()> {
@@ -1082,6 +1102,14 @@ impl Session {
     }
 
     fn found_service(&mut self, jid: Jid, info: DiscoInfoResult) {
+        let rooms = info
+            .identities
+            .iter()
+            .any(|i| i.category == "conference" && i.type_ == "text");
+        if rooms && self.muc.service.is_none() && jid.node().is_none() {
+            log::info!("group chat service: {jid}");
+            self.muc.service = Some(jid.to_bare());
+        }
         if self.upload.is_some() || !info.features.contains(ns::HTTP_UPLOAD) {
             return;
         }
@@ -1414,6 +1442,7 @@ impl Session {
             if item.subscription == Subscription::Remove {
                 self.roster.remove(&item.jid);
                 self.subscriptions.remove(&item.jid);
+                self.roster_groups.remove(&item.jid);
                 self.asking.remove(&item.jid);
                 self.ctx
                     .events
@@ -1425,6 +1454,8 @@ impl Session {
             let name = item.name.clone().unwrap_or_else(|| item.jid.to_string());
             self.subscriptions
                 .insert(item.jid.clone(), item.subscription.clone());
+            self.roster_groups
+                .insert(item.jid.clone(), item.groups.clone());
             if item.ask == Ask::Subscribe {
                 self.asking.insert(item.jid.clone());
             } else {
@@ -1442,6 +1473,7 @@ impl Session {
                     .events
                     .send(BackendEvent::ConversationUpserted(entry.clone()));
             }
+            self.send_details(&item.jid);
         }
         if full {
             self.publish_conversations();
@@ -1613,6 +1645,7 @@ impl Session {
                     self.query_archive(jid.clone()).await?;
                 }
                 self.conversation_opened(&jid).await?;
+                self.send_details(&jid);
             }
             BackendCommand::CloseConversation(id) => {
                 if let Ok(jid) = BareJid::new(&id.0) {
@@ -1698,6 +1731,31 @@ impl Session {
                 }
             }
             BackendCommand::AddContact(address) => self.add_contact(&address).await?,
+            BackendCommand::CreateRoom {
+                name,
+                private,
+                invite,
+            } => self.create_room(&name, private, &invite).await?,
+            BackendCommand::Invite {
+                conversation,
+                address,
+            } => {
+                let room = BareJid::new(&conversation.0)?;
+                self.invite_to_room(&room, &address).await?
+            }
+            BackendCommand::Rename { conversation, name } => {
+                self.rename(&BareJid::new(&conversation.0)?, &name).await?
+            }
+            BackendCommand::SetTopic {
+                conversation,
+                topic,
+            } => {
+                self.set_subject(&BareJid::new(&conversation.0)?, &topic)
+                    .await?
+            }
+            BackendCommand::RemoveContact(conversation) => {
+                self.remove_contact(&BareJid::new(&conversation.0)?).await?
+            }
             BackendCommand::AnswerContactRequest {
                 conversation,
                 accept,

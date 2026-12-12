@@ -53,6 +53,7 @@ api_permissions:
       - create_room_with_opts
       - set_room_affiliation
       - send_direct_invitation
+      - get_roster
 modules:
   mod_admin_extra: {}
   mod_caps: {}

@@ -1458,3 +1458,161 @@ async fn hs_name(hs: &str) -> String {
         .unwrap();
     client.user_id().unwrap().server_name().to_string()
 }
+
+/// Waits for details of `room` that `want` accepts.
+async fn expect_details(
+    conflux: &Conflux,
+    what: &str,
+    room: &ConversationId,
+    want: impl Fn(&conflux_core::ConversationDetails) -> bool,
+) {
+    conflux
+        .expect(what, |e| match e {
+            BackendEvent::Details(d) if d.conversation == *room && want(d) => Some(()),
+            _ => None,
+        })
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs CONFLUX_TEST_HOMESERVER"]
+async fn creating_and_managing_group_rooms() {
+    let hs = homeserver();
+    let alice = unique("alice");
+    let bob = unique("bob");
+    let carol = unique("carol");
+    for user in [&alice, &bob, &carol] {
+        register(&hs, user).await;
+    }
+    let server = hs_name(&hs).await;
+    let bob_id = format!("@{bob}:{server}");
+    let carol_id = format!("@{carol}:{server}");
+    let alice_conflux = Conflux::sign_in(&hs, &alice);
+    let bob_conflux = Conflux::sign_in(&hs, &bob);
+    let carol_conflux = Conflux::sign_in(&hs, &carol);
+
+    // Alice creates a private room for Bob: encrypted, and hers to change.
+    alice_conflux.handle.send(BackendCommand::CreateRoom {
+        name: "Garden club".into(),
+        private: true,
+        invite: vec![bob_id.clone()],
+    });
+    let room = alice_conflux
+        .expect("the new room", |e| match e {
+            BackendEvent::ConversationReady(id) => Some(id.clone()),
+            _ => None,
+        })
+        .await;
+    expect_listed(
+        &alice_conflux,
+        "the room listed",
+        &room,
+        Some(&|c| {
+            c.name == "Garden club"
+                && c.encrypted
+                && c.kind == conflux_core::ConversationKind::Group
+        }),
+    )
+    .await;
+    alice_conflux
+        .handle
+        .send(BackendCommand::OpenConversation(room.clone()));
+    expect_details(&alice_conflux, "Alice's rights", &room, |d| {
+        d.can_rename && d.can_set_topic && d.can_invite && !d.can_remove
+    })
+    .await;
+
+    // Bob joins; he may invite people, as in any private room, but not
+    // change it.
+    expect_listed(
+        &bob_conflux,
+        "the invitation",
+        &room,
+        Some(&|c| c.invite.is_some()),
+    )
+    .await;
+    bob_conflux.handle.send(BackendCommand::AnswerInvite {
+        conversation: room.clone(),
+        accept: true,
+    });
+    bob_conflux
+        .expect("joined", |e| match e {
+            BackendEvent::ConversationReady(id) if *id == room => Some(()),
+            _ => None,
+        })
+        .await;
+    bob_conflux
+        .handle
+        .send(BackendCommand::OpenConversation(room.clone()));
+    expect_details(&bob_conflux, "Bob's rights", &room, |d| {
+        !d.can_rename && !d.can_set_topic && d.can_invite
+    })
+    .await;
+
+    // Alice gives it a topic and a new name, which Bob sees.
+    alice_conflux.handle.send(BackendCommand::SetTopic {
+        conversation: room.clone(),
+        topic: "Tomatoes and beans".into(),
+    });
+    expect_details(&bob_conflux, "the topic", &room, |d| {
+        d.topic.as_deref() == Some("Tomatoes and beans")
+    })
+    .await;
+    alice_conflux.handle.send(BackendCommand::Rename {
+        conversation: room.clone(),
+        name: "Allotment".into(),
+    });
+    expect_listed(
+        &bob_conflux,
+        "the new name",
+        &room,
+        Some(&|c| c.name == "Allotment"),
+    )
+    .await;
+
+    // Alice invites Carol.
+    alice_conflux.handle.send(BackendCommand::Invite {
+        conversation: room.clone(),
+        address: carol_id.clone(),
+    });
+    expect_listed(
+        &carol_conflux,
+        "Carol's invitation",
+        &room,
+        Some(&|c| c.invite.is_some() && c.name == "Allotment"),
+    )
+    .await;
+
+    // A public room is not encrypted, and Carol joins it by its ID.
+    alice_conflux.handle.send(BackendCommand::CreateRoom {
+        name: "Open garden".into(),
+        private: false,
+        invite: vec![],
+    });
+    let open = alice_conflux
+        .expect("the public room", |e| match e {
+            BackendEvent::ConversationReady(id) => Some(id.clone()),
+            _ => None,
+        })
+        .await;
+    expect_listed(
+        &alice_conflux,
+        "the public room listed",
+        &open,
+        Some(&|c| c.name == "Open garden" && !c.encrypted),
+    )
+    .await;
+    carol_conflux
+        .handle
+        .send(BackendCommand::Join(open.0.clone()));
+    carol_conflux
+        .expect("joined the public room", |e| match e {
+            BackendEvent::ConversationReady(id) if *id == open => Some(()),
+            _ => None,
+        })
+        .await;
+
+    for conflux in [alice_conflux, bob_conflux, carol_conflux] {
+        conflux.stop().await;
+    }
+}

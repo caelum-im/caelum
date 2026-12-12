@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use chrono::{Datelike as _, Local, TimeZone as _};
 use conflux_core::{
-    Attachment, AttachmentKind, ContactStatus, Conversation, ConversationKind,
+    Attachment, AttachmentKind, ContactStatus, Conversation, ConversationDetails, ConversationKind,
     ConversationSecurity, DeviceTrust, Features, IdentityTrust, KeyTrust, Message, MessageKind,
     MessageState, NotifyLevel, PeerIdentity, Protocol, ReplyPreview, format_size,
     group_fingerprint,
@@ -47,11 +47,21 @@ const TYPING_IDLE: Duration = Duration::from_secs(5);
 /// The reactions offered on a selected message.
 const QUICK_REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "🎉", "😮", "😢"];
 
+/// A change made from a conversation's details panel.
+#[derive(Clone, Copy, PartialEq)]
+enum Detail {
+    Name,
+    Topic,
+    Invite,
+}
+
 /// What the box under the account header adds.
 #[derive(Clone, Copy, PartialEq)]
 enum AddBox {
     Room,
     Contact,
+    /// A new group chat.
+    Create,
 }
 
 pub struct ConfluxApp {
@@ -63,6 +73,15 @@ pub struct ConfluxApp {
     composer: Entity<TextareaState>,
     join_input: Entity<InputState>,
     contact_input: Entity<InputState>,
+    /// The new group chat's name and the people to invite to it.
+    create_name_input: Entity<InputState>,
+    create_invite_input: Entity<InputState>,
+    /// The new group chat is private: members only, encrypted.
+    create_private: bool,
+    /// The details panel's fields.
+    rename_input: Entity<InputState>,
+    topic_input: Entity<InputState>,
+    invite_input: Entity<InputState>,
     /// The box under the account header that joins a room or adds a contact.
     add_box: Option<AddBox>,
     confirm_sign_out: bool,
@@ -80,6 +99,10 @@ pub struct ConfluxApp {
     show_security: bool,
     /// The open conversation's notification settings are showing.
     show_notify: bool,
+    /// The open conversation's details are showing.
+    show_details: bool,
+    /// Asking whether to remove the open chat's contact.
+    confirm_remove: bool,
     /// Whether the platform was last asked to keep the app connected in
     /// the background.
     kept_alive: Option<bool>,
@@ -111,6 +134,13 @@ impl ConfluxApp {
         });
         let contact_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("friend@example.org"));
+        let create_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Book club"));
+        let create_invite_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("friend@example.org"));
+        let rename_input = cx.new(|cx| InputState::new(window, cx));
+        let topic_input = cx.new(|cx| InputState::new(window, cx).placeholder("What it is about"));
+        let invite_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("friend@example.org"));
         // Messages count as read only while the window has focus.
         let active = window.is_window_active();
         chat.update(cx, |chat, cx| chat.set_window_active(active, cx));
@@ -124,6 +154,7 @@ impl ConfluxApp {
                     let alive = this.update_in(cx, |this, window, cx| {
                         this.show_security = false;
                         this.show_notify = false;
+                        this.show_details = false;
                         this.chat.update(cx, |chat, cx| {
                             chat.notification_opened(account, conversation, cx)
                         });
@@ -233,6 +264,51 @@ impl ConfluxApp {
                     }
                 },
             ),
+            cx.subscribe_in(
+                &create_name_input,
+                window,
+                |this, _, event: &InputEvent, window, cx| {
+                    if let InputEvent::PressEnter { .. } = event {
+                        this.submit_create(window, cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &create_invite_input,
+                window,
+                |this, _, event: &InputEvent, window, cx| {
+                    if let InputEvent::PressEnter { .. } = event {
+                        this.submit_create(window, cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &rename_input,
+                window,
+                |this, _, event: &InputEvent, window, cx| {
+                    if let InputEvent::PressEnter { .. } = event {
+                        this.submit_detail(Detail::Name, window, cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &topic_input,
+                window,
+                |this, _, event: &InputEvent, window, cx| {
+                    if let InputEvent::PressEnter { .. } = event {
+                        this.submit_detail(Detail::Topic, window, cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &invite_input,
+                window,
+                |this, _, event: &InputEvent, window, cx| {
+                    if let InputEvent::PressEnter { .. } = event {
+                        this.submit_detail(Detail::Invite, window, cx);
+                    }
+                },
+            ),
             cx.observe_window_activation(window, |this, window, cx| {
                 let active = window.is_window_active();
                 this.chat
@@ -252,6 +328,12 @@ impl ConfluxApp {
             composer,
             join_input,
             contact_input,
+            create_name_input,
+            create_invite_input,
+            create_private: true,
+            rename_input,
+            topic_input,
+            invite_input,
             add_box: None,
             confirm_sign_out: false,
             selected: None,
@@ -261,6 +343,8 @@ impl ConfluxApp {
             editing: None,
             show_security: false,
             show_notify: false,
+            show_details: false,
+            confirm_remove: false,
             kept_alive: None,
             typing_idle: None,
             shown: Vec::new(),
@@ -343,6 +427,8 @@ impl ConfluxApp {
         self.editing = None;
         self.show_security = false;
         self.show_notify = false;
+        self.show_details = false;
+        self.confirm_remove = false;
         self.typing_idle = None;
     }
 
@@ -522,19 +608,30 @@ impl ConfluxApp {
         match kind {
             AddBox::Room => &self.join_input,
             AddBox::Contact => &self.contact_input,
+            AddBox::Create => &self.create_name_input,
+        }
+    }
+
+    /// An example address on the active account's network.
+    fn address_hint(&self, cx: &gpui::App) -> &'static str {
+        match self.chat.read(cx).active().map(|a| a.protocol) {
+            Some(Protocol::Matrix) => "@friend:example.org",
+            _ => "friend@example.org",
         }
     }
 
     fn toggle_add_box(&mut self, kind: AddBox, window: &mut Window, cx: &mut Context<Self>) {
         self.add_box = (self.add_box != Some(kind)).then_some(kind);
         if self.add_box.is_some() {
-            if kind == AddBox::Contact {
-                let hint = match self.chat.read(cx).active().map(|a| a.protocol) {
-                    Some(Protocol::Matrix) => "@friend:example.org",
-                    _ => "friend@example.org",
-                };
-                self.contact_input
-                    .update(cx, |s, cx| s.set_placeholder(hint, window, cx));
+            let hint = self.address_hint(cx);
+            match kind {
+                AddBox::Contact => self
+                    .contact_input
+                    .update(cx, |s, cx| s.set_placeholder(hint, window, cx)),
+                AddBox::Create => self
+                    .create_invite_input
+                    .update(cx, |s, cx| s.set_placeholder(hint, window, cx)),
+                AddBox::Room => {}
             }
             self.add_box_input(kind)
                 .update(cx, |s, cx| s.focus(window, cx));
@@ -556,9 +653,91 @@ impl ConfluxApp {
         self.chat.update(cx, |chat, _| match kind {
             AddBox::Room => chat.join(target),
             AddBox::Contact => chat.add_contact(target),
+            AddBox::Create => {}
         });
         input.update(cx, |s, cx| s.set_value("", window, cx));
         self.add_box = None;
+        cx.notify();
+    }
+
+    /// Creates the group chat the create box describes.
+    fn submit_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.create_name_input.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            self.create_name_input
+                .update(cx, |s, cx| s.focus(window, cx));
+            return;
+        }
+        let invite: Vec<String> = self
+            .create_invite_input
+            .read(cx)
+            .value()
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|a| !a.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let private = self.create_private;
+        self.chat
+            .update(cx, |chat, _| chat.create_room(name, private, invite));
+        for input in [&self.create_name_input, &self.create_invite_input] {
+            input.update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        self.add_box = None;
+        cx.notify();
+    }
+
+    /// Opens or closes the open conversation's details, filled in with
+    /// what it has now.
+    fn toggle_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_details = !self.show_details;
+        self.confirm_remove = false;
+        if self.show_details {
+            self.show_security = false;
+            self.show_notify = false;
+            let chat = self.chat.read(cx);
+            let name = chat
+                .active()
+                .zip(chat.active_conversation.as_ref())
+                .and_then(|(account, id)| account.conversations.get(id))
+                .map(|c| c.name.clone())
+                .unwrap_or_default();
+            let topic = chat
+                .open_details()
+                .and_then(|d| d.topic.clone())
+                .unwrap_or_default();
+            let hint = self.address_hint(cx);
+            self.rename_input
+                .update(cx, |s, cx| s.set_value(name, window, cx));
+            self.topic_input
+                .update(cx, |s, cx| s.set_value(topic, window, cx));
+            self.invite_input.update(cx, |s, cx| {
+                s.set_value("", window, cx);
+                s.set_placeholder(hint, window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    /// Sends one change from the details panel.
+    fn submit_detail(&mut self, detail: Detail, window: &mut Window, cx: &mut Context<Self>) {
+        let input = match detail {
+            Detail::Name => &self.rename_input,
+            Detail::Topic => &self.topic_input,
+            Detail::Invite => &self.invite_input,
+        }
+        .clone();
+        let value = input.read(cx).value().trim().to_string();
+        if value.is_empty() && detail != Detail::Topic {
+            return;
+        }
+        self.chat.update(cx, |chat, _| match detail {
+            Detail::Name => chat.rename(value),
+            Detail::Topic => chat.set_topic(value),
+            Detail::Invite => chat.invite(value),
+        });
+        if detail == Detail::Invite {
+            input.update(cx, |s, cx| s.set_value("", window, cx));
+        }
         cx.notify();
     }
 
@@ -751,7 +930,7 @@ impl ConfluxApp {
                             .child(icon_button(
                                 "join",
                                 Icon::Hash,
-                                "Join a room",
+                                "Join or create a group chat",
                                 palette,
                                 cx.listener(|this, _, window, cx| {
                                     this.toggle_add_box(AddBox::Room, window, cx)
@@ -823,6 +1002,10 @@ impl ConfluxApp {
                     })
                     .when_some(self.add_box, |d, kind| {
                         let (label, action) = match (kind, protocol) {
+                            (AddBox::Create, _) => {
+                                return d
+                                    .child(self.render_create_box(protocol, palette, window, cx));
+                            }
                             (AddBox::Room, Protocol::Matrix) => ("Room ID or alias", "Join"),
                             (AddBox::Room, Protocol::Xmpp) => ("Room address", "Join"),
                             (AddBox::Contact, Protocol::Matrix) => ("User ID", "Chat"),
@@ -851,6 +1034,21 @@ impl ConfluxApp {
                                     }),
                                 )),
                         )
+                        .when(kind == AddBox::Room, |d| {
+                            d.child(
+                                action_chip(
+                                    "new-group".into(),
+                                    "New group chat",
+                                    Some(icon(Icon::Plus, 14., palette.foreground)),
+                                    palette,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.toggle_add_box(AddBox::Create, window, cx)
+                                    },
+                                )),
+                            )
+                        })
                     }),
             )
             // Conversation list.
@@ -866,9 +1064,9 @@ impl ConfluxApp {
                     .child(if !matches!(account.connection, Connection::Online) {
                         "Loading conversations…"
                     } else if protocol == Protocol::Xmpp {
-                        "No conversations yet. Add a contact, or join a room with #."
+                        "No conversations yet. Add a contact, or join or create a group chat with #."
                     } else {
-                        "No conversations yet. Start a chat, or join a room with #."
+                        "No conversations yet. Start a chat, or join or create a group chat with #."
                     })
                     .into_any_element()
             } else {
@@ -1387,6 +1585,278 @@ impl ConfluxApp {
             )
     }
 
+    /// The details panel under a chat's header: the topic, and what the
+    /// user may change: the name and topic, who is invited, or whether
+    /// the contact stays.
+    fn render_details(
+        &self,
+        details: &ConversationDetails,
+        conversation: &Conversation,
+        protocol: Protocol,
+        palette: &Palette,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let group = conversation.kind == ConversationKind::Group;
+        let muted = palette.muted_foreground;
+        let row = |id: &'static str,
+                   label: &'static str,
+                   input: &Entity<InputState>,
+                   action: &'static str,
+                   detail: Detail| {
+            div()
+                .flex()
+                .items_end()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .child(text_field(id, label, input, palette, window, cx)),
+                )
+                .child(button(
+                    format!("{id}-submit"),
+                    action,
+                    ButtonKind::Secondary,
+                    palette,
+                    cx.listener(move |this, _, window, cx| this.submit_detail(detail, window, cx)),
+                ))
+        };
+        let mut panel = div()
+            .id("details-panel")
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap_3()
+            .px_4()
+            .py_3()
+            .border_b_1()
+            .border_color(palette.border)
+            .bg(palette.muted.opacity(0.5))
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette.foreground)
+                    .child("Details"),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(conversation.id.0.clone()),
+            );
+        if !details.can_set_topic
+            && let Some(topic) = &details.topic
+        {
+            panel = panel.child(
+                div()
+                    .text_sm()
+                    .text_color(palette.foreground)
+                    .child(topic.clone()),
+            );
+        }
+        if details.can_rename {
+            let label = if group {
+                "Name"
+            } else {
+                "Name in your contacts"
+            };
+            panel = panel.child(row(
+                "rename",
+                label,
+                &self.rename_input,
+                "Rename",
+                Detail::Name,
+            ));
+        }
+        if details.can_set_topic {
+            panel = panel.child(row(
+                "topic",
+                "Topic",
+                &self.topic_input,
+                "Set",
+                Detail::Topic,
+            ));
+        }
+        if details.can_invite {
+            let label = match protocol {
+                Protocol::Matrix => "Invite by user ID",
+                Protocol::Xmpp => "Invite by address",
+            };
+            panel = panel.child(row(
+                "invite",
+                label,
+                &self.invite_input,
+                "Invite",
+                Detail::Invite,
+            ));
+        }
+        if group && !details.can_rename && !details.can_set_topic && !details.can_invite {
+            panel = panel.child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("Only the room's owners and moderators can change it."),
+            );
+        }
+        if details.can_remove {
+            panel =
+                panel.child(if self.confirm_remove {
+                    div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_2()
+                    .rounded(px(8.))
+                    .bg(palette.destructive.opacity(0.1))
+                    .child(div().text_sm().text_color(palette.foreground).child(format!(
+                        "Remove {} from your contacts? You will stop seeing each other's \
+                         status. The chat history stays.",
+                        conversation.name
+                    )))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                button(
+                                    "remove-cancel",
+                                    "Cancel",
+                                    ButtonKind::Secondary,
+                                    palette,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.confirm_remove = false;
+                                        cx.notify();
+                                    }),
+                                )
+                                .flex_1(),
+                            )
+                            .child(
+                                button(
+                                    "remove-confirm",
+                                    "Remove",
+                                    ButtonKind::Danger,
+                                    palette,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.confirm_remove = false;
+                                        this.show_details = false;
+                                        this.chat.update(cx, |chat, _| chat.remove_contact());
+                                        cx.notify();
+                                    }),
+                                )
+                                .flex_1(),
+                            ),
+                    )
+                } else {
+                    div().flex().child(
+                        action_chip(
+                            "remove-contact".into(),
+                            "Remove contact",
+                            Some(icon(Icon::UserMinus, 14., palette.destructive)),
+                            palette,
+                        )
+                        .text_color(palette.destructive)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.confirm_remove = true;
+                            cx.notify();
+                        })),
+                    )
+                });
+        }
+        panel
+    }
+
+    /// The box for creating a group chat: its name, who may join, and
+    /// whom to invite.
+    fn render_create_box(
+        &self,
+        protocol: Protocol,
+        palette: &Palette,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let mut choices = div().flex().flex_wrap().gap_2();
+        for (private, label) in [(true, "Private"), (false, "Public")] {
+            let mut chip = action_chip(format!("create-{label}"), label, None, palette);
+            if self.create_private == private {
+                chip = chip
+                    .bg(palette.primary)
+                    .text_color(palette.primary_foreground);
+            }
+            choices = choices.child(chip.on_click(cx.listener(move |this, _, _, cx| {
+                this.create_private = private;
+                cx.notify();
+            })));
+        }
+        let explanation = match (self.create_private, protocol) {
+            (true, Protocol::Matrix) => {
+                "Only people you invite can join, and messages are \
+                                         end-to-end encrypted."
+            }
+            (true, Protocol::Xmpp) => {
+                "Only members can join, and everyone sees each other's \
+                                       address, so messages can be encrypted with OMEMO."
+            }
+            (false, Protocol::Matrix) => "Anyone with the room's address can join.",
+            (false, Protocol::Xmpp) => "Anyone can find the room on your server and join it.",
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(text_field(
+                "create-name",
+                "Group chat name",
+                &self.create_name_input,
+                palette,
+                window,
+                cx,
+            ))
+            .child(choices)
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(palette.muted_foreground)
+                    .child(explanation),
+            )
+            .child(text_field(
+                "create-invite",
+                "Invite (optional; separate with commas)",
+                &self.create_invite_input,
+                palette,
+                window,
+                cx,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        button(
+                            "create-cancel",
+                            "Cancel",
+                            ButtonKind::Secondary,
+                            palette,
+                            cx.listener(|this, _, _, cx| {
+                                this.add_box = None;
+                                cx.notify();
+                            }),
+                        )
+                        .flex_1(),
+                    )
+                    .child(
+                        button(
+                            "create-submit",
+                            "Create",
+                            ButtonKind::Primary,
+                            palette,
+                            cx.listener(|this, _, window, cx| this.submit_create(window, cx)),
+                        )
+                        .flex_1(),
+                    ),
+            )
+    }
+
     /// The encryption panel under a chat's header: the switch, this
     /// device's fingerprint, and the devices messages are encrypted for.
     /// `group` for a room, whose members' devices are listed; `own` is the
@@ -1595,7 +2065,12 @@ impl ConfluxApp {
             .peer
             .as_ref()
             .map_or(conversation.id.0.as_str(), |p| p.user_id.as_str());
+        let details = account.details.get(&conversation.id).cloned();
+        let topic = details.as_ref().and_then(|d| d.topic.clone());
         let subtitle = match (conversation.presence, conversation.contact) {
+            _ if conversation.kind == ConversationKind::Group && topic.is_some() => {
+                topic.unwrap_or_default()
+            }
             (Some(presence), _) if conversation.kind == ConversationKind::Direct => {
                 format!("{} · {address}", presence.label())
             }
@@ -1799,8 +2274,20 @@ impl ConfluxApp {
                             cx.listener(|this, _, _, cx| {
                                 this.show_notify = !this.show_notify;
                                 this.show_security = false;
+                                this.show_details = false;
                                 cx.notify();
                             }),
+                        ))
+                    })
+                    .when(details.is_some() && invited.is_none(), |d| {
+                        d.child(icon_button_in(
+                            "details",
+                            Icon::Info,
+                            18.,
+                            palette.muted_foreground,
+                            "Details",
+                            palette,
+                            cx.listener(|this, _, window, cx| this.toggle_details(window, cx)),
                         ))
                     })
                     .when(
@@ -1825,6 +2312,19 @@ impl ConfluxApp {
             .when(self.show_notify && invited.is_none(), |d| {
                 d.child(self.render_notify(&conversation, protocol, palette, cx))
             })
+            .when_some(
+                details.filter(|_| self.show_details && invited.is_none()),
+                |d, details| {
+                    d.child(self.render_details(
+                        &details,
+                        &conversation,
+                        protocol,
+                        palette,
+                        window,
+                        cx,
+                    ))
+                },
+            )
             .when_some(security.filter(|_| self.show_security), |d, security| {
                 d.child(self.render_encryption(
                     security,

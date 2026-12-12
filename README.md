@@ -29,6 +29,10 @@ and Android. Written in Rust with [GPUI](https://www.gpui.rs/),
   - Timelines with scroll-back.
   - Start direct chats by user ID, join rooms by alias or ID, and accept
     or decline invitations.
+  - Create group rooms, private and encrypted or public, and invite
+    people. A room's details (the ⓘ in its header) show its topic and,
+    where your power level allows, change its name and topic or invite
+    someone.
   - Markdown sending.
   - Images in the timeline, and sending files and images (encrypted in
     encrypted rooms).
@@ -47,10 +51,13 @@ and Android. Written in Rust with [GPUI](https://www.gpui.rs/),
 - **XMPP:**
   - Roster, with each contact's availability. Add contacts with the
     person icon, and accept or decline requests from others in their chat.
+    Rename or remove a contact from the details in their chat's header.
   - One-to-one chat, with typing notifications (XEP-0085), delivery
     receipts (XEP-0184) and read markers (XEP-0333).
   - Group chats (MUC): join by address, accept or decline invitations,
-    and leave from the room's header. Rooms are kept as bookmarks on the
+    and leave from the room's header. Create rooms on your server's group
+    chat service, private (members only, encrypted) or public, and invite
+    people; owners rename them and moderators set their topic. Rooms are kept as bookmarks on the
     server (XEP-0402), so your other clients join and leave them too.
   - Reactions (XEP-0444), replies (XEP-0461), corrections (XEP-0308) and
     retractions (XEP-0424), from a message's actions.
@@ -223,6 +230,8 @@ cargo run -p conflux-ui --features demo --example screenshots -- docs/screenshot
 `crates/conflux-xmpp/tests/xmpp_live.rs` runs against a real server: contact
 requests, presence after a reconnect, private group chats (invitations,
 bookmarks across devices, leaving, encrypted messages and their archive),
+creating and managing rooms and contacts (configuration, topic, renaming,
+invitations, removing a contact),
 and OMEMO, between Conflux sessions (several devices, carbons, corrections,
 encrypted files, trust) and with
 [slixmpp-omemo](https://github.com/Syndace/slixmpp-omemo) through
@@ -286,9 +295,9 @@ that expects a refusal there.
   not yet when someone you never verified does. A lost recovery key cannot
   be reset from Conflux yet; use another client.
 - **XMPP:** public rooms cannot be encrypted, as OMEMO needs to know every
-  member.
-  Rooms cannot be created or configured from Conflux, nor invitations
-  sent. Contacts can be added, but not renamed or removed.
+  member. A room's configuration beyond its name and privacy, and who
+  is a moderator or banned, cannot be changed from Conflux. Contacts'
+  roster groups cannot be edited.
 - **Notifications:** there is no push: notifications come only while
   Conflux runs. On Android, removing Conflux from the recent apps quits it
   until it is opened again, and Doze may delay messages. Windows

@@ -13,9 +13,9 @@ use tokio_xmpp::minidom::rxml::xml_ncname;
 use tokio_xmpp::parsers::bookmarks2::Conference;
 use tokio_xmpp::parsers::disco::{DiscoInfoQuery, DiscoInfoResult};
 use tokio_xmpp::parsers::iq::Iq;
-use tokio_xmpp::parsers::message::{Message as XmppMessage, MessageType};
+use tokio_xmpp::parsers::message::{Lang, Message as XmppMessage, MessageType};
 use tokio_xmpp::parsers::muc::muc::{History, Muc};
-use tokio_xmpp::parsers::muc::user::{MucUser, Status as MucStatus};
+use tokio_xmpp::parsers::muc::user::{Affiliation, MucUser, Role, Status as MucStatus};
 use tokio_xmpp::parsers::ns;
 use tokio_xmpp::parsers::presence::{Presence, Type as PresenceType};
 use tokio_xmpp::parsers::stanza_error::{DefinedCondition, StanzaError};
@@ -47,6 +47,31 @@ pub struct Room {
     pub bookmarked: bool,
     /// The latest message's preview and time, for the conversation list.
     pub preview: Option<(String, i64)>,
+    /// The user's affiliation with the room.
+    pub affiliation: Affiliation,
+    /// The user is a moderator, who may change the subject.
+    pub moderator: bool,
+    /// Only members may join.
+    pub members_only: bool,
+    /// The room's subject: its topic.
+    pub subject: Option<String>,
+    /// The user is creating the room: set it up once the service made it.
+    pub creating: Option<Creation>,
+}
+
+/// A room the user is creating, to configure and invite people to once
+/// the service made it.
+pub struct Creation {
+    pub private: bool,
+    pub invite: Vec<BareJid>,
+}
+
+/// Changes to a room's configuration.
+pub struct RoomChanges {
+    pub name: Option<String>,
+    /// Set up a room just created: persistent, archived, and private
+    /// (members only, showing addresses) or public (listed).
+    pub created: Option<bool>,
 }
 
 impl Room {
@@ -62,7 +87,17 @@ impl Room {
             members: HashSet::new(),
             bookmarked: false,
             preview: None,
+            affiliation: Affiliation::None,
+            moderator: false,
+            members_only: false,
+            subject: None,
+            creating: None,
         }
+    }
+
+    /// The user may make people members.
+    pub fn is_admin(&self) -> bool {
+        matches!(self.affiliation, Affiliation::Owner | Affiliation::Admin)
     }
 }
 
@@ -103,6 +138,12 @@ pub enum MucIq {
         item: Option<Element>,
         with_options: bool,
     },
+    /// A room's configuration form, to change and submit.
+    ConfigForm { room: BareJid, changes: RoomChanges },
+    /// A submitted room configuration.
+    Configured(BareJid),
+    /// Making someone a member of a room, to invite them once done.
+    Membership { room: BareJid, jid: BareJid },
 }
 
 #[derive(Default)]
@@ -111,6 +152,11 @@ pub struct MucSession {
     pub invitations: HashMap<BareJid, Invitation>,
     /// Whether the server keeps bookmarks; `None` until it answered.
     bookmarks: Option<bool>,
+    /// The server's group chat service, where rooms are created.
+    pub service: Option<BareJid>,
+    /// Rooms to create once the service is known: name, whether private,
+    /// and whom to invite.
+    pub waiting: Vec<(String, bool, Vec<String>)>,
 }
 
 /// One bookmark, as kept on the server.
@@ -284,6 +330,14 @@ fn occupant_item(payloads: &[Element]) -> (Option<BareJid>, Option<bool>) {
     (jid, member)
 }
 
+/// The `<x xmlns='…muc#user'/>` in a stanza's payloads.
+pub fn muc_user(payloads: &[Element]) -> Option<MucUser> {
+    payloads
+        .iter()
+        .filter(|p| p.is("x", ns::MUC_USER))
+        .find_map(|p| MucUser::try_from(p.clone()).ok())
+}
+
 /// The sender's address in a room message, when the message says
 /// (as archives of non-anonymous rooms do).
 pub fn message_real_jid(message: &XmppMessage) -> Option<BareJid> {
@@ -410,7 +464,7 @@ impl Session {
             .collect()
     }
 
-    async fn send_muc_iq(&mut self, iq: Iq, kind: MucIq) -> Result<()> {
+    pub(crate) async fn send_muc_iq(&mut self, iq: Iq, kind: MucIq) -> Result<()> {
         let id = match &iq {
             Iq::Get { id, .. } | Iq::Set { id, .. } => id.clone(),
             _ => unreachable!(),
@@ -581,6 +635,50 @@ impl Session {
         true
     }
 
+    /// A room message that is no chat message: a new subject, or word that
+    /// the room's configuration changed. `true` if that is all it was.
+    pub(crate) async fn on_room_notice(&mut self, message: &XmppMessage) -> Result<bool> {
+        if message.type_ != MessageType::Groupchat || !message.bodies.is_empty() {
+            return Ok(false);
+        }
+        let Some(from) = &message.from else {
+            return Ok(false);
+        };
+        let jid = from.to_bare();
+        let Some(room) = self.rooms.get_mut(&jid) else {
+            return Ok(false);
+        };
+        if let Some(subject) = message
+            .subjects
+            .get(&Lang(String::new()))
+            .or_else(|| message.subjects.values().next())
+        {
+            let subject = Some(subject.trim().to_owned()).filter(|s| !s.is_empty());
+            if room.subject != subject {
+                room.subject = subject;
+                self.send_details(&jid);
+            }
+            return Ok(true);
+        }
+        let config_changed = from.resource().is_none()
+            && muc_user(&message.payloads).is_some_and(|user| {
+                user.status.iter().any(|status| {
+                    matches!(
+                        status,
+                        MucStatus::ConfigNonPrivacyRelated
+                            | MucStatus::ConfigRoomNonAnonymous
+                            | MucStatus::ConfigRoomSemiAnonymous
+                            | MucStatus::ConfigRoomLoggingEnabled
+                            | MucStatus::ConfigRoomLoggingDisabled
+                    )
+                })
+            });
+        if config_changed {
+            self.request_room_info(&jid).await?;
+        }
+        Ok(config_changed)
+    }
+
     /// A presence from a room or one of its occupants.
     pub(crate) async fn on_room_presence(
         &mut self,
@@ -616,9 +714,25 @@ impl Session {
                 }
             }
             PresenceType::None if is_self => {
+                let user = muc_user(&presence.payloads);
+                let created = user
+                    .as_ref()
+                    .is_some_and(|u| u.status.contains(&MucStatus::RoomHasBeenCreated));
+                let rights_changed = match user.as_ref().and_then(|u| u.items.first()) {
+                    Some(item) => {
+                        let moderator = item.role == Role::Moderator;
+                        let changed =
+                            room.affiliation != item.affiliation || room.moderator != moderator;
+                        room.affiliation = item.affiliation.clone();
+                        room.moderator = moderator;
+                        changed
+                    }
+                    None => false,
+                };
                 if !room.joined {
                     room.joined = true;
                     let asked = std::mem::take(&mut room.asked);
+                    let creating = room.creating.as_ref().map(|c| c.private);
                     self.save_rooms();
                     self.update_room(&bare);
                     if asked {
@@ -629,6 +743,22 @@ impl Session {
                             )));
                     }
                     self.room_joined(&bare).await?;
+                    match creating {
+                        Some(private) if created => {
+                            let name = self.rooms.get(&bare).and_then(|r| r.name.clone());
+                            let changes = RoomChanges {
+                                name,
+                                created: Some(private),
+                            };
+                            self.configure_room(&bare, changes).await?;
+                        }
+                        // Someone else made a room at this address first.
+                        Some(_) => self.room_created(&bare).await?,
+                        None => {}
+                    }
+                }
+                if rights_changed {
+                    self.send_details(&bare);
                 }
             }
             PresenceType::None => {
@@ -664,13 +794,18 @@ impl Session {
     /// After joining: learn what the room is like, and keep it in the
     /// bookmarks.
     async fn room_joined(&mut self, jid: &BareJid) -> Result<()> {
-        let id = self.next_id("room-info");
-        let iq = Iq::from_get(id, DiscoInfoQuery { node: None }).with_to(Jid::from(jid.clone()));
-        self.send_muc_iq(iq, MucIq::Info(jid.clone())).await?;
+        self.request_room_info(jid).await?;
         if self.muc.bookmarks == Some(true) && self.rooms.get(jid).is_some_and(|r| !r.bookmarked) {
             self.publish_bookmark(jid, true).await?;
         }
         Ok(())
+    }
+
+    /// Asks the room what it is like: its name, and whether it is private.
+    pub(crate) async fn request_room_info(&mut self, jid: &BareJid) -> Result<()> {
+        let id = self.next_id("room-info");
+        let iq = Iq::from_get(id, DiscoInfoQuery { node: None }).with_to(Jid::from(jid.clone()));
+        self.send_muc_iq(iq, MucIq::Info(jid.clone())).await
     }
 
     async fn publish_bookmark(&mut self, jid: &BareJid, with_options: bool) -> Result<()> {
@@ -697,7 +832,7 @@ impl Session {
     }
 
     /// Someone became a member of a private room: encrypt for them too.
-    async fn member_joined(&mut self, room: &BareJid, jid: &BareJid) -> Result<()> {
+    pub(crate) async fn member_joined(&mut self, room: &BareJid, jid: &BareJid) -> Result<()> {
         if self.rooms.get(room).is_some_and(|r| r.private) {
             self.prepare_member_keys(jid).await?;
             self.update_room(room);
@@ -721,7 +856,8 @@ impl Session {
                     return Ok(());
                 };
                 let has = |feature: &str| info.features.iter().any(|f| f == feature);
-                room.private = has("muc_nonanonymous") && has("muc_membersonly");
+                room.members_only = has("muc_membersonly");
+                room.private = has("muc_nonanonymous") && room.members_only;
                 let name = info
                     .identities
                     .iter()
@@ -735,10 +871,16 @@ impl Session {
                     room.name = name;
                 }
                 let private = room.private;
+                let bookmarked = room.bookmarked;
                 let known: Vec<BareJid> = room.members.iter().cloned().collect();
                 if renamed {
                     self.save_rooms();
+                    // Other clients name the room from the bookmark.
+                    if bookmarked {
+                        self.publish_bookmark(&jid, true).await?;
+                    }
                 }
+                self.send_details(&jid);
                 if private {
                     // Members seen in presence before the room said it was
                     // private.
@@ -788,6 +930,11 @@ impl Session {
                 }
             }
             MucIq::Bookmarks => self.on_bookmarks(result).await?,
+            MucIq::ConfigForm { room, changes } => {
+                self.on_config_form(room, changes, result).await?
+            }
+            MucIq::Configured(room) => self.on_configured(room, result).await?,
+            MucIq::Membership { room, jid } => self.on_membership(room, jid, result).await?,
             MucIq::Bookmark {
                 room,
                 item,

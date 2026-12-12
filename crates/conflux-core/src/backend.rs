@@ -11,8 +11,9 @@ use std::future::Future;
 use async_channel::{Receiver, Sender};
 
 use crate::model::{
-    AccountId, Conversation, ConversationId, ConversationSecurity, EncryptionStatus, KeyTrust,
-    Message, MessageState, Notification, NotifyLevel, VerificationPeer, VerificationStage,
+    AccountId, Conversation, ConversationDetails, ConversationId, ConversationSecurity,
+    EncryptionStatus, KeyTrust, Message, MessageState, Notification, NotifyLevel, VerificationPeer,
+    VerificationStage,
 };
 use crate::storage::Storage;
 
@@ -90,6 +91,9 @@ pub enum BackendEvent {
     /// A conversation's end-to-end encryption changed (XMPP OMEMO), or was
     /// asked for by opening it.
     Security(ConversationSecurity),
+    /// The open conversation's details: topic, and what the user may
+    /// change.
+    Details(ConversationDetails),
     /// Something to tell the user about, as the account's notification
     /// settings decide. The UI shows it unless the conversation is in front.
     Notify(Notification),
@@ -186,6 +190,32 @@ pub enum BackendCommand {
     /// Accept that a person verified earlier changed their identity, and
     /// treat them as unverified (Matrix user ID).
     WithdrawVerification(String),
+    /// Create a group chat and invite people to it; answered by
+    /// `ConversationReady` once it is set up. A `private` one is for its
+    /// members only, and encrypted.
+    CreateRoom {
+        name: String,
+        private: bool,
+        invite: Vec<String>,
+    },
+    /// Invite someone to a group conversation, by address.
+    Invite {
+        conversation: ConversationId,
+        address: String,
+    },
+    /// Rename a room, or a contact in the roster (XMPP).
+    Rename {
+        conversation: ConversationId,
+        name: String,
+    },
+    /// Set a room's topic (XMPP: its subject); empty clears it.
+    SetTopic {
+        conversation: ConversationId,
+        topic: String,
+    },
+    /// Remove a contact from the roster, which ends presence subscriptions
+    /// both ways (XMPP).
+    RemoveContact(ConversationId),
     /// Join a conversation the user was invited to, or decline.
     AnswerInvite {
         conversation: ConversationId,
