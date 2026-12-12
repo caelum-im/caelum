@@ -31,6 +31,8 @@ pub struct SecurityPanel {
     approval_opened: Option<String>,
     /// The reset was asking for the password at the last change.
     asked_password: bool,
+    /// The account whose verification the camera is scanning a code for.
+    scanning: Option<AccountId>,
     _subscriptions: Vec<gpui::Subscription>,
 }
 
@@ -104,6 +106,26 @@ impl SecurityPanel {
                 }
             }),
         ];
+        // Codes the camera read go to the verification it opened for.
+        if let Some(scanner) = hooks.qr_scanner.clone() {
+            cx.spawn(async move |this, cx| {
+                while let Ok(code) = scanner.scanned.recv().await {
+                    let alive = this.update(cx, |this, cx| {
+                        let Some(account) = this.scanning.take() else {
+                            return;
+                        };
+                        if let Some(code) = code {
+                            this.chat
+                                .update(cx, |chat, cx| chat.scanned_qr(&account, code, cx));
+                        }
+                    });
+                    if alive.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         Self {
             chat,
             hooks,
@@ -114,7 +136,23 @@ impl SecurityPanel {
             confirm_reset: false,
             approval_opened: None,
             asked_password: false,
+            scanning: None,
             _subscriptions: subscriptions,
+        }
+    }
+
+    /// Opens the camera to scan the code the other side of `account`'s
+    /// verification shows.
+    fn scan_qr(&mut self, account: &AccountId, cx: &mut Context<Self>) {
+        let Some(scanner) = &self.hooks.qr_scanner else {
+            return;
+        };
+        match (scanner.open)() {
+            Ok(()) => self.scanning = Some(account.clone()),
+            Err(e) => self.chat.update(cx, |chat, cx| {
+                chat.error = Some(e);
+                cx.notify();
+            }),
         }
     }
 
@@ -283,6 +321,31 @@ impl SecurityPanel {
             }
         };
         let close = action(ChatState::close_verification);
+        let scan_button = |kind: ButtonKind| {
+            let panel = cx.entity();
+            let id = account.clone();
+            button(
+                "verify-scan",
+                "Scan their code",
+                kind,
+                palette,
+                move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut gpui::App| {
+                    panel.update(cx, |panel, cx| panel.scan_qr(&id, cx));
+                },
+            )
+            .into_any_element()
+        };
+        let emojis_button = || {
+            button(
+                "verify-emojis",
+                "Compare emojis",
+                ButtonKind::Secondary,
+                palette,
+                action(ChatState::verify_with_emojis),
+            )
+            .into_any_element()
+        };
+        let can_scan = self.hooks.qr_scanner.is_some();
         let cancel_button = |label: &'static str| {
             button(
                 "verify-cancel",
@@ -434,29 +497,74 @@ impl SecurityPanel {
                 None,
                 vec![cancel_button("Cancel").into_any_element()],
             ),
-            VerificationStage::ShowQr { width, modules } => card(
-                palette,
-                "Scan this code",
-                match person {
-                    Some(name) => format!(
+            VerificationStage::ShowQr {
+                width,
+                modules,
+                scan,
+            } => {
+                let scan = *scan && can_scan;
+                let text = match (person, scan) {
+                    (Some(name), false) => format!(
                         "Ask {name} to scan this code in their app, or compare emojis instead."
                     ),
-                    None => "Scan this code with your other device, such as Element on your \
-                             phone, or compare emojis instead."
+                    (Some(name), true) => format!(
+                        "Ask {name} to scan this code in their app, scan the code their app \
+                         shows, or compare emojis instead."
+                    ),
+                    (None, false) => "Scan this code with your other device, such as Element \
+                                      on your phone, or compare emojis instead."
+                        .to_owned(),
+                    (None, true) => "Scan this code with your other device, scan the code it \
+                                     shows, or compare emojis instead."
+                        .to_owned(),
+                };
+                let mut buttons = vec![cancel_button("Cancel").into_any_element(), emojis_button()];
+                if scan {
+                    buttons.push(scan_button(ButtonKind::Secondary));
+                }
+                card(
+                    palette,
+                    "Scan this code",
+                    text,
+                    Some(qr_code(*width, modules.clone())),
+                    buttons,
+                )
+            }
+            VerificationStage::ScanQr => {
+                let mut buttons = vec![cancel_button("Cancel").into_any_element(), emojis_button()];
+                if can_scan {
+                    buttons.push(scan_button(ButtonKind::Primary));
+                }
+                card(
+                    palette,
+                    "Scan their code",
+                    match person {
+                        Some(name) => format!(
+                            "{name}'s app shows a QR code. Scan it with this device's camera, \
+                             or compare emojis instead."
+                        ),
+                        None => "Your other device shows a QR code. Scan it with this device's \
+                                 camera, or compare emojis instead."
+                            .to_owned(),
+                    },
+                    None,
+                    buttons,
+                )
+            }
+            VerificationStage::ScannedTheirs => card(
+                palette,
+                format!("Confirm on {other}"),
+                match person {
+                    Some(name) => format!(
+                        "The code is scanned. {name} needs to confirm in their app that it \
+                         shows the scan worked."
+                    ),
+                    None => "The code is scanned. Confirm on the other device that it shows \
+                             the scan worked."
                         .to_owned(),
                 },
-                Some(qr_code(*width, modules.clone())),
-                vec![
-                    cancel_button("Cancel").into_any_element(),
-                    button(
-                        "verify-emojis",
-                        "Compare emojis",
-                        ButtonKind::Secondary,
-                        palette,
-                        action(ChatState::verify_with_emojis),
-                    )
-                    .into_any_element(),
-                ],
+                None,
+                vec![cancel_button("Cancel").into_any_element()],
             ),
             VerificationStage::QrConfirmed => card(
                 palette,
@@ -852,8 +960,8 @@ impl SecurityPanel {
             palette,
             "Verify this device",
             "Encrypted messages can only be read on devices you trust. Enter the recovery key \
-             you saved when you set up encryption, or confirm emojis on a device that is \
-             already signed in.",
+             you saved when you set up encryption, or verify with a device that is \
+             already signed in, by QR code or emojis.",
             Some(body),
             vec![
                 button(
@@ -1058,6 +1166,13 @@ fn card(
                 .child(text.into()),
         )
         .children(body)
-        .child(div().flex().justify_end().gap_2().children(buttons))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .justify_end()
+                .gap_2()
+                .children(buttons),
+        )
         .into_any_element()
 }

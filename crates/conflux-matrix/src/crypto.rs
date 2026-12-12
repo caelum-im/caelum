@@ -1,6 +1,6 @@
 //! Device verification and recovery: maps matrix-sdk's encryption state to
 //! the core model and drives interactive verification flows, by emoji or by
-//! a QR code the other device scans.
+//! a QR code one side scans.
 
 use std::time::Duration;
 
@@ -14,11 +14,26 @@ use matrix_sdk::encryption::verification::{
     CancelInfo, QrVerification, QrVerificationState, SasState, SasVerification,
     VerificationRequest, VerificationRequestState,
 };
+use matrix_sdk::ruma::events::key::verification::VerificationMethod;
 use matrix_sdk::ruma::events::key::verification::cancel::CancelCode;
 
 /// How long an accepted incoming request waits for the other device to start
 /// the emoji exchange before this device starts it.
 const START_GRACE: Duration = Duration::from_secs(3);
+
+/// The verification methods this device offers: emojis, showing a QR
+/// code, and scanning one where the platform has a camera.
+pub fn methods(can_scan: bool) -> Vec<VerificationMethod> {
+    let mut methods = vec![
+        VerificationMethod::SasV1,
+        VerificationMethod::QrCodeShowV1,
+        VerificationMethod::ReciprocateV1,
+    ];
+    if can_scan {
+        methods.push(VerificationMethod::QrCodeScanV1);
+    }
+    methods
+}
 
 pub fn device_trust(state: VerificationState) -> DeviceTrust {
     match state {
@@ -39,8 +54,8 @@ pub fn recovery_status(state: RecoveryState) -> RecoveryStatus {
 
 /// Follows one verification request to its end, reporting each stage.
 /// `other` names the other side at the start of messages, such as "The
-/// other device".
-pub async fn drive(request: VerificationRequest, events: EventSink, other: String) {
+/// other device". `can_scan` says this device can scan a QR code.
+pub async fn drive(request: VerificationRequest, events: EventSink, other: String, can_scan: bool) {
     let stage = |stage| events.send(BackendEvent::Verification(stage));
     let mut changes = request.changes();
     let mut state = request.state();
@@ -72,7 +87,10 @@ pub async fn drive(request: VerificationRequest, events: EventSink, other: Strin
                         None
                     }
                 };
-                if qr.is_none() {
+                if qr.is_none() && can_scan && they_show(&request) {
+                    // Scanning their code, or emojis: the user chooses.
+                    stage(VerificationStage::ScanQr);
+                } else if qr.is_none() {
                     if request.we_started() {
                         start_sas(&request).await;
                     } else {
@@ -91,7 +109,8 @@ pub async fn drive(request: VerificationRequest, events: EventSink, other: Strin
                 let flow = if let Some(sas) = verification.clone().sas() {
                     futures_util::future::Either::Left(drive_sas(sas, &events, &other))
                 } else if let Some(qr) = verification.qr() {
-                    futures_util::future::Either::Right(drive_qr(qr, &events, &other))
+                    let scan = can_scan && they_show(&request);
+                    futures_util::future::Either::Right(drive_qr(qr, &events, &other, scan))
                 } else {
                     let _ = request.cancel().await;
                     stage(VerificationStage::Cancelled(format!(
@@ -137,9 +156,18 @@ pub async fn drive(request: VerificationRequest, events: EventSink, other: Strin
     }
 }
 
+/// Whether the other side of the request shows a QR code to scan.
+fn they_show(request: &VerificationRequest) -> bool {
+    request
+        .their_supported_methods()
+        .is_some_and(|methods| methods.contains(&VerificationMethod::QrCodeShowV1))
+}
+
 /// Shows the QR code until the other device scans it, then asks the user
-/// to confirm that it shows the scan worked.
-async fn drive_qr(qr: QrVerification, events: &EventSink, other: &str) {
+/// to confirm that it shows the scan worked. When this device scanned the
+/// other's code instead, waits for the other side to confirm. `scan` says
+/// the user may scan the other's code instead of showing this one.
+async fn drive_qr(qr: QrVerification, events: &EventSink, other: &str, scan: bool) {
     let stage = |stage| events.send(BackendEvent::Verification(stage));
     let mut changes = qr.changes();
     let mut state = qr.state();
@@ -155,6 +183,7 @@ async fn drive_qr(qr: QrVerification, events: &EventSink, other: &str) {
                             .into_iter()
                             .map(|c| c.select(true, false))
                             .collect(),
+                        scan,
                     });
                 }
                 Err(e) => {
@@ -176,8 +205,10 @@ async fn drive_qr(qr: QrVerification, events: &EventSink, other: &str) {
             QrVerificationState::Confirmed => {
                 stage(VerificationStage::QrConfirmed);
             }
-            // This device scanned a code, which it never does.
-            QrVerificationState::Reciprocated => {}
+            // This device scanned the other's code.
+            QrVerificationState::Reciprocated => {
+                stage(VerificationStage::ScannedTheirs);
+            }
         }
         match changes.next().await {
             Some(next) => state = next,

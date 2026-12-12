@@ -786,11 +786,19 @@ pub enum VerificationStage {
     Confirmed,
     /// The other side can scan this QR code to verify; emojis remain
     /// possible instead. `modules` holds `width` rows of `width` modules,
-    /// `true` for dark ones.
+    /// `true` for dark ones. With `scan`, the other side shows a code too,
+    /// which this device can scan instead.
     ShowQr {
         width: usize,
         modules: Vec<bool>,
+        scan: bool,
     },
+    /// The other side shows a QR code for this device to scan; emojis
+    /// remain possible instead.
+    ScanQr,
+    /// This device scanned the other side's code: waiting for the user to
+    /// confirm there that it shows the scan.
+    ScannedTheirs,
     /// The other side scanned the QR code: the user confirms that it shows
     /// the scan succeeded.
     QrScanned,

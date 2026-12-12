@@ -55,6 +55,9 @@ debug-assertions = false
 opt-level = 2
 [profile.dev.package.wgpu]
 debug-assertions = false
+# Reading a camera frame for a QR code should not take a debug build seconds.
+[profile.dev.package.rqrr]
+opt-level = 3
 
 # Debug builds for devices: no DWARF (it makes the APK gigabytes large), but
 # symbols stay so tombstones and panics show function names.

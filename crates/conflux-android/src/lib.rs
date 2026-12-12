@@ -8,6 +8,8 @@
 mod audio;
 #[cfg(target_os = "android")]
 mod keystore;
+#[cfg(any(target_os = "android", test))]
+mod qr;
 #[cfg(target_os = "android")]
 mod wake;
 
@@ -265,6 +267,7 @@ mod android {
             push: Some(push_hooks()),
             audio: Some(Rc::new(crate::audio::AndroidAudio)),
             open_file: Some(Arc::new(crate::audio::open_file)),
+            qr_scanner: Some(crate::qr::scanner()),
         }
     }
 

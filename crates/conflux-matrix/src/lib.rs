@@ -19,7 +19,7 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Context as _, Result, anyhow, bail};
 use conflux_core::{
     AttachmentKind, BackendCommand, BackendContext, BackendEvent, Conversation, ConversationId,
     EncryptionStatus, EventSink, IdentityTrust, LocalFile, LoginRequest, NotifyLevel, Protocol,
@@ -36,7 +36,9 @@ use matrix_sdk::authentication::oauth::registration::{
 use matrix_sdk::deserialized_responses::RawAnySyncOrStrippedTimelineEvent;
 use matrix_sdk::encryption::recovery::RecoveryError;
 use matrix_sdk::encryption::secret_storage::SecretStorageError;
-use matrix_sdk::encryption::verification::{VerificationRequest, VerificationRequestState};
+use matrix_sdk::encryption::verification::{
+    QrVerificationData, ScanError, VerificationRequest, VerificationRequestState,
+};
 use matrix_sdk::encryption::{BackupDownloadStrategy, EncryptionSettings};
 use matrix_sdk::event_handler::EventHandlerHandle;
 use matrix_sdk::media::MediaRequestParameters;
@@ -996,7 +998,9 @@ impl Session {
                 let identity = encryption.get_user_identity(own).await?.ok_or_else(|| {
                     anyhow!("this account has no cross-signing identity yet; set up recovery first")
                 })?;
-                let request = identity.request_verification().await?;
+                let request = identity
+                    .request_verification_with_methods(crypto::methods(self.ctx.can_scan_qr))
+                    .await?;
                 self.follow(request).await;
             }
             BackendCommand::VerifyUser(user) => {
@@ -1010,7 +1014,9 @@ impl Session {
                     .ok_or_else(|| anyhow!("{user} has not set up encryption keys to verify"))?;
                 // Sent into the direct chat with them, which the SDK creates
                 // if there is none.
-                let request = identity.request_verification().await?;
+                let request = identity
+                    .request_verification_with_methods(crypto::methods(self.ctx.can_scan_qr))
+                    .await?;
                 self.follow(request).await;
             }
             BackendCommand::WithdrawVerification(user) => {
@@ -1036,7 +1042,41 @@ impl Session {
             BackendCommand::ResetRecovery { password } => self.reset_recovery(password).await,
             BackendCommand::AcceptVerification => {
                 if let Some(flow) = &self.verification {
-                    flow.request.accept().await?;
+                    flow.request
+                        .accept_with_methods(crypto::methods(self.ctx.can_scan_qr))
+                        .await?;
+                }
+            }
+            BackendCommand::ScannedQr(bytes) => {
+                let flow = self
+                    .verification
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("no verification in progress"))?;
+                let data = QrVerificationData::from_bytes(&bytes).map_err(|_| {
+                    anyhow!("That is not a verification code. Scan the code the other side shows.")
+                })?;
+                // The request moves on to the scanned code's verification,
+                // which `crypto::drive` follows.
+                match flow.request.scan_qr_code(data).await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => bail!("This verification cannot take a scanned code now."),
+                    Err(matrix_sdk::Error::QrCodeScanError(e)) => match *e {
+                        // The keys in the code are not the ones this device
+                        // knows: what scanning is there to catch.
+                        ScanError::KeyMismatch { .. } => {
+                            self.cancel_verification(
+                                "The scanned code does not match the other side's keys, so \
+                                 nothing was verified.",
+                            )
+                            .await;
+                        }
+                        ScanError::FlowIdMismatch { .. } => bail!(
+                            "That code is from another verification. Scan the code the other \
+                             side shows now."
+                        ),
+                        e => bail!("That code cannot be used: {e}"),
+                    },
+                    Err(e) => return Err(e.into()),
                 }
             }
             BackendCommand::ConfirmVerification(matches) => {
@@ -1066,7 +1106,9 @@ impl Session {
                     }
                 }
             }
-            BackendCommand::CancelVerification => self.cancel_verification().await,
+            BackendCommand::CancelVerification => {
+                self.cancel_verification("Verification cancelled.").await;
+            }
             BackendCommand::SetNotify {
                 conversation,
                 level,
@@ -1117,6 +1159,7 @@ impl Session {
             request.clone(),
             self.ctx.events.clone(),
             other,
+            self.ctx.can_scan_qr,
         ));
         self.verification = Some(Flow { request, task });
         self.update_subscriptions().await;
@@ -1162,7 +1205,8 @@ impl Session {
         }
     }
 
-    async fn cancel_verification(&mut self) {
+    /// Ends the verification in progress, telling the UI `reason`.
+    async fn cancel_verification(&mut self, reason: &str) {
         let Some(flow) = self.verification.take() else {
             return;
         };
@@ -1186,7 +1230,7 @@ impl Session {
         self.ctx
             .events
             .send(BackendEvent::Verification(VerificationStage::Cancelled(
-                "Verification cancelled.".into(),
+                reason.into(),
             )));
     }
 
@@ -1356,7 +1400,7 @@ impl Session {
     }
 
     async fn logout(mut self) {
-        self.cancel_verification().await;
+        self.cancel_verification("Verification cancelled.").await;
         for handler in &self.incoming_handlers {
             self.client.remove_event_handler(handler.clone());
         }

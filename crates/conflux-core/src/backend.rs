@@ -326,6 +326,9 @@ pub enum BackendCommand {
     ConfirmVerification(bool),
     /// Compare emojis instead of scanning the QR code (Matrix).
     VerifyWithEmojis,
+    /// The QR code the other side of the verification shows, as this
+    /// device's camera read it (Matrix).
+    ScannedQr(Vec<u8>),
     /// Decline or abandon the current verification (Matrix).
     CancelVerification,
     /// Log out on the server and delete local data and secrets.
@@ -379,6 +382,9 @@ pub struct BackendContext {
     pub commands: Receiver<BackendCommand>,
     pub events: EventSink,
     pub storage: Storage,
+    /// The platform can scan QR codes with a camera, so verifications may
+    /// offer to scan the other side's code.
+    pub can_scan_qr: bool,
 }
 
 /// Owns the tokio runtime all backends run on.
@@ -469,6 +475,7 @@ pub fn account_channels(
         mode,
         commands: cmd_rx,
         storage,
+        can_scan_qr: false,
     };
     (handle, ctx)
 }

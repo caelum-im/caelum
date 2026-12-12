@@ -9,7 +9,7 @@ use conflux_ui::{AudioDevice, PlaybackStatus};
 use gpui_mobile::android::jni;
 
 /// Runs `f` with the Java class `class`, clearing any exception it throws.
-fn with_class<T>(
+pub(crate) fn with_class<T>(
     class: &str,
     f: impl FnOnce(&mut ::jni::Env<'_>, &JClass<'_>) -> ::jni::errors::Result<T>,
 ) -> Result<T, String> {

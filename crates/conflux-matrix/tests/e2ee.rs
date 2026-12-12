@@ -200,6 +200,15 @@ struct Conflux {
 
 impl Conflux {
     fn sign_in(hs: &str, user: &str) -> Self {
+        Self::sign_in_on(hs, user, false)
+    }
+
+    /// Signs in on a device with a camera, which can scan QR codes.
+    fn sign_in_with_camera(hs: &str, user: &str) -> Self {
+        Self::sign_in_on(hs, user, true)
+    }
+
+    fn sign_in_on(hs: &str, user: &str, can_scan_qr: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let storage = Storage::new(dir.path(), false).unwrap();
         let (tx, events) = async_channel::unbounded();
@@ -210,8 +219,9 @@ impl Conflux {
             password: PASSWORD.into(),
             browser: false,
         });
-        let (handle, ctx) =
+        let (handle, mut ctx) =
             account_channels(AccountId::generate(Protocol::Matrix), mode, tx, storage);
+        ctx.can_scan_qr = can_scan_qr;
         let task = tokio::spawn(conflux_matrix::run(ctx));
         Self {
             events,
@@ -2166,7 +2176,7 @@ async fn qr_verification(scan: bool) {
             matches!(s, VerificationStage::ShowQr { .. })
         })
         .await;
-    let VerificationStage::ShowQr { width, modules } = shown else {
+    let VerificationStage::ShowQr { width, modules, .. } = shown else {
         unreachable!()
     };
 
@@ -2218,6 +2228,163 @@ async fn qr_verification(scan: bool) {
             .unwrap();
         assert_eq!(emoji_symbols(&compare), theirs);
     }
+    conflux
+        .expect_trust(DeviceTrust::Verified, RecoveryStatus::Disabled)
+        .await;
+    conflux.stop().await;
+}
+
+/// Conflux scans the code of a device that cannot scan, such as Element on
+/// a computer.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs CONFLUX_TEST_HOMESERVER"]
+async fn conflux_scans_the_other_devices_code() {
+    conflux_scans(false).await;
+}
+
+/// Both devices can scan; Conflux scans the other's code rather than
+/// showing its own.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs CONFLUX_TEST_HOMESERVER"]
+async fn conflux_scans_instead_of_showing() {
+    conflux_scans(true).await;
+}
+
+/// A code whose keys differ from the ones Conflux knows ends the
+/// verification: someone may be showing their own code.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs CONFLUX_TEST_HOMESERVER"]
+async fn a_code_with_other_keys_cancels() {
+    let hs = homeserver();
+    let user = unique("scanbad");
+    register(&hs, &user).await;
+    let mut other = OtherDevice::sign_in(&hs, &user).await;
+    let conflux = Conflux::sign_in_with_camera(&hs, &user);
+    conflux
+        .expect_trust(DeviceTrust::Unverified, RecoveryStatus::Disabled)
+        .await;
+    conflux.handle.send(BackendCommand::StartVerification);
+    let request = tokio::time::timeout(STEP, other.requests.recv())
+        .await
+        .expect("no request reached the other device")
+        .unwrap();
+    request
+        .accept_with_methods(vec![
+            VerificationMethod::QrCodeShowV1,
+            VerificationMethod::ReciprocateV1,
+        ])
+        .await
+        .unwrap();
+    conflux
+        .stage("scanning", |s| *s == VerificationStage::ScanQr)
+        .await;
+    let theirs = request.generate_qr_code().await.unwrap().unwrap();
+    let mut code = theirs.to_bytes().unwrap();
+    // Two Ed25519 keys follow the flow ID: swapped, both are real keys but
+    // not the ones Conflux expects.
+    let keys = 10 + usize::from(u16::from_be_bytes([code[8], code[9]]));
+    let (first, rest) = code[keys..].split_at_mut(32);
+    first.swap_with_slice(&mut rest[..32]);
+    conflux.handle.send(BackendCommand::ScannedQr(code));
+    let cancelled = conflux
+        .expect("the verification cancelled", |e| match e {
+            BackendEvent::Verification(VerificationStage::Cancelled(reason)) => {
+                Some(reason.clone())
+            }
+            _ => None,
+        })
+        .await;
+    assert!(cancelled.contains("does not match"), "{cancelled}");
+    let mut changes = request.changes();
+    while !request.is_cancelled() {
+        tokio::time::timeout(STEP, changes.next())
+            .await
+            .expect("the other device seeing the cancellation");
+    }
+    conflux.stop().await;
+}
+
+async fn conflux_scans(other_scans: bool) {
+    let hs = homeserver();
+    let user = unique("scan");
+    register(&hs, &user).await;
+    let mut other = OtherDevice::sign_in(&hs, &user).await;
+
+    let conflux = Conflux::sign_in_with_camera(&hs, &user);
+    conflux
+        .expect_trust(DeviceTrust::Unverified, RecoveryStatus::Disabled)
+        .await;
+    conflux.handle.send(BackendCommand::StartVerification);
+    let request = tokio::time::timeout(STEP, other.requests.recv())
+        .await
+        .expect("no request reached the other device")
+        .unwrap();
+    let mut methods = vec![
+        VerificationMethod::SasV1,
+        VerificationMethod::QrCodeShowV1,
+        VerificationMethod::ReciprocateV1,
+    ];
+    if other_scans {
+        methods.push(VerificationMethod::QrCodeScanV1);
+    }
+    request.accept_with_methods(methods).await.unwrap();
+    if other_scans {
+        conflux
+            .stage("Conflux's code, and scanning", |s| {
+                matches!(s, VerificationStage::ShowQr { scan: true, .. })
+            })
+            .await;
+    } else {
+        conflux
+            .stage("scanning", |s| *s == VerificationStage::ScanQr)
+            .await;
+    }
+    let theirs = request
+        .generate_qr_code()
+        .await
+        .unwrap()
+        .expect("the other device shows a code");
+
+    // Something else in front of the camera changes nothing, nor does a
+    // code from another verification.
+    let mut stale = theirs.to_bytes().unwrap();
+    stale[10] ^= 1;
+    for (code, refusal) in [
+        (b"https://example.org".to_vec(), "not a verification code"),
+        (stale, "from another verification"),
+    ] {
+        conflux.handle.send(BackendCommand::ScannedQr(code));
+        let reason = conflux
+            .expect("the wrong code refused", |e| match e {
+                BackendEvent::Error(reason) => Some(reason.clone()),
+                _ => None,
+            })
+            .await;
+        assert!(reason.contains(refusal), "{reason}");
+    }
+
+    conflux
+        .handle
+        .send(BackendCommand::ScannedQr(theirs.to_bytes().unwrap()));
+    conflux
+        .stage("the scan", |s| *s == VerificationStage::ScannedTheirs)
+        .await;
+    // The other device sees the scan, and its user confirms it.
+    let mut changes = theirs.changes();
+    while !matches!(theirs.state(), QrVerificationState::Scanned) {
+        let state = tokio::time::timeout(STEP, changes.next())
+            .await
+            .expect("the other device seeing the scan")
+            .expect("QR changes");
+        assert!(
+            !matches!(state, QrVerificationState::Cancelled(_)),
+            "{state:?}"
+        );
+    }
+    theirs.confirm().await.unwrap();
+    conflux
+        .stage("done", |s| *s == VerificationStage::Done)
+        .await;
     conflux
         .expect_trust(DeviceTrust::Verified, RecoveryStatus::Disabled)
         .await;

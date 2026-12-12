@@ -116,6 +116,19 @@ pub struct PlatformHooks {
     /// Opens a downloaded image, video or audio file in another app, where
     /// GPUI's `open_with_system` cannot (Android).
     pub open_file: Option<FileOpener>,
+    /// Scans QR codes with the camera, to verify devices by scanning the
+    /// code the other side shows (Android).
+    pub qr_scanner: Option<QrScanner>,
+}
+
+/// See [`PlatformHooks::qr_scanner`].
+#[derive(Clone)]
+pub struct QrScanner {
+    /// Opens the camera. The error is for the user.
+    pub open: Arc<dyn Fn() -> Result<(), String>>,
+    /// What each opening read: the code's bytes, or `None` when the user
+    /// closed the camera without scanning one.
+    pub scanned: async_channel::Receiver<Option<Vec<u8>>>,
 }
 
 /// See [`PlatformHooks::open_file`]: the file and its MIME type.
@@ -235,7 +248,8 @@ pub fn open_main_window(
         });
         hooks.notification_opened = Some(opened);
     }
-    let chat = cx.new(|cx| ChatState::new(storage, cx));
+    let can_scan_qr = hooks.qr_scanner.is_some();
+    let chat = cx.new(|cx| ChatState::with_camera(storage, can_scan_qr, cx));
     let options = if fullscreen {
         WindowOptions {
             window_bounds: None,

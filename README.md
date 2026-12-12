@@ -48,8 +48,9 @@ and Android. Written in Rust with [GPUI](https://www.gpui.rs/),
     notifications.
   - End-to-end encrypted rooms through matrix-sdk, with an encrypted SQLite
     store.
-  - Device verification with another of your devices, which scans the QR
-    code Conflux shows or compares emojis, or with your recovery key.
+  - Device verification with another of your devices by QR code, which
+    either side scans (Conflux scans with the camera on Android), by
+    comparing emojis, or with your recovery key.
     Recovery setup and server-side key backup, so a new device can read
     your earlier encrypted messages. A lost recovery key can be replaced
     from the key button, or, with no device left to unlock it, the
@@ -361,9 +362,10 @@ that expects a refusal there.
 
 ## Known limitations
 
-- **Matrix encryption:** Conflux shows QR codes but cannot scan them, so
-  verifying with a device that has no camera means comparing emojis. A
-  recovery passphrase cannot be chosen; Conflux makes a recovery key.
+- **Matrix encryption:** only Conflux on Android scans QR codes, so
+  verifying Conflux on a computer with another device that has no camera
+  means comparing emojis. A recovery passphrase cannot be chosen; Conflux
+  makes a recovery key.
 - **Matrix threads:** replies in threads do not count towards a room's
   unread messages, and their notifications open the room rather than the
   thread. There is no list of a room's threads.

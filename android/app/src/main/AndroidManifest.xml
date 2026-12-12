@@ -6,6 +6,8 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- Voice messages; asked for the first time the user records one. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Scans the QR code another device shows, to verify it. -->
+    <uses-permission android:name="android.permission.CAMERA" />
     <!-- The foreground service that keeps chats connected in the background. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
@@ -14,6 +16,8 @@
     <uses-feature android:name="android.hardware.vulkan.level" android:required="false" android:version="0" />
     <uses-feature android:glEsVersion="0x00030000" android:required="true" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.any" android:required="false" />
 
     <application
         android:allowBackup="false"
@@ -75,6 +79,11 @@
             </intent-filter>
         </service>
 
+        <!-- Scans a QR code to verify a device (QrScanActivity.java). -->
+        <activity
+            android:name=".QrScanActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
         <!-- gpui-mobile's file picker for GPUI's prompt_for_paths: opens the
              system document picker and copies the chosen files into the
              app's cache. -->

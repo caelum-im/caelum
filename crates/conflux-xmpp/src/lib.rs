@@ -1915,6 +1915,7 @@ impl Session {
             | BackendCommand::ResetRecovery { .. }
             | BackendCommand::StartVerification
             | BackendCommand::VerifyWithEmojis
+            | BackendCommand::ScannedQr(_)
             | BackendCommand::AcceptVerification
             | BackendCommand::ConfirmVerification(_)
             | BackendCommand::CancelVerification

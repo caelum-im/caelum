@@ -179,6 +179,8 @@ pub struct ChatState {
     previews: HashMap<String, Preview>,
     /// Conversations with a system notification showing.
     notified: HashSet<(AccountId, ConversationId)>,
+    /// The platform scans QR codes (see [`ChatState::with_camera`]).
+    can_scan_qr: bool,
     _pump: Task<()>,
 }
 
@@ -186,6 +188,12 @@ impl EventEmitter<ChatEvent> for ChatState {}
 
 impl ChatState {
     pub fn new(storage: Storage, cx: &mut Context<Self>) -> Self {
+        Self::with_camera(storage, false, cx)
+    }
+
+    /// With `can_scan_qr`, the platform scans QR codes, so verifications
+    /// offer to scan the other side's code.
+    pub fn with_camera(storage: Storage, can_scan_qr: bool, cx: &mut Context<Self>) -> Self {
         let runtime = Runtime::new().expect("cannot start network runtime");
         let (tx, rx) = async_channel::unbounded::<(AccountId, BackendEvent)>();
         let pump = cx.spawn(async move |this, cx| {
@@ -222,6 +230,7 @@ impl ChatState {
             open_when_listed: None,
             previews: HashMap::new(),
             notified: HashSet::new(),
+            can_scan_qr,
             _pump: pump,
         };
         for stored in state.storage.load_accounts() {
@@ -322,8 +331,9 @@ impl ChatState {
 
     fn start(&mut self, id: AccountId, protocol: Protocol, user_id: String, mode: StartMode) {
         let signing_in = matches!(mode, StartMode::Login(_));
-        let (handle, ctx) =
+        let (handle, mut ctx) =
             account_channels(id.clone(), mode, self.events.clone(), self.storage.clone());
+        ctx.can_scan_qr = self.can_scan_qr;
         let task = match protocol {
             Protocol::Matrix => self.runtime.spawn(conflux_matrix::run(ctx)),
             Protocol::Xmpp => self.runtime.spawn(conflux_xmpp::run(ctx)),
@@ -1094,6 +1104,12 @@ impl ChatState {
 
     /// Compares emojis instead of letting the other device scan the QR
     /// code.
+    /// Hands over the QR code the camera read from the other side of the
+    /// verification.
+    pub fn scanned_qr(&mut self, account: &AccountId, code: Vec<u8>, cx: &mut Context<Self>) {
+        self.command(account, Some(BackendCommand::ScannedQr(code)), |_| {}, cx);
+    }
+
     pub fn verify_with_emojis(&mut self, account: &AccountId, cx: &mut Context<Self>) {
         self.command(
             account,
