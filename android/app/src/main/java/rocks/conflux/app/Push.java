@@ -63,7 +63,7 @@ public final class Push {
                     Log.i("conflux", "no UnifiedPush distributor; staying connected instead");
                     // A pusher left from an earlier distributor would push
                     // to nowhere.
-                    gone(account);
+                    gone(context, account);
                 }
                 return Unit.INSTANCE;
             });
@@ -103,23 +103,30 @@ public final class Push {
 
     /**
      * The distributor gave the account an endpoint, with the keys to
-     * encrypt pushes for it when it gave them. With the app not running,
-     * the app learns the endpoint when it registers again.
+     * encrypt pushes for it when it gave them. It may do so at any time, as
+     * when the endpoint expires, and pushes to the old one stop arriving:
+     * without the UI, the account runs in the background to tell its
+     * server.
      */
-    static void endpoint(String account, PushEndpoint endpoint) {
+    static void endpoint(Context context, String account, PushEndpoint endpoint) {
         PublicKeySet keys = endpoint.getPubKeySet();
-        if (nativeLoaded) {
-            nativeEndpoint(account, endpoint.getUrl(),
-                    keys == null ? null : keys.getPubKey(),
-                    keys == null ? null : keys.getAuth());
-        }
+        changed(context, account, endpoint.getUrl(),
+                keys == null ? null : keys.getPubKey(),
+                keys == null ? null : keys.getAuth());
     }
 
     /** The account has no endpoint any more. */
-    static void gone(String account) {
-        if (nativeLoaded) nativeEndpoint(account, null, null, null);
+    static void gone(Context context, String account) {
+        changed(context, account, null, null, null);
     }
 
-    private static native void nativeEndpoint(
+    private static void changed(
+            Context context, String account, String url, String p256dh, String auth) {
+        if (nativeLoaded && nativeEndpoint(account, url, p256dh, auth)) return;
+        EndpointJob.schedule(context, account, url, p256dh, auth);
+    }
+
+    /** Hands the endpoint to the UI; false when the UI does not run. */
+    private static native boolean nativeEndpoint(
             String account, String endpoint, String p256dh, String auth);
 }

@@ -49,6 +49,13 @@
                 android:value="Keeps Matrix and XMPP connections open to receive chat messages" />
         </service>
 
+        <!-- Tells an account's server of a new push endpoint while the app
+             does not run. -->
+        <service
+            android:name=".EndpointJob"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+
         <!-- Endpoints and pushes from the UnifiedPush distributor. -->
         <service
             android:name=".PushReceiver"

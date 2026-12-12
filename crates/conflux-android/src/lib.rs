@@ -291,42 +291,72 @@ mod android {
                     log::warn!("registering for push: {e}");
                 }
             }),
-            key: Arc::new(|account: &str, key: Option<&str>| {
-                let result = jni::with_env(|env| {
-                    let class = jni::find_app_class(env, "rocks.conflux.app.Push")?;
-                    let account = env.new_string(account).map_err(|e| e.to_string())?;
-                    let key = key
-                        .map(|k| env.new_string(k))
-                        .transpose()
-                        .map_err(|e| e.to_string())?;
-                    let null = ::jni::objects::JObject::null();
-                    let key: &::jni::objects::JObject = match &key {
-                        Some(key) => key,
-                        None => &null,
-                    };
-                    env.call_static_method(
-                        &class,
-                        ::jni::jni_str!("setKey"),
-                        ::jni::jni_sig!("(Ljava/lang/String;Ljava/lang/String;)V"),
-                        &[JValue::Object(&account), JValue::Object(key)],
-                    )
-                    .map_err(|e| {
-                        env.exception_describe();
-                        env.exception_clear();
-                        e.to_string()
-                    })?;
-                    Ok(())
-                });
-                if let Err(e) = result {
-                    log::warn!("setting the push key: {e}");
-                }
-            }),
+            key: Arc::new(set_push_key),
             endpoints,
         }
     }
 
+    /// Hands the key the account's pushes are signed with, or none, to
+    /// `rocks.conflux.app.Push`, which registers with it.
+    pub(crate) fn set_push_key(account: &str, key: Option<&str>) {
+        let result = jni::with_env(|env| {
+            let class = jni::find_app_class(env, "rocks.conflux.app.Push")?;
+            let account = env.new_string(account).map_err(|e| e.to_string())?;
+            let key = key
+                .map(|k| env.new_string(k))
+                .transpose()
+                .map_err(|e| e.to_string())?;
+            let null = ::jni::objects::JObject::null();
+            let key: &::jni::objects::JObject = match &key {
+                Some(key) => key,
+                None => &null,
+            };
+            env.call_static_method(
+                &class,
+                ::jni::jni_str!("setKey"),
+                ::jni::jni_sig!("(Ljava/lang/String;Ljava/lang/String;)V"),
+                &[JValue::Object(&account), JValue::Object(key)],
+            )
+            .map_err(|e| {
+                env.exception_describe();
+                env.exception_clear();
+                e.to_string()
+            })?;
+            Ok(())
+        });
+        if let Err(e) = result {
+            log::warn!("setting the push key: {e}");
+        }
+    }
+
+    /// An account and its endpoint as Java gives them: a null URL for none.
+    fn java_endpoint(
+        env: &::jni::Env<'_>,
+        account: &::jni::objects::JString<'_>,
+        endpoint: &::jni::objects::JString<'_>,
+        p256dh: &::jni::objects::JString<'_>,
+        auth: &::jni::objects::JString<'_>,
+    ) -> ::jni::errors::Result<Endpoint> {
+        let string = |s: &::jni::objects::JString<'_>| match s.is_null() {
+            true => Ok(None),
+            false => s.try_to_string(env).map(Some),
+        };
+        let endpoint = match string(endpoint)? {
+            None => None,
+            Some(url) => {
+                let keys = match (string(p256dh)?, string(auth)?) {
+                    (Some(p256dh), Some(auth)) => Some(PushKeys { p256dh, auth }),
+                    _ => None,
+                };
+                Some(PushEndpoint { url, keys })
+            }
+        };
+        Ok((account.try_to_string(env)?, endpoint))
+    }
+
     /// Called by `rocks.conflux.app.Push` with an account's new push
-    /// endpoint, or a null one once it has none.
+    /// endpoint, or a null one once it has none. Hands it to the UI, or
+    /// says that the UI does not run.
     #[unsafe(no_mangle)]
     extern "system" fn Java_rocks_conflux_app_Push_nativeEndpoint<'local>(
         mut env: ::jni::EnvUnowned<'local>,
@@ -335,34 +365,50 @@ mod android {
         endpoint: ::jni::objects::JString<'local>,
         p256dh: ::jni::objects::JString<'local>,
         auth: ::jni::objects::JString<'local>,
-    ) {
+    ) -> ::jni::sys::jboolean {
         let got = env
             .with_env(|env| -> ::jni::errors::Result<_> {
-                let string =
-                    |s: &::jni::objects::JString<'local>, env: &::jni::Env<'_>| match s.is_null() {
-                        true => Ok(None),
-                        false => s.try_to_string(env).map(Some),
-                    };
-                let endpoint = match string(&endpoint, env)? {
-                    None => None,
-                    Some(url) => {
-                        let keys = match (string(&p256dh, env)?, string(&auth, env)?) {
-                            (Some(p256dh), Some(auth)) => Some(PushKeys { p256dh, auth }),
-                            _ => None,
-                        };
-                        Some(PushEndpoint { url, keys })
-                    }
-                };
-                Ok(Some((account.try_to_string(env)?, endpoint)))
+                java_endpoint(env, &account, &endpoint, &p256dh, &auth).map(Some)
             })
             .resolve::<::jni::errors::LogErrorAndDefault>();
-        if let Some(got) = got
-            && let Some(sender) = PUSH_ENDPOINTS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
+        let Some(got) = got else {
+            // Nothing to tell anyone.
+            return true;
+        };
+        match PUSH_ENDPOINTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
         {
-            sender.try_send(got).ok();
+            Some(sender) => {
+                sender.try_send(got).ok();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Runs `job` on a thread of its own, as waking accounts may wait for
+    /// an earlier background run to stop.
+    fn background(job: impl FnOnce() + Send + 'static) {
+        let started = std::thread::Builder::new()
+            .name("conflux-push".into())
+            .spawn(job);
+        if let Err(e) = started {
+            log::error!("handling a push: {e}");
+        }
+    }
+
+    /// Sets up what accounts running without the activity need, with the
+    /// service as the context for calls into Java.
+    fn background_context(env: &mut ::jni::Env<'_>, context: &::jni::objects::JObject<'_>) {
+        // Without an activity, the JNI helpers find app classes through
+        // the service. A no-op once the activity runs.
+        if let Err(e) = jni::set_host_activity(env, context) {
+            log::warn!("no context for Java calls: {e}");
+        }
+        if let Err(e) = set_ndk_context(env, context) {
+            log::warn!("no Android context for native crates: {e}");
         }
     }
 
@@ -384,14 +430,7 @@ mod android {
         jni::install_panic_hook();
         let got = env
             .with_env(|env| -> ::jni::errors::Result<_> {
-                // Without an activity, the JNI helpers find app classes
-                // through the service. A no-op once the activity runs.
-                if let Err(e) = jni::set_host_activity(env, &context) {
-                    log::warn!("no context for Java calls: {e}");
-                }
-                if let Err(e) = set_ndk_context(env, &context) {
-                    log::warn!("no Android context for native crates: {e}");
-                }
+                background_context(env, &context);
                 Ok(Some((
                     files_dir.try_to_string(env)?,
                     account.try_to_string(env)?,
@@ -403,12 +442,40 @@ mod android {
             return;
         };
         load_trust_store();
-        let started = std::thread::Builder::new()
-            .name("conflux-push".into())
-            .spawn(move || crate::wake::push(files_dir.into(), account, content));
-        if let Err(e) = started {
-            log::error!("handling a push: {e}");
-        }
+        background(move || crate::wake::push(files_dir.into(), account, content));
+    }
+
+    /// Called by `rocks.conflux.app.ConnectionService` for
+    /// `rocks.conflux.app.EndpointJob` when the distributor changed an
+    /// account's endpoint while the UI did not run, with the job's service
+    /// as the context for calls into Java.
+    #[unsafe(no_mangle)]
+    extern "system" fn Java_rocks_conflux_app_ConnectionService_nativeEndpoint<'local>(
+        mut env: ::jni::EnvUnowned<'local>,
+        _class: ::jni::objects::JClass<'local>,
+        context: ::jni::objects::JObject<'local>,
+        files_dir: ::jni::objects::JString<'local>,
+        account: ::jni::objects::JString<'local>,
+        endpoint: ::jni::objects::JString<'local>,
+        p256dh: ::jni::objects::JString<'local>,
+        auth: ::jni::objects::JString<'local>,
+    ) {
+        init_logging();
+        jni::install_panic_hook();
+        let got = env
+            .with_env(|env| -> ::jni::errors::Result<_> {
+                background_context(env, &context);
+                Ok(Some((
+                    files_dir.try_to_string(env)?,
+                    java_endpoint(env, &account, &endpoint, &p256dh, &auth)?,
+                )))
+            })
+            .resolve::<::jni::errors::LogErrorAndDefault>();
+        let Some((files_dir, (account, endpoint))) = got else {
+            return;
+        };
+        load_trust_store();
+        background(move || crate::wake::endpoint(files_dir.into(), account, endpoint));
     }
 
     /// Sets the Application as the context crates such as hickory-resolver

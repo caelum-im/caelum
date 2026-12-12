@@ -232,6 +232,10 @@ handshake, and those can be megabytes.
   for each one. On ejabberd, that is `mod_stream_mgmt`, `mod_client_state`
   and `mod_push_keepalive` (which keeps such sessions for 72 hours);
   `resend_on_timeout: if_offline` keeps the messages of one that timed out.
+  A distributor may change the endpoint at any time, as those whose
+  endpoints expire do (Conversations and its forks, with ejabberd's
+  `mod_unified_push`, renew them daily). While Conflux is closed, it then
+  starts the account in the background to tell its server.
 
 ## Project layout
 

@@ -1,7 +1,8 @@
 //! Waking for a push while the app does not run. Android starts the process
 //! for the push, `rocks.conflux.app.ConnectionService` hands it here, and the
 //! pushed account starts without the UI, notifies what the push was about
-//! and stops again a little later. An account's stores take one user at a
+//! and stops again a little later. A new push endpoint starts the account
+//! the same way, to tell its server. An account's stores take one user at a
 //! time, so when the activity opens meanwhile, the background run stops
 //! before the UI starts its accounts.
 
@@ -12,8 +13,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use conflux_core::{
-    AccountHandle, AccountId, BackendCommand, BackendEvent, BackendTask, Protocol, Runtime,
-    StartMode, Storage, account_channels,
+    AccountHandle, AccountId, BackendCommand, BackendEvent, BackendTask, Protocol, PushEndpoint,
+    Runtime, StartMode, Storage, account_channels,
 };
 
 /// How long accounts run after the latest push: time to restore the session,
@@ -62,7 +63,7 @@ impl Background {
                 .into_iter()
                 .find(|a| a.id == id)
             else {
-                log::warn!("push for an unknown account");
+                log::warn!("woken for an unknown account");
                 return None;
             };
             let (handle, ctx) = account_channels(
@@ -104,14 +105,29 @@ impl Background {
     }
 }
 
-/// A push for the account `instance` arrived with `content`. Runs on a
+/// A push for the account `instance` arrived with `content`; when the app
+/// is open, it is connected and hears of the event itself. Runs on a
 /// thread of its own: it may wait for an earlier run to finish stopping.
 pub fn push(files_dir: PathBuf, instance: String, content: Vec<u8>) {
+    run_for(files_dir, &instance, BackendCommand::Pushed(content));
+}
+
+/// The distributor gave the account `instance` a new endpoint, or took it
+/// away, while the UI does not run: the account tells its server, as
+/// pushes to an old endpoint stop arriving once it expires. Runs on a
+/// thread of its own, as [`push`] does.
+pub fn endpoint(files_dir: PathBuf, instance: String, endpoint: Option<PushEndpoint>) {
+    // The UI asks for the endpoint itself when it starts.
+    run_for(files_dir, &instance, BackendCommand::SetPush(endpoint));
+}
+
+/// Hands `command` to the account `instance`, started in the background
+/// unless the UI runs.
+fn run_for(files_dir: PathBuf, instance: &str, command: BackendCommand) {
     let mut state = state();
     loop {
         if state.ui {
-            // The app is open and connected; it hears of the event itself.
-            log::info!("push while the app runs");
+            log::info!("the app runs, with the accounts");
             return;
         }
         if state.background.is_some() {
@@ -139,13 +155,13 @@ pub fn push(files_dir: PathBuf, instance: String, content: Vec<u8>) {
         return;
     };
     *background.until.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now() + LINGER;
-    if let Some(account) = background.account(&instance) {
-        account.send(BackendCommand::Pushed(content));
+    if let Some(account) = background.account(instance) {
+        account.send(command);
     }
 }
 
 fn start(files_dir: PathBuf) -> anyhow::Result<(Background, JoinHandle<()>)> {
-    log::info!("waking for a push");
+    log::info!("waking the accounts in the background");
     let sealer = Arc::new(crate::keystore::KeystoreSealer);
     let storage = Storage::sealed(files_dir.join("conflux"), sealer)?;
     let runtime = Runtime::new()?;
@@ -202,6 +218,10 @@ fn run(
                         }
                         Ok((_, BackendEvent::Error(e) | BackendEvent::LoginFailed(e))) => {
                             log::warn!("in the background: {e}");
+                        }
+                        // Kept for the account's next registration.
+                        Ok((account, BackendEvent::PushKey(key))) => {
+                            crate::android::set_push_key(&account.0, key.as_deref());
                         }
                         Ok(_) => {}
                         Err(_) => return true,

@@ -19,7 +19,7 @@ import java.nio.charset.StandardCharsets;
  */
 public class PushReceiver extends PushService {
     @Override public void onNewEndpoint(PushEndpoint endpoint, String account) {
-        Push.endpoint(account, endpoint);
+        Push.endpoint(this, account, endpoint);
     }
 
     @Override public void onMessage(PushMessage message, String account) {
@@ -51,10 +51,10 @@ public class PushReceiver extends PushService {
 
     @Override public void onRegistrationFailed(FailedReason reason, String account) {
         Log.w("conflux", "UnifiedPush registration failed: " + reason);
-        Push.gone(account);
+        Push.gone(this, account);
     }
 
     @Override public void onUnregistered(String account) {
-        Push.gone(account);
+        Push.gone(this, account);
     }
 }

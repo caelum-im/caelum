@@ -50,10 +50,26 @@ public class ConnectionService extends Service {
     }
 
     private static void wakeNative(Context context, String account, byte[] content) {
+        loadNative(context);
+        nativeWake(context, context.getFilesDir().getAbsolutePath(), account, content);
+    }
+
+    /**
+     * Has the account tell its server of its new endpoint, or that it has
+     * none, without the UI: the Rust library runs it in the background as
+     * for a push. For {@link EndpointJob}, which keeps the process running.
+     */
+    static void endpointNative(
+            Context context, String account, String url, String p256dh, String auth) {
+        loadNative(context);
+        nativeEndpoint(context, context.getFilesDir().getAbsolutePath(),
+                account, url, p256dh, auth);
+    }
+
+    private static void loadNative(Context context) {
         ConfluxActivity.useContext(context);
         System.loadLibrary(LIBRARY);
         Push.nativeLoaded = true;
-        nativeWake(context, context.getFilesDir().getAbsolutePath(), account, content);
     }
 
     /** Starts the service while accounts are signed in. Called from Rust. */
@@ -63,6 +79,8 @@ public class ConnectionService extends Service {
         Intent intent = new Intent(context, ConnectionService.class);
         if (!running) {
             context.stopService(intent);
+            // The accounts running in the background stopped.
+            EndpointJob.finishAll();
             return;
         }
         ConfluxActivity.requestNotificationPermission();
@@ -113,4 +131,7 @@ public class ConnectionService extends Service {
 
     private static native void nativeWake(
             Context context, String filesDir, String account, byte[] content);
+
+    private static native void nativeEndpoint(Context context, String filesDir,
+            String account, String endpoint, String p256dh, String auth);
 }
