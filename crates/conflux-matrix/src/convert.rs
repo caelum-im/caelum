@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use conflux_core::{
     Attachment, AttachmentKind, Conversation, ConversationKind, IdentityTrust, Invite, Message,
-    MessageKind, MessageState, PeerIdentity, Reaction, ReplyPreview, WAVEFORM_MAX,
+    MessageKind, MessageState, PeerIdentity, Reaction, ReplyPreview, ThreadSummary, WAVEFORM_MAX,
 };
 use matrix_sdk::encryption::identities::UserIdentity;
 use matrix_sdk::media::{MediaFormat, MediaRequestParameters, MediaThumbnailSettings};
@@ -13,8 +13,8 @@ use matrix_sdk::ruma::events::room::message::MessageType;
 use matrix_sdk::ruma::{OwnedEventId, OwnedUserId, UInt, UserId};
 use matrix_sdk::{Room, RoomState};
 use matrix_sdk_ui::timeline::{
-    EventSendState, EventTimelineItem, MsgLikeKind, Profile, TimelineDetails, TimelineItem,
-    TimelineItemContent,
+    EmbeddedEvent, EventSendState, EventTimelineItem, MsgLikeKind, Profile, TimelineDetails,
+    TimelineItem, TimelineItemContent,
 };
 
 /// What an invitation says, read once from the store.
@@ -165,7 +165,18 @@ pub fn message(item: &TimelineItem, own: &UserId) -> Option<Message> {
             .collect(),
         reply_to: reply_preview(event),
         attachment,
+        thread: thread_summary(event),
     })
+}
+
+/// One line for a message quoted in another: its text, or what it sends.
+fn quoted(event: &EmbeddedEvent) -> String {
+    content(&event.content)
+        .map(|(_, body, _, attachment)| match attachment {
+            Some(a) if body.is_empty() => a.summary(),
+            _ => body,
+        })
+        .unwrap_or_else(|| "Message".to_owned())
 }
 
 fn reply_preview(event: &EventTimelineItem) -> Option<ReplyPreview> {
@@ -173,12 +184,7 @@ fn reply_preview(event: &EventTimelineItem) -> Option<ReplyPreview> {
     Some(match &details.event {
         TimelineDetails::Ready(original) => ReplyPreview {
             sender_name: sender_name(&original.sender, &original.sender_profile),
-            body: content(&original.content)
-                .map(|(_, body, _, attachment)| match attachment {
-                    Some(a) if body.is_empty() => a.summary(),
-                    _ => body,
-                })
-                .unwrap_or_else(|| "Message".to_owned()),
+            body: quoted(original),
         },
         TimelineDetails::Error(_) => ReplyPreview {
             sender_name: String::new(),
@@ -188,6 +194,25 @@ fn reply_preview(event: &EventTimelineItem) -> Option<ReplyPreview> {
             sender_name: String::new(),
             body: "Loading…".to_owned(),
         },
+    })
+}
+
+/// The thread a message starts, unless every reply in it was deleted.
+fn thread_summary(event: &EventTimelineItem) -> Option<ThreadSummary> {
+    let summary = event.content().thread_summary()?;
+    if summary.num_replies == 0 {
+        return None;
+    }
+    let latest = match &summary.latest_event {
+        TimelineDetails::Ready(latest) => Some((
+            sender_name(&latest.sender, &latest.sender_profile),
+            quoted(latest),
+        )),
+        _ => None,
+    };
+    Some(ThreadSummary {
+        replies: summary.num_replies,
+        latest,
     })
 }
 

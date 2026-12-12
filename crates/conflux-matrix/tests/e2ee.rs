@@ -1,6 +1,6 @@
-//! Recovery, device verification, history, reactions, replies, typing, read
-//! receipts, invitations, direct chats and notifications against a real
-//! homeserver.
+//! Recovery, device verification, history, reactions, replies, threads,
+//! typing, read receipts, invitations, direct chats and notifications
+//! against a real homeserver.
 //!
 //! These tests need a homeserver with open registration, so they are ignored
 //! by default. Run them against one with
@@ -38,6 +38,7 @@ use matrix_sdk::ruma::events::Mentions;
 use matrix_sdk::ruma::events::key::verification::VerificationMethod;
 use matrix_sdk::ruma::events::key::verification::request::ToDeviceKeyVerificationRequestEvent;
 use matrix_sdk::ruma::events::receipt::ReceiptThread;
+use matrix_sdk::ruma::events::relation::Thread;
 use matrix_sdk::ruma::events::room::message::{Relation, RoomMessageEventContent};
 use matrix_sdk::ruma::events::{
     AnySyncMessageLikeEvent, AnySyncTimelineEvent, SyncMessageLikeEvent,
@@ -671,6 +672,7 @@ async fn reactions_replies_typing_and_read_receipts() {
         body: "hi back".into(),
         reply_to: Some(hello.clone()),
         mentions: Vec::new(),
+        thread: None,
     });
     expect_timeline(&conflux, "the reply, sent", &id, |messages| {
         let reply = messages.iter().find(|m| m.body == "hi back")?;
@@ -731,6 +733,152 @@ async fn reactions_replies_typing_and_read_receipts() {
     conflux.stop().await;
 }
 
+/// Waits for the open thread's timeline, as `expect_timeline` does.
+async fn expect_thread<T>(
+    conflux: &Conflux,
+    what: &str,
+    room: &ConversationId,
+    want: impl Fn(&[Message]) -> Option<T>,
+) -> T {
+    conflux
+        .expect(what, |e| match e {
+            BackendEvent::ThreadReset {
+                conversation,
+                messages,
+                ..
+            } if conversation == room => want(messages),
+            _ => None,
+        })
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs CONFLUX_TEST_HOMESERVER"]
+async fn threads_keep_their_replies_apart() {
+    let hs = homeserver();
+    let me = unique("me");
+    let friend = unique("friend");
+    register(&hs, &me).await;
+    register(&hs, &friend).await;
+    let other = OtherDevice::sign_in(&hs, &friend).await;
+    let my_id = format!("@{me}:{}", other.client.user_id().unwrap().server_name());
+    let mut create = create_room::v3::Request::new();
+    create.invite = vec![my_id.as_str().try_into().unwrap()];
+    let room = other.client.create_room(create).await.unwrap();
+    let id = ConversationId(room.room_id().to_string());
+
+    let conflux = Conflux::sign_in(&hs, &me);
+    conflux.handle.send(BackendCommand::Join(id.0.clone()));
+    conflux
+        .expect("the joined room", |e| match e {
+            BackendEvent::ConversationsReset(list) if list.iter().any(|c| c.id == id) => Some(()),
+            _ => None,
+        })
+        .await;
+    let root_event = room
+        .send(RoomMessageEventContent::text_plain("a topic"))
+        .await
+        .unwrap()
+        .response
+        .event_id;
+    let mut in_thread = RoomMessageEventContent::text_plain("first reply");
+    in_thread.relates_to = Some(Relation::Thread(Thread::plain(
+        root_event.clone(),
+        root_event.clone(),
+    )));
+    room.send(in_thread).await.unwrap();
+    conflux
+        .handle
+        .send(BackendCommand::OpenConversation(id.clone()));
+
+    // The room's timeline shows the thread on its first message, not the
+    // reply.
+    let root = expect_timeline(&conflux, "the thread's summary", &id, |messages| {
+        assert!(messages.iter().all(|m| m.body != "first reply"));
+        let root = messages.iter().find(|m| m.body == "a topic")?;
+        let thread = root.thread.as_ref()?;
+        (thread.replies == 1
+            && thread
+                .latest
+                .as_ref()
+                .is_some_and(|(_, line)| line == "first reply"))
+        .then(|| root.id.clone())
+    })
+    .await;
+
+    conflux.handle.send(BackendCommand::OpenThread {
+        conversation: id.clone(),
+        root: root.clone(),
+    });
+    conflux
+        .handle
+        .send(BackendCommand::LoadOlderInThread(id.clone()));
+    let first_reply = expect_thread(&conflux, "the thread", &id, |messages| {
+        let bodies: Vec<&str> = messages.iter().map(|m| m.body.as_str()).collect();
+        (bodies == ["a topic", "first reply"]).then(|| messages[1].id.clone())
+    })
+    .await;
+
+    // Sending in the thread, and reacting to a message there.
+    conflux.handle.send(BackendCommand::SendText {
+        conversation: id.clone(),
+        body: "my reply".into(),
+        reply_to: None,
+        mentions: Vec::new(),
+        thread: Some(root.clone()),
+    });
+    conflux.handle.send(BackendCommand::ToggleReaction {
+        conversation: id.clone(),
+        message_id: first_reply.clone(),
+        key: "👀".into(),
+    });
+    expect_thread(&conflux, "the reply and reaction", &id, |messages| {
+        let mine = messages.iter().find(|m| m.body == "my reply")?;
+        let reacted = messages.iter().find(|m| m.id == first_reply)?;
+        (mine.state == MessageState::Sent && reacted.reactions.len() == 1).then_some(())
+    })
+    .await;
+    expect_timeline(&conflux, "two replies", &id, |messages| {
+        assert!(messages.iter().all(|m| m.body != "my reply"));
+        let root = messages.iter().find(|m| m.body == "a topic")?;
+        (root.thread.as_ref()?.replies == 2).then_some(())
+    })
+    .await;
+
+    // The friend gets it as a reply in the thread.
+    tokio::time::timeout(STEP, async {
+        loop {
+            let chunk = room
+                .messages(MessagesOptions::backward())
+                .await
+                .unwrap()
+                .chunk;
+            let threaded = chunk.iter().any(|event| {
+                let Ok(AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomMessage(
+                    SyncMessageLikeEvent::Original(message),
+                ))) = event.raw().deserialize()
+                else {
+                    return false;
+                };
+                message.content.body() == "my reply"
+                    && matches!(
+                        &message.content.relates_to,
+                        Some(Relation::Thread(thread)) if thread.event_id == root_event
+                    )
+            });
+            if threaded {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .expect("the friend never got the reply in the thread");
+
+    conflux.handle.send(BackendCommand::CloseThread(id.clone()));
+    conflux.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs CONFLUX_TEST_HOMESERVER"]
 async fn edit_and_delete_own_messages() {
@@ -762,6 +910,7 @@ async fn edit_and_delete_own_messages() {
         body: "teh typo".into(),
         reply_to: None,
         mentions: Vec::new(),
+        thread: None,
     });
     let typo = expect_timeline(&conflux, "the message, sent", &id, |messages| {
         let m = messages.iter().find(|m| m.body == "teh typo")?;
@@ -893,6 +1042,7 @@ async fn send_and_fetch_files() {
         conflux.handle.send(BackendCommand::SendFile {
             conversation: room_id.clone(),
             path: path.clone(),
+            thread: None,
         });
     }
     let (image, file) = expect_timeline(&conflux, "both files, sent", &room_id, |messages| {
@@ -1085,6 +1235,7 @@ async fn invitations_and_direct_chats() {
         body: "hello bob".into(),
         reply_to: None,
         mentions: Vec::new(),
+        thread: None,
     });
     expect_timeline(&bob_conflux, "Alice's message", &room, |messages| {
         messages.iter().any(|m| m.body == "hello bob").then_some(())
@@ -1095,6 +1246,7 @@ async fn invitations_and_direct_chats() {
         body: "hi alice".into(),
         reply_to: None,
         mentions: Vec::new(),
+        thread: None,
     });
     expect_timeline(&alice_conflux, "Bob's answer", &room, |messages| {
         messages
@@ -1259,6 +1411,7 @@ async fn members_are_found_and_mentioned() {
             body,
             reply_to: None,
             mentions,
+            thread: None,
         })
     };
     says("Anyone?".into(), Vec::new());
@@ -1371,6 +1524,7 @@ async fn notifications_follow_push_rules() {
             body: body.into(),
             reply_to: None,
             mentions: Vec::new(),
+            thread: None,
         })
     };
     bob_says("Lunch?");
@@ -1493,6 +1647,7 @@ async fn people_verify_each_other_and_see_identity_changes() {
         body: "shall we verify?".into(),
         reply_to: None,
         mentions: Vec::new(),
+        thread: None,
     });
     expect_peer(
         &alice_conflux,
@@ -1794,6 +1949,7 @@ async fn identity_resets_of_unverified_people_are_reported() {
         body: "hello".into(),
         reply_to: None,
         mentions: Vec::new(),
+        thread: None,
     });
     expect_peer(
         &alice_conflux,
@@ -2251,6 +2407,7 @@ async fn pushes_name_what_notified_while_away() {
         body: "Are you awake?".into(),
         reply_to: None,
         mentions: Vec::new(),
+        thread: None,
     });
     let push = tokio::time::timeout(STEP, async {
         loop {

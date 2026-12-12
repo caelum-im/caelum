@@ -1751,6 +1751,7 @@ impl Session {
                 body,
                 reply_to,
                 mentions: _,
+                thread: _,
             } => {
                 self.send_text(BareJid::new(&conversation.0)?, body, reply_to)
                     .await?;
@@ -1763,7 +1764,9 @@ impl Session {
                 self.toggle_reaction(BareJid::new(&conversation.0)?, message_id, key)
                     .await?
             }
-            BackendCommand::SendFile { conversation, path } => {
+            BackendCommand::SendFile {
+                conversation, path, ..
+            } => {
                 self.send_file(BareJid::new(&conversation.0)?, path, None)
                     .await?
             }
@@ -1775,6 +1778,7 @@ impl Session {
                 path,
                 duration_ms,
                 waveform,
+                ..
             } => {
                 self.send_file(
                     BareJid::new(&conversation.0)?,
@@ -1917,6 +1921,10 @@ impl Session {
             | BackendCommand::VerifyUser(_)
             | BackendCommand::WithdrawVerification(_)
             | BackendCommand::AcceptIdentity(_) => {}
+            // No threads here (see `Features`).
+            BackendCommand::OpenThread { .. }
+            | BackendCommand::CloseThread(_)
+            | BackendCommand::LoadOlderInThread(_) => {}
             BackendCommand::AnswerInvite {
                 conversation,
                 accept,

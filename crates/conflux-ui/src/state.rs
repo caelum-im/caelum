@@ -148,6 +148,13 @@ impl Preview {
     }
 }
 
+/// A thread shown in place of the open conversation's timeline.
+pub struct OpenThread {
+    /// Its first message's id in the conversation's timeline.
+    pub root: String,
+    pub timeline: Timeline,
+}
+
 pub struct ChatState {
     runtime: Runtime,
     storage: Storage,
@@ -155,6 +162,8 @@ pub struct ChatState {
     pub accounts: Vec<Account>,
     pub active_account: Option<AccountId>,
     pub active_conversation: Option<ConversationId>,
+    /// The thread of the open conversation being read, if any.
+    pub thread: Option<OpenThread>,
     pub error: Option<String>,
     /// Something done that the user may want to know, such as a saved file.
     pub notice: Option<String>,
@@ -205,6 +214,7 @@ impl ChatState {
             accounts: Vec::new(),
             active_account: None,
             active_conversation: None,
+            thread: None,
             error: None,
             notice: None,
             marked_read: None,
@@ -357,9 +367,77 @@ impl ChatState {
         self.accounts.iter().filter(|a| !a.signing_in)
     }
 
+    /// The open conversation's timeline, or its open thread's.
     pub fn active_timeline(&self) -> Option<&Timeline> {
         let account = self.active()?;
-        account.timelines.get(self.active_conversation.as_ref()?)
+        let conversation = self.active_conversation.as_ref()?;
+        match &self.thread {
+            Some(thread) => Some(&thread.timeline),
+            None => account.timelines.get(conversation),
+        }
+    }
+
+    /// Shows the thread the message `root` starts (or would start) in
+    /// place of the conversation's timeline.
+    pub fn open_thread(&mut self, root: String, cx: &mut Context<Self>) {
+        if self.thread.as_ref().is_some_and(|t| t.root == root) {
+            return;
+        }
+        let (Some(account_id), Some(conversation)) = (
+            self.active_account.clone(),
+            self.active_conversation.clone(),
+        ) else {
+            return;
+        };
+        let Some(account) = self.account(&account_id) else {
+            return;
+        };
+        account.send(BackendCommand::OpenThread {
+            conversation: conversation.clone(),
+            root: root.clone(),
+        });
+        // A thread's timeline starts out with what was cached.
+        account.send(BackendCommand::LoadOlderInThread(conversation.clone()));
+        let mut timeline = Timeline::default();
+        timeline.loading_older = true;
+        self.thread = Some(OpenThread { root, timeline });
+        self.marked_read = None;
+        self.previews.clear();
+        cx.emit(ChatEvent::TimelineChanged(
+            account_id.clone(),
+            conversation.clone(),
+        ));
+        self.request_previews(&account_id, &conversation);
+        cx.notify();
+    }
+
+    /// Back from the open thread to its conversation.
+    pub fn close_thread(&mut self, cx: &mut Context<Self>) {
+        if self.thread.take().is_none() {
+            return;
+        }
+        let (Some(account_id), Some(conversation)) = (
+            self.active_account.clone(),
+            self.active_conversation.clone(),
+        ) else {
+            return;
+        };
+        if let Some(account) = self.account(&account_id) {
+            account.send(BackendCommand::CloseThread(conversation.clone()));
+        }
+        self.marked_read = None;
+        self.previews.clear();
+        cx.emit(ChatEvent::TimelineChanged(
+            account_id.clone(),
+            conversation.clone(),
+        ));
+        self.request_previews(&account_id, &conversation);
+        cx.notify();
+    }
+
+    /// The open thread's first message, to send in it.
+    fn thread_root(&self) -> Option<String> {
+        self.thread.as_ref().map(|t| t.root.clone())
     }
 
     pub fn select_account(&mut self, id: AccountId, cx: &mut Context<Self>) {
@@ -485,6 +563,8 @@ impl ChatState {
 
     pub fn close_conversation(&mut self, cx: &mut Context<Self>) {
         self.set_typing(false);
+        // The backend closes the thread with its conversation.
+        self.thread = None;
         if let (Some(conversation), Some(account)) =
             (self.active_conversation.take(), self.active())
         {
@@ -503,11 +583,13 @@ impl ChatState {
     }
 
     pub fn send_text(&mut self, body: String, reply_to: Option<String>, mentions: Vec<Member>) {
+        let thread = self.thread_root();
         self.send_to_open(|conversation| BackendCommand::SendText {
             conversation,
             body,
             reply_to,
             mentions,
+            thread,
         });
     }
 
@@ -531,15 +613,22 @@ impl ChatState {
     }
 
     pub fn send_file(&mut self, path: PathBuf) {
-        self.send_to_open(|conversation| BackendCommand::SendFile { conversation, path });
+        let thread = self.thread_root();
+        self.send_to_open(|conversation| BackendCommand::SendFile {
+            conversation,
+            path,
+            thread,
+        });
     }
 
     pub fn send_voice(&mut self, path: PathBuf, duration_ms: u64, waveform: Vec<u16>) {
+        let thread = self.thread_root();
         self.send_to_open(|conversation| BackendCommand::SendVoice {
             conversation,
             path,
             duration_ms,
             waveform,
+            thread,
         });
     }
 
@@ -598,7 +687,7 @@ impl ChatState {
         let Some(account) = self.account(account) else {
             return;
         };
-        let Some(timeline) = account.timelines.get(conversation) else {
+        let Some(timeline) = self.active_timeline() else {
             return;
         };
         let wanted: Vec<String> = timeline
@@ -753,11 +842,7 @@ impl ChatState {
         let Some(account) = self.account(account) else {
             return;
         };
-        let Some(last) = account
-            .timelines
-            .get(conversation)
-            .and_then(|t| t.messages().last())
-        else {
+        let Some(last) = self.active_timeline().and_then(|t| t.messages().last()) else {
             return;
         };
         if last.own || self.marked_read.as_ref() == Some(&last.id) {
@@ -775,6 +860,17 @@ impl ChatState {
         let Some(account_id) = self.active_account.clone() else {
             return;
         };
+        if let Some(thread) = &mut self.thread {
+            if thread.timeline.at_start || thread.timeline.loading_older {
+                return;
+            }
+            thread.timeline.loading_older = true;
+            if let Some(account) = self.account(&account_id) {
+                account.send(BackendCommand::LoadOlderInThread(conversation));
+            }
+            cx.notify();
+            return;
+        }
         let Some(account) = self.account_mut(&account_id) else {
             return;
         };
@@ -1287,6 +1383,27 @@ impl ChatState {
                 conversation,
                 users,
             } => account.timelines.entry(conversation).typing = users,
+            BackendEvent::ThreadReset {
+                conversation,
+                root,
+                messages,
+            } => {
+                let open = is_active && active_conversation.as_ref() == Some(&conversation);
+                if let Some(thread) = self.thread.as_mut().filter(|t| open && t.root == root) {
+                    thread.timeline.reset(messages);
+                    self.mark_new_messages_read(&id, &conversation);
+                    self.request_previews(&id, &conversation);
+                    cx.emit(ChatEvent::TimelineChanged(id, conversation));
+                }
+            }
+            BackendEvent::ThreadExhausted { conversation, root } => {
+                let open = is_active && active_conversation.as_ref() == Some(&conversation);
+                if let Some(thread) = self.thread.as_mut().filter(|t| open && t.root == root) {
+                    thread.timeline.at_start = true;
+                    thread.timeline.loading_older = false;
+                    cx.emit(ChatEvent::TimelineChanged(id, conversation));
+                }
+            }
             BackendEvent::HistoryExhausted(conversation) => {
                 let timeline = account.timelines.entry(conversation.clone());
                 timeline.at_start = true;

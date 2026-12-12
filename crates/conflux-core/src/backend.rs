@@ -76,6 +76,18 @@ pub enum BackendEvent {
     },
     /// No older history exists for this conversation.
     HistoryExhausted(ConversationId),
+    /// Replace the open thread's timeline, its first message first.
+    ThreadReset {
+        conversation: ConversationId,
+        /// The thread's first message, as `OpenThread` gave it.
+        root: String,
+        messages: Vec<Message>,
+    },
+    /// The open thread's timeline holds all of it.
+    ThreadExhausted {
+        conversation: ConversationId,
+        root: String,
+    },
     /// A non-fatal error worth showing to the user.
     Error(String),
     /// This device's encryption state changed (Matrix).
@@ -145,6 +157,8 @@ pub enum BackendCommand {
         /// protocol marks mentions (Matrix `m.mentions`). XMPP rooms go by
         /// the nickname in the text.
         mentions: Vec<Member>,
+        /// The open thread to send it in: its first message's id.
+        thread: Option<String>,
     },
     /// Members of a group conversation whose name or address contains
     /// `query`, ignoring case, to mention one; answered by `MemberMatches`.
@@ -162,6 +176,8 @@ pub enum BackendCommand {
     SendFile {
         conversation: ConversationId,
         path: std::path::PathBuf,
+        /// As for `SendText`.
+        thread: Option<String>,
     },
     /// Upload a recorded voice message and send it, with how long it lasts
     /// and its waveform (values up to [`crate::model::WAVEFORM_MAX`]).
@@ -170,6 +186,8 @@ pub enum BackendCommand {
         path: std::path::PathBuf,
         duration_ms: u64,
         waveform: Vec<u16>,
+        /// As for `SendText`.
+        thread: Option<String>,
     },
     /// Load a message's attachment, answered by `Media`. With `thumbnail`,
     /// a smaller version will do if the protocol offers one.
@@ -218,7 +236,20 @@ pub enum BackendCommand {
         typing: bool,
     },
     LoadOlder(ConversationId),
+    /// Mark the conversation read, and its open thread if there is one.
     MarkRead(ConversationId),
+    /// Show the thread a message starts, or would start, answered by
+    /// `ThreadReset`. A conversation has one thread open at a time;
+    /// commands about one of its messages also find them there.
+    OpenThread {
+        conversation: ConversationId,
+        /// The thread's first message, from the conversation's timeline.
+        root: String,
+    },
+    CloseThread(ConversationId),
+    /// Load earlier replies of the open thread, answered by
+    /// `ThreadExhausted` once its first message is there.
+    LoadOlderInThread(ConversationId),
     /// Join a Matrix room (id or alias) or an XMPP MUC (bare JID).
     Join(String),
     /// Add a contact by address, asking to see their presence (XMPP), or

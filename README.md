@@ -40,6 +40,10 @@ and Android. Written in Rust with [GPUI](https://www.gpui.rs/),
     encrypted rooms).
   - Reactions (MSC2677), replies, and editing and deleting your own
     messages: tap or click a message for its actions.
+  - Threads (MSC3440): replies in a thread stay out of the room's
+    timeline, and the message that starts one shows how many replies it
+    has and the latest. Tapping that, or a message's Thread action, opens
+    the thread, where everything sent goes into it.
   - Read receipts, shown as ticks on your messages, and typing
     notifications.
   - End-to-end encrypted rooms through matrix-sdk, with an encrypted SQLite
@@ -360,6 +364,9 @@ that expects a refusal there.
 - **Matrix encryption:** Conflux shows QR codes but cannot scan them, so
   verifying with a device that has no camera means comparing emojis. A
   recovery passphrase cannot be chosen; Conflux makes a recovery key.
+- **Matrix threads:** replies in threads do not count towards a room's
+  unread messages, and their notifications open the room rather than the
+  thread. There is no list of a room's threads.
 - **XMPP:** public rooms cannot be encrypted, as OMEMO needs to know every
   member. A room's configuration beyond its name and privacy, and who
   is a moderator or banned, cannot be changed from Conflux. Contacts'

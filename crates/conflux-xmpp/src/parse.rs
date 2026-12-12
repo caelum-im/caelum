@@ -286,6 +286,7 @@ pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
             reactions: Vec::new(),
             reply_to: None,
             attachment: media.map(|(_, attachment)| attachment),
+            thread: None,
         },
     })
 }

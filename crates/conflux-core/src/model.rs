@@ -23,7 +23,12 @@ impl Protocol {
     /// What the UI may offer for this protocol's messages.
     pub fn features(self) -> Features {
         match self {
-            Protocol::Matrix | Protocol::Xmpp => Features::ALL,
+            Protocol::Matrix => Features::ALL,
+            // XMPP's threads (XEP-0201) are not shown as such.
+            Protocol::Xmpp => Features {
+                threads: false,
+                ..Features::ALL
+            },
         }
     }
 }
@@ -41,6 +46,9 @@ pub struct Features {
     /// Deleting an own message for everyone: Matrix redaction, XMPP
     /// retraction (XEP-0424).
     pub deletes: bool,
+    /// Threads of replies to a message, read and answered apart from the
+    /// conversation (Matrix, MSC3440).
+    pub threads: bool,
 }
 
 impl Features {
@@ -49,12 +57,14 @@ impl Features {
         replies: false,
         edits: false,
         deletes: false,
+        threads: false,
     };
     pub const ALL: Features = Features {
         reactions: true,
         replies: true,
         edits: true,
         deletes: true,
+        threads: true,
     };
 
     /// Whether a message has any action to offer.
@@ -428,6 +438,16 @@ pub struct Message {
     pub reply_to: Option<ReplyPreview>,
     /// A file sent with the message; `body` is then its caption, if any.
     pub attachment: Option<Attachment>,
+    /// The thread of replies this message starts, if it has any.
+    pub thread: Option<ThreadSummary>,
+}
+
+/// A thread's replies, as its first message shows them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ThreadSummary {
+    pub replies: u32,
+    /// The latest reply's sender and one line of it, once known.
+    pub latest: Option<(String, String)>,
 }
 
 impl Message {
@@ -579,6 +599,7 @@ impl Message {
             reactions: Vec::new(),
             reply_to: None,
             attachment: None,
+            thread: None,
         }
     }
 }

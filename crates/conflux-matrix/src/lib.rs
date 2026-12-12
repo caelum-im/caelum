@@ -55,11 +55,11 @@ use matrix_sdk::utils::UrlOrQuery;
 use matrix_sdk::utils::local_server::{
     LocalServerBuilder, LocalServerIpAddress, LocalServerResponse,
 };
-use matrix_sdk::{Client, Room, RoomState};
+use matrix_sdk::{Client, Room, RoomState, ThreadingSupport};
 use matrix_sdk_ui::room_list_service::filters::new_filter_non_left;
 use matrix_sdk_ui::sync_service::{self, SyncService};
 use matrix_sdk_ui::timeline::{
-    AttachmentConfig, EventTimelineItem, RoomExt as _, Timeline, TimelineItem,
+    AttachmentConfig, EventTimelineItem, RoomExt as _, Timeline, TimelineFocus, TimelineItem,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -70,6 +70,9 @@ const ROOM_PAGE_SIZE: usize = 200;
 const BACK_PAGINATION: u16 = 30;
 /// Pages fetched at most for one "load older" that turns up no messages.
 const MAX_EMPTY_PAGES: usize = 10;
+/// Starts the ids of a thread's messages, which the room's timeline numbers
+/// without one: commands about a message find it in the right timeline.
+const THREAD_IDS: &str = "thread-";
 /// The name this device gets on the server.
 const DEVICE_NAME: &str = "Conflux";
 /// The homepage Conflux registers with OAuth 2.0 servers, which may show it
@@ -309,6 +312,10 @@ async fn build_client(server: &str, store_dir: &Path, passphrase: &str) -> Resul
         .server_name_or_homeserver_url(server)
         .sqlite_store(store_dir, Some(passphrase))
         .handle_refresh_tokens()
+        // Thread summaries, and timelines of one thread.
+        .with_threading_support(ThreadingSupport::Enabled {
+            with_subscriptions: false,
+        })
         // Set up cross-signing and key backup for accounts that lack them,
         // and fetch keys from the backup for messages that fail to decrypt.
         .with_encryption_settings(EncryptionSettings {
@@ -342,6 +349,14 @@ struct OpenTimeline {
     task: JoinHandle<()>,
 }
 
+/// The thread open in a room.
+struct OpenThread {
+    /// Its first message, by its id in the room's timeline.
+    root: String,
+    timeline: Arc<Timeline>,
+    task: JoinHandle<()>,
+}
+
 /// A device verification in progress and the task reporting its stages.
 struct Flow {
     request: VerificationRequest,
@@ -353,6 +368,7 @@ struct Session {
     ctx: BackendContext,
     sync: Arc<SyncService>,
     timelines: HashMap<ConversationId, OpenTimeline>,
+    threads: HashMap<ConversationId, OpenThread>,
     encryption: EncryptionStatus,
     verification: Option<Flow>,
     /// A reset of the user's encryption identity waiting for the password
@@ -483,6 +499,7 @@ impl Session {
             ctx,
             sync: Arc::new(sync),
             timelines: HashMap::new(),
+            threads: HashMap::new(),
             encryption: EncryptionStatus::default(),
             verification: None,
             reset: None,
@@ -672,6 +689,7 @@ impl Session {
             BackendCommand::OpenConversation(id) => self.open(id).await?,
             BackendCommand::CloseConversation(id) => {
                 self.open_invites.remove(&id);
+                self.close_thread(&id);
                 if let Some(open) = self.timelines.remove(&id) {
                     open.task.abort();
                     self.update_subscriptions().await;
@@ -701,6 +719,7 @@ impl Session {
             BackendCommand::LeaveConversation(id) => {
                 let room = self.room(&id)?;
                 self.open_invites.remove(&id);
+                self.close_thread(&id);
                 if let Some(open) = self.timelines.remove(&id) {
                     open.task.abort();
                     self.update_subscriptions().await;
@@ -713,8 +732,9 @@ impl Session {
                 body,
                 reply_to,
                 mentions,
+                thread,
             } => {
-                let timeline = self.timeline(&conversation).await?;
+                let timeline = self.send_timeline(&conversation, thread).await?;
                 let content = mention::text_message(body, &mentions);
                 match reply_to {
                     None => {
@@ -760,12 +780,15 @@ impl Session {
                 message_id,
                 key,
             } => {
-                let timeline = self.timeline(&conversation).await?;
-                let event = find_event(&timeline, &message_id).await?;
+                let (timeline, event) = self.find_message(&conversation, &message_id).await?;
                 timeline.toggle_reaction(&event.identifier(), &key).await?;
             }
-            BackendCommand::SendFile { conversation, path } => {
-                let timeline = self.timeline(&conversation).await?;
+            BackendCommand::SendFile {
+                conversation,
+                path,
+                thread,
+            } => {
+                let timeline = self.send_timeline(&conversation, thread).await?;
                 let file = LocalFile::read(&path)?;
                 let mime: mime::Mime = file.mime.parse().unwrap_or(mime::APPLICATION_OCTET_STREAM);
                 let size = UInt::try_from(file.size).ok();
@@ -788,8 +811,9 @@ impl Session {
                 path,
                 duration_ms,
                 waveform,
+                thread,
             } => {
-                let timeline = self.timeline(&conversation).await?;
+                let timeline = self.send_timeline(&conversation, thread).await?;
                 let file = LocalFile::read(&path)?;
                 let mime: mime::Mime = file.mime.parse().unwrap_or(mime::APPLICATION_OCTET_STREAM);
                 let config = AttachmentConfig {
@@ -863,8 +887,7 @@ impl Session {
                 message_id,
                 body,
             } => {
-                let timeline = self.timeline(&conversation).await?;
-                let event = find_event(&timeline, &message_id).await?;
+                let (timeline, event) = self.find_message(&conversation, &message_id).await?;
                 let content =
                     RoomMessageEventContentWithoutRelation::new(MessageType::text_markdown(body));
                 timeline
@@ -875,8 +898,7 @@ impl Session {
                 conversation,
                 message_id,
             } => {
-                let timeline = self.timeline(&conversation).await?;
-                let event = find_event(&timeline, &message_id).await?;
+                let (timeline, event) = self.find_message(&conversation, &message_id).await?;
                 timeline.redact(&event.identifier(), None).await?;
             }
             BackendCommand::SetTyping {
@@ -893,32 +915,39 @@ impl Session {
             BackendCommand::LoadOlder(id) => {
                 let timeline = self.timeline(&id).await?;
                 let events = self.ctx.events.clone();
-                tokio::spawn(async move {
-                    // A page can hold only state events, such as a new
-                    // room's setup. Keep going until a message shows up, or
-                    // the view stays empty without being at the start.
-                    let before = message_count(&timeline).await;
-                    for _ in 0..MAX_EMPTY_PAGES {
-                        match timeline.paginate_backwards(BACK_PAGINATION).await {
-                            Ok(true) => {
-                                events.send(BackendEvent::HistoryExhausted(id));
-                                return;
-                            }
-                            Ok(false) if message_count(&timeline).await > before => return,
-                            Ok(false) => {}
-                            Err(e) => {
-                                events.error(format!("Loading history failed: {e}"));
-                                return;
-                            }
-                        }
-                    }
-                });
+                tokio::spawn(load_older(
+                    timeline,
+                    events,
+                    BackendEvent::HistoryExhausted(id),
+                ));
             }
+            BackendCommand::LoadOlderInThread(id) => {
+                let Some(thread) = self.threads.get(&id) else {
+                    return Ok(());
+                };
+                let exhausted = BackendEvent::ThreadExhausted {
+                    conversation: id,
+                    root: thread.root.clone(),
+                };
+                tokio::spawn(load_older(
+                    thread.timeline.clone(),
+                    self.ctx.events.clone(),
+                    exhausted,
+                ));
+            }
+            BackendCommand::OpenThread { conversation, root } => {
+                self.open_thread(conversation, root).await?;
+            }
+            BackendCommand::CloseThread(id) => self.close_thread(&id),
             BackendCommand::MarkRead(id) => {
-                let timeline = self.timeline(&id).await?;
+                let mut timelines = vec![self.timeline(&id).await?];
+                // In a thread, a receipt for the thread.
+                timelines.extend(self.threads.get(&id).map(|t| t.timeline.clone()));
                 tokio::spawn(async move {
-                    if let Err(e) = timeline.mark_as_read(ReceiptType::Read).await {
-                        log::warn!("mark as read: {e}");
+                    for timeline in timelines {
+                        if let Err(e) = timeline.mark_as_read(ReceiptType::Read).await {
+                            log::warn!("mark as read: {e}");
+                        }
                     }
                 });
             }
@@ -1250,7 +1279,15 @@ impl Session {
             .user_id()
             .ok_or_else(|| anyhow!("not signed in"))?
             .to_owned();
-        let timeline = Arc::new(room.timeline().await?);
+        // Replies in threads show in their thread (`open_thread`).
+        let timeline = Arc::new(
+            room.timeline_builder()
+                .with_focus(TimelineFocus::Live {
+                    hide_threaded_events: true,
+                })
+                .build()
+                .await?,
+        );
         let (items, mut stream) = timeline.subscribe().await;
         let (_typing_guard, mut typing) = room.subscribe_to_typing_notifications();
         // Members whose identity changed, for a warning in the chat.
@@ -1349,6 +1386,117 @@ impl Session {
         for (_, open) in self.timelines.drain() {
             open.task.abort();
         }
+        for (_, thread) in self.threads.drain() {
+            thread.task.abort();
+        }
+    }
+
+    /// The timeline a message goes to: the room's, or its open thread's.
+    async fn send_timeline(
+        &mut self,
+        conversation: &ConversationId,
+        thread: Option<String>,
+    ) -> Result<Arc<Timeline>> {
+        let Some(root) = thread else {
+            return self.timeline(conversation).await;
+        };
+        match self.threads.get(conversation) {
+            Some(open) if open.root == root => Ok(open.timeline.clone()),
+            _ => Err(anyhow!("that thread is no longer open")),
+        }
+    }
+
+    /// A message of the room's timeline or of its open thread, with the
+    /// timeline that holds it.
+    async fn find_message(
+        &mut self,
+        conversation: &ConversationId,
+        message_id: &str,
+    ) -> Result<(Arc<Timeline>, EventTimelineItem)> {
+        let timeline = if message_id.starts_with(THREAD_IDS) {
+            self.threads
+                .get(conversation)
+                .map(|t| t.timeline.clone())
+                .ok_or_else(|| anyhow!("that thread is no longer open"))?
+        } else {
+            self.timeline(conversation).await?
+        };
+        let event = find_event(&timeline, message_id).await?;
+        Ok((timeline, event))
+    }
+
+    /// Builds the timeline of the thread `root` starts and streams it to
+    /// the UI, in place of the thread open before.
+    async fn open_thread(&mut self, conversation: ConversationId, root: String) -> Result<()> {
+        if self
+            .threads
+            .get(&conversation)
+            .is_some_and(|t| t.root == root)
+        {
+            return Ok(());
+        }
+        self.close_thread(&conversation);
+        let main = self.timeline(&conversation).await?;
+        let first = find_event(&main, &root).await?;
+        let thread_id = first
+            .event_id()
+            .ok_or_else(|| anyhow!("that message is still sending; reply once it is sent"))?
+            .to_owned();
+        let room = self.room(&conversation)?;
+        let own = self
+            .client
+            .user_id()
+            .ok_or_else(|| anyhow!("not signed in"))?
+            .to_owned();
+        let timeline = Arc::new(
+            room.timeline_builder()
+                .with_focus(TimelineFocus::Thread { thread_id })
+                .with_internal_id_prefix(THREAD_IDS.to_owned())
+                .build()
+                .await?,
+        );
+        let (items, mut stream) = timeline.subscribe().await;
+        let events = self.ctx.events.clone();
+        let fetcher = timeline.clone();
+        let (id, first) = (conversation.clone(), root.clone());
+        let task = tokio::spawn(async move {
+            let mut items: Vector<Arc<TimelineItem>> = items;
+            let mut fetched = HashSet::new();
+            let send = |items: &Vector<Arc<TimelineItem>>| {
+                let items: Vec<Arc<TimelineItem>> = items.iter().cloned().collect();
+                events.send(BackendEvent::ThreadReset {
+                    conversation: id.clone(),
+                    root: first.clone(),
+                    messages: convert::messages(&items, &own),
+                })
+            };
+            send(&items);
+            fetch_replies(&fetcher, &items, &mut fetched);
+            while let Some(diffs) = stream.next().await {
+                for diff in diffs {
+                    diff.apply(&mut items);
+                }
+                if !send(&items) {
+                    break;
+                }
+                fetch_replies(&fetcher, &items, &mut fetched);
+            }
+        });
+        self.threads.insert(
+            conversation,
+            OpenThread {
+                root,
+                timeline,
+                task,
+            },
+        );
+        Ok(())
+    }
+
+    fn close_thread(&mut self, conversation: &ConversationId) {
+        if let Some(thread) = self.threads.remove(conversation) {
+            thread.task.abort();
+        }
     }
 }
 
@@ -1415,6 +1563,29 @@ fn recovery_error(error: &RecoveryError) -> String {
     }
 }
 
+/// Loads a page of earlier messages, or more while a page brings none,
+/// and sends `exhausted` once the timeline reaches its start.
+async fn load_older(timeline: Arc<Timeline>, events: EventSink, exhausted: BackendEvent) {
+    // A page can hold only state events, such as a new room's setup. Keep
+    // going until a message shows up, or the view stays empty without being
+    // at the start.
+    let before = message_count(&timeline).await;
+    for _ in 0..MAX_EMPTY_PAGES {
+        match timeline.paginate_backwards(BACK_PAGINATION).await {
+            Ok(true) => {
+                events.send(exhausted);
+                return;
+            }
+            Ok(false) if message_count(&timeline).await > before => return,
+            Ok(false) => {}
+            Err(e) => {
+                events.error(format!("Loading history failed: {e}"));
+                return;
+            }
+        }
+    }
+}
+
 async fn message_count(timeline: &Timeline) -> usize {
     let own = timeline.room().own_user_id().to_owned();
     timeline
@@ -1434,8 +1605,7 @@ impl Session {
         message_id: &str,
         thumbnail: bool,
     ) -> Result<MediaRequestParameters> {
-        let timeline = self.timeline(conversation).await?;
-        let event = find_event(&timeline, message_id).await?;
+        let (_, event) = self.find_message(conversation, message_id).await?;
         let message = event
             .content()
             .as_message()

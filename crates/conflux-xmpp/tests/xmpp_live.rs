@@ -432,6 +432,7 @@ impl Conflux {
             body: body.into(),
             reply_to: None,
             mentions: Vec::new(),
+            thread: None,
         });
     }
 
@@ -650,6 +651,7 @@ async fn omemo_between_conflux_users() {
     alice.send(BackendCommand::SendFile {
         conversation: conversation(&bob_jid),
         path: file,
+        thread: None,
     });
     let shared = bob
         .message("the shared file", &alice_jid, |m| {
@@ -922,6 +924,7 @@ async fn omemo_with_python(legacy_only: bool) {
     me.send(BackendCommand::SendFile {
         conversation: conversation(&bot_jid),
         path: file,
+        thread: None,
     });
     bot.expect("SENT aesgcm://").await;
     let shared = me

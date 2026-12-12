@@ -11,7 +11,7 @@ use conflux_core::{
     AccountId, Attachment, AttachmentKind, ContactStatus, Conversation, ConversationDetails,
     ConversationKind, ConversationSecurity, DeviceTrust, Features, IdentityChange, IdentityTrust,
     KeyTrust, Member, Message, MessageKind, MessageState, NotifyLevel, PeerIdentity, Protocol,
-    ReplyPreview, format_size, group_fingerprint,
+    ReplyPreview, ThreadSummary, format_size, group_fingerprint,
 };
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, FollowMode, FontWeight, Hsla,
@@ -478,6 +478,34 @@ impl ConfluxApp {
         self.chat
             .update(cx, |chat, cx| chat.open_conversation(id, cx));
         self.sync_timeline(cx);
+    }
+
+    /// Shows the thread a message starts, or would start, in place of the
+    /// conversation's timeline.
+    fn open_thread(&mut self, root: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_timeline(window, cx);
+        self.chat.update(cx, |chat, cx| chat.open_thread(root, cx));
+        self.sync_timeline(cx);
+    }
+
+    /// Back from the open thread to its conversation.
+    fn close_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_timeline(window, cx);
+        self.chat.update(cx, |chat, cx| chat.close_thread(cx));
+        self.sync_timeline(cx);
+    }
+
+    /// Forgets what referred to the messages shown, which another timeline
+    /// is about to replace.
+    fn leave_timeline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing.is_some() {
+            self.cancel_editing(window, cx);
+        }
+        self.selected = None;
+        self.confirm_delete = false;
+        self.replying_to = None;
+        self.shown.clear();
+        self.timeline.reset(0);
     }
 
     /// Forgets what belonged to the previous conversation.
@@ -2411,6 +2439,7 @@ impl ConfluxApp {
         };
         let own_id = account.user_id.clone();
         let protocol = account.protocol;
+        let in_thread = chat.thread.is_some();
         let own_verified = account
             .encryption
             .is_some_and(|e| e.device == DeviceTrust::Verified);
@@ -2552,13 +2581,23 @@ impl ConfluxApp {
                     .flex_none()
                     .border_b_1()
                     .border_color(palette.border)
-                    .when(narrow, |d| {
+                    .when(narrow || in_thread, |d| {
                         d.child(icon_button(
                             "back",
                             Icon::ArrowLeft,
-                            "Back",
+                            if in_thread {
+                                "Back to the conversation"
+                            } else {
+                                "Back"
+                            },
                             palette,
-                            cx.listener(|this, _, _, cx| this.back(cx)),
+                            cx.listener(|this, _, window, cx| {
+                                if this.chat.read(cx).thread.is_some() {
+                                    this.close_thread(window, cx);
+                                } else {
+                                    this.back(cx);
+                                }
+                            }),
                         ))
                     })
                     .child(with_status_dot(
@@ -2581,14 +2620,22 @@ impl ConfluxApp {
                                     .truncate()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(palette.foreground)
-                                    .child(conversation.name.clone()),
+                                    .child(if in_thread {
+                                        "Thread".to_owned()
+                                    } else {
+                                        conversation.name.clone()
+                                    }),
                             )
                             .child(
                                 div()
                                     .truncate()
                                     .text_xs()
                                     .text_color(palette.muted_foreground)
-                                    .child(subtitle),
+                                    .child(if in_thread {
+                                        conversation.name.clone()
+                                    } else {
+                                        subtitle
+                                    }),
                             ),
                     )
                     .when_some(conversation.peer.as_ref(), |d, peer| {
@@ -2908,6 +2955,12 @@ impl ConfluxApp {
             );
         let selected = actionable && self.selected.as_ref() == Some(&message.id);
         let reactions = self.render_reactions(message, features.reactions, &palette, cx);
+        let in_thread = self.chat.read(cx).thread.is_some();
+        let thread = message
+            .thread
+            .as_ref()
+            .filter(|_| features.threads && !in_thread)
+            .map(|summary| self.render_thread_summary(message, summary, &palette, cx));
         let actions = selected.then(|| self.render_actions(message, features, &palette, cx));
         let reply = message.reply_to.clone().map(|reply| {
             div()
@@ -3012,7 +3065,71 @@ impl ConfluxApp {
                 ),
             )
             .children(reactions)
+            .children(thread)
             .children(actions)
+            .into_any_element()
+    }
+
+    /// Under a message that starts a thread: how many replies, and the
+    /// latest; tapping it opens the thread.
+    fn render_thread_summary(
+        &self,
+        message: &Message,
+        summary: &ThreadSummary,
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let replies = match summary.replies {
+            1 => "1 reply".to_owned(),
+            n => format!("{n} replies"),
+        };
+        let root = message.id.clone();
+        let hover = palette.accent;
+        div()
+            .flex()
+            .w_full()
+            .pt_1()
+            .when(message.own, |d| d.justify_end())
+            .child(
+                Button::new(gpui::ElementId::Name(
+                    format!("thread-{}", message.id).into(),
+                ))
+                .accessibility_label(format!("Open the thread, {replies}"))
+                .flex()
+                .items_center()
+                .gap_2()
+                .max_w(px(420.))
+                .min_w_0()
+                .px_3()
+                .py_1()
+                .rounded_lg()
+                .border_1()
+                .border_color(palette.border)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_thread(root.clone(), window, cx);
+                }))
+                .child(icon(Icon::MessagesSquare, 14., palette.primary))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.primary)
+                        .child(replies),
+                )
+                .when_some(summary.latest.clone(), |d, (sender, line)| {
+                    d.child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(palette.muted_foreground)
+                            .child(format!("{sender}: {line}")),
+                    )
+                }),
+            )
             .into_any_element()
     }
 
@@ -3335,6 +3452,28 @@ impl ConfluxApp {
                 )
                 .child(icon(Icon::Reply, 14., palette.foreground))
                 .child("Reply"),
+            );
+        }
+        let sent = matches!(
+            message.state,
+            MessageState::Sent | MessageState::Delivered | MessageState::Read
+        );
+        if features.threads && sent && self.chat.read(cx).thread.is_none() {
+            let root = message.id.clone();
+            row = row.child(
+                action_chip(
+                    format!("reply-in-thread-{}", message.id),
+                    "Thread",
+                    Some(icon(Icon::MessagesSquare, 14., palette.foreground)),
+                    palette,
+                )
+                .accessibility_label("Reply in a thread")
+                .hover(move |s| s.bg(hover))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_thread(root.clone(), window, cx);
+                    this.composer
+                        .update(cx, |composer, cx| composer.focus(window, cx));
+                })),
             );
         }
         // Android has no dialog to ask where; it saves to the downloads.

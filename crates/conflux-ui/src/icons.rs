@@ -41,6 +41,7 @@ mod tests {
             Icon::Loader,
             Icon::LockOpen,
             Icon::LogOut,
+            Icon::MessagesSquare,
             Icon::Mic,
             Icon::Music,
             Icon::Paperclip,
