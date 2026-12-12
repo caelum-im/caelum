@@ -15,8 +15,10 @@ log.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
-matrix-sdk = { workspace = true, features = ["e2e-encryption", "automatic-room-key-forwarding", "sqlite", "bundled-sqlite", "rustls-aws-lc-rs", "markdown", "local-server"] }
+matrix-sdk = { workspace = true, features = ["e2e-encryption", "qrcode", "automatic-room-key-forwarding", "sqlite", "bundled-sqlite", "rustls-aws-lc-rs", "markdown", "local-server"] }
 matrix-sdk-ui = { workspace = true, features = ["rustls-aws-lc-rs"] }
+# For `IdentityState`, which matrix-sdk does not re-export.
+matrix-sdk-crypto = { version = "0.20", default-features = false }
 eyeball-im = "0.9.1"
 getrandom = "0.3"
 mime = "0.3"
@@ -31,4 +33,6 @@ async-channel.workspace = true
 tempfile = "3"
 env_logger = "0.11"
 # Plays the browser in the OAuth 2.0 sign-in test.
-reqwest = { version = "0.13", default-features = false, features = ["cookies", "form"] }
+reqwest = { version = "0.13", default-features = false, features = ["cookies", "form", "json"] }
+# Reads the QR code Conflux shows, as the other device's camera would.
+rqrr = "0.11"

@@ -36,6 +36,7 @@ mod tests {
             Icon::Hash,
             Icon::Image,
             Icon::Info,
+            Icon::KeyRound,
             Icon::Lock,
             Icon::LockOpen,
             Icon::LogOut,

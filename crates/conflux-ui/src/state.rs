@@ -9,8 +9,9 @@ use async_channel::Sender;
 use conflux_core::{
     AccountHandle, AccountId, AttachmentKind, BackendCommand, BackendEvent, BackendTask,
     ConversationDetails, ConversationId, ConversationList, ConversationSecurity, EncryptionStatus,
-    KeyTrust, LoginRequest, MessageState, Notification, NotifyLevel, Protocol, Runtime, StartMode,
-    Storage, Timeline, Timelines, VerificationPeer, VerificationStage, account_channels,
+    IdentityChange, KeyTrust, LoginRequest, MessageState, Notification, NotifyLevel, Protocol,
+    ResetAuth, Runtime, StartMode, Storage, Timeline, Timelines, VerificationPeer,
+    VerificationStage, account_channels,
 };
 use gpui::{Context, EventEmitter, ImageFormat, Task};
 
@@ -32,6 +33,14 @@ pub enum RecoveryTask {
     /// Recovery was set up; the key is shown once.
     NewKey(String),
     Failed(String),
+    /// Resetting a lost recovery key.
+    Resetting,
+    /// The reset needs the account password; `retry` after a wrong one.
+    ResetPassword {
+        retry: bool,
+    },
+    /// The reset waits for approval in the browser, at this URL.
+    ResetApproval(String),
 }
 
 pub struct Account {
@@ -58,6 +67,8 @@ pub struct Account {
     pub security: HashMap<ConversationId, ConversationSecurity>,
     /// Topic and rights of open conversations.
     pub details: HashMap<ConversationId, ConversationDetails>,
+    /// People in open conversations whose identity changed (Matrix).
+    pub identity_changes: HashMap<ConversationId, Vec<IdentityChange>>,
     handle: AccountHandle,
     /// The backend task; `None` for demo accounts, or once shutdown took it.
     task: Option<BackendTask>,
@@ -249,6 +260,7 @@ impl ChatState {
             recovery: RecoveryTask::Idle,
             security: HashMap::new(),
             details: HashMap::new(),
+            identity_changes: HashMap::new(),
             handle,
             task: Some(task),
         });
@@ -802,6 +814,22 @@ impl ChatState {
         );
     }
 
+    /// Resets a lost recovery key, or continues the reset with the
+    /// password it asked for.
+    pub fn reset_recovery(
+        &mut self,
+        account: &AccountId,
+        password: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.command(
+            account,
+            Some(BackendCommand::ResetRecovery { password }),
+            |a| a.recovery = RecoveryTask::Resetting,
+            cx,
+        );
+    }
+
     pub fn clear_recovery(&mut self, account: &AccountId, cx: &mut Context<Self>) {
         self.command(account, None, |a| a.recovery = RecoveryTask::Idle, cx);
     }
@@ -840,6 +868,33 @@ impl ChatState {
         if let Some(account) = self.active() {
             account.send(BackendCommand::WithdrawVerification(user_id));
         }
+    }
+
+    /// Accepts that someone the user had not verified changed their
+    /// identity.
+    pub fn accept_identity(&mut self, user_id: String) {
+        if let Some(account) = self.active() {
+            account.send(BackendCommand::AcceptIdentity(user_id));
+        }
+    }
+
+    /// People in the open conversation whose identity changed.
+    pub fn open_identity_changes(&self) -> &[IdentityChange] {
+        self.active()
+            .zip(self.active_conversation.as_ref())
+            .and_then(|(account, id)| account.identity_changes.get(id))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Compares emojis instead of letting the other device scan the QR
+    /// code.
+    pub fn verify_with_emojis(&mut self, account: &AccountId, cx: &mut Context<Self>) {
+        self.command(
+            account,
+            Some(BackendCommand::VerifyWithEmojis),
+            |a| a.verification = Some(VerificationStage::Starting),
+            cx,
+        );
     }
 
     pub fn accept_verification(&mut self, account: &AccountId, cx: &mut Context<Self>) {
@@ -962,6 +1017,7 @@ impl ChatState {
             recovery: RecoveryTask::Idle,
             security: HashMap::new(),
             details: HashMap::new(),
+            identity_changes: HashMap::new(),
             handle,
             task: None,
         });
@@ -1154,6 +1210,22 @@ impl ChatState {
             BackendEvent::RecoveryKey(key) => account.recovery = RecoveryTask::NewKey(key),
             BackendEvent::RecoveryUnlocked => account.recovery = RecoveryTask::Unlocked,
             BackendEvent::RecoveryFailed(reason) => account.recovery = RecoveryTask::Failed(reason),
+            BackendEvent::ResetNeeds(ResetAuth::Password { retry }) => {
+                account.recovery = RecoveryTask::ResetPassword { retry }
+            }
+            BackendEvent::ResetNeeds(ResetAuth::Approve(url)) => {
+                account.recovery = RecoveryTask::ResetApproval(url)
+            }
+            BackendEvent::IdentityChanges {
+                conversation,
+                changes,
+            } => {
+                if changes.is_empty() {
+                    account.identity_changes.remove(&conversation);
+                } else {
+                    account.identity_changes.insert(conversation, changes);
+                }
+            }
             BackendEvent::LoggedOut => self.remove_account(&id, cx),
             BackendEvent::Notify(notification) => self.notify(id, notification, cx),
         }
@@ -1561,6 +1633,19 @@ mod tests {
             assert_eq!(recovery(chat), RecoveryTask::Enabling);
             chat.apply(id.clone(), BackendEvent::RecoveryKey("EsT".into()), cx);
             assert_eq!(recovery(chat), RecoveryTask::NewKey("EsT".into()));
+            // Resetting a lost key, with the password, then in the browser.
+            chat.reset_recovery(&id, None, cx);
+            assert_eq!(recovery(chat), RecoveryTask::Resetting);
+            let needs = |auth| BackendEvent::ResetNeeds(auth);
+            chat.apply(id.clone(), needs(ResetAuth::Password { retry: false }), cx);
+            assert_eq!(recovery(chat), RecoveryTask::ResetPassword { retry: false });
+            chat.reset_recovery(&id, Some("pw".into()), cx);
+            assert_eq!(recovery(chat), RecoveryTask::Resetting);
+            let url = "https://auth.example.org/approve";
+            chat.apply(id.clone(), needs(ResetAuth::Approve(url.into())), cx);
+            assert_eq!(recovery(chat), RecoveryTask::ResetApproval(url.into()));
+            chat.apply(id.clone(), BackendEvent::RecoveryKey("EsU".into()), cx);
+            assert_eq!(recovery(chat), RecoveryTask::NewKey("EsU".into()));
             chat.clear_recovery(&id, cx);
             assert_eq!(recovery(chat), RecoveryTask::Idle);
         });
@@ -1614,6 +1699,42 @@ mod tests {
                     && topic == "Tomatoes"
                     && address == "juliet@example.net"
             ));
+        });
+    }
+
+    #[gpui::test]
+    fn identity_changes_show_in_their_conversation_until_cleared(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path(), false).unwrap();
+        let chat = cx.new(|cx| ChatState::new(storage, cx));
+        chat.update(cx, |chat, cx| {
+            let room = ConversationId("!room:example.org".into());
+            let (id, commands) = chat.add_offline_account(
+                Protocol::Matrix,
+                "@me:example.org",
+                vec![listed(&room.0)],
+                cx,
+            );
+            chat.open_conversation(room.clone(), cx);
+            let change = IdentityChange {
+                user_id: "@ann:example.org".into(),
+                name: "Ann".into(),
+                verified_before: false,
+            };
+            let report = |changes| BackendEvent::IdentityChanges {
+                conversation: room.clone(),
+                changes,
+            };
+            chat.apply(id.clone(), report(vec![change.clone()]), cx);
+            assert_eq!(chat.open_identity_changes(), std::slice::from_ref(&change));
+            while commands.try_recv().is_ok() {}
+            chat.accept_identity(change.user_id.clone());
+            assert!(matches!(
+                commands.try_recv(),
+                Ok(BackendCommand::AcceptIdentity(user)) if user == change.user_id
+            ));
+            chat.apply(id.clone(), report(Vec::new()), cx);
+            assert!(chat.open_identity_changes().is_empty());
         });
     }
 }

@@ -7,6 +7,8 @@
 //! (default `oidcuser` and `conflux-test-password`). The refresh test waits
 //! for the access token to expire, so give MAS a short
 //! `experimental.access_token_ttl`, such as 60 seconds.
+//! The tests sign in several times within seconds, more than MAS's default
+//! `rate_limiting.login` allows from one address: raise its `burst`.
 //!
 //! A cookie-keeping HTTP client plays the browser: it submits MAS's sign-in
 //! and consent forms and follows the redirect back to Conflux.
@@ -19,8 +21,8 @@ use std::time::Duration;
 
 use async_channel::Receiver;
 use conflux_core::{
-    AccountHandle, AccountId, BackendCommand, BackendEvent, LoginRequest, Protocol, StartMode,
-    Storage, account_channels, secret_keys,
+    AccountHandle, AccountId, BackendCommand, BackendEvent, DeviceTrust, LoginRequest, Protocol,
+    RecoveryStatus, ResetAuth, StartMode, Storage, account_channels, secret_keys,
 };
 
 const STEP: Duration = Duration::from_secs(60);
@@ -293,6 +295,128 @@ async fn a_full_user_id_is_passed_as_a_hint_and_cancelling_stops() {
     .expect("still waiting for the browser");
     assert!(failed.contains("cancelled"), "{failed}");
     task.await.unwrap();
+}
+
+/// A device without the recovery key resets the encryption. The server asks
+/// the user to approve that on its account page, and Conflux carries on
+/// once they have.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs CONFLUX_TEST_OAUTH_HOMESERVER"]
+async fn resetting_the_encryption_is_approved_in_the_browser() {
+    let hs = homeserver();
+    let (user, password) = user();
+    // A first device gives the account an encryption identity, if it has
+    // none yet, so the next one starts unverified.
+    let first_dir = tempfile::tempdir().unwrap();
+    let first = signed_in(first_dir.path(), &hs, &user, &password).await;
+    log_out(first).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let conflux = signed_in(dir.path(), &hs, &user, &password).await;
+    conflux
+        .expect("an unverified device", |e| match e {
+            BackendEvent::Encryption(s) if s.device == DeviceTrust::Unverified => Some(()),
+            _ => None,
+        })
+        .await;
+    conflux
+        .handle
+        .send(BackendCommand::ResetRecovery { password: None });
+    let url = conflux
+        .expect("the approval page", |e| match e {
+            BackendEvent::ResetNeeds(ResetAuth::Approve(url)) => Some(url.clone()),
+            BackendEvent::ResetNeeds(other) => panic!("asked for {other:?}"),
+            BackendEvent::RecoveryFailed(reason) => panic!("resetting: {reason}"),
+            _ => None,
+        })
+        .await;
+    approve_on_the_web(&url, &user, &password).await;
+    conflux
+        .expect("a new recovery key", |e| match e {
+            BackendEvent::RecoveryKey(_) => Some(()),
+            BackendEvent::RecoveryFailed(reason) => panic!("resetting: {reason}"),
+            _ => None,
+        })
+        .await;
+    conflux
+        .expect("this device verified", |e| match e {
+            BackendEvent::Encryption(s)
+                if s.device == DeviceTrust::Verified && s.recovery == RecoveryStatus::Enabled =>
+            {
+                Some(())
+            }
+            _ => None,
+        })
+        .await;
+    log_out(conflux).await;
+}
+
+/// Signs `user` in with the browser in `dir`, once the room list is synced.
+async fn signed_in(dir: &Path, hs: &str, user: &str, password: &str) -> Conflux {
+    let conflux = Conflux::sign_in_with_browser(dir, hs, "");
+    let url = browser_page(&conflux).await;
+    sign_in_on_the_web(&url, user, password).await;
+    conflux.synced().await;
+    conflux
+}
+
+async fn log_out(conflux: Conflux) {
+    conflux.handle.send(BackendCommand::Logout);
+    conflux
+        .expect("signed out", |e| {
+            matches!(e, BackendEvent::LoggedOut).then_some(())
+        })
+        .await;
+}
+
+/// Opens the account page at `url`, signing in on the way, and allows the
+/// reset as the page's button does: through MAS's GraphQL API, with the
+/// browser's session.
+async fn approve_on_the_web(url: &str, user: &str, password: &str) {
+    let browser = reqwest::Client::builder()
+        .cookie_store(true)
+        .build()
+        .unwrap();
+    let mut response = browser.get(url).send().await.unwrap();
+    for _ in 0..4 {
+        let at = response.url().clone();
+        let html = response.text().await.unwrap();
+        let Some((action, mut fields)) = post_form(&html) else {
+            break;
+        };
+        if html.contains("name=\"password\"") {
+            fields.push(("username".into(), user.into()));
+            fields.push(("password".into(), password.into()));
+        }
+        response = browser
+            .post(at.join(&action).unwrap())
+            .form(&fields)
+            .send()
+            .await
+            .unwrap();
+    }
+    let graphql = reqwest::Url::parse(url).unwrap().join("/graphql").unwrap();
+    let ask = |body: serde_json::Value| {
+        let request = browser.post(graphql.clone()).json(&body);
+        async move {
+            let answer: serde_json::Value = request.send().await.unwrap().json().await.unwrap();
+            assert!(answer["errors"].is_null(), "{answer}");
+            answer
+        }
+    };
+    let viewer = ask(serde_json::json!({
+        "query": "query { viewer { __typename ... on User { id } } }"
+    }))
+    .await;
+    let id = viewer["data"]["viewer"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("not signed in on the account page: {viewer}"))
+        .to_owned();
+    ask(serde_json::json!({
+        "query": "mutation ($id: ID!) { allowUserCrossSigningReset(input: { userId: $id }) { user { id } } }",
+        "variables": { "id": id },
+    }))
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

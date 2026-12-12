@@ -601,6 +601,28 @@ pub struct SasEmoji {
     pub name: String,
 }
 
+/// Someone in a conversation whose identity changed and who the user has
+/// not yet acknowledged (Matrix).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdentityChange {
+    pub user_id: String,
+    /// Display name, or the user ID.
+    pub name: String,
+    /// The user had verified them, so a new verification is due.
+    pub verified_before: bool,
+}
+
+/// What resetting the user's encryption needs before it can go on
+/// (Matrix).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResetAuth {
+    /// The account password; `retry` after the server refused one.
+    Password { retry: bool },
+    /// Approval in the browser, at this URL (accounts signed in with
+    /// OAuth 2.0).
+    Approve(String),
+}
+
 /// Who a verification is with.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum VerificationPeer {
@@ -632,6 +654,18 @@ pub enum VerificationStage {
     },
     /// This side confirmed a match; waiting for the other device.
     Confirmed,
+    /// The other side can scan this QR code to verify; emojis remain
+    /// possible instead. `modules` holds `width` rows of `width` modules,
+    /// `true` for dark ones.
+    ShowQr {
+        width: usize,
+        modules: Vec<bool>,
+    },
+    /// The other side scanned the QR code: the user confirms that it shows
+    /// the scan succeeded.
+    QrScanned,
+    /// The user confirmed the scan; waiting for the other device to finish.
+    QrConfirmed,
     Done,
     Cancelled(String),
 }

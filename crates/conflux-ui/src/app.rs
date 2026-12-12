@@ -7,8 +7,8 @@ use std::time::Duration;
 use chrono::{Datelike as _, Local, TimeZone as _};
 use conflux_core::{
     Attachment, AttachmentKind, ContactStatus, Conversation, ConversationDetails, ConversationKind,
-    ConversationSecurity, DeviceTrust, Features, IdentityTrust, KeyTrust, Message, MessageKind,
-    MessageState, NotifyLevel, PeerIdentity, Protocol, ReplyPreview, format_size,
+    ConversationSecurity, DeviceTrust, Features, IdentityChange, IdentityTrust, KeyTrust, Message,
+    MessageKind, MessageState, NotifyLevel, PeerIdentity, Protocol, ReplyPreview, format_size,
     group_fingerprint,
 };
 use gpui::{
@@ -936,6 +936,19 @@ impl ConfluxApp {
                                     this.toggle_add_box(AddBox::Room, window, cx)
                                 }),
                             ))
+                            .when(account.encryption.is_some(), |d| {
+                                let panel = self.security.clone();
+                                let id = account.id.clone();
+                                d.child(icon_button(
+                                    "encryption",
+                                    Icon::KeyRound,
+                                    "Encryption",
+                                    palette,
+                                    move |_, window, cx| {
+                                        panel.update(cx, |panel, cx| panel.open(&id, window, cx));
+                                    },
+                                ))
+                            })
                             .child(icon_button(
                                 "sign-out",
                                 Icon::LogOut,
@@ -1403,6 +1416,115 @@ impl ConfluxApp {
                 .children(actions)
                 .into_any_element(),
         )
+    }
+
+    /// People in the open chat whose identity changed: acknowledge it for
+    /// someone who was not verified, or verify again or withdraw the
+    /// verification for someone who was. A direct chat's peer whose
+    /// verification broke has the contact banner instead.
+    fn render_identity_changes(
+        &self,
+        conversation: &Conversation,
+        own_verified: bool,
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let peer = conversation
+            .peer
+            .as_ref()
+            .filter(|p| p.trust == IdentityTrust::Changed)
+            .map(|p| p.user_id.clone());
+        let changes: Vec<IdentityChange> = self
+            .chat
+            .read(cx)
+            .open_identity_changes()
+            .iter()
+            .filter(|c| !(c.verified_before && peer.as_deref() == Some(c.user_id.as_str())))
+            .cloned()
+            .collect();
+        if changes.is_empty() {
+            return None;
+        }
+        let mut banner = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px_4()
+            .py_2()
+            .flex_none()
+            .border_b_1()
+            .border_color(palette.border)
+            .bg(palette.destructive.opacity(0.08));
+        for (i, change) in changes.into_iter().enumerate() {
+            let text = if change.verified_before {
+                format!(
+                    "{}'s identity changed since you verified them.",
+                    change.name
+                )
+            } else {
+                format!(
+                    "{}'s identity was reset. This happens when they set up encryption \
+                     again, or when someone tries to read their messages.",
+                    change.name
+                )
+            };
+            let mut actions = Vec::new();
+            let user = change.user_id.clone();
+            if change.verified_before {
+                actions.push(button(
+                    ("identity-change-withdraw", i),
+                    "Withdraw verification",
+                    ButtonKind::Secondary,
+                    palette,
+                    cx.listener(move |this, _, _, cx| {
+                        let user = user.clone();
+                        this.chat
+                            .update(cx, |chat, _| chat.withdraw_verification(user))
+                    }),
+                ));
+                if own_verified {
+                    let (user, name) = (change.user_id.clone(), change.name.clone());
+                    actions.push(button(
+                        ("identity-change-verify", i),
+                        "Verify again",
+                        ButtonKind::Primary,
+                        palette,
+                        cx.listener(move |this, _, _, cx| {
+                            let (user, name) = (user.clone(), name.clone());
+                            this.chat
+                                .update(cx, |chat, cx| chat.verify_user(user, name, cx))
+                        }),
+                    ));
+                }
+            } else {
+                actions.push(button(
+                    ("identity-change-ok", i),
+                    "OK",
+                    ButtonKind::Secondary,
+                    palette,
+                    cx.listener(move |this, _, _, cx| {
+                        let user = user.clone();
+                        this.chat.update(cx, |chat, _| chat.accept_identity(user))
+                    }),
+                ));
+            }
+            banner = banner.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .text_color(palette.foreground)
+                            .child(text),
+                    )
+                    .children(actions),
+            );
+        }
+        Some(banner.into_any_element())
     }
 
     /// What can be done about a direct chat peer's identity: verify them,
@@ -2085,6 +2207,8 @@ impl ConfluxApp {
             .encryption
             .is_some_and(|e| e.device == DeviceTrust::Verified);
         let contact_banner = self.render_contact_banner(&conversation, own_verified, palette, cx);
+        let identity_banner =
+            self.render_identity_changes(&conversation, own_verified, palette, cx);
         // Until the user answers an invitation there is nothing to show or
         // send.
         let invited = conversation.invite.clone();
@@ -2309,6 +2433,7 @@ impl ConfluxApp {
                     ),
             )
             .children(contact_banner)
+            .children(identity_banner)
             .when(self.show_notify && invited.is_none(), |d| {
                 d.child(self.render_notify(&conversation, protocol, palette, cx))
             })

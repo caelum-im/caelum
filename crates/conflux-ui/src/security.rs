@@ -1,13 +1,14 @@
 //! Encryption setup: the sidebar banner that asks to verify this device or
-//! set up recovery, and the dialogs for recovery keys and emoji verification.
+//! set up recovery, and the dialogs for recovery keys, resetting a lost
+//! one, and verification by emoji or QR code.
 
 use conflux_core::{
     AccountId, DeviceTrust, EncryptionStatus, RecoveryStatus, VerificationPeer, VerificationStage,
 };
 use gpui::{
-    AnyElement, AppContext as _, ClipboardItem, Context, Entity, FontWeight,
+    AnyElement, AppContext as _, Bounds, ClipboardItem, Context, Entity, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
-    Window, div, prelude::FluentBuilder as _, px,
+    Window, canvas, div, fill, point, prelude::FluentBuilder as _, px, size,
 };
 use gpui_base::input::{InputEvent, InputState};
 
@@ -20,9 +21,16 @@ pub struct SecurityPanel {
     chat: Entity<ChatState>,
     hooks: PlatformHooks,
     key_input: Entity<InputState>,
+    password_input: Entity<InputState>,
     /// The account whose "verify this device" dialog is open.
     open: Option<AccountId>,
     copied: bool,
+    /// The dialog asks whether to reset a lost recovery key.
+    confirm_reset: bool,
+    /// The approval page last opened for a reset, so it opens once.
+    approval_opened: Option<String>,
+    /// The reset was asking for the password at the last change.
+    asked_password: bool,
     _subscriptions: Vec<gpui::Subscription>,
 }
 
@@ -54,11 +62,45 @@ impl SecurityPanel {
         let key_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("EsTx xxxx xxxx … or your passphrase")
         });
+        let password_input = cx.new(|cx| InputState::new(window, cx).masked(true));
         let subscriptions = vec![
-            cx.observe(&chat, |_, _, cx| cx.notify()),
+            cx.observe_in(&chat, window, |this, chat, window, cx| {
+                let chat = chat.read(cx);
+                // A reset waiting for approval opens its page in the browser.
+                let url = chat.accounts.iter().find_map(|a| match &a.recovery {
+                    RecoveryTask::ResetApproval(url) => Some(url.clone()),
+                    _ => None,
+                });
+                let asks_password = this
+                    .open
+                    .as_ref()
+                    .and_then(|id| chat.account(id))
+                    .is_some_and(|a| matches!(a.recovery, RecoveryTask::ResetPassword { .. }));
+                if let Some(url) = url
+                    && this.approval_opened.as_ref() != Some(&url)
+                {
+                    this.hooks.open_url(&url, cx);
+                    this.approval_opened = Some(url);
+                }
+                // Each request for the password, a refused one's included,
+                // starts with an empty field ready to type in.
+                if asks_password && !this.asked_password {
+                    this.password_input.update(cx, |input, cx| {
+                        input.set_value("", window, cx);
+                        input.focus(window, cx);
+                    });
+                }
+                this.asked_password = asks_password;
+                cx.notify();
+            }),
             cx.subscribe(&key_input, |this, _, event: &InputEvent, cx| {
                 if let InputEvent::PressEnter { .. } = event {
                     this.unlock(cx);
+                }
+            }),
+            cx.subscribe(&password_input, |this, _, event: &InputEvent, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    this.send_password(cx);
                 }
             }),
         ];
@@ -66,8 +108,12 @@ impl SecurityPanel {
             chat,
             hooks,
             key_input,
+            password_input,
             open: None,
             copied: false,
+            confirm_reset: false,
+            approval_opened: None,
+            asked_password: false,
             _subscriptions: subscriptions,
         }
     }
@@ -140,16 +186,22 @@ impl SecurityPanel {
                 self.chat
                     .update(cx, |chat, cx| chat.enable_recovery(account, cx));
             }
-            Ask::Verify | Ask::FinishRecovery => {
-                self.open = Some(account.clone());
-                self.key_input.update(cx, |input, cx| {
-                    input.set_value("", window, cx);
-                    input.focus(window, cx);
-                });
-                self.chat
-                    .update(cx, |chat, cx| chat.clear_recovery(account, cx));
-            }
+            Ask::Verify | Ask::FinishRecovery => self.open(account, window, cx),
         }
+        cx.notify();
+    }
+
+    /// Opens the dialog for `account`: verifying this device, or managing
+    /// its encryption once it is verified.
+    pub fn open(&mut self, account: &AccountId, window: &mut Window, cx: &mut Context<Self>) {
+        self.open = Some(account.clone());
+        self.confirm_reset = false;
+        self.key_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.focus(window, cx);
+        });
+        self.chat
+            .update(cx, |chat, cx| chat.clear_recovery(account, cx));
         cx.notify();
     }
 
@@ -171,7 +223,32 @@ impl SecurityPanel {
             .update(cx, |chat, cx| chat.recover(&account, key, cx));
     }
 
+    /// Starts resetting the lost recovery key.
+    fn reset(&mut self, cx: &mut Context<Self>) {
+        let Some(account) = self.open.clone() else {
+            return;
+        };
+        self.confirm_reset = false;
+        self.chat
+            .update(cx, |chat, cx| chat.reset_recovery(&account, None, cx));
+    }
+
+    /// Continues the reset with the password it asked for.
+    fn send_password(&mut self, cx: &mut Context<Self>) {
+        let Some(account) = self.open.clone() else {
+            return;
+        };
+        let password = self.password_input.read(cx).value().to_string();
+        if password.is_empty() {
+            return;
+        }
+        self.chat.update(cx, |chat, cx| {
+            chat.reset_recovery(&account, Some(password), cx)
+        });
+    }
+
     fn close(&mut self, cx: &mut Context<Self>) {
+        self.confirm_reset = false;
         if let Some(account) = self.open.take() {
             self.chat
                 .update(cx, |chat, cx| chat.clear_recovery(&account, cx));
@@ -357,6 +434,78 @@ impl SecurityPanel {
                 None,
                 vec![cancel_button("Cancel").into_any_element()],
             ),
+            VerificationStage::ShowQr { width, modules } => card(
+                palette,
+                "Scan this code",
+                match person {
+                    Some(name) => format!(
+                        "Ask {name} to scan this code in their app, or compare emojis instead."
+                    ),
+                    None => "Scan this code with your other device, such as Element on your \
+                             phone, or compare emojis instead."
+                        .to_owned(),
+                },
+                Some(qr_code(*width, modules.clone())),
+                vec![
+                    cancel_button("Cancel").into_any_element(),
+                    button(
+                        "verify-emojis",
+                        "Compare emojis",
+                        ButtonKind::Secondary,
+                        palette,
+                        action(ChatState::verify_with_emojis),
+                    )
+                    .into_any_element(),
+                ],
+            ),
+            VerificationStage::QrConfirmed => card(
+                palette,
+                format!("Waiting for {other}"),
+                match person {
+                    Some(name) => format!("{name}'s device is finishing the verification."),
+                    None => "The other device is finishing the verification.".to_owned(),
+                },
+                None,
+                vec![cancel_button("Cancel").into_any_element()],
+            ),
+            VerificationStage::QrScanned => {
+                let chat = self.chat.clone();
+                let id = account.clone();
+                let confirm = move |scanned: bool| {
+                    let chat = chat.clone();
+                    let id = id.clone();
+                    move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut gpui::App| {
+                        chat.update(cx, |chat, cx| chat.confirm_verification(&id, scanned, cx));
+                    }
+                };
+                card(
+                    palette,
+                    "Code scanned",
+                    format!(
+                        "Does {other} show that it scanned the code and the verification \
+                         succeeded? Answer no if it shows anything else."
+                    ),
+                    None,
+                    vec![
+                        button(
+                            "verify-qr-no",
+                            "No",
+                            ButtonKind::Danger,
+                            palette,
+                            confirm(false),
+                        )
+                        .into_any_element(),
+                        button(
+                            "verify-qr-yes",
+                            "Yes",
+                            ButtonKind::Primary,
+                            palette,
+                            confirm(true),
+                        )
+                        .into_any_element(),
+                    ],
+                )
+            }
             VerificationStage::Done => {
                 let panel = cx.entity();
                 card(
@@ -448,8 +597,11 @@ impl SecurityPanel {
                     palette,
                     move |_, _, cx| {
                         chat.update(cx, |chat, cx| chat.clear_recovery(&id, cx));
+                        // A reset from the "verify this device" dialog
+                        // ends here too.
                         done_panel.update(cx, |panel, cx| {
                             panel.copied = false;
+                            panel.open = None;
                             cx.notify();
                         });
                     },
@@ -468,6 +620,147 @@ impl SecurityPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let verified = encryption.is_some_and(|s| s.device == DeviceTrust::Verified);
+        match &recovery {
+            RecoveryTask::Resetting => {
+                return card(
+                    palette,
+                    "Resetting…",
+                    if verified {
+                        "Making a new recovery key."
+                    } else {
+                        "Setting up your encryption again. This takes a moment."
+                    },
+                    None,
+                    Vec::new(),
+                );
+            }
+            RecoveryTask::ResetPassword { retry } => {
+                let body = div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(text_field(
+                        "reset-password",
+                        "Password",
+                        &self.password_input,
+                        palette,
+                        window,
+                        cx,
+                    ))
+                    .when(*retry, |d| {
+                        d.child(
+                            div()
+                                .text_sm()
+                                .text_color(palette.destructive)
+                                .child("That password was not accepted."),
+                        )
+                    })
+                    .into_any_element();
+                return card(
+                    palette,
+                    "Confirm with your password",
+                    "Enter your account password to reset your encryption.",
+                    Some(body),
+                    vec![
+                        button(
+                            "reset-cancel",
+                            "Cancel",
+                            ButtonKind::Ghost,
+                            palette,
+                            cx.listener(|this, _, _, cx| this.close(cx)),
+                        )
+                        .into_any_element(),
+                        button(
+                            "reset-continue",
+                            "Reset",
+                            ButtonKind::Danger,
+                            palette,
+                            cx.listener(|this, _, _, cx| this.send_password(cx)),
+                        )
+                        .into_any_element(),
+                    ],
+                );
+            }
+            RecoveryTask::ResetApproval(url) => {
+                let url = url.clone();
+                let hooks = self.hooks.clone();
+                return card(
+                    palette,
+                    "Approve in your browser",
+                    "Your account's page opened in the browser. Approve the reset there; \
+                     Conflux goes on once you have.",
+                    None,
+                    vec![
+                        button(
+                            "reset-approval-cancel",
+                            "Cancel",
+                            ButtonKind::Ghost,
+                            palette,
+                            cx.listener(|this, _, _, cx| this.close(cx)),
+                        )
+                        .into_any_element(),
+                        button(
+                            "reset-approval-open",
+                            "Open again",
+                            ButtonKind::Secondary,
+                            palette,
+                            move |_, _, cx| hooks.open_url(&url, cx),
+                        )
+                        .into_any_element(),
+                    ],
+                );
+            }
+            _ => {}
+        }
+        if self.confirm_reset {
+            let (title, text, action, kind) = if verified {
+                (
+                    "Make a new recovery key?",
+                    "Your old recovery key stops working. This device keeps your encryption, \
+                     so nothing is lost.",
+                    "Make a new key",
+                    ButtonKind::Primary,
+                )
+            } else {
+                (
+                    "Reset your encryption?",
+                    "Only do this if you have lost your recovery key and have no other \
+                     signed-in device. Encrypted messages this device cannot read stay \
+                     unreadable, and people who verified you will see that your identity \
+                     changed. You get a new recovery key.",
+                    "Reset",
+                    ButtonKind::Danger,
+                )
+            };
+            return card(
+                palette,
+                title,
+                text,
+                None,
+                vec![
+                    button(
+                        "reset-back",
+                        "Back",
+                        ButtonKind::Ghost,
+                        palette,
+                        cx.listener(|this, _, _, cx| {
+                            this.confirm_reset = false;
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element(),
+                    button(
+                        "reset-confirm",
+                        action,
+                        kind,
+                        palette,
+                        cx.listener(|this, _, _, cx| this.reset(cx)),
+                    )
+                    .into_any_element(),
+                ],
+            );
+        }
         if recovery == RecoveryTask::Unlocked {
             return card(
                 palette,
@@ -487,11 +780,16 @@ impl SecurityPanel {
                 ],
             );
         }
-        let unlocking = recovery == RecoveryTask::Unlocking;
-        let error = match recovery {
-            RecoveryTask::Failed(reason) => Some(reason),
+        let error = match &recovery {
+            RecoveryTask::Failed(reason) => Some(reason.clone()),
             _ => None,
         };
+        if let Some(status) = encryption.filter(|s| {
+            s.device == DeviceTrust::Verified && s.recovery != RecoveryStatus::Incomplete
+        }) {
+            return self.render_manage(id, status.recovery, error, palette, cx);
+        }
+        let unlocking = recovery == RecoveryTask::Unlocking;
         let can_use_device = encryption.is_some_and(|s| s.device == DeviceTrust::Unverified);
         let chat = self.chat.clone();
         let body = div()
@@ -536,6 +834,19 @@ impl SecurityPanel {
                     },
                 ))
             })
+            .child(
+                button(
+                    "lost-key",
+                    "Lost your recovery key?",
+                    ButtonKind::Ghost,
+                    palette,
+                    cx.listener(|this, _, _, cx| {
+                        this.confirm_reset = true;
+                        cx.notify();
+                    }),
+                )
+                .disabled(unlocking),
+            )
             .into_any_element();
         card(
             palette,
@@ -551,6 +862,81 @@ impl SecurityPanel {
                     ButtonKind::Ghost,
                     palette,
                     cx.listener(|this, _, _, cx| this.close(cx)),
+                )
+                .into_any_element(),
+            ],
+        )
+    }
+}
+
+impl SecurityPanel {
+    /// The dialog for a verified device: recovery set up or not, and a new
+    /// recovery key for one that was lost.
+    fn render_manage(
+        &self,
+        id: AccountId,
+        recovery: RecoveryStatus,
+        error: Option<String>,
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let close = button(
+            "manage-close",
+            "Close",
+            ButtonKind::Ghost,
+            palette,
+            cx.listener(|this, _, _, cx| this.close(cx)),
+        )
+        .into_any_element();
+        let error = error.map(|e| {
+            div()
+                .text_sm()
+                .text_color(palette.destructive)
+                .child(e)
+                .into_any_element()
+        });
+        if recovery == RecoveryStatus::Enabled {
+            return card(
+                palette,
+                "Encryption",
+                "This device is verified, and recovery is set up: your recovery key lets a \
+                 new device read your encrypted messages. If you lost the key, make a new one.",
+                error,
+                vec![
+                    close,
+                    button(
+                        "manage-new-key",
+                        "New recovery key",
+                        ButtonKind::Secondary,
+                        palette,
+                        cx.listener(|this, _, _, cx| {
+                            this.confirm_reset = true;
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element(),
+                ],
+            );
+        }
+        card(
+            palette,
+            "Encryption",
+            "This device is verified. Set up recovery so a new device can read your \
+             encrypted messages.",
+            error,
+            vec![
+                close,
+                button(
+                    "manage-set-up",
+                    "Set up",
+                    ButtonKind::Primary,
+                    palette,
+                    cx.listener(move |this, _, _, cx| {
+                        // Closing clears the recovery task, so it goes first.
+                        this.close(cx);
+                        this.chat
+                            .update(cx, |chat, cx| chat.enable_recovery(&id, cx));
+                    }),
                 )
                 .into_any_element(),
             ],
@@ -604,6 +990,38 @@ impl Render for SecurityPanel {
             .child(dialog)
             .into_any_element()
     }
+}
+
+/// A QR code of `width` × `width` modules, dark where `modules` is
+/// `true`, black on white with the quiet zone scanners need around it.
+fn qr_code(width: usize, modules: Vec<bool>) -> AnyElement {
+    const SIDE: f32 = 232.;
+    const QUIET: usize = 4;
+    div()
+        .flex()
+        .justify_center()
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    window.paint_quad(fill(bounds, gpui::white()));
+                    let module = bounds.size.width / (width + 2 * QUIET) as f32;
+                    for (i, _) in modules.iter().enumerate().filter(|(_, dark)| **dark) {
+                        let (x, y) = (i % width + QUIET, i / width + QUIET);
+                        let origin = point(
+                            bounds.origin.x + module * x as f32,
+                            bounds.origin.y + module * y as f32,
+                        );
+                        window.paint_quad(fill(
+                            Bounds::new(origin, size(module, module)),
+                            gpui::black(),
+                        ));
+                    }
+                },
+            )
+            .size(px(SIDE)),
+        )
+        .into_any_element()
 }
 
 /// A dialog card: title, explanation, optional body and a row of buttons.

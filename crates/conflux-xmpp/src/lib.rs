@@ -1799,12 +1799,15 @@ impl Session {
             // Matrix verification and recovery; OMEMO trust is per device.
             BackendCommand::Recover(_)
             | BackendCommand::EnableRecovery
+            | BackendCommand::ResetRecovery { .. }
             | BackendCommand::StartVerification
+            | BackendCommand::VerifyWithEmojis
             | BackendCommand::AcceptVerification
             | BackendCommand::ConfirmVerification(_)
             | BackendCommand::CancelVerification
             | BackendCommand::VerifyUser(_)
-            | BackendCommand::WithdrawVerification(_) => {}
+            | BackendCommand::WithdrawVerification(_)
+            | BackendCommand::AcceptIdentity(_) => {}
             BackendCommand::AnswerInvite {
                 conversation,
                 accept,

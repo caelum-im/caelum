@@ -1,5 +1,6 @@
 //! Device verification and recovery: maps matrix-sdk's encryption state to
-//! the core model and drives interactive (emoji) verification flows.
+//! the core model and drives interactive verification flows, by emoji or by
+//! a QR code the other device scans.
 
 use std::time::Duration;
 
@@ -10,7 +11,8 @@ use futures_util::StreamExt as _;
 use matrix_sdk::encryption::VerificationState;
 use matrix_sdk::encryption::recovery::RecoveryState;
 use matrix_sdk::encryption::verification::{
-    CancelInfo, SasState, SasVerification, VerificationRequest, VerificationRequestState,
+    CancelInfo, QrVerification, QrVerificationState, SasState, SasVerification,
+    VerificationRequest, VerificationRequestState,
 };
 use matrix_sdk::ruma::events::key::verification::cancel::CancelCode;
 
@@ -60,17 +62,37 @@ pub async fn drive(request: VerificationRequest, events: EventSink, other: Strin
             }
             VerificationRequestState::Ready { .. } => {
                 stage(VerificationStage::Starting);
-                if request.we_started() {
-                    start_sas(&request).await;
-                } else {
-                    // The requesting device usually starts; if it does not,
-                    // start here. Simultaneous starts are resolved by the
-                    // protocol.
-                    wait = Some(START_GRACE);
+                // When the other device can scan, show it a QR code: the
+                // request moves on to `Transitioned` with it. Either side can
+                // still choose emojis instead.
+                let qr = match request.generate_qr_code().await {
+                    Ok(qr) => qr,
+                    Err(e) => {
+                        log::warn!("making a verification QR code: {e}");
+                        None
+                    }
+                };
+                if qr.is_none() {
+                    if request.we_started() {
+                        start_sas(&request).await;
+                    } else {
+                        // The requesting device usually starts; if it does
+                        // not, start here. Simultaneous starts are resolved
+                        // by the protocol.
+                        wait = Some(START_GRACE);
+                    }
                 }
             }
             VerificationRequestState::Transitioned { verification, .. } => {
-                let Some(sas) = verification.sas() else {
+                // Keep watching the request: when both devices start an emoji
+                // exchange at once, the protocol keeps one of them, and a QR
+                // code gives way to emojis; either way the request moves to a
+                // new `Transitioned` state.
+                let flow = if let Some(sas) = verification.clone().sas() {
+                    futures_util::future::Either::Left(drive_sas(sas, &events, &other))
+                } else if let Some(qr) = verification.qr() {
+                    futures_util::future::Either::Right(drive_qr(qr, &events, &other))
+                } else {
                     let _ = request.cancel().await;
                     stage(VerificationStage::Cancelled(format!(
                         "{other} chose a method Conflux does not support. Choose emoji \
@@ -78,11 +100,8 @@ pub async fn drive(request: VerificationRequest, events: EventSink, other: Strin
                     )));
                     return;
                 };
-                // Keep watching the request: when both devices start an emoji
-                // exchange at once, the protocol keeps one of them and the
-                // request moves to a new `Transitioned` state with it.
                 tokio::select! {
-                    () = drive_sas(sas, &events, &other) => return,
+                    () = flow => return,
                     next = changes.next() => match next {
                         Some(next) => {
                             state = next;
@@ -118,7 +137,56 @@ pub async fn drive(request: VerificationRequest, events: EventSink, other: Strin
     }
 }
 
-async fn start_sas(request: &VerificationRequest) {
+/// Shows the QR code until the other device scans it, then asks the user
+/// to confirm that it shows the scan worked.
+async fn drive_qr(qr: QrVerification, events: &EventSink, other: &str) {
+    let stage = |stage| events.send(BackendEvent::Verification(stage));
+    let mut changes = qr.changes();
+    let mut state = qr.state();
+    loop {
+        log::debug!("QR verification: {state:?}");
+        match state {
+            QrVerificationState::Started => match qr.to_qr_code() {
+                Ok(code) => {
+                    stage(VerificationStage::ShowQr {
+                        width: code.width(),
+                        modules: code
+                            .to_colors()
+                            .into_iter()
+                            .map(|c| c.select(true, false))
+                            .collect(),
+                    });
+                }
+                Err(e) => {
+                    log::warn!("drawing the verification QR code: {e}");
+                    let _ = qr.cancel().await;
+                }
+            },
+            QrVerificationState::Scanned => {
+                stage(VerificationStage::QrScanned);
+            }
+            QrVerificationState::Done { .. } => {
+                stage(VerificationStage::Done);
+                return;
+            }
+            QrVerificationState::Cancelled(info) => {
+                stage(VerificationStage::Cancelled(cancel_text(&info, other)));
+                return;
+            }
+            QrVerificationState::Confirmed => {
+                stage(VerificationStage::QrConfirmed);
+            }
+            // This device scanned a code, which it never does.
+            QrVerificationState::Reciprocated => {}
+        }
+        match changes.next().await {
+            Some(next) => state = next,
+            None => return,
+        }
+    }
+}
+
+pub async fn start_sas(request: &VerificationRequest) {
     match request.start_sas().await {
         Ok(Some(_)) => {}
         Ok(None) => log::warn!("emoji verification could not start: {:?}", request.state()),

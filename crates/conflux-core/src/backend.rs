@@ -12,8 +12,8 @@ use async_channel::{Receiver, Sender};
 
 use crate::model::{
     AccountId, Conversation, ConversationDetails, ConversationId, ConversationSecurity,
-    EncryptionStatus, KeyTrust, Message, MessageState, Notification, NotifyLevel, VerificationPeer,
-    VerificationStage,
+    EncryptionStatus, IdentityChange, KeyTrust, Message, MessageState, Notification, NotifyLevel,
+    ResetAuth, VerificationPeer, VerificationStage,
 };
 use crate::storage::Storage;
 
@@ -86,8 +86,18 @@ pub enum BackendEvent {
     RecoveryKey(String),
     /// The recovery key unlocked secret storage.
     RecoveryUnlocked,
-    /// Unlocking with a recovery key, or setting up recovery, failed.
+    /// Unlocking with a recovery key, or setting up or resetting recovery,
+    /// failed.
     RecoveryFailed(String),
+    /// Resetting the user's encryption needs this first; answer with
+    /// `ResetRecovery` (Matrix).
+    ResetNeeds(ResetAuth),
+    /// People in an open conversation whose identity changed, replacing
+    /// the earlier list for it (Matrix).
+    IdentityChanges {
+        conversation: ConversationId,
+        changes: Vec<IdentityChange>,
+    },
     /// A conversation's end-to-end encryption changed (XMPP OMEMO), or was
     /// asked for by opening it.
     Security(ConversationSecurity),
@@ -190,6 +200,9 @@ pub enum BackendCommand {
     /// Accept that a person verified earlier changed their identity, and
     /// treat them as unverified (Matrix user ID).
     WithdrawVerification(String),
+    /// Accept that a person's identity changed, when they were not
+    /// verified (Matrix user ID).
+    AcceptIdentity(String),
     /// Create a group chat and invite people to it; answered by
     /// `ConversationReady` once it is set up. A `private` one is for its
     /// members only, and encrypted.
@@ -229,12 +242,23 @@ pub enum BackendCommand {
     Recover(String),
     /// Set up recovery; answered by `RecoveryKey` or `RecoveryFailed` (Matrix).
     EnableRecovery,
+    /// Make a new recovery key for a lost one; answered by `RecoveryKey`,
+    /// `ResetNeeds` (then send this again, with the password if asked) or
+    /// `RecoveryFailed`. On a verified device only the key changes; on an
+    /// unverified one the user's whole encryption identity is reset, and
+    /// messages only the old one could read are lost (Matrix).
+    ResetRecovery {
+        password: Option<String>,
+    },
     /// Ask the user's other devices to verify this one (Matrix).
     StartVerification,
     /// Accept an incoming verification request (Matrix).
     AcceptVerification,
-    /// The user compared the emojis: `true` if they match (Matrix).
+    /// The user compared the emojis, or checked the other device after it
+    /// scanned the QR code: `true` if they match (Matrix).
     ConfirmVerification(bool),
+    /// Compare emojis instead of scanning the QR code (Matrix).
+    VerifyWithEmojis,
     /// Decline or abandon the current verification (Matrix).
     CancelVerification,
     /// Log out on the server and delete local data and secrets.

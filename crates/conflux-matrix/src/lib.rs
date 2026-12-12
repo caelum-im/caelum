@@ -6,8 +6,10 @@
 
 mod convert;
 mod crypto;
+mod identity;
 mod manage;
 mod notify;
+mod recovery;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -345,6 +347,9 @@ struct Session {
     timelines: HashMap<ConversationId, OpenTimeline>,
     encryption: EncryptionStatus,
     verification: Option<Flow>,
+    /// A reset of the user's encryption identity waiting for the password
+    /// or for approval in the browser.
+    reset: Option<Arc<matrix_sdk::encryption::recovery::IdentityResetHandle>>,
     /// Verification requests other devices sent to this one.
     incoming: mpsc::UnboundedReceiver<VerificationRequest>,
     incoming_handlers: [EventHandlerHandle; 3],
@@ -459,6 +464,7 @@ impl Session {
             timelines: HashMap::new(),
             encryption: EncryptionStatus::default(),
             verification: None,
+            reset: None,
             incoming,
             incoming_handlers,
             open_invites: HashSet::new(),
@@ -923,26 +929,50 @@ impl Session {
                     identity.withdraw_verification().await?;
                 }
             }
+            BackendCommand::AcceptIdentity(user) => {
+                let user = <&UserId>::try_from(user.as_str())
+                    .map_err(|_| anyhow!("not a user ID: {user}"))?;
+                // The room's identity stream then reports them pinned.
+                if let Some(identity) = self.client.encryption().get_user_identity(user).await? {
+                    identity.pin().await?;
+                }
+            }
+            BackendCommand::VerifyWithEmojis => {
+                if let Some(flow) = &self.verification {
+                    crypto::start_sas(&flow.request).await;
+                }
+            }
+            BackendCommand::ResetRecovery { password } => self.reset_recovery(password).await,
             BackendCommand::AcceptVerification => {
                 if let Some(flow) = &self.verification {
                     flow.request.accept().await?;
                 }
             }
             BackendCommand::ConfirmVerification(matches) => {
-                let sas = self
+                let verification = self
                     .verification
                     .as_ref()
                     .and_then(|flow| match flow.request.state() {
                         VerificationRequestState::Transitioned { verification, .. } => {
-                            verification.sas()
+                            Some(verification)
                         }
                         _ => None,
-                    });
-                let sas = sas.ok_or_else(|| anyhow!("no emoji verification in progress"))?;
-                if matches {
-                    sas.confirm().await?;
-                } else {
-                    sas.mismatch().await?;
+                    })
+                    .ok_or_else(|| anyhow!("no verification in progress"))?;
+                if let Some(sas) = verification.clone().sas() {
+                    if matches {
+                        sas.confirm().await?;
+                    } else {
+                        sas.mismatch().await?;
+                    }
+                } else if let Some(qr) = verification.qr() {
+                    // The other device scanned the code: confirm only if it
+                    // shows the scan worked.
+                    if matches {
+                        qr.confirm().await?;
+                    } else {
+                        qr.cancel().await?;
+                    }
                 }
             }
             BackendCommand::CancelVerification => self.cancel_verification().await,
@@ -1047,11 +1077,15 @@ impl Session {
         };
         flow.task.abort();
         let result = match flow.request.state() {
-            VerificationRequestState::Transitioned { verification, .. } => match verification.sas()
-            {
-                Some(sas) => sas.cancel().await,
-                None => flow.request.cancel().await,
-            },
+            VerificationRequestState::Transitioned { verification, .. } => {
+                if let Some(sas) = verification.clone().sas() {
+                    sas.cancel().await
+                } else if let Some(qr) = verification.qr() {
+                    qr.cancel().await
+                } else {
+                    flow.request.cancel().await
+                }
+            }
             VerificationRequestState::Done | VerificationRequestState::Cancelled(_) => Ok(()),
             _ => flow.request.cancel().await,
         };
@@ -1157,6 +1191,14 @@ impl Session {
         let timeline = Arc::new(room.timeline().await?);
         let (items, mut stream) = timeline.subscribe().await;
         let (_typing_guard, mut typing) = room.subscribe_to_typing_notifications();
+        // Members whose identity changed, for a warning in the chat.
+        let mut identities = match room.subscribe_to_identity_status_changes().await {
+            Ok(stream) => stream.boxed(),
+            Err(e) => {
+                log::warn!("watching identities in {id}: {e}");
+                futures_util::stream::pending().boxed()
+            }
+        };
         let events = self.ctx.events.clone();
         let conversation = id.clone();
         let fetcher = timeline.clone();
@@ -1165,6 +1207,7 @@ impl Session {
             let _typing_guard = _typing_guard;
             let mut items: Vector<Arc<TimelineItem>> = items;
             let mut fetched = HashSet::new();
+            let mut changed = identity::Changed::default();
             events.send(BackendEvent::Typing {
                 conversation: conversation.clone(),
                 users: Vec::new(),
@@ -1193,6 +1236,14 @@ impl Session {
                         events.send(BackendEvent::Typing {
                             conversation: conversation.clone(),
                             users,
+                        });
+                    }
+                    Some(batch) = identities.next() => {
+                        changed.apply(batch);
+                        let changes = changed.list(&room).await;
+                        events.send(BackendEvent::IdentityChanges {
+                            conversation: conversation.clone(),
+                            changes,
                         });
                     }
                 }
@@ -1295,8 +1346,8 @@ fn recovery_error(error: &RecoveryError) -> String {
             "That recovery key or passphrase is not correct.".into()
         }
         RecoveryError::BackupExistsOnServer => "This account already has a key backup that \
-            this device cannot open. Enter its recovery key instead, or reset it from \
-            another client."
+            this device cannot open. Enter its recovery key instead, or reset your encryption \
+            if you lost it."
             .into(),
         other => other.to_string(),
     }

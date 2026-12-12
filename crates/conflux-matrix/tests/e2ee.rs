@@ -16,9 +16,9 @@ use std::time::Duration;
 use async_channel::Receiver;
 use conflux_core::{
     AccountId, AttachmentKind, BackendCommand, BackendEvent, ConversationId, DeviceTrust,
-    IdentityTrust, LoginRequest, Message, MessageKind, MessageState, Notification, NotifyLevel,
-    Protocol, Reaction, RecoveryStatus, StartMode, Storage, VerificationPeer, VerificationStage,
-    account_channels,
+    IdentityChange, IdentityTrust, LoginRequest, Message, MessageKind, MessageState, Notification,
+    NotifyLevel, Protocol, Reaction, RecoveryStatus, ResetAuth, StartMode, Storage,
+    VerificationPeer, VerificationStage, account_channels,
 };
 use futures_util::StreamExt as _;
 use matrix_sdk::Client;
@@ -26,7 +26,8 @@ use matrix_sdk::config::SyncSettings;
 use matrix_sdk::encryption::CrossSigningResetAuthType;
 use matrix_sdk::encryption::EncryptionSettings;
 use matrix_sdk::encryption::verification::{
-    SasState, SasVerification, VerificationRequest, VerificationRequestState,
+    QrVerificationData, QrVerificationState, SasState, SasVerification, VerificationRequest,
+    VerificationRequestState,
 };
 use matrix_sdk::room::MessagesOptions;
 use matrix_sdk::ruma::api::client::account::register;
@@ -34,6 +35,7 @@ use matrix_sdk::ruma::api::client::receipt::create_receipt::v3::ReceiptType;
 use matrix_sdk::ruma::api::client::room::create_room;
 use matrix_sdk::ruma::api::client::uiaa::{AuthData, Dummy};
 use matrix_sdk::ruma::events::Mentions;
+use matrix_sdk::ruma::events::key::verification::VerificationMethod;
 use matrix_sdk::ruma::events::key::verification::request::ToDeviceKeyVerificationRequestEvent;
 use matrix_sdk::ruma::events::receipt::ReceiptThread;
 use matrix_sdk::ruma::events::room::message::{Relation, RoomMessageEventContent};
@@ -1615,4 +1617,337 @@ async fn creating_and_managing_group_rooms() {
     for conflux in [alice_conflux, bob_conflux, carol_conflux] {
         conflux.stop().await;
     }
+}
+
+/// Someone the user never verified resets their identity: the open chat
+/// reports it until the user acknowledges it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs CONFLUX_TEST_HOMESERVER"]
+async fn identity_resets_of_unverified_people_are_reported() {
+    let hs = homeserver();
+    let alice = unique("alice");
+    let bob = unique("bob");
+    register(&hs, &alice).await;
+    register(&hs, &bob).await;
+    let alice_conflux = Conflux::sign_in(&hs, &alice);
+    let bob_conflux = Conflux::sign_in(&hs, &bob);
+    let bob_id = format!("@{bob}:{}", hs_name(&hs).await);
+
+    alice_conflux
+        .handle
+        .send(BackendCommand::AddContact(bob_id.clone()));
+    let room = alice_conflux
+        .expect("the chat", |e| match e {
+            BackendEvent::ConversationReady(id) => Some(id.clone()),
+            _ => None,
+        })
+        .await;
+    expect_listed(
+        &bob_conflux,
+        "the invitation",
+        &room,
+        Some(&|c| c.invite.is_some()),
+    )
+    .await;
+    bob_conflux.handle.send(BackendCommand::AnswerInvite {
+        conversation: room.clone(),
+        accept: true,
+    });
+    alice_conflux
+        .handle
+        .send(BackendCommand::OpenConversation(room.clone()));
+    alice_conflux.handle.send(BackendCommand::SendText {
+        conversation: room.clone(),
+        body: "hello".into(),
+        reply_to: None,
+    });
+    expect_peer(
+        &alice_conflux,
+        "Bob known",
+        &room,
+        &bob_id,
+        IdentityTrust::Unverified,
+    )
+    .await;
+
+    // Bob resets his identity on another device.
+    let other = OtherDevice::sign_in(&hs, &bob).await;
+    let reset = other
+        .client
+        .encryption()
+        .recovery()
+        .reset_identity()
+        .await
+        .unwrap()
+        .expect("a reset to authorize");
+    let CrossSigningResetAuthType::Uiaa(uiaa) = reset.auth_type() else {
+        panic!("expected password authorization");
+    };
+    let auth = uiaa.as_password_auth_data(
+        other.client.user_id().unwrap().to_owned().into(),
+        PASSWORD.into(),
+    );
+    reset.reset(auth).await.unwrap();
+    let changes =
+        expect_identity_changes(&alice_conflux, "Bob's reset", &room, |c| !c.is_empty()).await;
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].user_id, bob_id);
+    assert!(!changes[0].verified_before);
+
+    // Alice acknowledges it, and the warning goes.
+    alice_conflux
+        .handle
+        .send(BackendCommand::AcceptIdentity(bob_id.clone()));
+    expect_identity_changes(&alice_conflux, "the warning gone", &room, |c| c.is_empty()).await;
+
+    alice_conflux.stop().await;
+    bob_conflux.stop().await;
+}
+
+async fn expect_identity_changes(
+    conflux: &Conflux,
+    what: &str,
+    room: &ConversationId,
+    want: impl Fn(&[IdentityChange]) -> bool,
+) -> Vec<IdentityChange> {
+    conflux
+        .expect(what, |e| match e {
+            BackendEvent::IdentityChanges {
+                conversation,
+                changes,
+            } if conversation == room && want(changes) => Some(changes.clone()),
+            _ => None,
+        })
+        .await
+}
+
+/// A new device without the recovery key resets the user's encryption,
+/// with the account password, and gets a new key that works on the next
+/// device; the old one no longer does.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs CONFLUX_TEST_HOMESERVER"]
+async fn a_lost_recovery_key_is_reset_on_a_new_device() {
+    let hs = homeserver();
+    let user = unique("lostkey");
+    register(&hs, &user).await;
+    let other = OtherDevice::sign_in(&hs, &user).await;
+    let old_key = other.client.encryption().recovery().enable().await.unwrap();
+
+    let conflux = Conflux::sign_in(&hs, &user);
+    conflux
+        .expect_trust(DeviceTrust::Unverified, RecoveryStatus::Incomplete)
+        .await;
+    conflux
+        .handle
+        .send(BackendCommand::ResetRecovery { password: None });
+    assert_eq!(
+        reset_needs(&conflux, "the password asked for").await,
+        ResetAuth::Password { retry: false }
+    );
+    conflux.handle.send(BackendCommand::ResetRecovery {
+        password: Some("not the password".into()),
+    });
+    assert_eq!(
+        reset_needs(&conflux, "a wrong password refused").await,
+        ResetAuth::Password { retry: true }
+    );
+    conflux.handle.send(BackendCommand::ResetRecovery {
+        password: Some(PASSWORD.into()),
+    });
+    let new_key = expect_recovery_key(&conflux).await;
+    conflux
+        .expect_trust(DeviceTrust::Verified, RecoveryStatus::Enabled)
+        .await;
+    conflux.stop().await;
+
+    expect_keys_on_a_new_device(&hs, &user, &old_key, &new_key).await;
+}
+
+/// A verified device makes a new recovery key without resetting anything
+/// else.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs CONFLUX_TEST_HOMESERVER"]
+async fn a_verified_device_makes_a_new_recovery_key() {
+    let hs = homeserver();
+    let user = unique("newkey");
+    register(&hs, &user).await;
+    let first = Conflux::sign_in(&hs, &user);
+    first
+        .expect_trust(DeviceTrust::Verified, RecoveryStatus::Disabled)
+        .await;
+    first.handle.send(BackendCommand::EnableRecovery);
+    let old_key = expect_recovery_key(&first).await;
+    first
+        .handle
+        .send(BackendCommand::ResetRecovery { password: None });
+    let new_key = first
+        .expect("a new key", |e| match e {
+            BackendEvent::RecoveryKey(key) => Some(key.clone()),
+            BackendEvent::ResetNeeds(auth) => panic!("a verified device was asked for {auth:?}"),
+            BackendEvent::RecoveryFailed(reason) => panic!("resetting the key: {reason}"),
+            _ => None,
+        })
+        .await;
+    assert_ne!(old_key, new_key);
+    first.stop().await;
+
+    expect_keys_on_a_new_device(&hs, &user, &old_key, &new_key).await;
+}
+
+async fn reset_needs(conflux: &Conflux, what: &str) -> ResetAuth {
+    conflux
+        .expect(what, |e| match e {
+            BackendEvent::ResetNeeds(auth) => Some(auth.clone()),
+            BackendEvent::RecoveryFailed(reason) => panic!("{what}: {reason}"),
+            _ => None,
+        })
+        .await
+}
+
+async fn expect_recovery_key(conflux: &Conflux) -> String {
+    conflux
+        .expect("a recovery key", |e| match e {
+            BackendEvent::RecoveryKey(key) => Some(key.clone()),
+            BackendEvent::RecoveryFailed(reason) => panic!("recovery: {reason}"),
+            _ => None,
+        })
+        .await
+}
+
+/// On a new device, `old_key` no longer unlocks recovery and `new_key`
+/// does.
+async fn expect_keys_on_a_new_device(hs: &str, user: &str, old_key: &str, new_key: &str) {
+    let next = Conflux::sign_in(hs, user);
+    next.expect_trust(DeviceTrust::Unverified, RecoveryStatus::Incomplete)
+        .await;
+    next.handle.send(BackendCommand::Recover(old_key.into()));
+    next.expect("the old key refused", |e| match e {
+        BackendEvent::RecoveryFailed(_) => Some(()),
+        BackendEvent::RecoveryUnlocked => panic!("the old key still works"),
+        _ => None,
+    })
+    .await;
+    next.handle.send(BackendCommand::Recover(new_key.into()));
+    next.expect_trust(DeviceTrust::Verified, RecoveryStatus::Enabled)
+        .await;
+    next.stop().await;
+}
+
+/// The other device scans the QR code Conflux shows.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs CONFLUX_TEST_HOMESERVER"]
+async fn another_device_scans_the_qr_code() {
+    qr_verification(true).await;
+}
+
+/// Conflux shows a QR code, but the user compares emojis instead.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs CONFLUX_TEST_HOMESERVER"]
+async fn emojis_instead_of_the_qr_code() {
+    qr_verification(false).await;
+}
+
+async fn qr_verification(scan: bool) {
+    let hs = homeserver();
+    let user = unique("qr");
+    register(&hs, &user).await;
+    let mut other = OtherDevice::sign_in(&hs, &user).await;
+
+    let conflux = Conflux::sign_in(&hs, &user);
+    conflux
+        .expect_trust(DeviceTrust::Unverified, RecoveryStatus::Disabled)
+        .await;
+    conflux.handle.send(BackendCommand::StartVerification);
+    let request = tokio::time::timeout(STEP, other.requests.recv())
+        .await
+        .expect("no request reached the other device")
+        .unwrap();
+    // The other device has a camera: it can scan, and show emojis.
+    request
+        .accept_with_methods(vec![
+            VerificationMethod::SasV1,
+            VerificationMethod::QrCodeScanV1,
+            VerificationMethod::ReciprocateV1,
+        ])
+        .await
+        .unwrap();
+    let shown = conflux
+        .stage("the QR code", |s| {
+            matches!(s, VerificationStage::ShowQr { .. })
+        })
+        .await;
+    let VerificationStage::ShowQr { width, modules } = shown else {
+        unreachable!()
+    };
+
+    if scan {
+        let data = QrVerificationData::from_bytes(read_qr(width, &modules)).unwrap();
+        let qr = request
+            .scan_qr_code(data)
+            .await
+            .unwrap()
+            .expect("a QR verification");
+        conflux
+            .stage("the scan", |s| *s == VerificationStage::QrScanned)
+            .await;
+        conflux
+            .handle
+            .send(BackendCommand::ConfirmVerification(true));
+        conflux
+            .stage("the confirmation", |s| *s == VerificationStage::QrConfirmed)
+            .await;
+        conflux
+            .stage("done", |s| *s == VerificationStage::Done)
+            .await;
+        let mut changes = qr.changes();
+        while !matches!(qr.state(), QrVerificationState::Done { .. }) {
+            let state = tokio::time::timeout(STEP, changes.next())
+                .await
+                .expect("the other device finishing")
+                .expect("QR changes");
+            assert!(
+                !matches!(state, QrVerificationState::Cancelled(_)),
+                "{state:?}"
+            );
+        }
+    } else {
+        let other_side = tokio::spawn(other_side(request, false));
+        conflux.handle.send(BackendCommand::VerifyWithEmojis);
+        let compare = conflux
+            .stage("emojis", |s| matches!(s, VerificationStage::Compare { .. }))
+            .await;
+        conflux
+            .handle
+            .send(BackendCommand::ConfirmVerification(true));
+        conflux
+            .stage("done", |s| *s == VerificationStage::Done)
+            .await;
+        let theirs = tokio::time::timeout(STEP, other_side)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(emoji_symbols(&compare), theirs);
+    }
+    conflux
+        .expect_trust(DeviceTrust::Verified, RecoveryStatus::Disabled)
+        .await;
+    conflux.stop().await;
+}
+
+/// Reads a QR code from its modules, as a camera would from the screen.
+fn read_qr(width: usize, modules: &[bool]) -> Vec<u8> {
+    const SCALE: usize = 4;
+    const QUIET: usize = 4;
+    let side = (width + 2 * QUIET) * SCALE;
+    let mut image = rqrr::PreparedImage::prepare_from_bitmap(side, side, |x, y| {
+        let (x, y) = (x / SCALE, y / SCALE);
+        (QUIET..width + QUIET).contains(&x)
+            && (QUIET..width + QUIET).contains(&y)
+            && modules[(y - QUIET) * width + (x - QUIET)]
+    });
+    let grids = image.detect_grids();
+    assert_eq!(grids.len(), 1, "one QR code");
+    let mut bytes = Vec::new();
+    grids[0].decode_to(&mut bytes).expect("a readable QR code");
+    bytes
 }

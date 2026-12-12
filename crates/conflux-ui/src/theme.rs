@@ -23,16 +23,25 @@ pub fn apply(appearance: WindowAppearance, cx: &mut App) {
     cx.refresh_windows();
 }
 
-/// Points the theme's sans-serif font at one the system has, and returns it.
+/// Points the theme's fonts at ones the system has, and returns the
+/// sans-serif one.
 ///
 /// GPUI renders its ".SystemUIFont" name as IBM Plex Sans on Linux, which Zed
 /// ships with but most desktops lack. When it is missing, use the desktop's
 /// fontconfig `sans-serif` font instead. Other platforms resolve the name
 /// themselves.
+///
+/// GPUI panics when it finds neither a font nor any of its fallbacks, so the
+/// monospace font, DejaVu Sans Mono by default outside macOS and Windows,
+/// must exist too: Android has Droid Sans Mono instead.
 pub fn apply_ui_font(cx: &mut App) -> SharedString {
     if let Some(family) = ui_font_family(cx) {
         log::info!("UI font: {family}");
         Theme::global_mut(cx).tokens.typography.sans = family;
+    }
+    if let Some(family) = mono_font_family(cx) {
+        log::info!("Monospace font: {family}");
+        Theme::global_mut(cx).tokens.typography.mono = family;
     }
     Theme::global(cx).tokens.typography.sans
 }
@@ -44,10 +53,7 @@ fn ui_font_family(cx: &App) -> Option<SharedString> {
     if has("IBM Plex Sans") {
         return None;
     }
-    let desktop = fontconfig::Fontconfig::new()
-        .and_then(|fc| fc.find("sans-serif", None))
-        .map(|font| font.name);
-    desktop
+    desktop_font("sans-serif")
         .into_iter()
         .chain(["Noto Sans", "Cantarell", "DejaVu Sans", "Liberation Sans"].map(String::from))
         .find(|family| has(family))
@@ -56,6 +62,47 @@ fn ui_font_family(cx: &App) -> Option<SharedString> {
 
 #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 fn ui_font_family(_: &App) -> Option<SharedString> {
+    None
+}
+
+/// A monospace font the system has, when the theme's is missing; the
+/// sans-serif font when there is none.
+fn mono_font_family(cx: &App) -> Option<SharedString> {
+    let installed = cx.text_system().all_font_names();
+    let has = |family: &str| installed.iter().any(|name| name == family);
+    let typography = &Theme::global(cx).tokens.typography;
+    if has(&typography.mono) {
+        return None;
+    }
+    let mono = desktop_font("monospace")
+        .into_iter()
+        .chain(
+            [
+                "Droid Sans Mono",
+                "Roboto Mono",
+                "DejaVu Sans Mono",
+                "Noto Sans Mono",
+                "Liberation Mono",
+                "Cascadia Mono",
+                "Consolas",
+            ]
+            .map(String::from),
+        )
+        .find(|family| has(family))
+        .map(SharedString::from);
+    Some(mono.unwrap_or_else(|| typography.sans.clone()))
+}
+
+/// The desktop's font for a generic family such as `monospace`.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn desktop_font(generic: &str) -> Option<String> {
+    fontconfig::Fontconfig::new()
+        .and_then(|fc| fc.find(generic, None))
+        .map(|font| font.name)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+fn desktop_font(_: &str) -> Option<String> {
     None
 }
 

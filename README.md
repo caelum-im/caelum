@@ -42,12 +42,15 @@ and Android. Written in Rust with [GPUI](https://www.gpui.rs/),
     notifications.
   - End-to-end encrypted rooms through matrix-sdk, with an encrypted SQLite
     store.
-  - Device verification by comparing emojis with another of your devices,
-    or with your recovery key. Recovery setup and server-side key backup,
-    so a new device can read your earlier encrypted messages.
+  - Device verification with another of your devices, which scans the QR
+    code Conflux shows or compares emojis, or with your recovery key.
+    Recovery setup and server-side key backup, so a new device can read
+    your earlier encrypted messages. A lost recovery key can be replaced
+    from the key button, or, with no device left to unlock it, the
+    encryption reset with your password or on your server's account page.
   - Verify the people you chat with by comparing emojis, from the shield
-    in a direct chat's header. Conflux warns when someone you verified
-    changes their identity.
+    in a direct chat's header. Conflux warns when someone in a chat resets
+    their identity, and offers to verify again someone you had verified.
 - **XMPP:**
   - Roster, with each contact's availability. Add contacts with the
     person icon, and accept or decline requests from others in their chat.
@@ -290,10 +293,9 @@ that expects a refusal there.
 
 ## Known limitations
 
-- **Matrix encryption:** verification works by comparing emojis, not by QR
-  code. Conflux warns when someone you verified changes their identity, but
-  not yet when someone you never verified does. A lost recovery key cannot
-  be reset from Conflux yet; use another client.
+- **Matrix encryption:** Conflux shows QR codes but cannot scan them, so
+  verifying with a device that has no camera means comparing emojis. A
+  recovery passphrase cannot be chosen; Conflux makes a recovery key.
 - **XMPP:** public rooms cannot be encrypted, as OMEMO needs to know every
   member. A room's configuration beyond its name and privacy, and who
   is a moderator or banned, cannot be changed from Conflux. Contacts'
