@@ -38,8 +38,7 @@ import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Scans a QR code with the back camera for the Rust library, to verify a
- * Matrix device by the code it shows. Frames' brightness goes to
+ * Scans Matrix sign-in and verification codes with the back camera. Frames' brightness goes to
  * {@link #decode}, which reads codes in Rust; the first code read, or
  * nothing when the user leaves, goes to {@link #scanned}. Opened with
  * {@link #open}.
@@ -181,7 +180,7 @@ public final class QrScanActivity extends Activity {
             if (preview.isAvailable()) startIfAllowed();
         } else {
             hint.setText("Conflux may not use the camera. Allow it in the app's settings to "
-                    + "scan codes, or compare emojis instead.");
+                    + "scan a QR code.");
         }
     }
 

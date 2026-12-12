@@ -11,7 +11,9 @@ mod manage;
 mod mention;
 mod notify;
 mod push;
+mod qr_login;
 mod recovery;
+mod threads;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -114,7 +116,7 @@ impl StoredSession {
 }
 
 /// Runs one Matrix account until it logs out, shuts down or the UI goes away.
-pub async fn run(ctx: BackendContext) {
+pub async fn run(mut ctx: BackendContext) {
     let events = ctx.events.clone();
     let client = match connect(&ctx).await {
         Ok(client) => client,
@@ -124,6 +126,8 @@ pub async fn run(ctx: BackendContext) {
             return;
         }
     };
+    // Drop the sign-in credentials or QR payload once the client owns the session.
+    ctx.mode = StartMode::Restore;
     let result = match Session::new(client, ctx).await {
         Ok(session) => session.run().await,
         Err(e) => Err(e),
@@ -139,13 +143,15 @@ async fn connect(ctx: &BackendContext) -> Result<Client> {
     let store_dir = storage.account_dir(&ctx.account)?.join("matrix");
     let passphrase = store_passphrase(storage, ctx)?;
 
-    match &ctx.mode {
+    if !matches!(ctx.mode, StartMode::Restore) {
+        ctx.events.send(BackendEvent::Status("Signing in…".into()));
+        // A failed earlier attempt may have left a store without a session.
+        if store_dir.exists() {
+            std::fs::remove_dir_all(&store_dir)?;
+        }
+    }
+    let client = match &ctx.mode {
         StartMode::Login(request) => {
-            ctx.events.send(BackendEvent::Status("Signing in…".into()));
-            // A failed earlier attempt may have left a store without a session.
-            if store_dir.exists() {
-                std::fs::remove_dir_all(&store_dir)?;
-            }
             let client = build_client(&request_server(request)?, &store_dir, &passphrase).await?;
             if request.browser {
                 sign_in_with_browser(&client, ctx, request).await?;
@@ -157,21 +163,13 @@ async fn connect(ctx: &BackendContext) -> Result<Client> {
                     .await
                     .context("login rejected")?;
             }
-            let session =
-                StoredSession::of(&client).ok_or_else(|| anyhow!("no session after login"))?;
-            storage.set_secret(
-                &ctx.account,
-                secret_keys::MATRIX_SESSION,
-                &serde_json::to_string(&session)?,
-            )?;
-            storage.save_account(StoredAccount {
-                id: ctx.account.clone(),
-                protocol: Protocol::Matrix,
-                user_id: session.user_id().to_string(),
-                server: client.homeserver().to_string(),
-            })?;
-            Ok(client)
+            client
         }
+        StartMode::QrLogin(bytes) => tokio::select! {
+            biased;
+            () = cancelled(ctx) => bail!("Sign-in cancelled."),
+            result = qr_login::sign_in(bytes, &store_dir, &passphrase, &ctx.events) => result?,
+        },
         StartMode::Restore => {
             ctx.events
                 .send(BackendEvent::Status("Restoring session…".into()));
@@ -190,9 +188,22 @@ async fn connect(ctx: &BackendContext) -> Result<Client> {
                 StoredSession::OAuth(session) => client.restore_session(session).await?,
                 StoredSession::Matrix(session) => client.restore_session(session).await?,
             }
-            Ok(client)
+            return Ok(client);
         }
-    }
+    };
+    let session = StoredSession::of(&client).ok_or_else(|| anyhow!("no session after login"))?;
+    storage.set_secret(
+        &ctx.account,
+        secret_keys::MATRIX_SESSION,
+        &serde_json::to_string(&session)?,
+    )?;
+    storage.save_account(StoredAccount {
+        id: ctx.account.clone(),
+        protocol: Protocol::Matrix,
+        user_id: session.user_id().to_string(),
+        server: client.homeserver().to_string(),
+    })?;
+    Ok(client)
 }
 
 /// Signs in on the homeserver's web page (OAuth 2.0, MSC3861): registers
@@ -372,6 +383,8 @@ struct Session {
     sync: Arc<SyncService>,
     timelines: HashMap<ConversationId, OpenTimeline>,
     threads: HashMap<ConversationId, OpenThread>,
+    thread_list: Option<threads::List>,
+    grant: Option<qr_login::Grant>,
     encryption: EncryptionStatus,
     verification: Option<Flow>,
     /// A reset of the user's encryption identity waiting for the password
@@ -503,6 +516,8 @@ impl Session {
             sync: Arc::new(sync),
             timelines: HashMap::new(),
             threads: HashMap::new(),
+            thread_list: None,
+            grant: None,
             encryption: EncryptionStatus::default(),
             verification: None,
             reset: None,
@@ -522,8 +537,13 @@ impl Session {
             .map(|u| u.to_string())
             .unwrap_or_default();
         events.send(BackendEvent::LoggedIn { user_id });
+        if self.client.oauth().full_session().is_some() {
+            events.send(BackendEvent::CanGrantLogin);
+        }
         events.send(BackendEvent::Status("Syncing…".into()));
 
+        let mut updates = self.client.subscribe_to_all_room_updates();
+        let mut unread = threads::Unread::restore(&self.client).await;
         self.sync.start().await;
         let mut sync_state = self.sync.state();
         let mut session_changes = self.client.subscribe_to_session_changes();
@@ -560,6 +580,26 @@ impl Session {
         let mut rules_open = true;
         loop {
             tokio::select! {
+                update = updates.recv() => {
+                    match update {
+                        Ok(update) => {
+                            for (room, changes) in update.joined {
+                                for event in changes.timeline.events {
+                                    if let Some(root) = matrix_sdk_common::serde_helpers::extract_thread_root(event.raw()) {
+                                        unread.watch(&self.client, &room, root).await;
+                                    }
+                                }
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        Err(e) => log::warn!("thread updates: {e}"),
+                    }
+                }
+                Some(change) = unread.changes.next(), if !unread.changes.is_empty() => {
+                    if unread.apply(&self.client, change).await {
+                        events.send(BackendEvent::ConversationsReset(conversations(&rooms, &invites, &peers, &levels, &unread)));
+                    }
+                }
                 diffs = room_stream.next() => {
                     let Some(diffs) = diffs else { break };
                     for diff in diffs {
@@ -584,7 +624,7 @@ impl Session {
                         .filter(|id| !levels.contains_key(id))
                         .collect();
                     levels.extend(notify::levels(&self.notify_settings, &unknown).await);
-                    if !events.send(BackendEvent::ConversationsReset(conversations(&rooms, &invites, &peers, &levels))) {
+                    if !events.send(BackendEvent::ConversationsReset(conversations(&rooms, &invites, &peers, &levels, &unread))) {
                         break;
                     }
                     // A name, topic or power level of an open room may have
@@ -603,7 +643,7 @@ impl Session {
                     }
                     let listed: Vec<OwnedRoomId> = rooms.iter().map(|r| r.room_id().to_owned()).collect();
                     levels = notify::levels(&self.notify_settings, &listed).await;
-                    events.send(BackendEvent::ConversationsReset(conversations(&rooms, &invites, &peers, &levels)));
+                    events.send(BackendEvent::ConversationsReset(conversations(&rooms, &invites, &peers, &levels, &unread)));
                 }
                 Some(updates) = identity_updates.next() => {
                     let mut listed = false;
@@ -614,7 +654,7 @@ impl Session {
                         }
                     }
                     if listed {
-                        events.send(BackendEvent::ConversationsReset(conversations(&rooms, &invites, &peers, &levels)));
+                        events.send(BackendEvent::ConversationsReset(conversations(&rooms, &invites, &peers, &levels, &unread)));
                     }
                 }
                 state = loading.next(), if !loaded => {
@@ -709,6 +749,7 @@ impl Session {
             BackendCommand::OpenConversation(id) => self.open(id).await?,
             BackendCommand::CloseConversation(id) => {
                 self.open_invites.remove(&id);
+                self.thread_list = None;
                 self.close_thread(&id);
                 if let Some(open) = self.timelines.remove(&id) {
                     open.task.abort();
@@ -739,6 +780,7 @@ impl Session {
             BackendCommand::LeaveConversation(id) => {
                 let room = self.room(&id)?;
                 self.open_invites.remove(&id);
+                self.thread_list = None;
                 self.close_thread(&id);
                 if let Some(open) = self.timelines.remove(&id) {
                     open.task.abort();
@@ -955,7 +997,30 @@ impl Session {
                     exhausted,
                 ));
             }
+            BackendCommand::CloseThreadList(id) => {
+                if self
+                    .thread_list
+                    .as_ref()
+                    .is_some_and(|list| list.conversation == id)
+                {
+                    self.thread_list = None;
+                }
+            }
+            BackendCommand::ListThreads { conversation, more } => {
+                if let Some(list) = &self.thread_list
+                    && more
+                    && list.conversation == conversation
+                {
+                    list.more();
+                } else {
+                    self.thread_list = Some(threads::List::start(
+                        self.room(&conversation)?,
+                        self.ctx.events.clone(),
+                    ));
+                }
+            }
             BackendCommand::OpenThread { conversation, root } => {
+                self.thread_list = None;
                 self.open_thread(conversation, root).await?;
             }
             BackendCommand::CloseThread(id) => self.close_thread(&id),
@@ -1065,6 +1130,20 @@ impl Session {
                         .await?;
                 }
             }
+            BackendCommand::GrantLogin(action) => match action {
+                conflux_core::GrantAction::Start => {
+                    self.grant = Some(qr_login::Grant::start(
+                        self.client.clone(),
+                        self.ctx.events.clone(),
+                    ));
+                }
+                conflux_core::GrantAction::Cancel => self.grant = None,
+                action => {
+                    if let Some(grant) = &self.grant {
+                        grant.respond(action);
+                    }
+                }
+            },
             BackendCommand::ScannedQr(bytes) => {
                 let flow = self
                     .verification
@@ -1418,6 +1497,7 @@ impl Session {
     }
 
     async fn logout(mut self) {
+        self.grant = None;
         self.cancel_verification("Verification cancelled.").await;
         for handler in &self.incoming_handlers {
             self.client.remove_event_handler(handler.clone());
@@ -1434,6 +1514,7 @@ impl Session {
     }
 
     async fn shutdown(mut self) {
+        self.grant = None;
         if let Some(flow) = self.verification.take() {
             flow.task.abort();
         }
@@ -1498,12 +1579,7 @@ impl Session {
             return Ok(());
         }
         self.close_thread(&conversation);
-        let main = self.timeline(&conversation).await?;
-        let first = find_event(&main, &root).await?;
-        let thread_id = first
-            .event_id()
-            .ok_or_else(|| anyhow!("that message is still sending; reply once it is sent"))?
-            .to_owned();
+        let thread_id = OwnedEventId::try_from(root.as_str())?;
         let room = self.room(&conversation)?;
         let own = self
             .client
@@ -1594,6 +1670,7 @@ fn conversations(
     invites: &HashMap<OwnedRoomId, convert::InviteInfo>,
     peers: &HashMap<OwnedUserId, Option<IdentityTrust>>,
     levels: &HashMap<OwnedRoomId, NotifyLevel>,
+    unread: &threads::Unread,
 ) -> Vec<Conversation> {
     rooms
         .iter()
@@ -1605,6 +1682,7 @@ fn conversations(
                 invites.get(room.room_id()),
                 peer.as_ref().map(|(user, trust)| (user.as_ref(), *trust)),
             );
+            unread.include(room.room_id(), &mut conversation);
             conversation.notify = levels.get(room.room_id()).copied().unwrap_or_default();
             conversation
         })

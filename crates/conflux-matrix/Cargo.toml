@@ -18,10 +18,12 @@ tokio.workspace = true
 matrix-sdk = { workspace = true, features = ["e2e-encryption", "qrcode", "automatic-room-key-forwarding", "sqlite", "bundled-sqlite", "rustls-aws-lc-rs", "markdown", "local-server"] }
 matrix-sdk-ui = { workspace = true, features = ["rustls-aws-lc-rs"] }
 # For `IdentityState`, which matrix-sdk does not re-export.
+matrix-sdk-common = { version = "0.20", default-features = false }
 matrix-sdk-crypto = { version = "0.20", default-features = false }
 eyeball-im = "0.9.1"
 getrandom = "0.3"
 mime = "0.3"
+qrcode = { version = "0.14", default-features = false }
 
 [dev-dependencies]
 async-channel.workspace = true

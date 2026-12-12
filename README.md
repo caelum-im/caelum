@@ -25,6 +25,11 @@ and Android. Written in Rust with [GPUI](https://www.gpui.rs/),
 - **Matrix:**
   - Password login, or signing in with the browser on servers that use
     OAuth 2.0 (the Matrix Authentication Service, MSC3861).
+  - QR sign-in (MSC4108) on servers with OAuth device authorization. On
+    Android, choose **Sign in with a QR code** and scan the code on your
+    signed-in device. Enter the two digits there and approve the sign-in.
+    A verified Conflux device with recovery enabled can also show the
+    code from the key button.
   - Simplified Sliding Sync (MSC4186) room list.
   - Timelines with scroll-back.
   - Start direct chats by user ID, join rooms by alias or ID, and accept
@@ -43,7 +48,9 @@ and Android. Written in Rust with [GPUI](https://www.gpui.rs/),
   - Threads (MSC3440): replies in a thread stay out of the room's
     timeline, and the message that starts one shows how many replies it
     has and the latest. Tapping that, or a message's Thread action, opens
-    the thread, where everything sent goes into it.
+    the thread, where everything sent goes into it. The double speech
+    bubble in the room header lists its threads. Unread replies count
+    toward the room total, and a reply notification opens its thread.
   - Read receipts, shown as ticks on your messages, and typing
     notifications.
   - End-to-end encrypted rooms through matrix-sdk, with an encrypted SQLite
@@ -59,6 +66,9 @@ and Android. Written in Rust with [GPUI](https://www.gpui.rs/),
     in a direct chat's header. Conflux warns when someone in a chat resets
     their identity, and offers to verify again someone you had verified.
 - **XMPP:**
+  - Automatic discovery of STARTTLS and direct TLS (XEP-0368). Leave
+    Server blank for discovery, enter `host[:port]` for STARTTLS (default
+    5222), or `xmpps://host[:port]` for direct TLS (default 5223).
   - Roster, with each contact's availability. Add contacts with the
     person icon, and accept or decline requests from others in their chat.
     Rename or remove a contact from the details in their chat's header.
@@ -323,7 +333,8 @@ SSL_CERT_FILE=/path/to/test-ca.pem CONFLUX_TEST_XMPP=127.0.0.1:5222 \
   cargo test -p conflux-xmpp --test xmpp_live -- --ignored
 ```
 
-The server listens on loopback only (5222 for XMPP, 5443 for its HTTP API
+For the same tests over direct TLS, set `CONFLUX_TEST_XMPP=xmpps://127.0.0.1:5223`.
+The server listens on loopback only (5222 for STARTTLS, 5223 for direct TLS, 5443 for its HTTP API
 and uploads, 5347 for the push test's app server, the component
 `push.localhost`).
 
@@ -366,9 +377,6 @@ that expects a refusal there.
   verifying Conflux on a computer with another device that has no camera
   means comparing emojis. A recovery passphrase cannot be chosen; Conflux
   makes a recovery key.
-- **Matrix threads:** replies in threads do not count towards a room's
-  unread messages, and their notifications open the room rather than the
-  thread. There is no list of a room's threads.
 - **XMPP:** public rooms cannot be encrypted, as OMEMO needs to know every
   member. A room's configuration beyond its name and privacy, and who
   is a moderator or banned, cannot be changed from Conflux. Contacts'

@@ -181,16 +181,17 @@ impl ConfluxApp {
         if let Some(opened) = hooks.notification_opened.clone() {
             cx.spawn_in(window, async move |this, cx| {
                 while let Ok(tag) = opened.recv().await {
-                    let Some((account, conversation)) = crate::parse_notification_tag(&tag) else {
+                    let Some((account, conversation, thread)) = crate::parse_notification_tag(&tag)
+                    else {
                         continue;
                     };
                     let alive = this.update_in(cx, |this, window, cx| {
-                        this.show_security = false;
-                        this.show_notify = false;
-                        this.show_details = false;
+                        this.leave_timeline(window, cx);
+                        this.clear_conversation_ui();
                         this.chat.update(cx, |chat, cx| {
-                            chat.notification_opened(account, conversation, cx)
+                            chat.notification_opened(account, conversation, thread, cx)
                         });
+                        this.sync_timeline(cx);
                         window.activate_window();
                     });
                     if alive.is_err() {
@@ -258,13 +259,20 @@ impl ConfluxApp {
                 ChatEvent::LoginFailed(_) | ChatEvent::ContinueInBrowser(_) => {}
                 ChatEvent::Notify(account, notification) => {
                     if let Some(notifier) = this.hooks.notifier.clone() {
-                        let tag = crate::notification_tag(account, &notification.conversation);
+                        let tag = crate::notification_tag(
+                            account,
+                            &notification.conversation,
+                            notification.thread.as_deref(),
+                        );
                         notifier.show(&tag, notification, cx);
                     }
                 }
-                ChatEvent::DismissNotification(account, conversation) => {
+                ChatEvent::DismissNotification(account, conversation, thread) => {
                     if let Some(notifier) = this.hooks.notifier.clone() {
-                        notifier.dismiss(&crate::notification_tag(account, conversation), cx);
+                        notifier.dismiss(
+                            &crate::notification_tag(account, conversation, thread.as_deref()),
+                            cx,
+                        );
                     }
                 }
                 ChatEvent::Saved(path) => this.saved(path.clone(), cx),
@@ -2408,7 +2416,10 @@ impl ConfluxApp {
                 .render_placeholder(palette, "Select a conversation.")
                 .into_any_element();
         };
-        let timeline = account.timelines.get(&conversation.id);
+        if let Some(list) = &chat.thread_list {
+            return self.render_threads(&conversation, list, palette, cx);
+        }
+        let timeline = chat.active_timeline();
         let loading = timeline.is_some_and(|t| t.loading_older);
         let at_start = timeline.is_some_and(|t| t.at_start);
         let empty = timeline.is_none_or(|t| t.is_empty());
@@ -2687,6 +2698,29 @@ impl ConfluxApp {
                             }),
                         ))
                     })
+                    .when(
+                        protocol.features().threads && !in_thread && invited.is_none(),
+                        |d| {
+                            d.child(icon_button_in(
+                                "threads",
+                                Icon::MessagesSquare,
+                                18.,
+                                if conversation.thread_unread.is_empty() {
+                                    palette.muted_foreground
+                                } else {
+                                    palette.primary
+                                },
+                                "Threads",
+                                palette,
+                                cx.listener(|this, _, window, cx| {
+                                    this.leave_timeline(window, cx);
+                                    this.clear_conversation_ui();
+                                    this.chat
+                                        .update(cx, |chat, cx| chat.list_threads(false, cx));
+                                }),
+                            ))
+                        },
+                    )
                     .when(invited.is_none(), |d| {
                         let glyph = match conversation.notify {
                             NotifyLevel::Off => Icon::BellOff,
@@ -2905,6 +2939,161 @@ impl ConfluxApp {
             .into_any_element()
     }
 
+    fn render_threads(
+        &self,
+        conversation: &Conversation,
+        list: &crate::state::ThreadList,
+        palette: &Palette,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let hover = palette.accent;
+        let entries = list
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(ix, entry)| {
+                let root = entry.root.clone();
+                let replies = match entry.summary.replies {
+                    1 => "1 reply".to_string(),
+                    n => format!("{n} replies"),
+                };
+                Button::new(("thread-entry", ix))
+                    .accessibility_label(format!("{} · {} · {replies}", entry.sender, entry.body))
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap_1()
+                    .p_3()
+                    .border_b_1()
+                    .border_color(palette.border)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_thread(root.clone(), window, cx)
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .w_full()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .truncate()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(entry.sender.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.muted_foreground)
+                                    .child(replies),
+                            )
+                            .when_some(conversation.thread_unread.get(&entry.root), |d, n| {
+                                d.child(badge(
+                                    n.to_string(),
+                                    palette.primary,
+                                    palette.primary_foreground,
+                                ))
+                            }),
+                    )
+                    .child(div().truncate().w_full().child(entry.body.clone()))
+                    .when_some(entry.summary.latest.as_ref(), |d, (sender, body)| {
+                        d.child(
+                            div()
+                                .truncate()
+                                .w_full()
+                                .text_sm()
+                                .text_color(palette.muted_foreground)
+                                .child(format!("{sender} · {body}")),
+                        )
+                    })
+            })
+            .collect::<Vec<_>>();
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(palette.background)
+            .text_color(palette.foreground)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .h(px(56.))
+                    .px_3()
+                    .flex_none()
+                    .border_b_1()
+                    .border_color(palette.border)
+                    .child(icon_button(
+                        "back",
+                        Icon::ArrowLeft,
+                        "Back to the conversation",
+                        palette,
+                        cx.listener(|this, _, window, cx| this.close_thread(window, cx)),
+                    ))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Threads"))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_sm()
+                            .text_color(palette.muted_foreground)
+                            .child(conversation.name.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .id("thread-list")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .children(entries)
+                    .when(list.loading, |d| {
+                        d.child(div().p_4().child("Loading threads…"))
+                    })
+                    .when(
+                        list.entries.is_empty()
+                            && !list.loading
+                            && !list.more
+                            && list.error.is_none(),
+                        |d| {
+                            d.child(
+                                div().p_4().text_color(palette.muted_foreground).child(
+                                    "No threads yet. Choose Thread on a message to start one.",
+                                ),
+                            )
+                        },
+                    )
+                    .when_some(list.error.as_ref(), |d, _| {
+                        d.child(
+                            div()
+                                .p_4()
+                                .text_color(palette.destructive)
+                                .child("Couldn’t load threads."),
+                        )
+                    })
+                    .when(list.more && !list.loading, |d| {
+                        d.child(div().p_3().child(button(
+                            "more-threads",
+                            if list.error.is_some() {
+                                "Try again"
+                            } else {
+                                "Load more threads"
+                            },
+                            ButtonKind::Secondary,
+                            palette,
+                            cx.listener(|this, _, _, cx| {
+                                this.chat.update(cx, |chat, cx| chat.list_threads(true, cx));
+                            }),
+                        )))
+                    }),
+            )
+            .into_any_element()
+    }
+
     fn render_message(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let palette = Palette::get(cx);
         let Some(message) = self.shown.get(ix) else {
@@ -2965,7 +3154,10 @@ impl ConfluxApp {
             .thread
             .as_ref()
             .filter(|_| features.threads && !in_thread)
-            .map(|summary| self.render_thread_summary(message, summary, &palette, cx));
+            .zip(message.event_id.as_ref())
+            .map(|(summary, root)| {
+                self.render_thread_summary(message, root.clone(), summary, &palette, cx)
+            });
         let actions = selected.then(|| self.render_actions(message, features, &palette, cx));
         let reply = message.reply_to.clone().map(|reply| {
             div()
@@ -3080,6 +3272,7 @@ impl ConfluxApp {
     fn render_thread_summary(
         &self,
         message: &Message,
+        root: String,
         summary: &ThreadSummary,
         palette: &Palette,
         cx: &mut Context<Self>,
@@ -3088,7 +3281,6 @@ impl ConfluxApp {
             1 => "1 reply".to_owned(),
             n => format!("{n} replies"),
         };
-        let root = message.id.clone();
         let hover = palette.accent;
         div()
             .flex()
@@ -3463,8 +3655,11 @@ impl ConfluxApp {
             message.state,
             MessageState::Sent | MessageState::Delivered | MessageState::Read
         );
-        if features.threads && sent && self.chat.read(cx).thread.is_none() {
-            let root = message.id.clone();
+        if features.threads
+            && sent
+            && self.chat.read(cx).thread.is_none()
+            && let Some(root) = message.event_id.clone()
+        {
             row = row.child(
                 action_chip(
                     format!("reply-in-thread-{}", message.id),

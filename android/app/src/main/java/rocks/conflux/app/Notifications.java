@@ -11,7 +11,7 @@ import android.service.notification.StatusBarNotification;
 import android.util.Log;
 
 /**
- * Message notifications, one per conversation under its tag. Called from
+ * Message notifications, one per conversation or thread under its tag. Called from
  * Rust on any thread.
  */
 public final class Notifications {
@@ -36,7 +36,7 @@ public final class Notifications {
         Intent open = new Intent(context, ConfluxActivity.class)
                 .putExtra(EXTRA_TAG, tag)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-        // One pending intent per conversation, each with its own tag.
+        // One pending intent per conversation or thread, each with its own tag.
         PendingIntent pending = PendingIntent.getActivity(context, tag.hashCode(), open,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         Notification notification = new Notification.Builder(context, MESSAGES)

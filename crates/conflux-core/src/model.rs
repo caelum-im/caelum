@@ -123,7 +123,10 @@ pub struct Conversation {
     pub id: ConversationId,
     pub name: String,
     pub kind: ConversationKind,
+    /// Includes unread thread replies.
     pub unread: u64,
+    /// The part of unread belonging to each Matrix thread, keyed by root event ID.
+    pub thread_unread: std::collections::HashMap<String, u64>,
     pub last_message: Option<String>,
     /// Milliseconds since the Unix epoch of the latest activity, for sorting.
     pub last_activity_ms: Option<i64>,
@@ -187,6 +190,8 @@ pub struct PushKeys {
 /// contact request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notification {
+    /// Event ID of the Matrix thread to open, if this is a reply.
+    pub thread: Option<String>,
     pub conversation: ConversationId,
     /// The conversation's name.
     pub title: String,
@@ -218,6 +223,7 @@ impl Notification {
         }
         Self {
             conversation,
+            thread: None,
             title: title.into(),
             sender,
             text,
@@ -322,6 +328,7 @@ impl Conversation {
             name: name.into(),
             kind,
             unread: 0,
+            thread_unread: Default::default(),
             last_message: None,
             last_activity_ms: None,
             encrypted: false,
@@ -424,6 +431,8 @@ pub struct Message {
     /// Unique within its conversation. Backends must keep it stable when a
     /// local echo becomes a remote event, so the UI can update in place.
     pub id: String,
+    /// Stable Matrix event ID, independent of the local timeline item ID.
+    pub event_id: Option<String>,
     pub sender_id: String,
     pub sender_name: String,
     pub body: String,
@@ -440,6 +449,15 @@ pub struct Message {
     pub attachment: Option<Attachment>,
     /// The thread of replies this message starts, if it has any.
     pub thread: Option<ThreadSummary>,
+}
+
+/// A thread in the room’s paginated directory.
+#[derive(Clone, Debug)]
+pub struct ThreadEntry {
+    pub root: String,
+    pub sender: String,
+    pub body: String,
+    pub summary: ThreadSummary,
 }
 
 /// A thread's replies, as its first message shows them.
@@ -587,6 +605,7 @@ impl Message {
         let sender_id = sender_id.into();
         Self {
             id: id.into(),
+            event_id: None,
             sender_name: sender_id.clone(),
             sender_id,
             body: body.into(),
@@ -602,6 +621,26 @@ impl Message {
             thread: None,
         }
     }
+}
+
+/// An already verified device granting a new Matrix login.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LoginGrant {
+    Waiting,
+    Show { width: usize, modules: Vec<bool> },
+    EnterCode,
+    Approve(String),
+    Transferring,
+    Done,
+    Failed(String),
+}
+
+#[derive(Debug, Clone)]
+pub enum GrantAction {
+    Start,
+    Check(u8),
+    Approved,
+    Cancel,
 }
 
 /// What the user typed into the login form.

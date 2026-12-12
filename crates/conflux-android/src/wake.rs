@@ -213,7 +213,7 @@ fn run(
                     event = events.recv() => match event {
                         Ok((account, BackendEvent::Notify(notification))) => {
                             let tag =
-                                conflux_ui::notification_tag(&account, &notification.conversation);
+                                conflux_ui::notification_tag(&account, &notification.conversation, notification.thread.as_deref());
                             crate::android::show_notification(&tag, &notification);
                         }
                         Ok((_, BackendEvent::Error(e) | BackendEvent::LoginFailed(e))) => {

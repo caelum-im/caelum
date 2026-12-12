@@ -25,6 +25,7 @@ pub enum Connection {
 /// Progress of a recovery step started from the UI.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum RecoveryTask {
+    Grant(conflux_core::LoginGrant),
     #[default]
     Idle,
     Unlocking,
@@ -53,6 +54,7 @@ pub struct Account {
     pub status: String,
     /// `true` from login start until the first `LoggedIn`.
     pub signing_in: bool,
+    pub can_grant_login: bool,
     pub conversations: ConversationList,
     pub timelines: Timelines,
     /// `None` until the backend reports it; XMPP never does yet.
@@ -100,7 +102,7 @@ pub enum ChatEvent {
     /// it has.
     Notify(AccountId, Notification),
     /// Remove the conversation's system notification: it was read.
-    DismissNotification(AccountId, ConversationId),
+    DismissNotification(AccountId, ConversationId, Option<String>),
     /// The account's pushes are signed with this key (VAPID), or none.
     PushKey(AccountId, Option<String>),
     /// A file the user asked to save is at this path.
@@ -150,9 +152,17 @@ impl Preview {
 
 /// A thread shown in place of the open conversation's timeline.
 pub struct OpenThread {
-    /// Its first message's id in the conversation's timeline.
+    /// The Matrix event ID of the thread root.
     pub root: String,
     pub timeline: Timeline,
+}
+
+#[derive(Default)]
+pub struct ThreadList {
+    pub entries: Vec<conflux_core::ThreadEntry>,
+    pub loading: bool,
+    pub more: bool,
+    pub error: Option<String>,
 }
 
 pub struct ChatState {
@@ -164,6 +174,7 @@ pub struct ChatState {
     pub active_conversation: Option<ConversationId>,
     /// The thread of the open conversation being read, if any.
     pub thread: Option<OpenThread>,
+    pub thread_list: Option<ThreadList>,
     pub error: Option<String>,
     /// Something done that the user may want to know, such as a saved file.
     pub notice: Option<String>,
@@ -174,11 +185,11 @@ pub struct ChatState {
     window_active: bool,
     /// A conversation the backend reported ready, which opens once it is
     /// listed.
-    open_when_listed: Option<(AccountId, ConversationId)>,
+    open_when_listed: Option<(AccountId, ConversationId, Option<String>)>,
     /// Image previews of the open conversation's messages, by message id.
     previews: HashMap<String, Preview>,
     /// Conversations with a system notification showing.
-    notified: HashSet<(AccountId, ConversationId)>,
+    notified: HashSet<(AccountId, ConversationId, Option<String>)>,
     /// The platform scans QR codes (see [`ChatState::with_camera`]).
     can_scan_qr: bool,
     _pump: Task<()>,
@@ -223,6 +234,7 @@ impl ChatState {
             active_account: None,
             active_conversation: None,
             thread: None,
+            thread_list: None,
             error: None,
             notice: None,
             marked_read: None,
@@ -312,6 +324,17 @@ impl ChatState {
         cx.notify();
     }
 
+    pub fn sign_in_with_qr(&mut self, code: Vec<u8>, cx: &mut Context<Self>) {
+        let id = AccountId::generate(Protocol::Matrix);
+        self.start(
+            id,
+            Protocol::Matrix,
+            String::new(),
+            StartMode::QrLogin(code),
+        );
+        cx.notify();
+    }
+
     /// Stops the sign-in in progress, if any.
     pub fn cancel_sign_in(&mut self, cx: &mut Context<Self>) {
         let pending: Vec<AccountId> = self
@@ -330,7 +353,7 @@ impl ChatState {
     }
 
     fn start(&mut self, id: AccountId, protocol: Protocol, user_id: String, mode: StartMode) {
-        let signing_in = matches!(mode, StartMode::Login(_));
+        let signing_in = !matches!(mode, StartMode::Restore);
         let (handle, mut ctx) =
             account_channels(id.clone(), mode, self.events.clone(), self.storage.clone());
         ctx.can_scan_qr = self.can_scan_qr;
@@ -348,6 +371,7 @@ impl ChatState {
             conversations: ConversationList::default(),
             timelines: Timelines::default(),
             encryption: None,
+            can_grant_login: false,
             verification: None,
             verification_with: VerificationPeer::OwnDevice,
             recovery: RecoveryTask::Idle,
@@ -387,9 +411,26 @@ impl ChatState {
         }
     }
 
+    pub fn list_threads(&mut self, more: bool, cx: &mut Context<Self>) {
+        if more
+            && self
+                .thread_list
+                .as_ref()
+                .is_none_or(|list| list.loading || !list.more)
+        {
+            return;
+        }
+        self.send_to_open(|conversation| BackendCommand::ListThreads { conversation, more });
+        let list = self.thread_list.get_or_insert_default();
+        list.loading = true;
+        list.error = None;
+        cx.notify();
+    }
+
     /// Shows the thread the message `root` starts (or would start) in
     /// place of the conversation's timeline.
     pub fn open_thread(&mut self, root: String, cx: &mut Context<Self>) {
+        self.thread_list = None;
         if self.thread.as_ref().is_some_and(|t| t.root == root) {
             return;
         }
@@ -410,6 +451,9 @@ impl ChatState {
         account.send(BackendCommand::LoadOlderInThread(conversation.clone()));
         let mut timeline = Timeline::default();
         timeline.loading_older = true;
+        if self.window_active {
+            self.dismiss_notification(&account_id, &conversation, Some(root.clone()), cx);
+        }
         self.thread = Some(OpenThread { root, timeline });
         self.marked_read = None;
         self.previews.clear();
@@ -423,7 +467,9 @@ impl ChatState {
 
     /// Back from the open thread to its conversation.
     pub fn close_thread(&mut self, cx: &mut Context<Self>) {
-        if self.thread.take().is_none() {
+        let list_open = self.thread_list.take().is_some();
+        let thread_open = self.thread.take().is_some();
+        if !list_open && !thread_open {
             return;
         }
         let (Some(account_id), Some(conversation)) = (
@@ -432,16 +478,23 @@ impl ChatState {
         ) else {
             return;
         };
-        if let Some(account) = self.account(&account_id) {
-            account.send(BackendCommand::CloseThread(conversation.clone()));
+        if list_open {
+            self.send_to_open(BackendCommand::CloseThreadList);
         }
-        self.marked_read = None;
-        self.previews.clear();
-        cx.emit(ChatEvent::TimelineChanged(
-            account_id.clone(),
-            conversation.clone(),
-        ));
-        self.request_previews(&account_id, &conversation);
+        if thread_open {
+            self.send_to_open(BackendCommand::CloseThread);
+            self.marked_read = None;
+            self.previews.clear();
+            cx.emit(ChatEvent::TimelineChanged(
+                account_id.clone(),
+                conversation.clone(),
+            ));
+            self.request_previews(&account_id, &conversation);
+        }
+        self.mark_new_messages_read(&account_id, &conversation);
+        if self.window_active {
+            self.dismiss_notification(&account_id, &conversation, None, cx);
+        }
         cx.notify();
     }
 
@@ -460,6 +513,7 @@ impl ChatState {
 
     pub fn open_conversation(&mut self, conversation: ConversationId, cx: &mut Context<Self>) {
         if self.active_conversation.as_ref() == Some(&conversation) {
+            self.close_thread(cx);
             return;
         }
         self.close_conversation(cx);
@@ -482,9 +536,8 @@ impl ChatState {
             timeline.loading_older = true;
             account.send(BackendCommand::LoadOlder(conversation.clone()));
         }
-        if let Some(c) = account.conversations.get(&conversation).cloned() {
-            let mut c = c;
-            c.unread = 0;
+        if window_active && let Some(mut c) = account.conversations.get(&conversation).cloned() {
+            c.unread = c.thread_unread.values().sum();
             account.conversations.upsert(c);
         }
         // Unless the window has focus, the conversation is marked read
@@ -498,7 +551,7 @@ impl ChatState {
         self.active_conversation = Some(conversation.clone());
         self.request_previews(&account_id, &conversation);
         if let Some((account, conversation)) = shown {
-            self.dismiss_notification(&account, &conversation, cx);
+            self.dismiss_notification(&account, &conversation, None, cx);
         }
         cx.emit(ChatEvent::TimelineChanged(account_id, conversation));
         cx.notify();
@@ -516,15 +569,17 @@ impl ChatState {
         &mut self,
         account: AccountId,
         conversation: ConversationId,
+        thread: Option<String>,
         cx: &mut Context<Self>,
     ) {
         if self.account(&account).is_none() {
             return;
         }
         if self.active_account.as_ref() != Some(&account) {
-            self.select_account(account, cx);
+            self.select_account(account.clone(), cx);
         }
-        self.open_conversation(conversation, cx);
+        self.open_when_listed = Some((account, conversation, thread));
+        self.open_ready_conversation(cx);
     }
 
     /// Chooses what in the open conversation notifies the user.
@@ -539,12 +594,17 @@ impl ChatState {
     fn notify(&mut self, account: AccountId, notification: Notification, cx: &mut Context<Self>) {
         let in_front = self.window_active
             && self.active_account.as_ref() == Some(&account)
-            && self.active_conversation.as_ref() == Some(&notification.conversation);
+            && self.active_conversation.as_ref() == Some(&notification.conversation)
+            && self.thread_list.is_none()
+            && self.thread_root() == notification.thread;
         if in_front {
             return;
         }
-        self.notified
-            .insert((account.clone(), notification.conversation.clone()));
+        self.notified.insert((
+            account.clone(),
+            notification.conversation.clone(),
+            notification.thread.clone(),
+        ));
         cx.emit(ChatEvent::Notify(account, notification));
     }
 
@@ -552,22 +612,22 @@ impl ChatState {
         &mut self,
         account: &AccountId,
         conversation: &ConversationId,
+        thread: Option<String>,
         cx: &mut Context<Self>,
     ) {
         if self
             .notified
-            .remove(&(account.clone(), conversation.clone()))
+            .remove(&(account.clone(), conversation.clone(), thread.clone()))
         {
             cx.emit(ChatEvent::DismissNotification(
                 account.clone(),
                 conversation.clone(),
+                thread,
             ));
         }
     }
 
-    /// The conversations with a notification showing, which the platform
-    /// should remove as the app quits.
-    pub fn take_notified(&mut self) -> Vec<(AccountId, ConversationId)> {
+    pub fn take_notified(&mut self) -> Vec<(AccountId, ConversationId, Option<String>)> {
         self.notified.drain().collect()
     }
 
@@ -575,6 +635,7 @@ impl ChatState {
         self.set_typing(false);
         // The backend closes the thread with its conversation.
         self.thread = None;
+        self.thread_list = None;
         if let (Some(conversation), Some(account)) =
             (self.active_conversation.take(), self.active())
         {
@@ -836,14 +897,15 @@ impl ChatState {
             self.active_conversation.clone(),
         ) {
             self.mark_new_messages_read(&account, &conversation);
-            if active {
-                self.dismiss_notification(&account, &conversation, cx);
+            if active && self.thread_list.is_none() {
+                self.dismiss_notification(&account, &conversation, self.thread_root(), cx);
             }
         }
     }
 
     fn mark_new_messages_read(&mut self, account: &AccountId, conversation: &ConversationId) {
         if !self.window_active
+            || self.thread_list.is_some()
             || self.active_account.as_ref() != Some(account)
             || self.active_conversation.as_ref() != Some(conversation)
         {
@@ -933,7 +995,7 @@ impl ChatState {
     /// Opens the conversation the backend reported ready, once it is listed
     /// and its account is the active one.
     fn open_ready_conversation(&mut self, cx: &mut Context<Self>) {
-        let Some((account_id, conversation)) = self.open_when_listed.clone() else {
+        let Some((account_id, conversation, thread)) = self.open_when_listed.clone() else {
             return;
         };
         let listed = self
@@ -944,7 +1006,14 @@ impl ChatState {
         }
         self.open_when_listed = None;
         if self.active_account.as_ref() == Some(&account_id) {
-            self.open_conversation(conversation, cx);
+            if self.active_conversation.as_ref() != Some(&conversation) {
+                self.open_conversation(conversation, cx);
+            }
+            if let Some(root) = thread {
+                self.open_thread(root, cx);
+            } else {
+                self.close_thread(cx);
+            }
         }
     }
 
@@ -1046,8 +1115,28 @@ impl ChatState {
         );
     }
 
+    pub fn login_grant(
+        &mut self,
+        account: &AccountId,
+        action: conflux_core::GrantAction,
+        cx: &mut Context<Self>,
+    ) {
+        self.command(
+            account,
+            Some(BackendCommand::GrantLogin(action)),
+            |a| a.recovery = RecoveryTask::Grant(conflux_core::LoginGrant::Waiting),
+            cx,
+        );
+    }
+
     pub fn clear_recovery(&mut self, account: &AccountId, cx: &mut Context<Self>) {
-        self.command(account, None, |a| a.recovery = RecoveryTask::Idle, cx);
+        let cancel = self
+            .account(account)
+            .is_some_and(|a| matches!(a.recovery, RecoveryTask::Grant(_)))
+            .then_some(BackendCommand::GrantLogin(
+                conflux_core::GrantAction::Cancel,
+            ));
+        self.command(account, cancel, |a| a.recovery = RecoveryTask::Idle, cx);
     }
 
     pub fn start_verification(&mut self, account: &AccountId, cx: &mut Context<Self>) {
@@ -1234,6 +1323,7 @@ impl ChatState {
             conversations: ConversationList::default(),
             timelines: Timelines::default(),
             encryption: None,
+            can_grant_login: false,
             verification: None,
             verification_with: VerificationPeer::OwnDevice,
             recovery: RecoveryTask::Idle,
@@ -1255,15 +1345,16 @@ impl ChatState {
     }
 
     fn remove_account(&mut self, id: &AccountId, cx: &mut Context<Self>) {
-        let notified: Vec<ConversationId> = self
-            .notified
-            .iter()
-            .filter(|(account, _)| account == id)
-            .map(|(_, conversation)| conversation.clone())
-            .collect();
-        for conversation in notified {
-            self.dismiss_notification(id, &conversation, cx);
-        }
+        self.notified.retain(|(account, conversation, thread)| {
+            if account == id {
+                cx.emit(ChatEvent::DismissNotification(
+                    account.clone(),
+                    conversation.clone(),
+                    thread.clone(),
+                ));
+            }
+            account != id
+        });
         self.accounts.retain(|a| &a.id != id);
         if self.active_account.as_ref() == Some(id) {
             let next = self.signed_in().next().map(|a| a.id.clone());
@@ -1279,6 +1370,12 @@ impl ChatState {
             return;
         };
         match event {
+            BackendEvent::CanGrantLogin => account.can_grant_login = true,
+            BackendEvent::LoginGrant(stage) => {
+                if matches!(account.recovery, RecoveryTask::Grant(_)) {
+                    account.recovery = RecoveryTask::Grant(stage);
+                }
+            }
             BackendEvent::Status(status) => {
                 // An empty status means connected and up to date.
                 if status.is_empty() && matches!(account.connection, Connection::Offline(_)) {
@@ -1291,8 +1388,8 @@ impl ChatState {
                 account.connection = Connection::Online;
                 if account.signing_in {
                     account.signing_in = false;
+                    self.close_conversation(cx);
                     self.active_account = Some(id.clone());
-                    self.active_conversation = None;
                     cx.emit(ChatEvent::LoginSucceeded(id));
                 }
             }
@@ -1316,25 +1413,25 @@ impl ChatState {
                 let invited = invited(account);
                 let read = read_since(account, &list);
                 account.conversations.reset(list);
-                for conversation in read {
-                    self.dismiss_notification(&id, &conversation, cx);
+                for (conversation, thread) in read {
+                    self.dismiss_notification(&id, &conversation, thread, cx);
                 }
                 self.joined_from_invites(&id, invited);
                 self.open_ready_conversation(cx);
             }
             BackendEvent::ConversationReady(conversation) => {
-                self.open_when_listed = Some((id.clone(), conversation));
+                self.open_when_listed = Some((id.clone(), conversation, None));
                 self.open_ready_conversation(cx);
             }
             BackendEvent::ConversationUpserted(mut conversation) => {
                 if is_active && active_conversation.as_ref() == Some(&conversation.id) {
-                    conversation.unread = 0;
+                    conversation.unread = conversation.thread_unread.values().sum();
                 }
                 let invited = invited(account);
                 let read = read_since(account, std::slice::from_ref(&conversation));
                 account.conversations.upsert(conversation);
-                for conversation in read {
-                    self.dismiss_notification(&id, &conversation, cx);
+                for (conversation, thread) in read {
+                    self.dismiss_notification(&id, &conversation, thread, cx);
                 }
                 self.joined_from_invites(&id, invited);
                 self.open_ready_conversation(cx);
@@ -1399,6 +1496,24 @@ impl ChatState {
                 conversation,
                 users,
             } => account.timelines.entry(conversation).typing = users,
+            BackendEvent::ThreadList {
+                conversation,
+                entries,
+                more,
+                error,
+            } => {
+                if is_active
+                    && active_conversation.as_ref() == Some(&conversation)
+                    && self.thread_list.is_some()
+                {
+                    self.thread_list = Some(ThreadList {
+                        entries,
+                        loading: false,
+                        more,
+                        error,
+                    });
+                }
+            }
             BackendEvent::ThreadReset {
                 conversation,
                 root,
@@ -1487,21 +1602,28 @@ impl ChatState {
     }
 }
 
-/// The account's conversations with an invitation not yet answered.
-/// Conversations in `updated` that had unread messages and have none now:
-/// read here or on another device.
-fn read_since(account: &Account, updated: &[conflux_core::Conversation]) -> Vec<ConversationId> {
-    updated
-        .iter()
-        .filter(|c| c.unread == 0)
-        .filter(|c| {
-            account
-                .conversations
-                .get(&c.id)
-                .is_some_and(|old| old.unread > 0)
-        })
-        .map(|c| c.id.clone())
-        .collect()
+/// Reading one thread elsewhere can leave the rest of its room unread.
+fn read_since(
+    account: &Account,
+    updated: &[conflux_core::Conversation],
+) -> Vec<(ConversationId, Option<String>)> {
+    let mut read = Vec::new();
+    for c in updated {
+        let Some(old) = account.conversations.get(&c.id) else {
+            continue;
+        };
+        if c.unread == c.thread_unread.values().sum::<u64>()
+            && old.unread > old.thread_unread.values().sum::<u64>()
+        {
+            read.push((c.id.clone(), None));
+        }
+        for root in old.thread_unread.keys() {
+            if !c.thread_unread.contains_key(root) {
+                read.push((c.id.clone(), Some(root.clone())));
+            }
+        }
+    }
+    read
 }
 
 fn invited(account: &Account) -> Vec<ConversationId> {
@@ -1684,7 +1806,7 @@ mod tests {
                 ChatEvent::Notify(_, n) => record
                     .borrow_mut()
                     .push(format!("show {}", n.conversation.0)),
-                ChatEvent::DismissNotification(_, c) => {
+                ChatEvent::DismissNotification(_, c, _) => {
                     record.borrow_mut().push(format!("dismiss {}", c.0))
                 }
                 _ => {}
@@ -1746,7 +1868,7 @@ mod tests {
         // Opening a notified chat with focus removes its notification.
         notify(cx, &romeo);
         chat.update(cx, |chat, cx| {
-            chat.notification_opened(id.clone(), romeo.clone(), cx)
+            chat.notification_opened(id.clone(), romeo.clone(), None, cx)
         });
         assert_eq!(
             take(),
@@ -1770,6 +1892,41 @@ mod tests {
             jid,
             conflux_core::ConversationKind::Direct,
         ))
+    }
+
+    #[gpui::test]
+    fn thread_notifications_survive_startup_and_follow_the_visible_timeline(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path(), false).unwrap();
+        let chat = cx.new(|cx| ChatState::new(storage, cx));
+        chat.update(cx, |chat, cx| {
+            let (id, commands) =
+                chat.add_offline_account(Protocol::Matrix, "@me:example.org", vec![], cx);
+            let room = ConversationId("!room:example.org".into());
+            let root = "$old".to_owned();
+            chat.set_window_active(true, cx);
+            chat.notification_opened(id.clone(), room.clone(), Some(root.clone()), cx);
+            assert!(chat.thread.is_none());
+            chat.apply(id.clone(), listed(&room.0), cx);
+            assert_eq!(chat.thread_root(), Some(root.clone()));
+            assert!(
+                std::iter::from_fn(|| commands.try_recv().ok()).any(
+                    |cmd| matches!(cmd, BackendCommand::OpenThread { root: r, .. } if r == root)
+                )
+            );
+            let mut reply = Notification::new(room.clone(), "Room", None, "reply", false);
+            reply.thread = Some(root.clone());
+            chat.notify(id.clone(), reply.clone(), cx);
+            assert!(chat.notified.is_empty());
+            chat.notification_opened(id.clone(), room.clone(), None, cx);
+            assert!(chat.thread.is_none());
+            chat.notify(id.clone(), reply, cx);
+            assert_eq!(chat.notified.len(), 1);
+            chat.open_thread(root, cx);
+            assert!(chat.notified.is_empty());
+        });
     }
 
     #[gpui::test]

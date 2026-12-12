@@ -145,6 +145,7 @@ pub fn message(item: &TimelineItem, own: &UserId) -> Option<Message> {
     let (kind, body, edited, attachment) = content(event.content())?;
     Some(Message {
         id: item.unique_id().0.clone(),
+        event_id: event.event_id().map(ToString::to_string),
         sender_id: event.sender().to_string(),
         sender_name: sender_name(event.sender(), event.sender_profile()),
         body,
@@ -444,6 +445,34 @@ pub fn media_request(msgtype: &MessageType, thumbnail: bool) -> Option<MediaRequ
         },
         MediaSource::Encrypted(_) => file(source.clone()),
     })
+}
+
+pub fn thread_entry(
+    item: &matrix_sdk_ui::timeline::thread_list_service::ThreadListItem,
+) -> conflux_core::ThreadEntry {
+    use matrix_sdk_ui::timeline::thread_list_service::ThreadListItemEvent;
+    let describe = |event: &ThreadListItemEvent| {
+        let body = event
+            .content
+            .as_ref()
+            .and_then(content)
+            .map(|(_, body, _, attachment)| match attachment {
+                Some(a) if body.is_empty() => a.summary(),
+                _ => body,
+            })
+            .unwrap_or_else(|| "Message".to_owned());
+        (sender_name(&event.sender, &event.sender_profile), body)
+    };
+    let (sender, body) = describe(&item.root_event);
+    conflux_core::ThreadEntry {
+        root: item.root_event.event_id.to_string(),
+        sender,
+        body,
+        summary: ThreadSummary {
+            replies: item.num_replies,
+            latest: item.latest_event.as_ref().map(describe),
+        },
+    }
 }
 
 #[cfg(test)]

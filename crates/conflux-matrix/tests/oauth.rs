@@ -1,7 +1,7 @@
 //! Signing in with the browser (OAuth 2.0, MSC3861) against a homeserver
 //! that delegates sign-in to the Matrix Authentication Service.
 //!
-//! Ignored by default. Run against Synapse with MAS, where a user exists:
+//! Live tests are ignored by default. Run against Synapse with MAS, where a user exists:
 //! `CONFLUX_TEST_OAUTH_HOMESERVER=http://localhost:8018 cargo test -p conflux-matrix --test oauth -- --ignored`.
 //! `CONFLUX_TEST_OAUTH_USER` and `CONFLUX_TEST_OAUTH_PASSWORD` name the user
 //! (default `oidcuser` and `conflux-test-password`). The refresh test waits
@@ -108,6 +108,34 @@ impl Conflux {
             .await
             .expect("backend did not stop")
             .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn invalid_or_cancelled_qr_sign_in_leaves_no_session() {
+    for cancel in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let id = AccountId::generate(Protocol::Matrix);
+        let app = Conflux::start(
+            dir.path(),
+            id.clone(),
+            StartMode::QrLogin(b"not a code".to_vec()),
+        );
+        if cancel {
+            app.handle.send(BackendCommand::Shutdown);
+        }
+        let reason = app
+            .expect("QR sign-in failure", |e| match e {
+                BackendEvent::LoginFailed(reason) => Some(reason.clone()),
+                _ => None,
+            })
+            .await;
+        assert_eq!(reason.contains("cancelled"), cancel, "{reason}");
+        assert!(!reason.contains("not a code"));
+        app.task.await.unwrap();
+        let storage = Storage::new(dir.path(), false).unwrap();
+        assert!(storage.load_accounts().is_empty());
+        assert!(storage.secret(&id, secret_keys::MATRIX_SESSION).is_none());
     }
 }
 

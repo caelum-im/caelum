@@ -1,5 +1,5 @@
 //! Reads QR codes from camera frames for `rocks.conflux.app.QrScanActivity`,
-//! which scans the code another device shows to verify it.
+//! which scans Matrix verification and sign-in codes.
 
 /// Reads a QR code from a frame's brightness: `height` rows of `width`
 /// pixels, each row starting `stride` bytes after the one before. Returns
@@ -148,6 +148,21 @@ mod tests {
         code.extend((0..=255u8).rev().take(70));
         let (luma, width, height, stride) = frame(&code, 64);
         assert_eq!(read(&luma, width, height, stride), Some(code));
+    }
+
+    #[test]
+    fn reads_a_sign_in_code_with_binary_key_and_urls() {
+        let mut bytes = b"MATRIX\x02\x04".to_vec();
+        bytes.extend((0..32).map(|i| (i * 17) as u8));
+        for field in [
+            "https://example.org/rendezvous/session",
+            "https://matrix.example.org/",
+        ] {
+            bytes.extend((field.len() as u16).to_be_bytes());
+            bytes.extend(field.as_bytes());
+        }
+        let (luma, width, height, stride) = frame(&bytes, 16);
+        assert_eq!(read(&luma, width, height, stride), Some(bytes));
     }
 
     #[test]

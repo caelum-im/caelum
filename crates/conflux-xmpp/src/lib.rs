@@ -32,7 +32,6 @@ use conflux_core::{
 };
 use futures_util::StreamExt as _;
 use tokio::sync::mpsc;
-use tokio_xmpp::connect::DnsConfig;
 use tokio_xmpp::jid::{BareJid, Jid};
 use tokio_xmpp::minidom::Element;
 use tokio_xmpp::minidom::rxml::xml_ncname;
@@ -243,6 +242,7 @@ impl Session {
                 request.server.trim().to_owned(),
                 request.password.clone(),
             ),
+            StartMode::QrLogin(_) => anyhow::bail!("QR sign-in is only available for Matrix"),
             StartMode::Restore => {
                 let account = ctx
                     .storage
@@ -263,7 +263,7 @@ impl Session {
         }
         let saved_session = match ctx.mode {
             StartMode::Restore => hibernate::take_saved(&ctx.storage, &ctx.account),
-            StartMode::Login(_) => None,
+            StartMode::Login(_) | StartMode::QrLogin(_) => None,
         };
         let resource = hibernate::resource(&ctx.account);
         let saved_stream = saved_session.as_ref().map(|s| s.stream.clone());
@@ -1915,6 +1915,7 @@ impl Session {
             | BackendCommand::ResetRecovery { .. }
             | BackendCommand::StartVerification
             | BackendCommand::VerifyWithEmojis
+            | BackendCommand::GrantLogin(_)
             | BackendCommand::ScannedQr(_)
             | BackendCommand::AcceptVerification
             | BackendCommand::ConfirmVerification(_)
@@ -1923,7 +1924,9 @@ impl Session {
             | BackendCommand::WithdrawVerification(_)
             | BackendCommand::AcceptIdentity(_) => {}
             // No threads here (see `Features`).
-            BackendCommand::OpenThread { .. }
+            BackendCommand::CloseThreadList(_)
+            | BackendCommand::ListThreads { .. }
+            | BackendCommand::OpenThread { .. }
             | BackendCommand::CloseThread(_)
             | BackendCommand::LoadOlderInThread(_) => {}
             BackendCommand::AnswerInvite {
@@ -2197,20 +2200,8 @@ fn connect(
     password: &str,
     saved: Option<connection::SavedStream>,
 ) -> Result<(Connection, mpsc::UnboundedReceiver<Attempt>)> {
-    let dns = if server.is_empty() {
-        DnsConfig::srv_default_client(own.domain().as_str())
-    } else {
-        let (host, port) = match server.rsplit_once(':') {
-            Some((host, port)) => match port.parse::<u16>() {
-                Ok(port) => (host, port),
-                Err(_) => (server, 5222),
-            },
-            None => (server, 5222),
-        };
-        DnsConfig::no_srv(host, port)
-    };
     set_tls_config();
-    let (connector, attempts) = ReportingConnector::new(dns);
+    let (connector, attempts) = ReportingConnector::new(server)?;
     let jid = own.with_resource_str(resource)?;
     let client = Connection::new(jid.into(), password.to_owned(), connector, saved);
     Ok((client, attempts))

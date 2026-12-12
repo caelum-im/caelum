@@ -45,7 +45,7 @@ pub type UrlOpener = Arc<dyn Fn(&str)>;
 /// entry, Windows AppUserModelID and notification source.
 pub const APP_ID: &str = "rocks.conflux.Conflux";
 
-/// Shows and removes system notifications. Each conversation has at most
+/// Shows and removes system notifications. Each conversation or thread has at most
 /// one, under its `tag`; activating it sends the tag back through
 /// [`PlatformHooks::notification_opened`].
 pub trait Notifier {
@@ -74,18 +74,26 @@ impl Notifier for GpuiNotifier {
     }
 }
 
-/// The tag of a conversation's notification.
-pub fn notification_tag(account: &AccountId, conversation: &ConversationId) -> String {
-    format!("{}\n{}", account.0, conversation.0)
+/// Keep two-part tags compatible with existing room notifications. A third
+/// field carries the thread through Android process death as well as live taps.
+pub fn notification_tag(
+    account: &AccountId,
+    conversation: &ConversationId,
+    thread: Option<&str>,
+) -> String {
+    let mut tag = format!("{}\n{}", account.0, conversation.0);
+    if let Some(root) = thread {
+        tag.push('\n');
+        tag.push_str(root);
+    }
+    tag
 }
 
-/// The account and conversation a notification tag names.
-pub fn parse_notification_tag(tag: &str) -> Option<(AccountId, ConversationId)> {
-    let (account, conversation) = tag.split_once('\n')?;
-    Some((
-        AccountId(account.to_owned()),
-        ConversationId(conversation.to_owned()),
-    ))
+pub fn parse_notification_tag(tag: &str) -> Option<(AccountId, ConversationId, Option<String>)> {
+    let mut fields = tag.splitn(3, '\n');
+    let account = AccountId(fields.next()?.to_owned());
+    let conversation = ConversationId(fields.next()?.to_owned());
+    Some((account, conversation, fields.next().map(str::to_owned)))
 }
 
 /// Callbacks into the platform layer. Desktop leaves them unset.
@@ -116,8 +124,7 @@ pub struct PlatformHooks {
     /// Opens a downloaded image, video or audio file in another app, where
     /// GPUI's `open_with_system` cannot (Android).
     pub open_file: Option<FileOpener>,
-    /// Scans QR codes with the camera, to verify devices by scanning the
-    /// code the other side shows (Android).
+    /// Scans Matrix sign-in and device verification codes with the camera (Android).
     pub qr_scanner: Option<QrScanner>,
 }
 
@@ -278,8 +285,11 @@ pub fn open_main_window(
         // Notifications would outlive the app that opens their chats.
         let notified = shutdown_chat.update(cx, |chat, _| chat.take_notified());
         if let Some(notifier) = &quit_hooks.notifier {
-            for (account, conversation) in notified {
-                notifier.dismiss(&notification_tag(&account, &conversation), cx);
+            for (account, conversation, thread) in notified {
+                notifier.dismiss(
+                    &notification_tag(&account, &conversation, thread.as_deref()),
+                    cx,
+                );
             }
         }
         quit_hooks.keep_alive(false);
@@ -306,8 +316,20 @@ mod tests {
     fn notification_tags_name_their_conversation() {
         let account = AccountId("xmpp-1".into());
         let conversation = ConversationId("room@conference.example.org".into());
-        let tag = notification_tag(&account, &conversation);
-        assert_eq!(parse_notification_tag(&tag), Some((account, conversation)));
+        let threaded = notification_tag(&account, &conversation, Some("$root:example.org"));
+        assert_eq!(
+            parse_notification_tag(&threaded),
+            Some((
+                account.clone(),
+                conversation.clone(),
+                Some("$root:example.org".into())
+            ))
+        );
+        let tag = notification_tag(&account, &conversation, None);
+        assert_eq!(
+            parse_notification_tag(&tag),
+            Some((account, conversation, None))
+        );
         assert_eq!(parse_notification_tag("no separator"), None);
     }
 }

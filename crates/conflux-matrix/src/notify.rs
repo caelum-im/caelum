@@ -128,13 +128,16 @@ pub async fn describe_event(
     let sender = member_name(room, event.sender()).await;
     let direct = room.direct_targets_length() > 0;
     let title = room_name(room).unwrap_or_else(|| sender.clone());
-    Some(Notification::new(
+    let mut notification = Notification::new(
         ConversationId(room.room_id().to_string()),
         title,
         (!direct).then_some(sender),
         &text,
         mention,
-    ))
+    );
+    notification.thread =
+        matrix_sdk_common::serde_helpers::extract_thread_root(raw).map(|id| id.to_string());
+    Some(notification)
 }
 
 /// What a notifying event says, or `None` to stay quiet about it.

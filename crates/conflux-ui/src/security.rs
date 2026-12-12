@@ -3,7 +3,8 @@
 //! one, and verification by emoji or QR code.
 
 use conflux_core::{
-    AccountId, DeviceTrust, EncryptionStatus, RecoveryStatus, VerificationPeer, VerificationStage,
+    AccountId, DeviceTrust, EncryptionStatus, GrantAction, LoginGrant, RecoveryStatus,
+    VerificationPeer, VerificationStage,
 };
 use gpui::{
     AnyElement, AppContext as _, Bounds, ClipboardItem, Context, Entity, FontWeight,
@@ -21,6 +22,7 @@ pub struct SecurityPanel {
     chat: Entity<ChatState>,
     hooks: PlatformHooks,
     key_input: Entity<InputState>,
+    check_input: Entity<InputState>,
     password_input: Entity<InputState>,
     /// The account whose "verify this device" dialog is open.
     open: Option<AccountId>,
@@ -31,8 +33,6 @@ pub struct SecurityPanel {
     approval_opened: Option<String>,
     /// The reset was asking for the password at the last change.
     asked_password: bool,
-    /// The account whose verification the camera is scanning a code for.
-    scanning: Option<AccountId>,
     _subscriptions: Vec<gpui::Subscription>,
 }
 
@@ -64,6 +64,7 @@ impl SecurityPanel {
         let key_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("EsTx xxxx xxxx … or your passphrase")
         });
+        let check_input = cx.new(|cx| InputState::new(window, cx).placeholder("00"));
         let password_input = cx.new(|cx| InputState::new(window, cx).masked(true));
         let subscriptions = vec![
             cx.observe_in(&chat, window, |this, chat, window, cx| {
@@ -95,6 +96,12 @@ impl SecurityPanel {
                 this.asked_password = asks_password;
                 cx.notify();
             }),
+            cx.subscribe(&check_input, |this, _, event: &InputEvent, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    this.check_grant(cx);
+                }
+                cx.notify();
+            }),
             cx.subscribe(&key_input, |this, _, event: &InputEvent, cx| {
                 if let InputEvent::PressEnter { .. } = event {
                     this.unlock(cx);
@@ -106,37 +113,17 @@ impl SecurityPanel {
                 }
             }),
         ];
-        // Codes the camera read go to the verification it opened for.
-        if let Some(scanner) = hooks.qr_scanner.clone() {
-            cx.spawn(async move |this, cx| {
-                while let Ok(code) = scanner.scanned.recv().await {
-                    let alive = this.update(cx, |this, cx| {
-                        let Some(account) = this.scanning.take() else {
-                            return;
-                        };
-                        if let Some(code) = code {
-                            this.chat
-                                .update(cx, |chat, cx| chat.scanned_qr(&account, code, cx));
-                        }
-                    });
-                    if alive.is_err() {
-                        break;
-                    }
-                }
-            })
-            .detach();
-        }
         Self {
             chat,
             hooks,
             key_input,
+            check_input,
             password_input,
             open: None,
             copied: false,
             confirm_reset: false,
             approval_opened: None,
             asked_password: false,
-            scanning: None,
             _subscriptions: subscriptions,
         }
     }
@@ -148,7 +135,19 @@ impl SecurityPanel {
             return;
         };
         match (scanner.open)() {
-            Ok(()) => self.scanning = Some(account.clone()),
+            Ok(()) => {
+                let scanned = scanner.scanned.clone();
+                let account = account.clone();
+                cx.spawn(async move |this, cx| {
+                    if let Ok(Some(code)) = scanned.recv().await {
+                        let _ = this.update(cx, |this, cx| {
+                            this.chat
+                                .update(cx, |chat, cx| chat.scanned_qr(&account, code, cx));
+                        });
+                    }
+                })
+                .detach();
+            }
             Err(e) => self.chat.update(cx, |chat, cx| {
                 chat.error = Some(e);
                 cx.notify();
@@ -719,6 +718,113 @@ impl SecurityPanel {
         )
     }
 
+    fn check_grant(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.open.clone() else { return };
+        if !self
+            .chat
+            .read(cx)
+            .account(&id)
+            .is_some_and(|a| matches!(a.recovery, RecoveryTask::Grant(LoginGrant::EnterCode)))
+        {
+            return;
+        }
+        let value = self.check_input.read(cx).value();
+        if value.len() == 2
+            && value.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(code) = value.parse()
+        {
+            self.chat.update(cx, |chat, cx| {
+                chat.login_grant(&id, GrantAction::Check(code), cx)
+            });
+        }
+    }
+
+    fn render_grant(
+        &self,
+        id: AccountId,
+        stage: LoginGrant,
+        palette: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let finished = matches!(stage, LoginGrant::Done | LoginGrant::Failed(_));
+        let mut buttons = vec![
+            button(
+                "grant-close",
+                if finished { "Close" } else { "Cancel" },
+                ButtonKind::Ghost,
+                palette,
+                cx.listener(|this, _, _, cx| this.close(cx)),
+            )
+            .into_any_element(),
+        ];
+        let mut body = None;
+        let text = match stage {
+            LoginGrant::Waiting => "Waiting for sign-in…".into(),
+            LoginGrant::Show { width, modules } => {
+                body = Some(qr_code(width, modules));
+                "Scan this code on your new device. Anyone you approve can read your encrypted messages.".into()
+            }
+            LoginGrant::EnterCode => {
+                body = Some(
+                    text_field(
+                        "grant-code",
+                        "Two-digit code",
+                        &self.check_input,
+                        palette,
+                        window,
+                        cx,
+                    )
+                    .into_any_element(),
+                );
+                let value = self.check_input.read(cx).value();
+                buttons.push(
+                    button(
+                        "grant-check",
+                        "Check code",
+                        ButtonKind::Primary,
+                        palette,
+                        cx.listener(|this, _, _, cx| this.check_grant(cx)),
+                    )
+                    .disabled(value.len() != 2 || !value.bytes().all(|b| b.is_ascii_digit()))
+                    .into_any_element(),
+                );
+                "Enter the two digits shown on your new device. Cancel if you didn’t scan the code yourself.".into()
+            }
+            LoginGrant::Approve(url) => {
+                buttons.push(
+                    button(
+                        "grant-browser",
+                        "Open sign-in page",
+                        ButtonKind::Secondary,
+                        palette,
+                        cx.listener(move |this, _, _, cx| this.hooks.open_url(&url, cx)),
+                    )
+                    .into_any_element(),
+                );
+                buttons.push(
+                    button(
+                        "grant-approve",
+                        "I approved it",
+                        ButtonKind::Primary,
+                        palette,
+                        cx.listener(move |this, _, _, cx| {
+                            this.chat.update(cx, |chat, cx| {
+                                chat.login_grant(&id, GrantAction::Approved, cx)
+                            })
+                        }),
+                    )
+                    .into_any_element(),
+                );
+                "Approve your new device in the browser. Then come back to transfer your encryption keys.".into()
+            }
+            LoginGrant::Transferring => "Transferring encryption keys…".into(),
+            LoginGrant::Done => "Your new device is signed in.".into(),
+            LoginGrant::Failed(reason) => reason,
+        };
+        card(palette, "Sign in another device", text, body, buttons)
+    }
+
     fn render_unlock(
         &self,
         id: AccountId,
@@ -729,6 +835,9 @@ impl SecurityPanel {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let verified = encryption.is_some_and(|s| s.device == DeviceTrust::Verified);
+        if let RecoveryTask::Grant(stage) = recovery {
+            return self.render_grant(id, stage, palette, window, cx);
+        }
         match &recovery {
             RecoveryTask::Resetting => {
                 return card(
@@ -1004,6 +1113,36 @@ impl SecurityPanel {
                 .into_any_element()
         });
         if recovery == RecoveryStatus::Enabled {
+            let error = if self
+                .chat
+                .read(cx)
+                .account(&id)
+                .is_some_and(|a| a.can_grant_login)
+            {
+                Some(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .children(error)
+                        .child(button(
+                            "grant-start",
+                            "Sign in another device with a QR code",
+                            ButtonKind::Secondary,
+                            palette,
+                            cx.listener(move |this, _, window, cx| {
+                                this.check_input
+                                    .update(cx, |input, cx| input.set_value("", window, cx));
+                                this.chat.update(cx, |chat, cx| {
+                                    chat.login_grant(&id, GrantAction::Start, cx)
+                                });
+                            }),
+                        ))
+                        .into_any_element(),
+                )
+            } else {
+                error
+            };
             return card(
                 palette,
                 "Encryption",

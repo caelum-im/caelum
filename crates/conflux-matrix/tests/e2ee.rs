@@ -817,12 +817,67 @@ async fn threads_keep_their_replies_apart() {
         .unwrap()
         .response
         .event_id;
-    let mut in_thread = RoomMessageEventContent::text_plain("first reply");
+    let mut in_thread =
+        RoomMessageEventContent::text_plain("first reply").add_mentions(Mentions::with_user_ids([
+            my_id.as_str().try_into().unwrap(),
+        ]));
     in_thread.relates_to = Some(Relation::Thread(Thread::plain(
         root_event.clone(),
         root_event.clone(),
     )));
     room.send(in_thread).await.unwrap();
+    let mut notified = false;
+    let mut counted = false;
+    conflux
+        .expect("a counted and notified thread reply", |event| {
+            match event {
+                BackendEvent::Notify(n) if n.text == "first reply" => {
+                    assert_eq!(n.thread.as_deref(), Some(root_event.as_str()));
+                    notified = true;
+                }
+                BackendEvent::ConversationsReset(list) => {
+                    counted |= list.iter().any(|c| {
+                        c.id == id
+                            && c.unread >= 1
+                            && c.thread_unread.get(root_event.as_str()) == Some(&1)
+                    });
+                }
+                _ => {}
+            }
+            (notified && counted).then_some(())
+        })
+        .await;
+
+    let (dir, account) = conflux.stop_keeping_data().await;
+    let conflux = Conflux::restore(dir, account);
+    conflux
+        .expect("unread thread after restart", |event| match event {
+            BackendEvent::ConversationsReset(list)
+                if list.iter().any(|c| {
+                    c.id == id && c.thread_unread.get(root_event.as_str()) == Some(&1)
+                }) =>
+            {
+                Some(())
+            }
+            _ => None,
+        })
+        .await;
+    conflux.handle.send(BackendCommand::ListThreads {
+        conversation: id.clone(),
+        more: false,
+    });
+    conflux
+        .expect("a list including the topic", |e| match e {
+            BackendEvent::ThreadList { entries, error, .. } => {
+                assert!(error.is_none(), "{error:?}");
+                assert_eq!(entries[0].root, root_event.as_str());
+                assert_eq!(entries[0].body, "a topic");
+                assert_eq!(entries[0].summary.replies, 1);
+                Some(())
+            }
+            _ => None,
+        })
+        .await;
     conflux
         .handle
         .send(BackendCommand::OpenConversation(id.clone()));
@@ -838,10 +893,28 @@ async fn threads_keep_their_replies_apart() {
                 .latest
                 .as_ref()
                 .is_some_and(|(_, line)| line == "first reply"))
-        .then(|| root.id.clone())
+        .then(|| root.event_id.clone().unwrap())
     })
     .await;
 
+    conflux.handle.send(BackendCommand::MarkRead(id.clone()));
+    conflux
+        .expect(
+            "reading the room leaves replies unread",
+            |event| match event {
+                BackendEvent::ConversationsReset(list)
+                    if list.iter().any(|c| {
+                        c.id == id
+                            && c.unread == 1
+                            && c.thread_unread.get(root_event.as_str()) == Some(&1)
+                    }) =>
+                {
+                    Some(())
+                }
+                _ => None,
+            },
+        )
+        .await;
     conflux.handle.send(BackendCommand::OpenThread {
         conversation: id.clone(),
         root: root.clone(),
@@ -854,6 +927,20 @@ async fn threads_keep_their_replies_apart() {
         (bodies == ["a topic", "first reply"]).then(|| messages[1].id.clone())
     })
     .await;
+
+    conflux.handle.send(BackendCommand::MarkRead(id.clone()));
+    conflux
+        .expect("thread and room read", |e| match e {
+            BackendEvent::ConversationsReset(list)
+                if list
+                    .iter()
+                    .any(|c| c.id == id && c.unread == 0 && c.thread_unread.is_empty()) =>
+            {
+                Some(())
+            }
+            _ => None,
+        })
+        .await;
 
     // Sending in the thread, and reacting to a message there.
     conflux.handle.send(BackendCommand::SendText {

@@ -20,6 +20,7 @@ pub struct LoginView {
     server: Entity<InputState>,
     password: Entity<InputState>,
     pending: bool,
+    qr_login: bool,
     /// The sign-in page open in the browser, while the backend waits for it.
     browser_url: Option<String>,
     hooks: PlatformHooks,
@@ -46,12 +47,14 @@ impl LoginView {
                 cx.subscribe(&chat, |this, _, event: &ChatEvent, cx| match event {
                     ChatEvent::LoginFailed(reason) => {
                         this.pending = false;
+                        this.qr_login = false;
                         this.browser_url = None;
                         this.error = Some(reason.clone());
                         cx.notify();
                     }
                     ChatEvent::LoginSucceeded(_) => {
                         this.pending = false;
+                        this.qr_login = false;
                         this.browser_url = None;
                         this.error = None;
                         cx.notify();
@@ -72,6 +75,11 @@ impl LoginView {
                     | ChatEvent::SaveFailed(..) => {}
                 }),
             ];
+        subscriptions.push(cx.observe(&chat, |this, _, cx| {
+            if this.qr_login {
+                cx.notify();
+            }
+        }));
         for input in [&user, &server, &password] {
             subscriptions.push(cx.subscribe_in(
                 input,
@@ -90,6 +98,7 @@ impl LoginView {
             server,
             password,
             pending: false,
+            qr_login: false,
             browser_url: None,
             hooks,
             error: None,
@@ -108,6 +117,7 @@ impl LoginView {
         }
         self.error = None;
         self.pending = false;
+        self.qr_login = false;
         self.browser_url = None;
         self.cancelled = false;
         cx.notify();
@@ -119,6 +129,7 @@ impl LoginView {
             self.chat.update(cx, |chat, cx| chat.cancel_sign_in(cx));
         }
         self.pending = false;
+        self.qr_login = false;
         self.browser_url = None;
         cx.notify();
     }
@@ -130,7 +141,7 @@ impl LoginView {
                 "@you:matrix.org or you",
                 "matrix.org (optional with a full ID)",
             ),
-            Protocol::Xmpp => ("you@example.org", "Host[:port] (optional)"),
+            Protocol::Xmpp => ("you@example.org", "Host[:port] or xmpps://host[:port]"),
         };
         self.user
             .update(cx, |s, cx| s.set_placeholder(user, window, cx));
@@ -138,6 +149,41 @@ impl LoginView {
             .update(cx, |s, cx| s.set_placeholder(server, window, cx));
         self.password
             .update(cx, |s, cx| s.set_placeholder("Password", window, cx));
+        cx.notify();
+    }
+
+    fn scan_login(&mut self, cx: &mut Context<Self>) {
+        if self.pending {
+            return;
+        }
+        let Some(scanner) = &self.hooks.qr_scanner else {
+            return;
+        };
+        self.error = None;
+        if let Err(error) = (scanner.open)() {
+            self.error = Some(error);
+            cx.notify();
+            return;
+        }
+        self.pending = true;
+        let scanned = scanner.scanned.clone();
+        cx.spawn(async move |this, cx| {
+            let code = scanned.recv().await.ok().flatten();
+            let _ = this.update(cx, |this, cx| {
+                if !this.pending {
+                    return;
+                }
+                if let Some(code) = code {
+                    this.qr_login = true;
+                    this.chat
+                        .update(cx, |chat, cx| chat.sign_in_with_qr(code, cx));
+                } else {
+                    this.pending = false;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -180,6 +226,42 @@ impl LoginView {
 impl Render for LoginView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::get(cx);
+        if self.qr_login {
+            let status = self
+                .chat
+                .read(cx)
+                .accounts
+                .iter()
+                .find(|a| a.signing_in)
+                .map(|a| a.status.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Connecting to the other device…".into());
+            return div()
+                .size_full()
+                .bg(palette.background)
+                .p_6()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_4()
+                .text_color(palette.foreground)
+                .child(
+                    div()
+                        .text_xl()
+                        .font_weight(FontWeight::BOLD)
+                        .child("Sign in with a QR code"),
+                )
+                .child(div().max_w(px(360.)).text_center().child(status))
+                .child(button(
+                    "qr-login-cancel",
+                    "Cancel",
+                    ButtonKind::Secondary,
+                    &palette,
+                    cx.listener(|this, _, _, cx| this.cancel_pending(cx)),
+                ))
+                .into_any_element();
+        }
         if let Some(url) = self.browser_url.clone() {
             return self.render_browser_wait(url, &palette, cx);
         }
@@ -335,6 +417,21 @@ impl Render for LoginView {
                                         .disabled(self.pending)
                                         .flex_1(),
                                     ),
+                            )
+                            .when(
+                                protocol == Protocol::Matrix && self.hooks.qr_scanner.is_some(),
+                                |d| {
+                                    d.child(
+                                        button(
+                                            "login-qr",
+                                            "Sign in with a QR code",
+                                            ButtonKind::Secondary,
+                                            &palette,
+                                            cx.listener(|this, _, _, cx| this.scan_login(cx)),
+                                        )
+                                        .disabled(self.pending),
+                                    )
+                                },
                             )
                             .when(protocol == Protocol::Matrix, |d| {
                                 d.child(

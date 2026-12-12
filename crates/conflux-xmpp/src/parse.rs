@@ -274,6 +274,7 @@ pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
         media_url: media.as_ref().map(|(url, _)| url.clone()),
         message: Message {
             id,
+            event_id: None,
             sender_id,
             sender_name,
             body,

@@ -76,6 +76,13 @@ pub enum BackendEvent {
     },
     /// No older history exists for this conversation.
     HistoryExhausted(ConversationId),
+    /// All pages loaded so far, including updates to existing entries.
+    ThreadList {
+        conversation: ConversationId,
+        entries: Vec<crate::model::ThreadEntry>,
+        more: bool,
+        error: Option<String>,
+    },
     /// Replace the open thread's timeline, its first message first.
     ThreadReset {
         conversation: ConversationId,
@@ -94,6 +101,10 @@ pub enum BackendEvent {
     Encryption(EncryptionStatus),
     /// A device verification started, moved on, or ended (Matrix).
     Verification(VerificationStage),
+    /// The existing device’s side of a Matrix QR sign-in.
+    LoginGrant(crate::model::LoginGrant),
+    /// The session uses Matrix OAuth and can offer sign-in to another device.
+    CanGrantLogin,
     /// Recovery was set up. Show this key once so the user can save it.
     RecoveryKey(String),
     /// The recovery key unlocked secret storage.
@@ -238,12 +249,18 @@ pub enum BackendCommand {
     LoadOlder(ConversationId),
     /// Mark the conversation read, and its open thread if there is one.
     MarkRead(ConversationId),
+    /// Start or paginate the thread list of the open room.
+    ListThreads {
+        conversation: ConversationId,
+        more: bool,
+    },
+    CloseThreadList(ConversationId),
     /// Show the thread a message starts, or would start, answered by
     /// `ThreadReset`. A conversation has one thread open at a time;
     /// commands about one of its messages also find them there.
     OpenThread {
         conversation: ConversationId,
-        /// The thread's first message, from the conversation's timeline.
+        /// The Matrix event ID of the thread root, even outside the loaded timeline.
         root: String,
     },
     CloseThread(ConversationId),
@@ -329,6 +346,8 @@ pub enum BackendCommand {
     /// The QR code the other side of the verification shows, as this
     /// device's camera read it (Matrix).
     ScannedQr(Vec<u8>),
+    /// Show a sign-in code, check the digits, or continue after browser consent.
+    GrantLogin(crate::model::GrantAction),
     /// Decline or abandon the current verification (Matrix).
     CancelVerification,
     /// Log out on the server and delete local data and secrets.
@@ -348,6 +367,8 @@ pub enum BackendCommand {
 pub enum StartMode {
     /// Fresh login with credentials.
     Login(crate::model::LoginRequest),
+    /// Matrix MSC4108 code from an already signed-in device.
+    QrLogin(Vec<u8>),
     /// Restore the stored session of an existing account.
     Restore,
 }
