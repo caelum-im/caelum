@@ -21,26 +21,34 @@ use matrix_sdk_ui::timeline::{
 #[derive(Clone, Debug, Default)]
 pub struct InviteInfo {
     pub inviter: Option<String>,
+    pub inviter_address: Option<String>,
     /// The inviter marked it a direct chat.
     pub direct: bool,
 }
 
 impl InviteInfo {
     pub async fn of(room: &Room) -> Self {
-        let inviter = match room.invite_details().await {
-            Ok(invite) => Some(
-                invite
-                    .inviter
-                    .map(|member| member.name().to_owned())
-                    .unwrap_or_else(|| invite.inviter_id.to_string()),
+        let (inviter, inviter_address) = match room.invite_details().await {
+            Ok(invite) => (
+                Some(
+                    invite
+                        .inviter
+                        .map(|member| member.name().to_owned())
+                        .unwrap_or_else(|| invite.inviter_id.to_string()),
+                ),
+                Some(invite.inviter_id.to_string()),
             ),
             Err(e) => {
                 log::warn!("invitation to {}: {e}", room.room_id());
-                None
+                (None, None)
             }
         };
         let direct = room.is_direct().await.unwrap_or(false);
-        Self { inviter, direct }
+        Self {
+            inviter,
+            inviter_address,
+            direct,
+        }
     }
 }
 
@@ -98,6 +106,7 @@ pub fn conversation(
         }
         c.invite = Some(Invite {
             inviter: invite.inviter,
+            inviter_address: invite.inviter_address,
         });
     }
     c

@@ -66,7 +66,8 @@ impl LoginView {
                     ChatEvent::TimelineChanged(..)
                     | ChatEvent::PreviewChanged(..)
                     | ChatEvent::Notify(..)
-                    | ChatEvent::DismissNotification(..) => {}
+                    | ChatEvent::DismissNotification(..)
+                    | ChatEvent::Saved(..) => {}
                 }),
             ];
         for input in [&user, &server, &password] {

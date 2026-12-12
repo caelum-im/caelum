@@ -304,6 +304,7 @@ pub fn populate(chat: &Entity<ChatState>, cx: &mut App) -> ConversationId {
     film.last_message = None;
     film.invite = Some(Invite {
         inviter: Some("Kofi".into()),
+        inviter_address: None,
     });
 
     let matrix_events = vec![

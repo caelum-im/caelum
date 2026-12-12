@@ -1419,8 +1419,9 @@ impl Session {
                 }
                 anyhow::Ok(())
             };
-            if let Err(e) = saved.await {
-                events.error(format!("Could not save the file: {e:#}"));
+            match saved.await {
+                Ok(()) => events.send(BackendEvent::Saved(path)),
+                Err(e) => events.error(format!("Could not save the file: {e:#}")),
             }
         });
         Ok(())
@@ -1661,10 +1662,12 @@ impl Session {
                     self.query_archive(jid).await?;
                 }
             }
+            // Rooms see mentions by the nickname in the text.
             BackendCommand::SendText {
                 conversation,
                 body,
                 reply_to,
+                mentions: _,
             } => {
                 self.send_text(BareJid::new(&conversation.0)?, body, reply_to)
                     .await?;
@@ -1755,6 +1758,12 @@ impl Session {
             }
             BackendCommand::RemoveContact(conversation) => {
                 self.remove_contact(&BareJid::new(&conversation.0)?).await?
+            }
+            BackendCommand::FindMembers {
+                conversation,
+                query,
+            } => {
+                self.find_members(conversation, query);
             }
             BackendCommand::AnswerContactRequest {
                 conversation,

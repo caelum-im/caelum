@@ -9,6 +9,7 @@ mod app;
 mod icons;
 mod keys;
 mod login;
+mod mention;
 mod security;
 mod state;
 mod theme;
@@ -103,7 +104,14 @@ pub struct PlatformHooks {
     /// Keeps the app connected while it is in the background, with `true`
     /// while any account is signed in (Android's foreground service).
     pub keep_alive: Option<Arc<dyn Fn(bool)>>,
+    /// Puts a file saved at the path into the device's downloads under the
+    /// name, and says where it went, where no dialog asks (Android).
+    pub save_download: Option<DownloadSaver>,
 }
+
+/// See [`PlatformHooks::save_download`].
+pub type DownloadSaver =
+    Arc<dyn Fn(&std::path::Path, &str) -> Result<String, String> + Send + Sync>;
 
 impl PlatformHooks {
     /// Opens a web page in the user's browser.

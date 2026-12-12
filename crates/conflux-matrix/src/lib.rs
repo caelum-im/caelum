@@ -8,6 +8,7 @@ mod convert;
 mod crypto;
 mod identity;
 mod manage;
+mod mention;
 mod notify;
 mod recovery;
 
@@ -42,8 +43,7 @@ use matrix_sdk::ruma::api::client::receipt::create_receipt::v3::ReceiptType;
 use matrix_sdk::ruma::events::AnySyncMessageLikeEvent;
 use matrix_sdk::ruma::events::key::verification::request::ToDeviceKeyVerificationRequestEvent;
 use matrix_sdk::ruma::events::room::message::{
-    MessageType, OriginalSyncRoomMessageEvent, RoomMessageEventContent,
-    RoomMessageEventContentWithoutRelation,
+    MessageType, OriginalSyncRoomMessageEvent, RoomMessageEventContentWithoutRelation,
 };
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{OwnedRoomId, OwnedUserId, RoomId, RoomOrAliasId, UInt, UserId};
@@ -690,25 +690,28 @@ impl Session {
                 conversation,
                 body,
                 reply_to,
+                mentions,
             } => {
                 let timeline = self.timeline(&conversation).await?;
+                let content = mention::text_message(body, &mentions);
                 match reply_to {
                     None => {
-                        timeline
-                            .send(RoomMessageEventContent::text_markdown(body).into())
-                            .await?;
+                        timeline.send(content.with_relation(None).into()).await?;
                     }
                     Some(id) => {
                         let original = find_event(&timeline, &id).await?;
                         let event_id = original.event_id().ok_or_else(|| {
                             anyhow!("that message is still sending; reply once it is sent")
                         })?;
-                        let content = RoomMessageEventContentWithoutRelation::new(
-                            MessageType::text_markdown(body),
-                        );
                         timeline.send_reply(content, event_id.to_owned()).await?;
                     }
                 }
+            }
+            BackendCommand::FindMembers {
+                conversation,
+                query,
+            } => {
+                self.find_members(conversation, query).await?;
             }
             BackendCommand::ToggleReaction {
                 conversation,
@@ -791,8 +794,9 @@ impl Session {
                         tokio::fs::write(&path, bytes).await?;
                         anyhow::Ok(())
                     };
-                    if let Err(e) = saved.await {
-                        events.error(format!("Could not save the file: {e:#}"));
+                    match saved.await {
+                        Ok(()) => events.send(BackendEvent::Saved(path)),
+                        Err(e) => events.error(format!("Could not save the file: {e:#}")),
                     }
                 });
             }

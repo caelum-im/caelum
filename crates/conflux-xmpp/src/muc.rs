@@ -6,7 +6,9 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Result, anyhow};
-use conflux_core::{BackendEvent, Conversation, ConversationId, ConversationKind, Invite};
+use conflux_core::{
+    BackendEvent, Conversation, ConversationId, ConversationKind, Invite, Member, best_members,
+};
 use tokio_xmpp::jid::{BareJid, Jid};
 use tokio_xmpp::minidom::Element;
 use tokio_xmpp::minidom::rxml::xml_ncname;
@@ -400,9 +402,34 @@ impl Session {
         {
             conversation.invite = Some(Invite {
                 inviter: Some(self.contact_name(&invitation.inviter)),
+                inviter_address: Some(invitation.inviter.to_string()),
             });
         }
         conversation
+    }
+
+    /// Answers `FindMembers` with the room's occupants other than the user,
+    /// by nickname, which is what other clients look for in the text.
+    pub(crate) fn find_members(&self, conversation: ConversationId, query: String) {
+        let members = BareJid::new(&conversation.0)
+            .ok()
+            .and_then(|jid| Some((self.rooms.get(&jid)?, jid)))
+            .map(|(room, jid)| {
+                room.occupants
+                    .keys()
+                    .filter(|nick| **nick != room.nick)
+                    .map(|nick| Member {
+                        id: format!("{jid}/{nick}"),
+                        name: nick.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.ctx.events.send(BackendEvent::MemberMatches {
+            conversation,
+            members: best_members(members, &query),
+            query,
+        });
     }
 
     pub(crate) fn update_room(&self, jid: &BareJid) {

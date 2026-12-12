@@ -244,7 +244,35 @@ mod android {
             notifier: Some(Rc::new(AndroidNotifier)),
             notification_opened: Some(notification_opened),
             keep_alive: Some(Arc::new(keep_alive)),
+            save_download: Some(Arc::new(save_download)),
         }
+    }
+
+    /// Copies a saved file into the user's downloads through
+    /// `rocks.conflux.app.Downloads.save`, which says where it went.
+    fn save_download(path: &std::path::Path, name: &str) -> Result<String, String> {
+        jni::with_env(|env| {
+            let class = jni::find_app_class(env, "rocks.conflux.app.Downloads")?;
+            let path = env
+                .new_string(path.to_string_lossy())
+                .map_err(|e| e.to_string())?;
+            let name = env.new_string(name).map_err(|e| e.to_string())?;
+            let place = env
+                .call_static_method(
+                    &class,
+                    ::jni::jni_str!("save"),
+                    ::jni::jni_sig!("(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"),
+                    &[JValue::Object(&path), JValue::Object(&name)],
+                )
+                .and_then(|place| place.l())
+                .map_err(|e| {
+                    // Downloads.save logged the Java side.
+                    env.exception_clear();
+                    log::warn!("saving to the downloads: {e}");
+                    "it could not be copied to the downloads".to_owned()
+                })?;
+            Ok(jni::get_string(env, &place))
+        })
     }
 
     /// Opens a web page through `ConfluxActivity.openUrl`, as gpui-mobile's

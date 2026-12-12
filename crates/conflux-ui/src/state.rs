@@ -9,8 +9,8 @@ use async_channel::Sender;
 use conflux_core::{
     AccountHandle, AccountId, AttachmentKind, BackendCommand, BackendEvent, BackendTask,
     ConversationDetails, ConversationId, ConversationList, ConversationSecurity, EncryptionStatus,
-    IdentityChange, KeyTrust, LoginRequest, MessageState, Notification, NotifyLevel, Protocol,
-    ResetAuth, Runtime, StartMode, Storage, Timeline, Timelines, VerificationPeer,
+    IdentityChange, KeyTrust, LoginRequest, Member, MessageState, Notification, NotifyLevel,
+    Protocol, ResetAuth, Runtime, StartMode, Storage, Timeline, Timelines, VerificationPeer,
     VerificationStage, account_channels,
 };
 use gpui::{Context, EventEmitter, ImageFormat, Task};
@@ -69,6 +69,9 @@ pub struct Account {
     pub details: HashMap<ConversationId, ConversationDetails>,
     /// People in open conversations whose identity changed (Matrix).
     pub identity_changes: HashMap<ConversationId, Vec<IdentityChange>>,
+    /// The last members found to mention: in which conversation, for what
+    /// the user typed, and who.
+    pub member_matches: Option<(ConversationId, String, Vec<Member>)>,
     handle: AccountHandle,
     /// The backend task; `None` for demo accounts, or once shutdown took it.
     task: Option<BackendTask>,
@@ -79,6 +82,9 @@ impl Account {
         self.handle.send(command);
     }
 }
+
+/// How long a notice shows.
+const NOTICE_SHOWN: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Changes views react to beyond a plain re-render.
 pub enum ChatEvent {
@@ -95,6 +101,8 @@ pub enum ChatEvent {
     Notify(AccountId, Notification),
     /// Remove the conversation's system notification: it was read.
     DismissNotification(AccountId, ConversationId),
+    /// A file the user asked to save is at this path.
+    Saved(PathBuf),
 }
 
 /// The image of a message, as shown in its bubble.
@@ -144,6 +152,8 @@ pub struct ChatState {
     pub active_account: Option<AccountId>,
     pub active_conversation: Option<ConversationId>,
     pub error: Option<String>,
+    /// Something done that the user may want to know, such as a saved file.
+    pub notice: Option<String>,
     /// The newest message the open conversation was marked read up to.
     marked_read: Option<String>,
     /// Whether the window has focus (on Android: the app is in front).
@@ -192,6 +202,7 @@ impl ChatState {
             active_account: None,
             active_conversation: None,
             error: None,
+            notice: None,
             marked_read: None,
             window_active: true,
             open_when_listed: None,
@@ -208,7 +219,46 @@ impl ChatState {
             );
         }
         state.active_account = state.accounts.first().map(|a| a.id.clone());
+        // Files left from saves the app did not finish.
+        let _ = std::fs::remove_dir_all(state.staging_dir());
         state
+    }
+
+    fn staging_dir(&self) -> PathBuf {
+        self.storage.root().join("saving")
+    }
+
+    /// A new path to save a file at before the platform moves it to the
+    /// user's downloads.
+    pub fn staging_path(&self) -> std::io::Result<PathBuf> {
+        let dir = self.staging_dir();
+        std::fs::create_dir_all(&dir)?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        Ok(dir.join(stamp.to_string()))
+    }
+
+    /// Shows `text` for a few seconds.
+    pub fn set_notice(&mut self, text: String, cx: &mut Context<Self>) {
+        self.notice = Some(text.clone());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(NOTICE_SHOWN).await;
+            let _ = this.update(cx, |chat, cx| {
+                if chat.notice.as_ref() == Some(&text) {
+                    chat.notice = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn dismiss_notice(&mut self, cx: &mut Context<Self>) {
+        self.notice = None;
+        cx.notify();
     }
 
     /// Starts signing in a new account. Progress arrives as `ChatEvent`s.
@@ -261,6 +311,7 @@ impl ChatState {
             security: HashMap::new(),
             details: HashMap::new(),
             identity_changes: HashMap::new(),
+            member_matches: None,
             handle,
             task: Some(task),
         });
@@ -421,12 +472,32 @@ impl ChatState {
         }
     }
 
-    pub fn send_text(&mut self, body: String, reply_to: Option<String>) {
+    pub fn send_text(&mut self, body: String, reply_to: Option<String>, mentions: Vec<Member>) {
         self.send_to_open(|conversation| BackendCommand::SendText {
             conversation,
             body,
             reply_to,
+            mentions,
         });
+    }
+
+    /// Looks up members of the open group conversation to mention.
+    pub fn find_members(&mut self, query: String) {
+        self.send_to_open(|conversation| BackendCommand::FindMembers {
+            conversation,
+            query,
+        });
+    }
+
+    /// The members found in the open conversation for `query`, once the
+    /// backend has answered.
+    pub fn member_matches(&self, query: &str) -> &[Member] {
+        self.active()
+            .and_then(|account| account.member_matches.as_ref())
+            .filter(|(conversation, found_for, _)| {
+                Some(conversation) == self.active_conversation.as_ref() && found_for == query
+            })
+            .map_or(&[], |(_, _, members)| members.as_slice())
     }
 
     pub fn send_file(&mut self, path: PathBuf) {
@@ -1018,6 +1089,7 @@ impl ChatState {
             security: HashMap::new(),
             details: HashMap::new(),
             identity_changes: HashMap::new(),
+            member_matches: None,
             handle,
             task: None,
         });
@@ -1226,6 +1298,12 @@ impl ChatState {
                     account.identity_changes.insert(conversation, changes);
                 }
             }
+            BackendEvent::Saved(path) => cx.emit(ChatEvent::Saved(path)),
+            BackendEvent::MemberMatches {
+                conversation,
+                query,
+                members,
+            } => account.member_matches = Some((conversation, query, members)),
             BackendEvent::LoggedOut => self.remove_account(&id, cx),
             BackendEvent::Notify(notification) => self.notify(id, notification, cx),
         }
@@ -1586,6 +1664,7 @@ mod tests {
             );
             invited.invite = Some(conflux_core::Invite {
                 inviter: Some("Ana".into()),
+                inviter_address: None,
             });
             let (id, commands) = chat.add_offline_account(
                 Protocol::Matrix,
@@ -1735,6 +1814,45 @@ mod tests {
             ));
             chat.apply(id.clone(), report(Vec::new()), cx);
             assert!(chat.open_identity_changes().is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn member_matches_answer_the_open_conversation_and_query(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path(), false).unwrap();
+        let chat = cx.new(|cx| ChatState::new(storage, cx));
+        chat.update(cx, |chat, cx| {
+            let room = ConversationId("!room:example.org".into());
+            let (id, commands) = chat.add_offline_account(
+                Protocol::Matrix,
+                "@me:example.org",
+                vec![listed(&room.0), listed("!other:example.org")],
+                cx,
+            );
+            chat.open_conversation(room.clone(), cx);
+            while commands.try_recv().is_ok() {}
+            chat.find_members("an".into());
+            assert!(matches!(
+                commands.try_recv(),
+                Ok(BackendCommand::FindMembers { conversation, query })
+                    if conversation == room && query == "an"
+            ));
+            let ann = Member {
+                id: "@ann:example.org".into(),
+                name: "Ann".into(),
+            };
+            let found = |conversation: &str, query: &str| BackendEvent::MemberMatches {
+                conversation: ConversationId(conversation.into()),
+                query: query.into(),
+                members: vec![ann.clone()],
+            };
+            chat.apply(id.clone(), found("!other:example.org", "an"), cx);
+            assert!(chat.member_matches("an").is_empty());
+            chat.apply(id.clone(), found(&room.0, "an"), cx);
+            assert_eq!(chat.member_matches("an"), std::slice::from_ref(&ann));
+            // A stale answer for what the user typed before shows nothing.
+            assert!(chat.member_matches("ann").is_empty());
         });
     }
 }

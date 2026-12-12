@@ -34,6 +34,8 @@ and Android. Written in Rust with [GPUI](https://www.gpui.rs/),
     where your power level allows, change its name and topic or invite
     someone.
   - Markdown sending.
+  - Mention people in a group chat by typing @ and picking them from its
+    members; their clients notify them (`m.mentions`).
   - Images in the timeline, and sending files and images (encrypted in
     encrypted rooms).
   - Reactions (MSC2677), replies, and editing and deleting your own
@@ -304,12 +306,11 @@ that expects a refusal there.
   Conflux runs. On Android, removing Conflux from the recent apps quits it
   until it is opened again, and Doze may delay messages. Windows
   notifications are silent. On Wayland, clicking a notification may not
-  bring the window forward, as the compositor decides. On Matrix, current
-  servers count only mentions that the sender's client marks
-  (`m.mentions`), and Conflux does not mark the mentions it sends yet.
+  bring the window forward, as the compositor decides.
 - **Media:** images show in the timeline, but video and audio do not play,
-  and there are no voice messages. On Android, received files cannot be
-  saved yet, because gpui-mobile has no save dialog there.
+  and there are no voice messages. On Android, saved files go to Downloads
+  (on Android 8 and 9, the app's own downloads folder), as there is no
+  dialog to choose where.
 - **Android secrets:** the Keystore key does not leave the device. If the
   app's data is moved to another device, its accounts must sign in again.
 - **Android TLS:** certificates are checked against the bundled Mozilla

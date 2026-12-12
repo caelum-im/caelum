@@ -429,6 +429,7 @@ impl Conflux {
             conversation: conversation(peer),
             body: body.into(),
             reply_to: None,
+            mentions: Vec::new(),
         });
     }
 
@@ -1048,6 +1049,24 @@ async fn notifications() {
     alice
         .quietly("the message without a mention", &room, "Who is coming?")
         .await;
+    // Bob finds Alice among the room's occupants by her nickname.
+    let query = local(&alice_jid)[..3].to_owned();
+    bob.send(BackendCommand::FindMembers {
+        conversation: conversation(&room),
+        query: query.clone(),
+    });
+    let found = bob
+        .expect("Alice found", |e| match e {
+            BackendEvent::MemberMatches {
+                conversation: c,
+                query: q,
+                members,
+            } if c.0 == room && *q == query => Some(members.clone()),
+            _ => None,
+        })
+        .await;
+    let names: Vec<&str> = found.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(names, [local(&alice_jid)]);
     let mention = format!("{}, are you coming?", local(&alice_jid).to_uppercase());
     bob.say(&room, &mention);
     let n = alice.notification("the mention", &room).await;

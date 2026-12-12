@@ -12,8 +12,8 @@ use async_channel::{Receiver, Sender};
 
 use crate::model::{
     AccountId, Conversation, ConversationDetails, ConversationId, ConversationSecurity,
-    EncryptionStatus, IdentityChange, KeyTrust, Message, MessageState, Notification, NotifyLevel,
-    ResetAuth, VerificationPeer, VerificationStage,
+    EncryptionStatus, IdentityChange, KeyTrust, Member, Message, MessageState, Notification,
+    NotifyLevel, ResetAuth, VerificationPeer, VerificationStage,
 };
 use crate::storage::Storage;
 
@@ -104,6 +104,14 @@ pub enum BackendEvent {
     /// The open conversation's details: topic, and what the user may
     /// change.
     Details(ConversationDetails),
+    /// A file `SaveMedia` asked for is saved at this path.
+    Saved(std::path::PathBuf),
+    /// The answer to `FindMembers`: the best few matches, without the user.
+    MemberMatches {
+        conversation: ConversationId,
+        query: String,
+        members: Vec<Member>,
+    },
     /// Something to tell the user about, as the account's notification
     /// settings decide. The UI shows it unless the conversation is in front.
     Notify(Notification),
@@ -123,6 +131,16 @@ pub enum BackendCommand {
         body: String,
         /// Id of the message this one replies to.
         reply_to: Option<String>,
+        /// Members the text mentions by name, to notify them where the
+        /// protocol marks mentions (Matrix `m.mentions`). XMPP rooms go by
+        /// the nickname in the text.
+        mentions: Vec<Member>,
+    },
+    /// Members of a group conversation whose name or address contains
+    /// `query`, ignoring case, to mention one; answered by `MemberMatches`.
+    FindMembers {
+        conversation: ConversationId,
+        query: String,
     },
     /// Add the user's reaction `key` to a message, or remove it if present.
     ToggleReaction {

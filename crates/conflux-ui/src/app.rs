@@ -1,15 +1,17 @@
 //! The root view: account rail, conversation list, timeline and composer,
 //! laid out in three panes on wide windows and as a stack on phones.
 
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
 use chrono::{Datelike as _, Local, TimeZone as _};
 use conflux_core::{
     Attachment, AttachmentKind, ContactStatus, Conversation, ConversationDetails, ConversationKind,
-    ConversationSecurity, DeviceTrust, Features, IdentityChange, IdentityTrust, KeyTrust, Message,
-    MessageKind, MessageState, NotifyLevel, PeerIdentity, Protocol, ReplyPreview, format_size,
-    group_fingerprint,
+    ConversationSecurity, DeviceTrust, Features, IdentityChange, IdentityTrust, KeyTrust, Member,
+    Message, MessageKind, MessageState, NotifyLevel, PeerIdentity, Protocol, ReplyPreview,
+    format_size, group_fingerprint,
 };
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, FollowMode, FontWeight, Hsla,
@@ -24,6 +26,7 @@ use gpui_base::{Button, v_virtual_list};
 use crate::PlatformHooks;
 use crate::icons::{Icon, icon};
 use crate::login::LoginView;
+use crate::mention;
 use crate::security::SecurityPanel;
 use crate::state::{ChatEvent, ChatState, Connection, Preview};
 use crate::theme::Palette;
@@ -95,6 +98,14 @@ pub struct ConfluxApp {
     replying_to: Option<(String, ReplyPreview)>,
     /// The own message whose text the composer is editing.
     editing: Option<String>,
+    /// The "@name" being typed in the composer of a group chat: its byte
+    /// range and the name so far.
+    mention_at: Option<(std::ops::Range<usize>, String)>,
+    /// Members picked to mention in the message being written.
+    mentions: Vec<Member>,
+    /// Files being saved for the platform to move into the user's
+    /// downloads, with the names they get there (Android).
+    downloads: HashMap<PathBuf, String>,
     /// The open conversation's encryption panel is showing.
     show_security: bool,
     /// The open conversation's notification settings are showing.
@@ -233,6 +244,7 @@ impl ConfluxApp {
                         notifier.dismiss(&crate::notification_tag(account, conversation), cx);
                     }
                 }
+                ChatEvent::Saved(path) => this.saved(path.clone(), cx),
             }),
             cx.subscribe_in(
                 &composer,
@@ -240,7 +252,12 @@ impl ConfluxApp {
                 |this, _, event: &InputEvent, window, cx| match event {
                     // gpui-base also reports the Enter that inserted a newline.
                     InputEvent::PressEnter { shift: false, .. } if ENTER_SENDS => {
-                        this.send(window, cx);
+                        // With members to mention showing, Enter picks the
+                        // first.
+                        match this.mention_choices(cx).into_iter().next() {
+                            Some(member) => this.pick_mention(member, window, cx),
+                            None => this.send(window, cx),
+                        }
                     }
                     InputEvent::Change => this.composer_changed(cx),
                     _ => {}
@@ -341,6 +358,9 @@ impl ConfluxApp {
             confirm_leave: false,
             replying_to: None,
             editing: None,
+            mention_at: None,
+            mentions: Vec::new(),
+            downloads: HashMap::new(),
             show_security: false,
             show_notify: false,
             show_details: false,
@@ -430,6 +450,8 @@ impl ConfluxApp {
         self.show_details = false;
         self.confirm_remove = false;
         self.typing_idle = None;
+        self.mention_at = None;
+        self.mentions.clear();
     }
 
     fn back(&mut self, cx: &mut Context<Self>) {
@@ -453,12 +475,16 @@ impl ConfluxApp {
             self.chat.update(cx, |chat, _| chat.set_typing(false));
             self.composer
                 .update(cx, |s, cx| s.set_value("", window, cx));
+            self.mention_at = None;
+            self.mentions.clear();
             cx.notify();
             return;
         }
         let reply_to = self.replying_to.take().map(|(id, _)| id);
+        let mentions = mention::still_mentioned(&body, &std::mem::take(&mut self.mentions));
+        self.mention_at = None;
         self.chat
-            .update(cx, |chat, _| chat.send_text(body, reply_to));
+            .update(cx, |chat, _| chat.send_text(body, reply_to, mentions));
         self.composer
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.timeline.scroll_to_end();
@@ -494,11 +520,30 @@ impl ConfluxApp {
         .detach();
     }
 
-    /// Asks where to save a message's attachment, then saves it there.
+    /// Asks where to save a message's attachment, then saves it there. On
+    /// Android, where nothing asks, it goes to the downloads.
     fn save(&mut self, message: &Message, cx: &mut Context<Self>) {
         let Some(attachment) = &message.attachment else {
             return;
         };
+        if self.hooks.save_download.is_some() {
+            let id = message.id.clone();
+            if self.selected.as_ref() == Some(&id) {
+                self.toggle_selected(id.clone(), cx);
+            }
+            let name = attachment.name.clone();
+            self.chat.update(cx, |chat, cx| match chat.staging_path() {
+                Ok(path) => {
+                    self.downloads.insert(path.clone(), name);
+                    chat.save_media(id, path);
+                }
+                Err(e) => {
+                    chat.error = Some(format!("Could not save the file: {e}"));
+                    cx.notify();
+                }
+            });
+            return;
+        }
         let directory = std::env::var_os("HOME")
             .or_else(|| std::env::var_os("USERPROFILE"))
             .map(std::path::PathBuf::from)
@@ -518,6 +563,41 @@ impl ConfluxApp {
                     this.chat.update(cx, |chat, _| chat.save_media(id, path));
                 });
             }
+        })
+        .detach();
+    }
+
+    /// A file is saved: tells the user, once on Android it is in the
+    /// downloads.
+    fn saved(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let (Some(name), Some(publish)) = (
+            self.downloads.remove(&path),
+            self.hooks.save_download.clone(),
+        ) else {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            self.chat
+                .update(cx, |chat, cx| chat.set_notice(format!("Saved {name}"), cx));
+            return;
+        };
+        let published = cx.background_executor().spawn(async move {
+            let result = publish(&path, &name);
+            let _ = std::fs::remove_file(&path);
+            result.map(|place| format!("Saved {name} to {place}"))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = published.await;
+            let _ = this.update(cx, |this, cx| {
+                this.chat.update(cx, |chat, cx| match result {
+                    Ok(notice) => chat.set_notice(notice, cx),
+                    Err(e) => {
+                        chat.error = Some(format!("Could not save the file: {e}"));
+                        cx.notify();
+                    }
+                });
+            });
         })
         .detach();
     }
@@ -552,9 +632,33 @@ impl ConfluxApp {
         }
     }
 
-    /// Reports typing while the composer has text, until a pause.
+    /// Reports typing while the composer has text, until a pause, and in
+    /// group chats looks up the members an "@name" may mean.
     fn composer_changed(&mut self, cx: &mut Context<Self>) {
-        let typing = !self.composer.read(cx).value().trim().is_empty();
+        let (text, cursor) = {
+            let composer = self.composer.read(cx);
+            (composer.value().to_string(), composer.cursor())
+        };
+        let chat = self.chat.read(cx);
+        let group = chat
+            .active()
+            .zip(chat.active_conversation.as_ref())
+            .and_then(|(account, id)| account.conversations.get(id))
+            .is_some_and(|c| c.kind == ConversationKind::Group);
+        let found = if group {
+            mention::query_at(&text, cursor)
+        } else {
+            None
+        };
+        if let Some((_, query)) = &found
+            && self.mention_at.as_ref().map(|(_, q)| q) != Some(query)
+        {
+            let query = query.clone();
+            self.chat.update(cx, |chat, _| chat.find_members(query));
+        }
+        self.mention_at = found;
+        cx.notify();
+        let typing = !text.trim().is_empty();
         self.chat.update(cx, |chat, _| chat.set_typing(typing));
         self.typing_idle = typing.then(|| {
             cx.spawn(async move |this, cx| {
@@ -564,6 +668,32 @@ impl ConfluxApp {
                 });
             })
         });
+    }
+
+    /// The members found for the "@name" being typed.
+    fn mention_choices(&self, cx: &gpui::App) -> Vec<Member> {
+        self.mention_at
+            .as_ref()
+            .map(|(_, query)| self.chat.read(cx).member_matches(query).to_vec())
+            .unwrap_or_default()
+    }
+
+    /// Puts `member`'s name in place of the "@name" being typed, to
+    /// mention them when the message is sent.
+    fn pick_mention(&mut self, member: Member, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((range, _)) = self.mention_at.take() else {
+            return;
+        };
+        let name = format!("{} ", member.name);
+        self.composer.update(cx, |composer, cx| {
+            composer.set_selected_range(range, cx);
+            composer.replace(name, window, cx);
+            composer.focus(window, cx);
+        });
+        if !self.mentions.iter().any(|m| m.id == member.id) {
+            self.mentions.push(member);
+        }
+        cx.notify();
     }
 
     /// Shows or hides the actions of a message.
@@ -2182,11 +2312,19 @@ impl ConfluxApp {
         let typing = timeline.and_then(|t| typing_line(&t.typing));
         let security = chat.open_security().cloned();
         let keyboard = self.hooks.keyboard_height();
-        // A Matrix direct chat shows the person's ID rather than the room's.
+        // A Matrix direct chat shows the person's ID rather than the room's,
+        // which before joining only the invitation knows.
+        let invited_by = conversation
+            .invite
+            .as_ref()
+            .filter(|_| conversation.kind == ConversationKind::Direct)
+            .and_then(|i| i.inviter_address.as_deref());
         let address = conversation
             .peer
             .as_ref()
-            .map_or(conversation.id.0.as_str(), |p| p.user_id.as_str());
+            .map(|p| p.user_id.as_str())
+            .or(invited_by)
+            .unwrap_or(conversation.id.0.as_str());
         let details = account.details.get(&conversation.id).cloned();
         let topic = details.as_ref().and_then(|d| d.topic.clone());
         let subtitle = match (conversation.presence, conversation.contact) {
@@ -2212,6 +2350,51 @@ impl ConfluxApp {
         // Until the user answers an invitation there is nothing to show or
         // send.
         let invited = conversation.invite.clone();
+        let choices = self.mention_choices(cx);
+        let mention_list = (!choices.is_empty()).then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .children(choices.into_iter().enumerate().map(|(ix, member)| {
+                    // An XMPP occupant's address is just the room and nickname.
+                    let address = (!member.id.ends_with(&format!("/{}", member.name)))
+                        .then(|| member.id.clone());
+                    div()
+                        .id(("mention", ix))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(palette.muted))
+                        .child(avatar(&member.id, &member.name, 24., palette))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_sm()
+                                        .text_color(palette.foreground)
+                                        .child(member.name.clone()),
+                                )
+                                .children(address.map(|address| {
+                                    div()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(palette.muted_foreground)
+                                        .child(address)
+                                })),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.pick_mention(member.clone(), window, cx)
+                        }))
+                }))
+        });
         let reply_bar = self.replying_to.as_ref().map(|(_, preview)| {
             div()
                 .flex()
@@ -2540,6 +2723,7 @@ impl ConfluxApp {
                         .flex_none()
                         .border_t_1()
                         .border_color(palette.border)
+                        .children(mention_list)
                         .children(reply_bar)
                         .children(edit_bar)
                         .child(
@@ -3042,8 +3226,9 @@ impl ConfluxApp {
                 .child("Reply"),
             );
         }
-        if message.attachment.is_some() && CAN_SAVE_FILES && message.state != MessageState::Sending
-        {
+        // Android has no dialog to ask where; it saves to the downloads.
+        let can_save = self.hooks.save_download.is_some() || !cfg!(target_os = "android");
+        if message.attachment.is_some() && can_save && message.state != MessageState::Sending {
             let message = message.clone();
             row = row.child(
                 action_chip(
@@ -3118,7 +3303,17 @@ impl ConfluxApp {
         insets: crate::Insets,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement> {
-        let error = self.chat.read(cx).error.clone()?;
+        let chat = self.chat.read(cx);
+        let (text, error) = match (&chat.error, &chat.notice) {
+            (Some(error), _) => (error.clone(), true),
+            (None, Some(notice)) => (notice.clone(), false),
+            (None, None) => return None,
+        };
+        let (background, foreground) = if error {
+            (palette.destructive, palette.destructive_foreground)
+        } else {
+            (palette.foreground, palette.background)
+        };
         Some(
             div()
                 .absolute()
@@ -3139,21 +3334,27 @@ impl ConfluxApp {
                         .px_4()
                         .py_2()
                         .rounded(px(10.))
-                        .bg(palette.destructive)
-                        .text_color(palette.destructive_foreground)
+                        .bg(background)
+                        .text_color(foreground)
                         .text_sm()
                         .shadow_md()
-                        .child(div().flex_1().min_w_0().child(error))
+                        .child(div().flex_1().min_w_0().child(text))
                         .child(
                             div()
                                 .id("error-dismiss")
                                 .flex_none()
                                 .p_1()
                                 .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.chat.update(cx, |chat, cx| chat.dismiss_error(cx));
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.chat.update(cx, |chat, cx| {
+                                        if error {
+                                            chat.dismiss_error(cx)
+                                        } else {
+                                            chat.dismiss_notice(cx)
+                                        }
+                                    });
                                 }))
-                                .child(icon(Icon::X, 16., palette.destructive_foreground)),
+                                .child(icon(Icon::X, 16., foreground)),
                         ),
                 ),
         )
@@ -3229,9 +3430,6 @@ pub fn changed_range(old: &[Message], new: &[Message]) -> (usize, usize, usize) 
     (prefix, old.len() - suffix, new.len() - suffix)
 }
 
-/// "Ana is typing…" for the people typing, or `None` when nobody is.
-/// Whether this platform can ask where to save a file.
-const CAN_SAVE_FILES: bool = !cfg!(target_os = "android");
 /// Largest size an image shows at in a bubble.
 const IMAGE_MAX: (f32, f32) = (260., 320.);
 
@@ -3279,6 +3477,7 @@ fn action_chip(
         .child(label)
 }
 
+/// "Ana is typing…" for the people typing, or `None` when nobody is.
 fn typing_line(users: &[String]) -> Option<String> {
     Some(match users {
         [] => return None,

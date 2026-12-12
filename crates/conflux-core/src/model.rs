@@ -219,6 +219,39 @@ pub fn mentions(text: &str, name: &str) -> bool {
         !word(text[..at].chars().next_back()) && !word(text[at + found.len()..].chars().next())
     })
 }
+
+/// The few `members` that best match what the user typed after "@": names
+/// starting with `query` first, then a word of the name, then the address,
+/// then the name or address containing it anywhere; alphabetical within
+/// each. Every member matches an empty query.
+pub fn best_members(members: Vec<Member>, query: &str) -> Vec<Member> {
+    const SHOWN: usize = 6;
+    let query = query.trim().to_lowercase();
+    let mut ranked: Vec<(u8, String, Member)> = members
+        .into_iter()
+        .filter_map(|member| {
+            let name = member.name.to_lowercase();
+            let id = member.id.to_lowercase();
+            let address = id.trim_start_matches('@');
+            let rank = if name.starts_with(&query) {
+                0
+            } else if name.split_whitespace().any(|w| w.starts_with(&query)) {
+                1
+            } else if address.starts_with(&query) {
+                2
+            } else if name.contains(&query) || address.contains(&query) {
+                3
+            } else {
+                return None;
+            };
+            Some((rank, name, member))
+        })
+        .collect();
+    ranked.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    ranked.dedup_by(|a, b| a.2.id == b.2.id);
+    ranked.into_iter().take(SHOWN).map(|(_, _, m)| m).collect()
+}
+
 /// The other person in a direct chat, as far as verification goes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PeerIdentity {
@@ -235,11 +268,22 @@ pub enum IdentityTrust {
     Changed,
 }
 
+/// A member of a group conversation, as offered for mentioning.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Member {
+    /// Matrix user ID, or the occupant's address in an XMPP room.
+    pub id: String,
+    /// The name written for them: display name, or room nickname.
+    pub name: String,
+}
+
 /// An invitation to a conversation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Invite {
     /// Who sent it, by display name or address, when known.
     pub inviter: Option<String>,
+    /// The sender's address (Matrix user ID or JID), when known.
+    pub inviter_address: Option<String>,
 }
 
 impl Conversation {
@@ -680,6 +724,29 @@ impl VerificationStage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn members_matching_the_start_of_their_name_come_first() {
+        let member = |id: &str, name: &str| Member {
+            id: id.into(),
+            name: name.into(),
+        };
+        let members = vec![
+            member("@zed:example.org", "Zed Annex"),
+            member("@bob:example.org", "Bob"),
+            member("@ann:example.org", "Ann Lee"),
+            member("@x:example.org", "Joanna"),
+            member("@annie:example.org", "Q"),
+        ];
+        let names = |found: Vec<Member>| found.into_iter().map(|m| m.name).collect::<Vec<_>>();
+        assert_eq!(
+            names(best_members(members.clone(), "an")),
+            ["Ann Lee", "Zed Annex", "Q", "Joanna"]
+        );
+        assert_eq!(names(best_members(members.clone(), "BOB")), ["Bob"]);
+        assert!(best_members(members.clone(), "nobody").is_empty());
+        assert_eq!(best_members(members, "").len(), 5);
+    }
 
     #[test]
     fn mentions_are_whole_words_in_any_case() {

@@ -643,6 +643,7 @@ async fn reactions_replies_typing_and_read_receipts() {
         conversation: id.clone(),
         body: "hi back".into(),
         reply_to: Some(hello.clone()),
+        mentions: Vec::new(),
     });
     expect_timeline(&conflux, "the reply, sent", &id, |messages| {
         let reply = messages.iter().find(|m| m.body == "hi back")?;
@@ -733,6 +734,7 @@ async fn edit_and_delete_own_messages() {
         conversation: id.clone(),
         body: "teh typo".into(),
         reply_to: None,
+        mentions: Vec::new(),
     });
     let typo = expect_timeline(&conflux, "the message, sent", &id, |messages| {
         let m = messages.iter().find(|m| m.body == "teh typo")?;
@@ -999,9 +1001,12 @@ async fn invitations_and_direct_chats() {
         &room,
         Some(&|c| {
             c.kind == conflux_core::ConversationKind::Direct
-                && c.invite
-                    .as_ref()
-                    .is_some_and(|i| i.inviter.as_deref().is_some_and(|n| n.contains(&alice)))
+                && c.invite.as_ref().is_some_and(|i| {
+                    i.inviter.as_deref().is_some_and(|n| n.contains(&alice))
+                        && i.inviter_address
+                            .as_deref()
+                            .is_some_and(|a| a.starts_with(&format!("@{alice}:")))
+                })
         }),
     )
     .await;
@@ -1052,6 +1057,7 @@ async fn invitations_and_direct_chats() {
         conversation: room.clone(),
         body: "hello bob".into(),
         reply_to: None,
+        mentions: Vec::new(),
     });
     expect_timeline(&bob_conflux, "Alice's message", &room, |messages| {
         messages.iter().any(|m| m.body == "hello bob").then_some(())
@@ -1061,6 +1067,7 @@ async fn invitations_and_direct_chats() {
         conversation: room.clone(),
         body: "hi alice".into(),
         reply_to: None,
+        mentions: Vec::new(),
     });
     expect_timeline(&alice_conflux, "Bob's answer", &room, |messages| {
         messages
@@ -1141,6 +1148,103 @@ fn set_notify(conflux: &Conflux, room: &ConversationId, level: NotifyLevel) {
         conversation: room.clone(),
         level,
     });
+}
+
+/// Bob finds Alice among the room's members and mentions her: with her
+/// room set to mentions only, she is notified.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs CONFLUX_TEST_HOMESERVER"]
+async fn members_are_found_and_mentioned() {
+    let hs = homeserver();
+    let alice = unique("alice");
+    let bob = unique("bob");
+    let carol = unique("carol");
+    for user in [&alice, &bob, &carol] {
+        register(&hs, user).await;
+    }
+    let carol_client = OtherDevice::sign_in(&hs, &carol).await.client;
+    let server = carol_client.user_id().unwrap().server_name().to_owned();
+    let alice_id = format!("@{alice}:{server}");
+    let bob_id = format!("@{bob}:{server}");
+    let alice_conflux = Conflux::sign_in(&hs, &alice);
+    let bob_conflux = Conflux::sign_in(&hs, &bob);
+
+    let mut create = create_room::v3::Request::new();
+    create.name = Some("Plans".into());
+    create.invite = vec![
+        alice_id.as_str().try_into().unwrap(),
+        bob_id.as_str().try_into().unwrap(),
+    ];
+    let plans = carol_client.create_room(create).await.unwrap();
+    let plans_id = ConversationId(plans.room_id().to_string());
+    for conflux in [&alice_conflux, &bob_conflux] {
+        expect_listed(
+            conflux,
+            "the invitation",
+            &plans_id,
+            Some(&|c| c.invite.is_some()),
+        )
+        .await;
+        conflux.handle.send(BackendCommand::AnswerInvite {
+            conversation: plans_id.clone(),
+            accept: true,
+        });
+        expect_listed(conflux, "joined", &plans_id, Some(&|c| c.invite.is_none())).await;
+    }
+    set_notify(&alice_conflux, &plans_id, NotifyLevel::Mentions);
+    expect_listed(
+        &alice_conflux,
+        "mentions only",
+        &plans_id,
+        Some(&|c| c.notify == NotifyLevel::Mentions),
+    )
+    .await;
+
+    // Bob types "@" and the start of Alice's name.
+    bob_conflux
+        .handle
+        .send(BackendCommand::OpenConversation(plans_id.clone()));
+    let query = alice[..3].to_owned();
+    bob_conflux.handle.send(BackendCommand::FindMembers {
+        conversation: plans_id.clone(),
+        query: query.clone(),
+    });
+    let found = bob_conflux
+        .expect("members found", |e| match e {
+            BackendEvent::MemberMatches {
+                conversation,
+                query: q,
+                members,
+            } if *conversation == plans_id && *q == query => Some(members.clone()),
+            _ => None,
+        })
+        .await;
+    let member = found
+        .iter()
+        .find(|m| m.id == alice_id)
+        .unwrap_or_else(|| panic!("Alice among {found:?}"))
+        .clone();
+    assert!(found.iter().all(|m| m.id != bob_id), "{found:?}");
+
+    let says = |body: String, mentions: Vec<conflux_core::Member>| {
+        bob_conflux.handle.send(BackendCommand::SendText {
+            conversation: plans_id.clone(),
+            body,
+            reply_to: None,
+            mentions,
+        })
+    };
+    says("Anyone?".into(), Vec::new());
+    says(
+        format!("{} are you coming?", member.name),
+        vec![member.clone()],
+    );
+    let n = expect_notification(&alice_conflux, "the mention", &plans_id, Some("Anyone?")).await;
+    assert!(n.mention, "{n:?}");
+    assert!(n.text.contains("are you coming?"), "{n:?}");
+
+    alice_conflux.stop().await;
+    bob_conflux.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1239,6 +1343,7 @@ async fn notifications_follow_push_rules() {
             conversation: dm.clone(),
             body: body.into(),
             reply_to: None,
+            mentions: Vec::new(),
         })
     };
     bob_says("Lunch?");
@@ -1360,6 +1465,7 @@ async fn people_verify_each_other_and_see_identity_changes() {
         conversation: room.clone(),
         body: "shall we verify?".into(),
         reply_to: None,
+        mentions: Vec::new(),
     });
     expect_peer(
         &alice_conflux,
@@ -1660,6 +1766,7 @@ async fn identity_resets_of_unverified_people_are_reported() {
         conversation: room.clone(),
         body: "hello".into(),
         reply_to: None,
+        mentions: Vec::new(),
     });
     expect_peer(
         &alice_conflux,
