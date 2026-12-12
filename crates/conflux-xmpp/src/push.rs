@@ -1,7 +1,9 @@
 //! Push (XEP-0357) through a Conflux push app server, which turns the
 //! server's pushes into UnifiedPush wake-ups for this device.
 //!
-//! The account registers its UnifiedPush endpoint and Web Push keys with
+//! The app server signs its pushes (VAPID): the account tells the app the
+//! key, found in the app server's disco#info, for the UnifiedPush
+//! distributor. It registers its UnifiedPush endpoint and Web Push keys with
 //! the app server and gets a node back, then enables push on its own
 //! server with the app server's JID and that node. The app server is one
 //! the account's server offers among its services, or else
@@ -20,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use tokio_xmpp::jid::{BareJid, Jid};
 use tokio_xmpp::minidom::Element;
 use tokio_xmpp::minidom::rxml::xml_ncname;
+use tokio_xmpp::parsers::disco::{DiscoInfoQuery, DiscoInfoResult};
 use tokio_xmpp::parsers::iq::Iq;
 use tokio_xmpp::parsers::push::{Disable, Enable};
 use tokio_xmpp::parsers::stanza_error::StanzaError;
@@ -41,6 +44,12 @@ pub(crate) struct PushSession {
     loaded: bool,
     /// An app server among the account's server's services.
     pub(crate) local_service: Option<BareJid>,
+    /// The key the local app server signs pushes with.
+    pub(crate) local_key: Option<String>,
+    /// The key the default app server signs pushes with, once it said.
+    default_key: Option<Option<String>>,
+    /// The key last told to the app in this run.
+    told_key: Option<Option<String>>,
     pub(crate) iqs: HashMap<String, PushIq>,
     /// The server's services are known on this stream.
     ready: bool,
@@ -74,6 +83,20 @@ pub(crate) enum PushIq {
         fresh: bool,
     },
     Disable,
+    /// Asking the default app server what it is.
+    Info,
+}
+
+/// The key an app server signs pushes with, from its disco#info.
+pub(crate) fn signing_key(info: &DiscoInfoResult) -> Option<String> {
+    info.extensions
+        .iter()
+        .filter(|form| form.form_type() == Some(NS_PUSH))
+        .flat_map(|form| &form.fields)
+        .find(|field| field.var.as_deref() == Some("vapid"))
+        .and_then(|field| field.values.first())
+        .filter(|key| !key.is_empty())
+        .cloned()
 }
 
 impl Session {
@@ -142,7 +165,51 @@ impl Session {
     pub(crate) async fn push_services_found(&mut self) {
         if !self.push.ready {
             self.push.ready = true;
+            if let Err(e) = self.learn_push_key().await {
+                log::warn!("asking the push app server for its key: {e:#}");
+            }
             self.sync_push().await;
+        }
+    }
+
+    /// Tells the app the key of the app server in use, asking the default
+    /// one for it once per run.
+    async fn learn_push_key(&mut self) -> Result<()> {
+        if self.push.local_service.is_some() {
+            self.tell_push_key(self.push.local_key.clone());
+            return Ok(());
+        }
+        match self.push.default_key.clone() {
+            Some(key) => self.tell_push_key(key),
+            None => {
+                let id = self.next_id("push-info");
+                self.push.iqs.insert(id.clone(), PushIq::Info);
+                let to = Jid::from(BareJid::new(DEFAULT_SERVICE)?);
+                self.send(
+                    Iq::from_get(id, DiscoInfoQuery { node: None })
+                        .with_to(to)
+                        .into(),
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    fn tell_push_key(&mut self, key: Option<String>) {
+        if self.push.told_key.as_ref() != Some(&key) {
+            log::info!(
+                "the push app server signs {}",
+                if key.is_some() {
+                    "with a key"
+                } else {
+                    "nothing"
+                }
+            );
+            self.push.told_key = Some(key.clone());
+            self.ctx
+                .events
+                .send(conflux_core::BackendEvent::PushKey(key));
         }
     }
 
@@ -318,6 +385,20 @@ impl Session {
                 );
             }
             (PushIq::Disable, _) => {}
+            (PushIq::Info, Ok(payload)) => {
+                let key = payload
+                    .and_then(|p| DiscoInfoResult::try_from(p).ok())
+                    .and_then(|info| signing_key(&info));
+                self.push.default_key = Some(key.clone());
+                self.tell_push_key(key);
+            }
+            // Unreachable for now: what the app was told stands.
+            (PushIq::Info, Err(error)) => {
+                log::info!(
+                    "the push app server {DEFAULT_SERVICE} did not say what it is: {:?}",
+                    error.defined_condition
+                );
+            }
         }
         Ok(())
     }

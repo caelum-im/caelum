@@ -100,7 +100,10 @@ and Android. Written in Rust with [GPUI](https://www.gpui.rs/),
   - Matrix pushes carry only the event's ID.
   - XMPP pushes (XEP-0357) go through a push app server,
     `conflux-push` (a separate repository), and say only, encrypted, that a
-    message waits. Group chats push too: closing Conflux leaves the session
+    message waits. They are signed (VAPID), and Conflux gives the
+    distributor the app server's key, so that a distributor that supports
+    it takes pushes for the account from that app server only. Group chats
+    push too: closing Conflux leaves the session
     on the server, still in its rooms, and the next run resumes it.
 - Sessions persist. Passwords, tokens and store keys go in the OS keyring:
   Secret Service on Linux, Credential Manager on Windows. On Android they are

@@ -115,6 +115,11 @@ pub enum BackendEvent {
     /// Something to tell the user about, as the account's notification
     /// settings decide. The UI shows it unless the conversation is in front.
     Notify(Notification),
+    /// The public key the account's push app server signs pushes with
+    /// (VAPID, base64url), for the platform to give its push distributor,
+    /// or `None` if it signs none. Only XMPP accounts have one: Matrix push
+    /// gateways do not sign.
+    PushKey(Option<String>),
     /// The account logged out; the backend task has ended.
     LoggedOut,
 }

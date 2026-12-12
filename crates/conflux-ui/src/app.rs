@@ -263,6 +263,11 @@ impl ConfluxApp {
                     }
                 }
                 ChatEvent::Saved(path) => this.saved(path.clone(), cx),
+                ChatEvent::PushKey(account, key) => {
+                    if let Some(push) = &this.hooks.push {
+                        (push.key)(&account.0, key.as_deref());
+                    }
+                }
             }),
             cx.subscribe_in(
                 &composer,

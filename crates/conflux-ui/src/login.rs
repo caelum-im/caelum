@@ -67,6 +67,7 @@ impl LoginView {
                     | ChatEvent::PreviewChanged(..)
                     | ChatEvent::Notify(..)
                     | ChatEvent::DismissNotification(..)
+                    | ChatEvent::PushKey(..)
                     | ChatEvent::Saved(..) => {}
                 }),
             ];

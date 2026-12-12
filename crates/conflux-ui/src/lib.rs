@@ -115,12 +115,18 @@ pub struct PlatformHooks {
 /// See [`PushHooks::register`].
 pub type PushRegistrar = Arc<dyn Fn(&str, bool)>;
 
+/// See [`PushHooks::key`].
+pub type PushKeySetter = Arc<dyn Fn(&str, Option<&str>)>;
+
 /// See [`PlatformHooks::push`].
 #[derive(Clone)]
 pub struct PushHooks {
     /// Asks for a push endpoint for the account (`true`), or gives its
     /// endpoint up (`false`).
     pub register: PushRegistrar,
+    /// The key the account's pushes are signed with (VAPID, base64url), or
+    /// none, to register its endpoint with from now on.
+    pub key: PushKeySetter,
     /// Endpoints as the platform gets them: the account, and its endpoint or
     /// `None` once it has none.
     pub endpoints: async_channel::Receiver<(String, Option<PushEndpoint>)>,

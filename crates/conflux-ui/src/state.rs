@@ -101,6 +101,8 @@ pub enum ChatEvent {
     Notify(AccountId, Notification),
     /// Remove the conversation's system notification: it was read.
     DismissNotification(AccountId, ConversationId),
+    /// The account's pushes are signed with this key (VAPID), or none.
+    PushKey(AccountId, Option<String>),
     /// A file the user asked to save is at this path.
     Saved(PathBuf),
 }
@@ -1313,6 +1315,7 @@ impl ChatState {
             } => account.member_matches = Some((conversation, query, members)),
             BackendEvent::LoggedOut => self.remove_account(&id, cx),
             BackendEvent::Notify(notification) => self.notify(id, notification, cx),
+            BackendEvent::PushKey(key) => cx.emit(ChatEvent::PushKey(id, key)),
         }
     }
 }

@@ -291,6 +291,36 @@ mod android {
                     log::warn!("registering for push: {e}");
                 }
             }),
+            key: Arc::new(|account: &str, key: Option<&str>| {
+                let result = jni::with_env(|env| {
+                    let class = jni::find_app_class(env, "rocks.conflux.app.Push")?;
+                    let account = env.new_string(account).map_err(|e| e.to_string())?;
+                    let key = key
+                        .map(|k| env.new_string(k))
+                        .transpose()
+                        .map_err(|e| e.to_string())?;
+                    let null = ::jni::objects::JObject::null();
+                    let key: &::jni::objects::JObject = match &key {
+                        Some(key) => key,
+                        None => &null,
+                    };
+                    env.call_static_method(
+                        &class,
+                        ::jni::jni_str!("setKey"),
+                        ::jni::jni_sig!("(Ljava/lang/String;Ljava/lang/String;)V"),
+                        &[JValue::Object(&account), JValue::Object(key)],
+                    )
+                    .map_err(|e| {
+                        env.exception_describe();
+                        env.exception_clear();
+                        e.to_string()
+                    })?;
+                    Ok(())
+                });
+                if let Err(e) = result {
+                    log::warn!("setting the push key: {e}");
+                }
+            }),
             endpoints,
         }
     }

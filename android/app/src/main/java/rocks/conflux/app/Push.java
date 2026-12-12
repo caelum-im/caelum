@@ -3,9 +3,14 @@ package rocks.conflux.app;
 
 import android.app.Activity;
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
+
+import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 import org.unifiedpush.android.connector.UnifiedPush;
 import org.unifiedpush.android.connector.data.PublicKeySet;
@@ -17,10 +22,17 @@ import kotlin.Unit;
  * Push endpoints through UnifiedPush, one per account (the account's ID is
  * the UnifiedPush instance), from the distributor the user chose. Without
  * a distributor nothing is pushed, and the app stays connected instead.
+ *
+ * An account whose pushes are signed (VAPID, as an XMPP account's push app
+ * server does) registers with the key, kept here between runs, so that the
+ * distributor can refuse pushes to its endpoint from anyone else.
  */
 public final class Push {
     /** Whether the Rust library is loaded, to hand it endpoints. */
     static volatile boolean nativeLoaded;
+    /** The accounts asked for an endpoint in this run. */
+    private static final Set<String> registered = ConcurrentHashMap.newKeySet();
+    private static final String KEYS = "push-keys";
 
     private Push() {}
 
@@ -31,6 +43,7 @@ public final class Push {
     public static void register(String account) {
         Context context = ConfluxActivity.appContext();
         if (context == null) return;
+        registered.add(account);
         new Handler(Looper.getMainLooper()).post(() -> {
             // With an activity, the user may be asked which distributor to
             // use when there are several and none is the default.
@@ -38,7 +51,14 @@ public final class Push {
             Context asking = activity != null ? activity : context;
             UnifiedPush.tryUseCurrentOrDefaultDistributor(asking, found -> {
                 if (found) {
-                    UnifiedPush.register(context, account, "Conflux", null);
+                    String key = keys(context).getString(account, null);
+                    try {
+                        UnifiedPush.register(context, account, "Conflux", key);
+                    } catch (RuntimeException e) {
+                        // A key UnifiedPush cannot take: register without.
+                        Log.w("conflux", "cannot register with the push key", e);
+                        UnifiedPush.register(context, account, "Conflux", null);
+                    }
                 } else {
                     Log.i("conflux", "no UnifiedPush distributor; staying connected instead");
                     // A pusher left from an earlier distributor would push
@@ -54,7 +74,31 @@ public final class Push {
     public static void unregister(String account) {
         Context context = ConfluxActivity.appContext();
         if (context == null) return;
+        registered.remove(account);
+        keys(context).edit().remove(account).apply();
         UnifiedPush.unregister(context, account);
+    }
+
+    /**
+     * The key the account's pushes are signed with, or null for none.
+     * Called from Rust when the account learns it; registers the account
+     * again if the key changed, as the distributor ties the endpoint to it.
+     */
+    public static void setKey(String account, String key) {
+        Context context = ConfluxActivity.appContext();
+        if (context == null) return;
+        SharedPreferences keys = keys(context);
+        if (Objects.equals(keys.getString(account, null), key)) return;
+        if (key == null) {
+            keys.edit().remove(account).apply();
+        } else {
+            keys.edit().putString(account, key).apply();
+        }
+        if (registered.contains(account)) register(account);
+    }
+
+    private static SharedPreferences keys(Context context) {
+        return context.getSharedPreferences(KEYS, Context.MODE_PRIVATE);
     }
 
     /**

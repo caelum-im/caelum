@@ -1182,6 +1182,7 @@ impl Session {
         if info.features.contains(push::NS_PUSH) && jid.node().is_none() {
             log::info!("push app server: {jid}");
             self.push.local_service = Some(jid.to_bare());
+            self.push.local_key = push::signing_key(&info);
         }
         if self.upload.is_some() || !info.features.contains(ns::HTTP_UPLOAD) {
             return;

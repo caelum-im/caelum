@@ -1397,6 +1397,11 @@ async fn managing_rooms_and_contacts() {
     }
 }
 
+/// The key the stand-in app server says it signs pushes with (RFC 8292's
+/// example).
+const VAPID_KEY: &str =
+    "BA1Hxzyi1RUM1b5wjxsn7nGxAszw2u61m164i3MrAIxHF6YK5h4SDYic-dRuU_RCPCfA5aq9ojSwk5Y2EmClBPs";
+
 /// A stand-in for conflux-push, connected to the test server as the
 /// component `push.localhost` in raw XML (XEP-0114): it registers any
 /// endpoint under a node named after it, and reports what is published.
@@ -1447,10 +1452,15 @@ impl AppServer {
                 };
                 let kind = attribute(tag, "type").unwrap_or_default();
                 let reply = if kind == "get" && iq.contains("disco#info") {
-                    "<query xmlns='http://jabber.org/protocol/disco#info'>\
-                       <identity category='pubsub' type='push'/>\
-                       <feature var='https://conflux.rocks/protocol/push'/></query>"
-                        .to_owned()
+                    format!(
+                        "<query xmlns='http://jabber.org/protocol/disco#info'>\
+                           <identity category='pubsub' type='push'/>\
+                           <feature var='https://conflux.rocks/protocol/push'/>\
+                           <x xmlns='jabber:x:data' type='result'>\
+                             <field var='FORM_TYPE' type='hidden'>\
+                               <value>https://conflux.rocks/protocol/push</value></field>\
+                             <field var='vapid'><value>{VAPID_KEY}</value></field></x></query>"
+                    )
                 } else if kind == "set" && iq.contains("<register") {
                     let endpoint = attribute(&iq, "endpoint").unwrap();
                     assert!(attribute(&iq, "p256dh").is_some() && attribute(&iq, "auth").is_some());
@@ -1566,6 +1576,15 @@ async fn push_wakes_for_messages_that_wait() {
     bob.online().await;
     let alice = Conflux::sign_in(&server, &alice_jid);
     alice.online().await;
+    // Alice tells the app the key the app server signs pushes with, for
+    // the UnifiedPush distributor.
+    let key = alice
+        .expect("the push key", |e| match e {
+            BackendEvent::PushKey(key) => Some(key.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(key.as_deref(), Some(VAPID_KEY));
     let saved = Storage::new(alice.dir.path(), false)
         .unwrap()
         .account_dir(&alice.id)
