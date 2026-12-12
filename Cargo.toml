@@ -60,3 +60,7 @@ debug-assertions = false
 [profile.android-dev]
 inherits = "dev"
 debug = false
+
+# ndk-context may be set more than once: see patches/ndk-context/README.md.
+[patch.crates-io]
+ndk-context = { path = "patches/ndk-context" }

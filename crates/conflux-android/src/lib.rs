@@ -348,12 +348,18 @@ mod android {
         content: ::jni::objects::JByteArray<'local>,
     ) {
         init_logging();
+        // Without the activity, android_main never ran: panics in the
+        // accounts woken here would otherwise go to stderr, which is lost.
+        jni::install_panic_hook();
         let got = env
             .with_env(|env| -> ::jni::errors::Result<_> {
                 // Without an activity, the JNI helpers find app classes
                 // through the service. A no-op once the activity runs.
                 if let Err(e) = jni::set_host_activity(env, &context) {
                     log::warn!("no context for Java calls: {e}");
+                }
+                if let Err(e) = set_ndk_context(env, &context) {
+                    log::warn!("no Android context for native crates: {e}");
                 }
                 Ok(Some((
                     files_dir.try_to_string(env)?,
@@ -371,6 +377,35 @@ mod android {
         if let Err(e) = started {
             log::error!("handling a push: {e}");
         }
+    }
+
+    /// Sets the Application as the context crates such as hickory-resolver
+    /// (the system's DNS servers) use, once per process. Without an
+    /// activity nothing else does. The activity sets it again when it
+    /// starts, which the patched ndk-context allows.
+    fn set_ndk_context(
+        env: &mut ::jni::Env<'_>,
+        context: &::jni::objects::JObject<'_>,
+    ) -> ::jni::errors::Result<()> {
+        static SET: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        if SET.get().is_some() {
+            return Ok(());
+        }
+        let application = env
+            .call_method(
+                context,
+                ::jni::jni_str!("getApplicationContext"),
+                ::jni::jni_sig!("()Landroid/content/Context;"),
+                &[],
+            )?
+            .l()?;
+        // Never deleted: the context must stay valid for the process.
+        let application = env.new_global_ref(application)?.into_raw();
+        let vm = env.get_java_vm()?;
+        // SAFETY: a JavaVM and a global reference that is never deleted.
+        unsafe { ndk_context::initialize_android_context(vm.get_raw().cast(), application.cast()) };
+        let _ = SET.set(());
+        Ok(())
     }
 
     /// Copies a saved file into the user's downloads through
