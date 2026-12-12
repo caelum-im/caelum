@@ -113,6 +113,12 @@ impl Session {
         self.push.saved = saved;
     }
 
+    /// Push is set up for the account, as far as this device knows.
+    pub(crate) fn push_registered(&mut self) -> bool {
+        self.load_push();
+        self.push.saved.is_some()
+    }
+
     /// The app gave an endpoint, or took it away.
     pub(crate) async fn set_push(&mut self, endpoint: Option<PushEndpoint>) {
         if self.push.wanted.as_ref() != Some(&endpoint) {

@@ -9,6 +9,7 @@
 
 mod connection;
 mod connector;
+mod hibernate;
 mod manage;
 mod media;
 mod muc;
@@ -229,6 +230,9 @@ struct Session {
     /// When this session started, in milliseconds since the Unix epoch.
     started_ms: i64,
     counter: u64,
+    /// The session an earlier run left to the server, until the stream
+    /// resumes it or a new one replaces it.
+    saved_session: Option<hibernate::SavedSession>,
 }
 
 impl Session {
@@ -257,7 +261,13 @@ impl Session {
         if own.node().is_none() {
             anyhow::bail!("enter a JID like you@example.org");
         }
-        let (client, attempts) = connect(&own, &server, &password);
+        let saved_session = match ctx.mode {
+            StartMode::Restore => hibernate::take_saved(&ctx.storage, &ctx.account),
+            StartMode::Login(_) => None,
+        };
+        let resource = hibernate::resource(&ctx.account);
+        let saved_stream = saved_session.as_ref().map(|s| s.stream.clone());
+        let (client, attempts) = connect(&own, &resource, &server, &password, saved_stream)?;
         let (internal_tx, internal) = mpsc::unbounded_channel();
         ctx.events.send(BackendEvent::Status("Connecting…".into()));
         Ok(Self {
@@ -300,6 +310,7 @@ impl Session {
             push: push::PushSession::default(),
             started_ms: now_ms(),
             counter: 0,
+            saved_session,
         })
     }
 
@@ -352,7 +363,14 @@ impl Session {
             }
         }
         self.save_omemo_history();
-        self.client.send_end().await;
+        if self.should_hibernate() {
+            // Pushes wake the app for what arrives; the next run resumes.
+            self.save_session();
+            self.client.hibernate().await;
+        } else {
+            self.forget_session();
+            self.client.send_end().await;
+        }
     }
 
     /// Turns connection attempts into sign-in failures or status text, since
@@ -398,12 +416,19 @@ impl Session {
                     self.open_omemo();
                 }
                 self.ctx.events.send(BackendEvent::Status(String::new()));
+                let saved = self.saved_session.take();
                 if !resumed {
                     if reconnected {
                         self.forget_stream_state();
                     }
                     self.push_stream_started();
                     self.on_new_stream().await?;
+                } else if let Some(saved) = saved {
+                    // A stream an earlier run left to the server.
+                    log::info!("resumed the session left to the server");
+                    self.restore_session(saved);
+                    self.push_stream_started();
+                    self.on_resumed_stream().await?;
                 }
             }
             // The connection dropped (see `Connection`). Sign-in failures
@@ -488,6 +513,42 @@ impl Session {
         .await?;
         self.send(Iq::from_set("carbons", carbons::Enable).into())
             .await?;
+        self.discover_services().await?;
+        self.rooms_stream_started().await?;
+        self.omemo_stream_started().await
+    }
+
+    /// Setup after resuming a stream an earlier run left, which keeps our
+    /// presence, Message Carbons and rooms: learn the rest anew.
+    async fn on_resumed_stream(&mut self) -> Result<()> {
+        self.send(
+            Iq::from_get(
+                "roster",
+                Roster {
+                    ver: None,
+                    items: vec![],
+                },
+            )
+            .into(),
+        )
+        .await?;
+        self.discover_services().await?;
+        // Joins only rooms the session is not in, such as new bookmarks.
+        self.rooms_stream_started().await?;
+        let joined: Vec<BareJid> = self
+            .rooms
+            .iter()
+            .filter(|(_, room)| room.joined)
+            .map(|(jid, _)| jid.clone())
+            .collect();
+        for jid in joined {
+            self.request_room_info(&jid).await?;
+        }
+        self.omemo_stream_started().await
+    }
+
+    /// Looks for the server's services, such as HTTP File Upload and push.
+    async fn discover_services(&mut self) -> Result<()> {
         // Look for an HTTP File Upload service: the server itself, or one
         // of its items (XEP-0363 §2).
         let domain = Jid::from(BareJid::from_parts(None, self.own.domain()));
@@ -504,9 +565,7 @@ impl Session {
             .into(),
         )
         .await?;
-        self.probe_upload(domain).await?;
-        self.rooms_stream_started().await?;
-        self.omemo_stream_started().await
+        self.probe_upload(domain).await
     }
 
     async fn on_message(&mut self, message: XmppMessage) -> Result<()> {
@@ -1839,7 +1898,11 @@ impl Session {
                     .await?
             }
             BackendCommand::SetPush(endpoint) => self.set_push(endpoint).await,
-            BackendCommand::Pushed(_) => self.push.woken = true,
+            BackendCommand::Pushed(_) => {
+                self.push.woken = true;
+                // Run for a push: what is not urgent may wait.
+                self.client.set_inactive(true);
+            }
             BackendCommand::Logout | BackendCommand::Shutdown => unreachable!(),
         }
         Ok(())
@@ -2093,9 +2156,11 @@ impl Session {
 
 fn connect(
     own: &BareJid,
+    resource: &str,
     server: &str,
     password: &str,
-) -> (Connection, mpsc::UnboundedReceiver<Attempt>) {
+    saved: Option<connection::SavedStream>,
+) -> Result<(Connection, mpsc::UnboundedReceiver<Attempt>)> {
     let dns = if server.is_empty() {
         DnsConfig::srv_default_client(own.domain().as_str())
     } else {
@@ -2109,8 +2174,9 @@ fn connect(
         DnsConfig::no_srv(host, port)
     };
     let (connector, attempts) = ReportingConnector::new(dns);
-    let client = Connection::new(own.clone(), password.to_owned(), connector);
-    (client, attempts)
+    let jid = own.with_resource_str(resource)?;
+    let client = Connection::new(jid.into(), password.to_owned(), connector, saved);
+    Ok((client, attempts))
 }
 
 /// A contact resource's availability from its presence `<show/>`.

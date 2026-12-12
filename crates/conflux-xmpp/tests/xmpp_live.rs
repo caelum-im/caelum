@@ -1629,3 +1629,113 @@ async fn push_wakes_for_messages_that_wait() {
     assert!(more.is_err(), "pushed after push was disabled");
     bob.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a local XMPP server; see the module docs"]
+async fn sessions_left_to_the_server_push_for_group_chats() {
+    let server = server();
+    let alice_jid = server.register("alice").await;
+    let bob_jid = server.register("bob").await;
+    server.befriend(&alice_jid, &bob_jid).await;
+    let room = server
+        .private_room("Night shift", &alice_jid, &[&bob_jid])
+        .await;
+    let mut app_server = AppServer::start().await;
+    let bob = Conflux::sign_in(&server, &bob_jid);
+    bob.online().await;
+    let alice = Conflux::sign_in(&server, &alice_jid);
+    alice.online().await;
+    alice.send(BackendCommand::Join(room.clone()));
+    alice.expect("the room joined", ready(&room)).await;
+    bob.send(BackendCommand::Join(room.clone()));
+    bob.expect("the room joined", ready(&room)).await;
+    alice
+        .contact("Bob online", &bob_jid, |c| {
+            c.presence == Some(Presence::Online)
+        })
+        .await;
+
+    let endpoint = PushEndpoint {
+        url: "https://up.example.net/alice".into(),
+        keys: Some(PushKeys {
+            p256dh: "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4".into(),
+            auth: "BTBZMqHH6r4Tts7J_aSIgg".into(),
+        }),
+    };
+    alice.send(BackendCommand::SetPush(Some(endpoint.clone())));
+    app_server.registered().await;
+    let account_dir = Storage::new(alice.dir.path(), false)
+        .unwrap()
+        .account_dir(&alice.id)
+        .unwrap();
+    tokio::time::timeout(STEP, async {
+        while !account_dir.join("xmpp-push.json").exists() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("push enabled and saved");
+    // Let the enable answer arrive before stopping.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    // Stopping with push leaves the session to the server, in the room.
+    let (jid, id, dir) = alice.shutdown().await;
+    assert!(
+        account_dir.join("xmpp-session.json").exists(),
+        "the session was saved for resuming"
+    );
+
+    // Inactive, Alice is not woken for presence: Bob leaving and coming
+    // back, to the room as well.
+    let (bob_id_jid, bob_id, bob_dir) = bob.shutdown().await;
+    let bob = Conflux::start(&bob_id_jid, bob_id, StartMode::Restore, bob_dir);
+    bob.online().await;
+    bob.send(BackendCommand::Join(room.clone()));
+    bob.expect("the room joined again", ready(&room)).await;
+    let early = tokio::time::timeout(Duration::from_secs(5), app_server.published.recv()).await;
+    assert!(early.is_err(), "pushed for presence");
+
+    // A message in the room wakes her.
+    bob.open(&room);
+    bob.say(&room, "Anyone up?");
+    assert_eq!(app_server.published().await, "node-alice");
+
+    // Woken, she resumes the session: the message is there, and she is
+    // still in the room without joining it again.
+    let alice = Conflux::start(&jid, id, StartMode::Restore, dir);
+    alice.send(BackendCommand::Pushed(b"{\"wake\":true}".to_vec()));
+    let n = alice.notification("the room message", &room).await;
+    assert_eq!(n.text, "Anyone up?");
+    assert!(
+        !account_dir.join("xmpp-session.json").exists(),
+        "a saved session is taken once"
+    );
+    alice.open(&room);
+    alice.say(&room, "Me");
+    bob.message("Alice's answer", &room, |m| m.body == "Me")
+        .await;
+    alice
+        .contact("Bob still online", &bob_jid, |c| {
+            c.presence == Some(Presence::Online)
+        })
+        .await;
+
+    // Without push, stopping ends the session.
+    alice.send(BackendCommand::SetPush(None));
+    tokio::time::timeout(STEP, async {
+        while account_dir.join("xmpp-push.json").exists() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("push disabled");
+    alice.shutdown().await;
+    assert!(!account_dir.join("xmpp-session.json").exists());
+    // The message also let out the presence held back for Alice, each
+    // stanza with a push of its own.
+    while app_server.published.try_recv().is_ok() {}
+    bob.say(&room, "Night then");
+    let more = tokio::time::timeout(Duration::from_secs(5), app_server.published.recv()).await;
+    assert!(more.is_err(), "pushed after push was disabled");
+    bob.shutdown().await;
+}

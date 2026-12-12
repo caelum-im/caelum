@@ -61,6 +61,8 @@ debug-assertions = false
 inherits = "dev"
 debug = false
 
-# ndk-context may be set more than once: see patches/ndk-context/README.md.
 [patch.crates-io]
+# ndk-context may be set more than once: see patches/ndk-context/README.md.
 ndk-context = { path = "patches/ndk-context" }
+# Streams left for the server to resume: see patches/tokio-xmpp/README.conflux.md.
+tokio-xmpp = { path = "patches/tokio-xmpp" }

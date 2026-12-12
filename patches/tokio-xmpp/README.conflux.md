@@ -1,0 +1,28 @@
+# tokio-xmpp 6.0.0, patched for Conflux
+
+Upstream: <https://gitlab.com/xmpp-rs/xmpp-rs> (`tokio-xmpp`, MPL-2.0; each
+file keeps its license header). The workspace uses this copy through
+`[patch.crates-io]`.
+
+Conflux keeps an XMPP session open on the server while it isn't running,
+so the server can wake it with a push for every message, group chats
+included, without the rooms being left and joined again. The stanza stream
+gets four small changes, each marked "Conflux patch" in the source:
+
+- `StreamEvent::Reset` carries the stream's XEP-0198 id when the server lets
+  it be resumed.
+- `StanzaStream::new_c2s_resuming` starts by resuming a stream that an
+  earlier process left, from that id and the number of stanzas it handled
+  (`Resumption`). Since the stanzas that process sent are gone, whatever
+  count the server reports is accepted.
+- `StanzaStream::hibernate` writes out what is queued, then drops the
+  connection without closing the stream. The server keeps the session for
+  resumption and sends pushes for what arrives meanwhile.
+- `StanzaStream::set_inactive` sends XEP-0352 `<active/>` or `<inactive/>`
+  if the server supports it, again after every new or resumed stream.
+  Hibernation always sends `<inactive/>` first, so the server holds back
+  presence updates instead of waking the device for each one.
+
+The changes touch `stanzastream/{mod,worker,connected,stream_management}.rs`,
+`client/worker.rs` and `xmlstream/xmpp.rs`. Drop the patch once upstream
+can do all of this.

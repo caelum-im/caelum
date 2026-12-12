@@ -500,10 +500,15 @@ impl Session {
         self.send(iq.into()).await
     }
 
-    /// Stream setup: join the rooms known here at once, then whatever the
-    /// bookmarks add.
+    /// Stream setup: join the rooms known here at once (but those a
+    /// resumed stream is still in), then whatever the bookmarks add.
     pub(crate) async fn rooms_stream_started(&mut self) -> Result<()> {
-        let rooms: Vec<BareJid> = self.rooms.keys().cloned().collect();
+        let rooms: Vec<BareJid> = self
+            .rooms
+            .iter()
+            .filter(|(_, room)| !room.joined)
+            .map(|(jid, _)| jid.clone())
+            .collect();
         for jid in rooms {
             self.join_presence(&jid).await?;
         }

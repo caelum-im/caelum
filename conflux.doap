@@ -61,7 +61,7 @@
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0198.html"/>
         <xmpp:status>complete</xmpp:status>
         <xmpp:since>0.1.0</xmpp:since>
-        <xmpp:note xml:lang="en">Provided by tokio-xmpp</xmpp:note>
+        <xmpp:note xml:lang="en">Through a patched tokio-xmpp; with push, streams are left to the server and resumed by the next run of the app</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>
@@ -243,10 +243,18 @@
 
     <implements>
       <xmpp:SupportedXep>
+        <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0352.html"/>
+        <xmpp:status>partial</xmpp:status>
+        <xmpp:since>0.1.0</xmpp:since>
+        <xmpp:note xml:lang="en">Inactive while the stream is left to the server and in runs a push woke</xmpp:note>
+      </xmpp:SupportedXep>
+    </implements>
+    <implements>
+      <xmpp:SupportedXep>
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0357.html"/>
         <xmpp:status>complete</xmpp:status>
         <xmpp:since>0.1.0</xmpp:since>
-        <xmpp:note xml:lang="en">On Android with a UnifiedPush distributor, through a conflux-push app server; direct messages only while away</xmpp:note>
+        <xmpp:note xml:lang="en">On Android with a UnifiedPush distributor, through a conflux-push app server; group chats too, as the session stays on the server</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>

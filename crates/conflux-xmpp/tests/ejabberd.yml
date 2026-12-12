@@ -88,6 +88,7 @@ modules:
   mod_ping: {}
   mod_private: {}
   mod_push: {}
+  mod_push_keepalive: {}
   mod_pubsub:
     access_createnode: pubsub_createnode
     plugins:
@@ -95,5 +96,8 @@ modules:
       - pep
   mod_roster:
     versioning: true
-  mod_stream_mgmt: {}
+  mod_stream_mgmt:
+    # Messages a session left to the server held when it timed out are
+    # delivered later rather than dropped.
+    resend_on_timeout: if_offline
   mod_vcard: {}

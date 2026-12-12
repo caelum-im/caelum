@@ -100,7 +100,8 @@ and Android. Written in Rust with [GPUI](https://www.gpui.rs/),
   - Matrix pushes carry only the event's ID.
   - XMPP pushes (XEP-0357) go through a push app server,
     `conflux-push` (a separate repository), and say only, encrypted, that a
-    message waits.
+    message waits. Group chats push too: closing Conflux leaves the session
+    on the server, still in its rooms, and the next run resumes it.
 - Sessions persist. Passwords, tokens and store keys go in the OS keyring:
   Secret Service on Linux, Credential Manager on Windows. On Android they are
   encrypted with a key held in the Android Keystore.
@@ -214,7 +215,13 @@ before the UI starts the account.
   and enables push on the account's server, which must support XEP-0357
   (ejabberd's `mod_push`, Prosody's `mod_cloud_notify`). It uses the app
   server the account's server offers among its services if there is one, or
-  else `push.conflux.rocks`.
+  else `push.conflux.rocks`. Group chats push only if the server lets
+  streams be resumed (XEP-0198): Conflux then leaves its session there when
+  it stops. With Client State Indication (XEP-0352) as well, the server
+  holds back presence while Conflux is away, instead of waking the phone
+  for each one. On ejabberd, that is `mod_stream_mgmt`, `mod_client_state`
+  and `mod_push_keepalive` (which keeps such sessions for 72 hours);
+  `resend_on_timeout: if_offline` keeps the messages of one that timed out.
 
 ## Project layout
 
@@ -228,6 +235,7 @@ crates/
   conflux-android/  the Android cdylib (android_main)
 android/            Gradle project that packages the APK
 docs/               compatibility lists and screenshots
+patches/            crates patched for Conflux; each has a README on why
 ```
 
 Each account's backend runs on a shared tokio runtime and talks to the UI

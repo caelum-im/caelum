@@ -8,6 +8,10 @@
 //! instead, which needs neither the worker nor the mutex. It gives the
 //! same events as `Client`, and `Disconnected` when the connection drops,
 //! which `Client` keeps to itself.
+//!
+//! With stream management, the stream can also be left to the server
+//! ([`Connection::hibernate`]) and resumed by a later run of the app from
+//! what [`Connection::resumption`] gave (see the patched tokio-xmpp).
 
 use std::io;
 use std::pin::Pin;
@@ -15,10 +19,10 @@ use std::task::{Context, Poll, ready};
 
 use futures_util::{Stream, StreamExt as _};
 use tokio_xmpp::connect::ServerConnector;
-use tokio_xmpp::jid::{BareJid, Jid};
+use tokio_xmpp::jid::Jid;
 use tokio_xmpp::parsers::stream_features::StreamFeatures;
 use tokio_xmpp::stanzastream::{
-    Event as StreamEvent, StanzaStage, StanzaState, StanzaStream, StreamEvent as Change,
+    Event as StreamEvent, Resumption, StanzaStage, StanzaState, StanzaStream, StreamEvent as Change,
 };
 use tokio_xmpp::{Event, Stanza};
 
@@ -30,20 +34,69 @@ pub struct Connection {
     /// The bound JID and features of the current stream, which a resumed
     /// stream keeps.
     online: Option<(Jid, StreamFeatures)>,
+    /// The stream's XEP-0198 id, when the server lets it be resumed.
+    resumable: Option<String>,
+    /// Stanzas handed to the session since the stream was reset: the count
+    /// a resumption tells the server, so that it sends the rest again.
+    inbound: u32,
+}
+
+/// A stream left to the server, and where it was bound.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SavedStream {
+    pub id: String,
+    pub inbound: u32,
+    pub bound_jid: String,
 }
 
 impl Connection {
-    pub fn new<C: ServerConnector>(jid: BareJid, password: String, connector: C) -> Self {
+    /// Connects as `jid`, first trying to resume `saved`.
+    pub fn new<C: ServerConnector>(
+        jid: Jid,
+        password: String,
+        connector: C,
+        saved: Option<SavedStream>,
+    ) -> Self {
+        let saved = saved.and_then(|s| Some((Jid::new(&s.bound_jid).ok()?, s.id, s.inbound)));
+        let resumption = saved.as_ref().map(|(_, id, inbound)| Resumption {
+            id: id.clone(),
+            inbound: *inbound,
+        });
         Self {
-            stream: StanzaStream::new_c2s(
+            stream: StanzaStream::new_c2s_resuming(
                 connector,
-                jid.into(),
+                jid,
                 password,
                 Default::default(),
                 QUEUE_DEPTH,
+                resumption,
             ),
-            online: None,
+            online: saved
+                .as_ref()
+                .map(|(bound, _, _)| (bound.clone(), StreamFeatures::default())),
+            resumable: saved.as_ref().map(|(_, id, _)| id.clone()),
+            inbound: saved.map_or(0, |(_, _, inbound)| inbound),
         }
+    }
+
+    /// What a later run needs to resume the stream, if it can be.
+    pub fn resumption(&self) -> Option<SavedStream> {
+        Some(SavedStream {
+            id: self.resumable.clone()?,
+            inbound: self.inbound,
+            bound_jid: self.online.as_ref()?.0.to_string(),
+        })
+    }
+
+    /// Asks the server to hold back what is not urgent (XEP-0352), or not.
+    pub fn set_inactive(&self, inactive: bool) {
+        self.stream.set_inactive(inactive);
+    }
+
+    /// Leaves the stream to the server, which keeps the session for
+    /// [`Self::resumption`] and wakes the app with pushes meanwhile.
+    pub async fn hibernate(self) {
+        self.stream.hibernate().await;
     }
 
     /// Sends a stanza, giving it an id if it has none, and returns once it
@@ -76,12 +129,18 @@ impl Stream for Connection {
                 return Poll::Ready(None);
             };
             let event = match event {
-                StreamEvent::Stanza(stanza) => Event::Stanza(stanza),
+                StreamEvent::Stanza(stanza) => {
+                    self.inbound = self.inbound.wrapping_add(1);
+                    Event::Stanza(stanza)
+                }
                 StreamEvent::Stream(Change::Reset {
                     bound_jid,
                     features,
+                    resumable,
                 }) => {
                     self.online = Some((bound_jid.clone(), features.clone()));
+                    self.resumable = resumable;
+                    self.inbound = 0;
                     Event::Online {
                         bound_jid,
                         features,
