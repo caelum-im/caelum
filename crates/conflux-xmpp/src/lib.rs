@@ -1337,8 +1337,15 @@ impl Session {
         }
     }
 
-    /// Shows the file as an own message and asks for an upload slot.
-    async fn send_file(&mut self, to: BareJid, path: PathBuf) -> Result<()> {
+    /// Shows the file as an own message and asks for an upload slot. A
+    /// voice message comes with how long it lasts and its waveform, which
+    /// only the own message shows.
+    async fn send_file(
+        &mut self,
+        to: BareJid,
+        path: PathBuf,
+        voice: Option<(u64, Vec<u16>)>,
+    ) -> Result<()> {
         let file = LocalFile::read(&path)?;
         let service = self
             .upload
@@ -1364,12 +1371,17 @@ impl Session {
         echo.own = true;
         echo.state = MessageState::Sending;
         echo.encrypted = encrypt;
+        let voice_message = voice.is_some();
+        let (duration_ms, waveform) = voice.unzip();
         echo.attachment = Some(Attachment {
             kind: file.kind,
             name: file.name.clone(),
             mime: Some(file.mime.clone()),
             size: Some(file.size),
             dimensions: file.dimensions,
+            duration_ms,
+            waveform: waveform.unwrap_or_default(),
+            voice: voice_message,
         });
         if let Some(room) = self.rooms.get(&to) {
             echo.sender_name = room.nick.clone();
@@ -1471,18 +1483,13 @@ impl Session {
         Ok(())
     }
 
-    fn save_media(
-        &self,
-        conversation: ConversationId,
-        message_id: String,
-        path: PathBuf,
-    ) -> Result<()> {
-        let source = self.media_source(&conversation, &message_id)?;
+    fn save_media(&self, conversation: ConversationId, message_id: String, path: PathBuf) {
+        let source = self.media_source(&conversation, &message_id);
         let http = self.http.clone();
         let events = self.ctx.events.clone();
         tokio::spawn(async move {
             let saved = async {
-                match source {
+                match source? {
                     MediaSource::Local(from) => {
                         tokio::fs::copy(from, &path).await?;
                     }
@@ -1495,10 +1502,12 @@ impl Session {
             };
             match saved.await {
                 Ok(()) => events.send(BackendEvent::Saved(path)),
-                Err(e) => events.error(format!("Could not save the file: {e:#}")),
+                Err(e) => events.send(BackendEvent::SaveFailed {
+                    path,
+                    error: format!("Could not save the file: {e:#}"),
+                }),
             }
         });
-        Ok(())
     }
 
     fn media_source(&self, conversation: &ConversationId, message_id: &str) -> Result<MediaSource> {
@@ -1755,7 +1764,24 @@ impl Session {
                     .await?
             }
             BackendCommand::SendFile { conversation, path } => {
-                self.send_file(BareJid::new(&conversation.0)?, path).await?
+                self.send_file(BareJid::new(&conversation.0)?, path, None)
+                    .await?
+            }
+            // XMPP has no voice messages of its own: Conversations and the
+            // like send a recording as an audio file, and show it with a
+            // player.
+            BackendCommand::SendVoice {
+                conversation,
+                path,
+                duration_ms,
+                waveform,
+            } => {
+                self.send_file(
+                    BareJid::new(&conversation.0)?,
+                    path,
+                    Some((duration_ms, waveform)),
+                )
+                .await?
             }
             BackendCommand::FetchMedia {
                 conversation,
@@ -1766,7 +1792,7 @@ impl Session {
                 conversation,
                 message_id,
                 path,
-            } => self.save_media(conversation, message_id, path)?,
+            } => self.save_media(conversation, message_id, path),
             BackendCommand::EditMessage {
                 conversation,
                 message_id,

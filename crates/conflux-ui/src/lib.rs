@@ -110,6 +110,52 @@ pub struct PlatformHooks {
     /// Wakes the app through UnifiedPush when something notifies while it
     /// does not run (Android).
     pub push: Option<PushHooks>,
+    /// Plays audio and records voice messages. Without it, audio opens in
+    /// another app and nothing records.
+    pub audio: Option<Rc<dyn AudioDevice>>,
+    /// Opens a downloaded image, video or audio file in another app, where
+    /// GPUI's `open_with_system` cannot (Android).
+    pub open_file: Option<FileOpener>,
+}
+
+/// See [`PlatformHooks::open_file`]: the file and its MIME type.
+pub type FileOpener = Arc<dyn Fn(&std::path::Path, &str) -> Result<(), String>>;
+
+/// Where playback stands.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlaybackStatus {
+    pub position_ms: u64,
+    /// How long the file plays, when known.
+    pub duration_ms: Option<u64>,
+    pub playing: bool,
+    /// It played to the end.
+    pub finished: bool,
+}
+
+/// The platform's audio: one file playing and one recording at a time.
+pub trait AudioDevice {
+    /// Plays the file from its start, stopping what played before.
+    fn play(&self, path: &std::path::Path) -> Result<(), String>;
+    fn pause(&self);
+    fn resume(&self);
+    /// Stops playing and forgets the file.
+    fn stop(&self);
+    fn seek(&self, position_ms: u64);
+    /// Where the file playing stands, or `None` when none plays.
+    fn status(&self) -> Option<PlaybackStatus>;
+    /// The extension of the files recordings are saved in, which says
+    /// their format, such as `ogg`.
+    fn recording_extension(&self) -> String;
+    /// Starts recording a voice message into a file at `path`. The error
+    /// is for the user, such as that the microphone may not be used.
+    fn start_recording(&self, path: &std::path::Path) -> Result<(), String>;
+    /// The loudest the microphone was since this was last asked, from 0 to
+    /// 1.
+    fn level(&self) -> f32;
+    /// Ends the recording, and says how long it is in milliseconds.
+    fn finish_recording(&self) -> Result<u64, String>;
+    /// Ends the recording and deletes its file.
+    fn cancel_recording(&self);
 }
 
 /// See [`PushHooks::register`].

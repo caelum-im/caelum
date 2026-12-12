@@ -442,11 +442,12 @@ impl Message {
 }
 
 /// What kind of file an attachment is, for how to show it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AttachmentKind {
     Image,
     Video,
     Audio,
+    #[default]
     File,
 }
 
@@ -473,7 +474,7 @@ impl AttachmentKind {
 
 /// A file attached to a message. The backend that made the message knows
 /// how to fetch its content (`FetchMedia`, `SaveMedia`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Attachment {
     pub kind: AttachmentKind,
     /// File name, for display and as the suggested name when saving.
@@ -483,12 +484,57 @@ pub struct Attachment {
     pub size: Option<u64>,
     /// Width and height in pixels of an image or video, when known.
     pub dimensions: Option<(u32, u32)>,
+    /// How long audio or video lasts, in milliseconds, when known.
+    pub duration_ms: Option<u64>,
+    /// The loudness of audio over its length, each from 0 to
+    /// [`WAVEFORM_MAX`]; empty when unknown.
+    pub waveform: Vec<u16>,
+    /// The audio is a recorded voice message (Matrix MSC3245).
+    pub voice: bool,
 }
 
 impl Attachment {
     /// One line for conversation previews, such as "Image: cat.png".
     pub fn summary(&self) -> String {
+        if self.voice {
+            return match self.duration_ms {
+                Some(ms) => format!("Voice message ({})", format_duration(ms)),
+                None => "Voice message".to_owned(),
+            };
+        }
         format!("{}: {}", self.kind.label(), self.name)
+    }
+}
+
+/// The loudest a waveform value is: the scale of Matrix's MSC1767 audio
+/// waveforms.
+pub const WAVEFORM_MAX: u16 = 1024;
+
+/// A waveform of `bars` values from loudness levels between 0 and 1,
+/// taken at even steps: the loudest level of each stretch, or with fewer
+/// levels than bars, each level for as many bars.
+pub fn waveform(levels: &[f32], bars: usize) -> Vec<u16> {
+    if levels.is_empty() {
+        return Vec::new();
+    }
+    (0..bars)
+        .map(|bar| {
+            let start = bar * levels.len() / bars;
+            let end = ((bar + 1) * levels.len() / bars).max(start + 1);
+            let loudest = levels[start..end].iter().copied().fold(0.0f32, f32::max);
+            (loudest.clamp(0.0, 1.0) * f32::from(WAVEFORM_MAX)).round() as u16
+        })
+        .collect()
+}
+
+/// "0:07", "3:25" or "1:02:03" for a duration in milliseconds.
+pub fn format_duration(ms: u64) -> String {
+    let seconds = ms / 1000;
+    let (h, m, s) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
     }
 }
 

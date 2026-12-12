@@ -15,6 +15,7 @@ conflux-matrix = { path = "crates/conflux-matrix" }
 conflux-omemo = { path = "crates/conflux-omemo" }
 conflux-xmpp = { path = "crates/conflux-xmpp" }
 conflux-ui = { path = "crates/conflux-ui" }
+conflux-audio = { path = "crates/conflux-audio" }
 
 # UI. These three pins must move together: gpui-mobile and gpui-base 0.10.0
 # both require gpui-pre =0.3.12. See README "Dependency pins".

@@ -14,7 +14,7 @@ mod push;
 mod recovery;
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,7 +27,7 @@ use conflux_core::{
 };
 use eyeball_im::Vector;
 use futures_util::StreamExt as _;
-use matrix_sdk::attachment::{AttachmentInfo, BaseFileInfo, BaseImageInfo};
+use matrix_sdk::attachment::{AttachmentInfo, BaseAudioInfo, BaseFileInfo, BaseImageInfo};
 use matrix_sdk::authentication::matrix::MatrixSession;
 use matrix_sdk::authentication::oauth::OAuthSession;
 use matrix_sdk::authentication::oauth::registration::{
@@ -781,16 +781,31 @@ impl Session {
                     }),
                     ..Default::default()
                 };
-                let events = self.ctx.events.clone();
-                // Uploading can take a while; the local echo shows meanwhile.
-                tokio::spawn(async move {
-                    let send = timeline
-                        .send_attachment(path, mime, config)
-                        .use_send_queue();
-                    if let Err(e) = send.await {
-                        events.error(format!("Could not send {}: {e}", file.name));
-                    }
-                });
+                send_attachment(timeline, path, mime, config, file.name, &self.ctx.events);
+            }
+            BackendCommand::SendVoice {
+                conversation,
+                path,
+                duration_ms,
+                waveform,
+            } => {
+                let timeline = self.timeline(&conversation).await?;
+                let file = LocalFile::read(&path)?;
+                let mime: mime::Mime = file.mime.parse().unwrap_or(mime::APPLICATION_OCTET_STREAM);
+                let config = AttachmentConfig {
+                    info: Some(AttachmentInfo::Voice(BaseAudioInfo {
+                        duration: Some(Duration::from_millis(duration_ms)),
+                        size: UInt::try_from(file.size).ok(),
+                        waveform: Some(
+                            waveform
+                                .iter()
+                                .map(|v| f32::from(*v) / f32::from(conflux_core::WAVEFORM_MAX))
+                                .collect(),
+                        ),
+                    })),
+                    ..Default::default()
+                };
+                send_attachment(timeline, path, mime, config, file.name, &self.ctx.events);
             }
             BackendCommand::FetchMedia {
                 conversation,
@@ -825,20 +840,21 @@ impl Session {
                 message_id,
                 path,
             } => {
-                let request = self
-                    .media_request(&conversation, &message_id, false)
-                    .await?;
+                let request = self.media_request(&conversation, &message_id, false).await;
                 let client = self.client.clone();
                 let events = self.ctx.events.clone();
                 tokio::spawn(async move {
                     let saved = async {
-                        let bytes = client.media().get_media_content(&request, true).await?;
+                        let bytes = client.media().get_media_content(&request?, true).await?;
                         tokio::fs::write(&path, bytes).await?;
                         anyhow::Ok(())
                     };
                     match saved.await {
                         Ok(()) => events.send(BackendEvent::Saved(path)),
-                        Err(e) => events.error(format!("Could not save the file: {e:#}")),
+                        Err(e) => events.send(BackendEvent::SaveFailed {
+                            path,
+                            error: format!("Could not save the file: {e:#}"),
+                        }),
                     }
                 });
             }
@@ -1427,6 +1443,28 @@ impl Session {
         convert::media_request(message.msgtype(), thumbnail)
             .ok_or_else(|| anyhow!("that message has no attachment"))
     }
+}
+
+/// Uploads the file at `path` and sends it through the send queue, whose
+/// local echo shows meanwhile.
+fn send_attachment(
+    timeline: Arc<Timeline>,
+    path: PathBuf,
+    mime: mime::Mime,
+    config: AttachmentConfig,
+    name: String,
+    events: &EventSink,
+) {
+    let events = events.clone();
+    // Uploading can take a while.
+    tokio::spawn(async move {
+        let send = timeline
+            .send_attachment(path, mime, config)
+            .use_send_queue();
+        if let Err(e) = send.await {
+            events.error(format!("Could not send {name}: {e}"));
+        }
+    });
 }
 
 async fn find_event(timeline: &Timeline, message_id: &str) -> Result<EventTimelineItem> {

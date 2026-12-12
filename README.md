@@ -108,6 +108,13 @@ and Android. Written in Rust with [GPUI](https://www.gpui.rs/),
 - Sessions persist. Passwords, tokens and store keys go in the OS keyring:
   Secret Service on Linux, Credential Manager on Windows. On Android they are
   encrypted with a key held in the Android Keystore.
+- Audio messages play in their bubble, with a waveform to seek in.
+  Voice messages are recorded from the microphone button that takes the
+  Send button's place while nothing is typed; on Matrix they go as voice
+  messages (MSC3245) with their waveform, on XMPP as an audio file. Tapping
+  an image or a video opens it in the system's viewer. Desktop plays and
+  records Ogg Opus itself; Android uses its own media player and recorder
+  (Ogg Opus from Android 10, AAC before).
 - Adaptive layout: three panes on wide windows, a stacked list/chat view on
   phones and narrow windows. Light and dark follow the system.
 
@@ -129,8 +136,8 @@ matrix-sdk bundles SQLite, and the TLS stack (aws-lc-rs) compiles C.
 ### Linux
 
 ```sh
-# Arch:          sudo pacman -S --needed base-devel cmake pkgconf dbus fontconfig libxkbcommon libxkbcommon-x11 libxcb wayland vulkan-icd-loader
-# Debian/Ubuntu: sudo apt install build-essential cmake pkg-config libdbus-1-dev libfontconfig-dev libxkbcommon-x11-dev libwayland-dev libvulkan1
+# Arch:          sudo pacman -S --needed base-devel cmake pkgconf dbus fontconfig libxkbcommon libxkbcommon-x11 libxcb wayland vulkan-icd-loader alsa-lib
+# Debian/Ubuntu: sudo apt install build-essential cmake pkg-config libdbus-1-dev libfontconfig-dev libxkbcommon-x11-dev libwayland-dev libvulkan1 libasound2-dev
 cargo run --release
 ```
 
@@ -365,10 +372,12 @@ that expects a refusal there.
   is opened again, and Doze may delay messages. Windows notifications are
   silent. On Wayland, clicking a notification may not
   bring the window forward, as the compositor decides.
-- **Media:** images show in the timeline, but video and audio do not play,
-  and there are no voice messages. On Android, saved files go to Downloads
-  (on Android 8 and 9, the app's own downloads folder), as there is no
-  dialog to choose where.
+- **Media:** videos do not play inside Conflux but in another app, and
+  only one audio message plays at a time, while its conversation is
+  open. Desktop plays Opus, Vorbis, MP3, AAC (in MP4), FLAC and WAV.
+  Downloaded media is kept for 14 days. On Android, saved files go to
+  Downloads (on Android 8 and 9, the app's own downloads folder), as there
+  is no dialog to choose where.
 - **Android secrets:** the Keystore key does not leave the device. If the
   app's data is moved to another device, its accounts must sign in again.
 - **Android TLS:** Conflux trusts the certificate authorities Android

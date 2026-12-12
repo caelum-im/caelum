@@ -53,6 +53,23 @@ pub fn guess_mime(name: &str) -> Option<String> {
     mime_guess::from_path(name).first_raw().map(str::to_owned)
 }
 
+/// The usual file extension for a MIME type, parameters aside, if any.
+pub fn extension_for(mime: &str) -> Option<&'static str> {
+    let essence = mime.split(';').next().unwrap_or(mime).trim();
+    // mime_guess lists `oga` first, which few players know.
+    match essence {
+        "audio/ogg" => return Some("ogg"),
+        "audio/mp4" => return Some("m4a"),
+        "audio/mpeg" => return Some("mp3"),
+        "video/mp4" => return Some("mp4"),
+        "image/jpeg" => return Some("jpg"),
+        _ => {}
+    }
+    mime_guess::get_mime_extensions_str(essence)?
+        .first()
+        .copied()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -77,6 +94,36 @@ mod tests {
         assert_eq!(file.kind, AttachmentKind::Image);
         assert_eq!(file.dimensions, Some((1, 1)));
         assert_eq!(file.size, png.len() as u64);
+    }
+
+    #[test]
+    fn waveforms_keep_the_loudest_of_each_stretch() {
+        use crate::model::{WAVEFORM_MAX, waveform};
+        let levels = [0.1, 0.5, 0.2, 1.0, 0.0, 0.25];
+        assert_eq!(waveform(&levels, 3), vec![512, 1024, 256]);
+        // Fewer levels than bars stretch over them.
+        assert_eq!(
+            waveform(&[0.5, 2.0], 4),
+            vec![512, 512, WAVEFORM_MAX, WAVEFORM_MAX]
+        );
+        assert_eq!(waveform(&[0.5, 0.25, 1.0], 64).len(), 64);
+        assert!(waveform(&[], 10).is_empty());
+    }
+
+    #[test]
+    fn extensions_come_from_the_type() {
+        assert_eq!(extension_for("audio/ogg; codecs=opus"), Some("ogg"));
+        assert_eq!(extension_for("video/webm"), Some("webm"));
+        assert_eq!(extension_for("image/png"), Some("png"));
+        assert_eq!(extension_for("application/x-unknown-thing"), None);
+    }
+
+    #[test]
+    fn durations_read_as_clock_times() {
+        use crate::model::format_duration;
+        assert_eq!(format_duration(7_400), "0:07");
+        assert_eq!(format_duration(205_000), "3:25");
+        assert_eq!(format_duration(3_723_000), "1:02:03");
     }
 
     #[test]

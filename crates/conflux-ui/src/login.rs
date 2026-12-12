@@ -68,7 +68,8 @@ impl LoginView {
                     | ChatEvent::Notify(..)
                     | ChatEvent::DismissNotification(..)
                     | ChatEvent::PushKey(..)
-                    | ChatEvent::Saved(..) => {}
+                    | ChatEvent::Saved(..)
+                    | ChatEvent::SaveFailed(..) => {}
                 }),
             ];
         for input in [&user, &server, &password] {

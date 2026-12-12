@@ -67,6 +67,8 @@ enum AddBox {
     Create,
 }
 
+mod media;
+
 pub struct ConfluxApp {
     chat: Entity<ChatState>,
     hooks: PlatformHooks,
@@ -108,6 +110,9 @@ pub struct ConfluxApp {
     /// Files being saved for the platform to move into the user's
     /// downloads, with the names they get there (Android).
     downloads: HashMap<PathBuf, String>,
+    /// Audio playing, attachments downloading to play or open, and the
+    /// voice message being recorded.
+    media: media::MediaState,
     /// The open conversation's encryption panel is showing.
     show_security: bool,
     /// The open conversation's notification settings are showing.
@@ -263,6 +268,11 @@ impl ConfluxApp {
                     }
                 }
                 ChatEvent::Saved(path) => this.saved(path.clone(), cx),
+                ChatEvent::SaveFailed(path) => {
+                    this.downloads.remove(path);
+                    this.media_save_failed(path, cx);
+                    let _ = std::fs::remove_file(path);
+                }
                 ChatEvent::PushKey(account, key) => {
                     if let Some(push) = &this.hooks.push {
                         (push.key)(&account.0, key.as_deref());
@@ -358,6 +368,13 @@ impl ConfluxApp {
                 crate::theme::apply(window.appearance(), cx);
             }),
         ];
+        let old_media = {
+            let chat = chat.read(cx);
+            vec![chat.media_dir(), chat.recordings_dir()]
+        };
+        cx.background_executor()
+            .spawn(async move { media::prune(&old_media) })
+            .detach();
 
         Self {
             chat,
@@ -384,6 +401,7 @@ impl ConfluxApp {
             mention_at: None,
             mentions: Vec::new(),
             downloads: HashMap::new(),
+            media: Default::default(),
             pushing: HashSet::new(),
             show_security: false,
             show_notify: false,
@@ -615,6 +633,9 @@ impl ConfluxApp {
     /// A file is saved: tells the user, once on Android it is in the
     /// downloads.
     fn saved(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.media_saved(&path, cx) {
+            return;
+        }
         let (Some(name), Some(publish)) = (
             self.downloads.remove(&path),
             self.hooks.save_download.clone(),
@@ -2334,6 +2355,10 @@ impl ConfluxApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let send_hover = palette.primary.opacity(0.85);
+        // With nothing typed, the button records a voice message instead.
+        let voice = self.hooks.audio.is_some()
+            && self.editing.is_none()
+            && self.composer.read(cx).value().trim().is_empty();
         let chat = self.chat.read(cx);
         let Some(account) = chat.active() else {
             return self
@@ -2771,7 +2796,9 @@ impl ConfluxApp {
                         .children(mention_list)
                         .children(reply_bar)
                         .children(edit_bar)
-                        .child(
+                        .child(if self.media.recording() {
+                            self.render_recording(palette, cx)
+                        } else {
                             div()
                                 .flex()
                                 .items_end()
@@ -2791,21 +2818,36 @@ impl ConfluxApp {
                                 )
                                 .child(composer_field(&self.composer, palette, window, cx))
                                 .child(
-                                    icon_button_in(
-                                        "send",
-                                        Icon::Send,
-                                        18.,
-                                        palette.primary_foreground,
-                                        "Send",
-                                        palette,
-                                        cx.listener(|this, _, window, cx| this.send(window, cx)),
-                                    )
+                                    if voice {
+                                        icon_button_in(
+                                            "record",
+                                            Icon::Mic,
+                                            18.,
+                                            palette.primary_foreground,
+                                            "Record a voice message",
+                                            palette,
+                                            cx.listener(|this, _, _, cx| this.start_recording(cx)),
+                                        )
+                                    } else {
+                                        icon_button_in(
+                                            "send",
+                                            Icon::Send,
+                                            18.,
+                                            palette.primary_foreground,
+                                            "Send",
+                                            palette,
+                                            cx.listener(|this, _, window, cx| {
+                                                this.send(window, cx)
+                                            }),
+                                        )
+                                    }
                                     .size(px(40.))
                                     .rounded_full()
                                     .bg(palette.primary)
                                     .hover(move |s| s.bg(send_hover)),
-                                ),
-                        ),
+                                )
+                                .into_any_element()
+                        }),
                 )
             })
             .into_any_element()
@@ -2983,6 +3025,9 @@ impl ConfluxApp {
         palette: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if attachment.kind == AttachmentKind::Audio {
+            return self.render_audio(message, attachment, fg, cx);
+        }
         if attachment.kind == AttachmentKind::Image {
             let preview = self.chat.read(cx).preview(&message.id).cloned();
             let (w, h) = image_box(match &preview {
@@ -3003,6 +3048,15 @@ impl ConfluxApp {
                 .bg(palette.muted);
             return match preview {
                 Some(Preview::Ready { image, .. }) => frame
+                    .id(gpui::ElementId::Name(format!("open-{}", message.id).into()))
+                    .cursor_pointer()
+                    .on_click({
+                        let message = message.clone();
+                        cx.listener(move |this, _, _, cx| {
+                            this.open_media(&message, cx);
+                            cx.stop_propagation();
+                        })
+                    })
                     .child(
                         img(image)
                             .w(px(w))
@@ -3060,12 +3114,24 @@ impl ConfluxApp {
             (Some(size), _) => format_size(size),
             (None, _) => attachment.kind.label().to_owned(),
         };
+        // Videos open in another app; other files only save.
+        let openable =
+            message.state != MessageState::Sending && media::openable_mime(attachment).is_some();
+        let tap = message.clone();
         div()
+            .id(gpui::ElementId::Name(format!("open-{}", message.id).into()))
             .mb_1()
             .flex()
             .items_center()
             .gap_2()
             .min_w(px(180.))
+            .when(openable, |d| {
+                d.cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_media(&tap, cx);
+                        cx.stop_propagation();
+                    }))
+            })
             .child(
                 div()
                     .flex()

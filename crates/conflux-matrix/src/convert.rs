@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use conflux_core::{
     Attachment, AttachmentKind, Conversation, ConversationKind, IdentityTrust, Invite, Message,
-    MessageKind, MessageState, PeerIdentity, Reaction, ReplyPreview,
+    MessageKind, MessageState, PeerIdentity, Reaction, ReplyPreview, WAVEFORM_MAX,
 };
 use matrix_sdk::encryption::identities::UserIdentity;
 use matrix_sdk::media::{MediaFormat, MediaRequestParameters, MediaThumbnailSettings};
@@ -272,9 +272,11 @@ pub fn message_type(msgtype: &MessageType) -> (MessageKind, String, Option<Attac
                 mime,
                 size,
                 dimensions,
+                ..Default::default()
             }),
         )
     };
+    let ms = |d: std::time::Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
     let uint = |n: Option<UInt>| n.map(u64::from);
     let pixels =
         |w: Option<UInt>, h: Option<UInt>| Some((u32::try_from(w?).ok()?, u32::try_from(h?).ok()?));
@@ -295,25 +297,52 @@ pub fn message_type(msgtype: &MessageType) -> (MessageKind, String, Option<Attac
         }
         MessageType::Video(v) => {
             let info = v.info.as_deref();
-            media(
+            let mut video = media(
                 AttachmentKind::Video,
                 v.filename(),
                 v.caption(),
                 info.and_then(|i| i.mimetype.clone()),
                 uint(info.and_then(|i| i.size)),
                 info.and_then(|i| pixels(i.width, i.height)),
-            )
+            );
+            if let Some(attachment) = &mut video.2 {
+                attachment.duration_ms = info.and_then(|i| i.duration).map(ms);
+            }
+            video
         }
         MessageType::Audio(a) => {
             let info = a.info.as_deref();
-            media(
+            let mut audio = media(
                 AttachmentKind::Audio,
                 a.filename(),
                 a.caption(),
                 info.and_then(|i| i.mimetype.clone()),
                 uint(info.and_then(|i| i.size)),
                 None,
-            )
+            );
+            if let Some(attachment) = &mut audio.2 {
+                // Element puts the duration and waveform of voice messages
+                // in MSC1767's audio block, others in the info.
+                attachment.duration_ms = a
+                    .audio
+                    .as_ref()
+                    .map(|details| details.duration)
+                    .or(info.and_then(|i| i.duration))
+                    .map(ms);
+                attachment.waveform = a
+                    .audio
+                    .as_ref()
+                    .map(|details| {
+                        details
+                            .waveform
+                            .iter()
+                            .map(|v| u16::try_from(v.get()).unwrap_or(u16::MAX).min(WAVEFORM_MAX))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                attachment.voice = a.voice.is_some();
+            }
+            audio
         }
         MessageType::File(f) => {
             let info = f.info.as_deref();

@@ -6,8 +6,10 @@
 use anyhow::Context as _;
 use conflux_core::Storage;
 
+mod audio;
 #[cfg(target_os = "linux")]
 mod notifications;
+
 fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(
         "warn,tracing::span=error,conflux_core=info,conflux_matrix=info,conflux_xmpp=info,conflux_ui=info",
@@ -34,7 +36,10 @@ fn main() -> anyhow::Result<()> {
 /// through GPUI's toasts, which the UI sets up when no notifier is given.
 fn hooks() -> conflux_ui::PlatformHooks {
     #[allow(unused_mut)]
-    let mut hooks = conflux_ui::PlatformHooks::default();
+    let mut hooks = conflux_ui::PlatformHooks {
+        audio: Some(std::rc::Rc::new(audio::DesktopAudio::new())),
+        ..Default::default()
+    };
     #[cfg(target_os = "linux")]
     {
         let (notifier, opened) = notifications::LinuxNotifier::start();

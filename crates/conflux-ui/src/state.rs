@@ -105,6 +105,8 @@ pub enum ChatEvent {
     PushKey(AccountId, Option<String>),
     /// A file the user asked to save is at this path.
     Saved(PathBuf),
+    /// The file the user asked to save at this path could not be saved.
+    SaveFailed(PathBuf),
 }
 
 /// The image of a message, as shown in its bubble.
@@ -228,6 +230,25 @@ impl ChatState {
 
     fn staging_dir(&self) -> PathBuf {
         self.storage.root().join("saving")
+    }
+
+    /// Where attachments are kept once downloaded to play or open.
+    pub fn media_dir(&self) -> PathBuf {
+        self.storage.root().join("media")
+    }
+
+    /// Where voice messages are recorded before they are sent.
+    pub fn recordings_dir(&self) -> PathBuf {
+        self.storage.root().join("recordings")
+    }
+
+    /// A new file to record a voice message into, with this extension.
+    pub fn recording_path(&self, extension: &str) -> std::io::Result<PathBuf> {
+        let dir = self.recordings_dir();
+        std::fs::create_dir_all(&dir)?;
+        // No spaces: XMPP servers put the name in the upload's URL.
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        Ok(dir.join(format!("voice-message-{stamp}.{extension}")))
     }
 
     /// A new path to save a file at before the platform moves it to the
@@ -511,6 +532,15 @@ impl ChatState {
 
     pub fn send_file(&mut self, path: PathBuf) {
         self.send_to_open(|conversation| BackendCommand::SendFile { conversation, path });
+    }
+
+    pub fn send_voice(&mut self, path: PathBuf, duration_ms: u64, waveform: Vec<u16>) {
+        self.send_to_open(|conversation| BackendCommand::SendVoice {
+            conversation,
+            path,
+            duration_ms,
+            waveform,
+        });
     }
 
     pub fn save_media(&mut self, message_id: String, path: PathBuf) {
@@ -1308,6 +1338,10 @@ impl ChatState {
                 }
             }
             BackendEvent::Saved(path) => cx.emit(ChatEvent::Saved(path)),
+            BackendEvent::SaveFailed { path, error } => {
+                self.error = Some(error);
+                cx.emit(ChatEvent::SaveFailed(path));
+            }
             BackendEvent::MemberMatches {
                 conversation,
                 query,

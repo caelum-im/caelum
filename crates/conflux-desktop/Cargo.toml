@@ -19,6 +19,7 @@ env_logger = "0.11"
 gpui.workspace = true
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
+conflux-audio.workspace = true
 # The platform crate's default features include no Linux display backend: without
 # these the app starts headless and never opens a window. They are no-ops on Windows.
 gpui_platform = { workspace = true, features = ["wayland", "x11"] }

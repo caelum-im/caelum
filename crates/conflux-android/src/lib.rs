@@ -5,6 +5,8 @@
 //! Android platform; the window opens once the native surface exists.
 
 #[cfg(target_os = "android")]
+mod audio;
+#[cfg(target_os = "android")]
 mod keystore;
 #[cfg(target_os = "android")]
 mod wake;
@@ -261,6 +263,8 @@ mod android {
             keep_alive: Some(Arc::new(keep_alive)),
             save_download: Some(Arc::new(save_download)),
             push: Some(push_hooks()),
+            audio: Some(Rc::new(crate::audio::AndroidAudio)),
+            open_file: Some(Arc::new(crate::audio::open_file)),
         }
     }
 

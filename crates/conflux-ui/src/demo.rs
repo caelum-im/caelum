@@ -161,6 +161,7 @@ pub fn populate(chat: &Entity<ChatState>, cx: &mut App) -> ConversationId {
                 mime: Some("image/bmp".into()),
                 size: Some(192_054),
                 dimensions: Some((320, 200)),
+                ..Default::default()
             });
             m
         },
@@ -171,7 +172,23 @@ pub fn populate(chat: &Entity<ChatState>, cx: &mut App) -> ConversationId {
                 name: "room-list-profile.pdf".into(),
                 mime: Some("application/pdf".into()),
                 size: Some(2_400_000),
-                dimensions: None,
+                ..Default::default()
+            });
+            m
+        },
+        {
+            let mut m = message("5c", "@ana:example.org", "Ana", "", 29, false);
+            m.attachment = Some(Attachment {
+                kind: AttachmentKind::Audio,
+                name: "Voice message.ogg".into(),
+                mime: Some("audio/ogg".into()),
+                size: Some(41_000),
+                duration_ms: Some(12_400),
+                waveform: (0..40u16)
+                    .map(|i| 200 + (i * 37 % 11) * 70 + if i % 7 < 3 { 150 } else { 0 })
+                    .collect(),
+                voice: true,
+                ..Default::default()
             });
             m
         },

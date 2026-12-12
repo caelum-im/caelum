@@ -326,8 +326,7 @@ fn media(payloads: &[Element], body: &str) -> Option<(String, Attachment)> {
             kind,
             name,
             mime,
-            size: None,
-            dimensions: None,
+            ..Default::default()
         },
     ))
 }

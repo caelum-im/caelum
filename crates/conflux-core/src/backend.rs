@@ -106,6 +106,11 @@ pub enum BackendEvent {
     Details(ConversationDetails),
     /// A file `SaveMedia` asked for is saved at this path.
     Saved(std::path::PathBuf),
+    /// The file `SaveMedia` asked for at this path could not be saved.
+    SaveFailed {
+        path: std::path::PathBuf,
+        error: String,
+    },
     /// The answer to `FindMembers`: the best few matches, without the user.
     MemberMatches {
         conversation: ConversationId,
@@ -157,6 +162,14 @@ pub enum BackendCommand {
     SendFile {
         conversation: ConversationId,
         path: std::path::PathBuf,
+    },
+    /// Upload a recorded voice message and send it, with how long it lasts
+    /// and its waveform (values up to [`crate::model::WAVEFORM_MAX`]).
+    SendVoice {
+        conversation: ConversationId,
+        path: std::path::PathBuf,
+        duration_ms: u64,
+        waveform: Vec<u16>,
     },
     /// Load a message's attachment, answered by `Media`. With `thumbnail`,
     /// a smaller version will do if the protocol offers one.
