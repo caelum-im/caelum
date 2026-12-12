@@ -7,6 +7,7 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
+import android.service.notification.StatusBarNotification;
 import android.util.Log;
 
 /**
@@ -56,6 +57,22 @@ public final class Notifications {
         Context context = ConfluxActivity.appContext();
         if (context == null) return;
         context.getSystemService(NotificationManager.class).cancel(tag, MESSAGE_ID);
+    }
+
+    /**
+     * Removes every message notification of the account. Takes a context,
+     * as pushes arrive without the app running.
+     */
+    static void dismissAccount(Context context, String account) {
+        NotificationManager manager = context.getSystemService(NotificationManager.class);
+        // Tags are the account and the conversation, a newline between.
+        String prefix = account + "\n";
+        for (StatusBarNotification shown : manager.getActiveNotifications()) {
+            String tag = shown.getTag();
+            if (shown.getId() == MESSAGE_ID && tag != null && tag.startsWith(prefix)) {
+                manager.cancel(tag, MESSAGE_ID);
+            }
+        }
     }
 
     static void ensureChannels(Context context, NotificationManager manager) {
