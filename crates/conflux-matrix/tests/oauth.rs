@@ -298,6 +298,14 @@ async fn a_full_user_id_is_passed_as_a_hint_and_cancelling_stops() {
     let dir = tempfile::tempdir().unwrap();
     let conflux = Conflux::sign_in_with_browser(dir.path(), &hs, "@someone:localhost");
     let url = browser_page(&conflux).await;
+    let page = reqwest::Url::parse(&url).unwrap();
+    let (_, redirect) = page
+        .query_pairs()
+        .find(|(k, _)| k == "redirect_uri")
+        .unwrap();
+    let callback = reqwest::Url::parse(&redirect).unwrap();
+    assert_eq!(callback.host_str(), Some("127.0.0.1"));
+    assert!(callback.port().is_some(), "browser needs the listener port");
     assert!(
         url.contains("login_hint=mxid%3A%40someone%3Alocalhost"),
         "{url}"

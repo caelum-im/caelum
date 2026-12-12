@@ -229,10 +229,16 @@ async fn sign_in_with_browser(
         .spawn()
         .await
         .context("listening for the browser")?;
+    // Tuwunel requires loopback registration without a port. Keep the
+    // listener's ephemeral port in the authorization request (RFC 8252 §7.3).
+    let mut registered_uri = redirect_uri.clone();
+    registered_uri
+        .set_port(None)
+        .map_err(|_| anyhow!("invalid loopback redirect URI"))?;
     let mut metadata = ClientMetadata::new(
         ApplicationType::Native,
         vec![OAuthGrantType::AuthorizationCode {
-            redirect_uris: vec![redirect_uri.clone()],
+            redirect_uris: vec![registered_uri],
         }],
         Localized::new(CLIENT_URI.parse()?, []),
     );
