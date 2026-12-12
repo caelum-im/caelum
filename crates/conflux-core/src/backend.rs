@@ -13,7 +13,7 @@ use async_channel::{Receiver, Sender};
 use crate::model::{
     AccountId, Conversation, ConversationDetails, ConversationId, ConversationSecurity,
     EncryptionStatus, IdentityChange, KeyTrust, Member, Message, MessageState, Notification,
-    NotifyLevel, ResetAuth, VerificationPeer, VerificationStage,
+    NotifyLevel, PushEndpoint, ResetAuth, VerificationPeer, VerificationStage,
 };
 use crate::storage::Storage;
 
@@ -283,9 +283,9 @@ pub enum BackendCommand {
     Logout,
     /// Stop the task but keep the session for the next start.
     Shutdown,
-    /// Have the server wake this device through the UnifiedPush endpoint at
-    /// this URL when something notifies, or stop with `None`.
-    SetPush(Option<String>),
+    /// Have the server wake this device through this UnifiedPush endpoint
+    /// when something notifies, or stop with `None`.
+    SetPush(Option<PushEndpoint>),
     /// A push for this account arrived with this content while the app ran
     /// in the background: notify what it is about.
     Pushed(Vec<u8>),

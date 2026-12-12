@@ -8,6 +8,8 @@ import android.os.Looper;
 import android.util.Log;
 
 import org.unifiedpush.android.connector.UnifiedPush;
+import org.unifiedpush.android.connector.data.PublicKeySet;
+import org.unifiedpush.android.connector.data.PushEndpoint;
 
 import kotlin.Unit;
 
@@ -41,7 +43,7 @@ public final class Push {
                     Log.i("conflux", "no UnifiedPush distributor; staying connected instead");
                     // A pusher left from an earlier distributor would push
                     // to nowhere.
-                    endpoint(account, null);
+                    gone(account);
                 }
                 return Unit.INSTANCE;
             });
@@ -56,12 +58,24 @@ public final class Push {
     }
 
     /**
-     * The distributor gave the account an endpoint, or took it (null). With
-     * the app not running, it learns the endpoint when it registers again.
+     * The distributor gave the account an endpoint, with the keys to
+     * encrypt pushes for it when it gave them. With the app not running,
+     * the app learns the endpoint when it registers again.
      */
-    static void endpoint(String account, String endpoint) {
-        if (nativeLoaded) nativeEndpoint(account, endpoint);
+    static void endpoint(String account, PushEndpoint endpoint) {
+        PublicKeySet keys = endpoint.getPubKeySet();
+        if (nativeLoaded) {
+            nativeEndpoint(account, endpoint.getUrl(),
+                    keys == null ? null : keys.getPubKey(),
+                    keys == null ? null : keys.getAuth());
+        }
     }
 
-    private static native void nativeEndpoint(String account, String endpoint);
+    /** The account has no endpoint any more. */
+    static void gone(String account) {
+        if (nativeLoaded) nativeEndpoint(account, null, null, null);
+    }
+
+    private static native void nativeEndpoint(
+            String account, String endpoint, String p256dh, String auth);
 }

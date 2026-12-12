@@ -17,7 +17,7 @@ use async_channel::Receiver;
 use conflux_core::{
     AccountId, AttachmentKind, BackendCommand, BackendEvent, ConversationId, DeviceTrust,
     IdentityChange, IdentityTrust, LoginRequest, Message, MessageKind, MessageState, Notification,
-    NotifyLevel, Protocol, Reaction, RecoveryStatus, ResetAuth, StartMode, Storage,
+    NotifyLevel, Protocol, PushEndpoint, Reaction, RecoveryStatus, ResetAuth, StartMode, Storage,
     VerificationPeer, VerificationStage, account_channels,
 };
 use futures_util::StreamExt as _;
@@ -2190,7 +2190,10 @@ async fn pushes_name_what_notified_while_away() {
     let bob_conflux = Conflux::sign_in(&hs, &bob);
     alice_conflux
         .handle
-        .send(BackendCommand::SetPush(Some(endpoint.clone())));
+        .send(BackendCommand::SetPush(Some(PushEndpoint {
+            url: endpoint.clone(),
+            keys: None,
+        })));
     // Another of Alice's devices lists her pushers.
     let alice_other = Client::builder().homeserver_url(&hs).build().await.unwrap();
     alice_other

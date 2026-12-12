@@ -15,7 +15,7 @@ mod android {
     use std::sync::{Arc, Mutex};
 
     use ::jni::objects::JValue;
-    use conflux_core::{Notification, Storage};
+    use conflux_core::{Notification, PushEndpoint, PushKeys, Storage};
     use conflux_ui::{Insets, Notifier, PlatformHooks, PushHooks};
     use gpui::{App, Application};
     use gpui_mobile::android::jni;
@@ -265,7 +265,7 @@ mod android {
 
     /// Push endpoints for the window, as `rocks.conflux.app.Push` gets them.
     /// An account and its push endpoint, or `None` once it has none.
-    type Endpoint = (String, Option<String>);
+    type Endpoint = (String, Option<PushEndpoint>);
 
     static PUSH_ENDPOINTS: Mutex<Option<async_channel::Sender<Endpoint>>> = Mutex::new(None);
 
@@ -302,12 +302,25 @@ mod android {
         _class: ::jni::objects::JClass<'local>,
         account: ::jni::objects::JString<'local>,
         endpoint: ::jni::objects::JString<'local>,
+        p256dh: ::jni::objects::JString<'local>,
+        auth: ::jni::objects::JString<'local>,
     ) {
         let got = env
             .with_env(|env| -> ::jni::errors::Result<_> {
-                let endpoint = match endpoint.is_null() {
-                    true => None,
-                    false => Some(endpoint.try_to_string(env)?),
+                let string =
+                    |s: &::jni::objects::JString<'local>, env: &::jni::Env<'_>| match s.is_null() {
+                        true => Ok(None),
+                        false => s.try_to_string(env).map(Some),
+                    };
+                let endpoint = match string(&endpoint, env)? {
+                    None => None,
+                    Some(url) => {
+                        let keys = match (string(&p256dh, env)?, string(&auth, env)?) {
+                            (Some(p256dh), Some(auth)) => Some(PushKeys { p256dh, auth }),
+                            _ => None,
+                        };
+                        Some(PushEndpoint { url, keys })
+                    }
                 };
                 Ok(Some((account.try_to_string(env)?, endpoint)))
             })

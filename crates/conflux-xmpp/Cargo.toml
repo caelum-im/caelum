@@ -34,5 +34,7 @@ webpki-root-certs = "1"
 
 [dev-dependencies]
 env_logger = "0.11"
+# The component handshake of the push test's stand-in app server.
+sha1 = "0.10"
 tempfile = "3"
 tokio = { workspace = true, features = ["net", "process", "io-util"] }

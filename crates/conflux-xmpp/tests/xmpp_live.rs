@@ -17,7 +17,9 @@
 //!
 //! `CONFLUX_TEST_XMPP` is the server's address. The XMPP domain is
 //! `CONFLUX_TEST_XMPP_DOMAIN` (default `localhost`), and the HTTP API is at
-//! `CONFLUX_TEST_XMPP_API` (default `https://localhost:5443/api`). The
+//! `CONFLUX_TEST_XMPP_API` (default `https://localhost:5443/api`). The push
+//! test connects a stand-in push app server as the component
+//! `push.localhost` (secret `conflux-test`) on port 5347. The
 //! slixmpp-omemo test also needs `CONFLUX_OMEMO_PYTHON`, a Python with
 //! `slixmpp-omemo` 2 installed.
 
@@ -29,8 +31,8 @@ use async_channel::Receiver;
 use conflux_core::{
     AccountHandle, AccountId, BackendCommand, BackendEvent, ContactStatus, Conversation,
     ConversationDetails, ConversationId, ConversationSecurity, KeyTrust, LoginRequest, Message,
-    MessageKind, MessageState, Notification, NotifyLevel, Presence, Protocol, StartMode, Storage,
-    account_channels,
+    MessageKind, MessageState, Notification, NotifyLevel, Presence, Protocol, PushEndpoint,
+    PushKeys, StartMode, Storage, account_channels,
 };
 
 const STEP: Duration = Duration::from_secs(60);
@@ -1393,4 +1395,237 @@ async fn managing_rooms_and_contacts() {
     for session in [alice, bob, carol] {
         session.shutdown().await;
     }
+}
+
+/// A stand-in for conflux-push, connected to the test server as the
+/// component `push.localhost` in raw XML (XEP-0114): it registers any
+/// endpoint under a node named after it, and reports what is published.
+struct AppServer {
+    registered: tokio::sync::mpsc::UnboundedReceiver<String>,
+    published: tokio::sync::mpsc::UnboundedReceiver<String>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+const APP_SERVER: &str = "push.localhost";
+
+impl AppServer {
+    async fn start() -> Self {
+        use sha1::Digest as _;
+        use tokio::io::AsyncWriteExt as _;
+        let mut socket = tokio::net::TcpStream::connect("127.0.0.1:5347")
+            .await
+            .expect("a component port for push.localhost on 127.0.0.1:5347");
+        let mut buffer = String::new();
+        socket
+            .write_all(
+                format!(
+                    "<stream:stream xmlns='jabber:component:accept' \
+                     xmlns:stream='http://etherx.jabber.org/streams' to='{APP_SERVER}'>"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        read_through(&mut socket, &mut buffer, "<stream:stream").await;
+        let header = read_through(&mut socket, &mut buffer, ">").await;
+        let id = attribute(&header, "id").expect("a stream id");
+        let digest = sha1::Sha1::digest(format!("{id}conflux-test"));
+        let digest: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        socket
+            .write_all(format!("<handshake>{digest}</handshake>").as_bytes())
+            .await
+            .unwrap();
+        read_through(&mut socket, &mut buffer, "<handshake").await;
+        let (registered_tx, registered) = tokio::sync::mpsc::unbounded_channel();
+        let (published_tx, published) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            loop {
+                let iq = next_iq(&mut socket, &mut buffer).await;
+                let tag = &iq[..iq.find('>').unwrap()];
+                let (Some(from), Some(id)) = (attribute(tag, "from"), attribute(tag, "id")) else {
+                    continue;
+                };
+                let kind = attribute(tag, "type").unwrap_or_default();
+                let reply = if kind == "get" && iq.contains("disco#info") {
+                    "<query xmlns='http://jabber.org/protocol/disco#info'>\
+                       <identity category='pubsub' type='push'/>\
+                       <feature var='https://conflux.rocks/protocol/push'/></query>"
+                        .to_owned()
+                } else if kind == "set" && iq.contains("<register") {
+                    let endpoint = attribute(&iq, "endpoint").unwrap();
+                    assert!(attribute(&iq, "p256dh").is_some() && attribute(&iq, "auth").is_some());
+                    let node = format!("node-{}", endpoint.rsplit('/').next().unwrap());
+                    registered_tx.send(endpoint).ok();
+                    format!(
+                        "<registered xmlns='https://conflux.rocks/protocol/push' node='{node}'/>"
+                    )
+                } else if kind == "set" && iq.contains("<publish") {
+                    published_tx.send(attribute(&iq, "node").unwrap()).ok();
+                    String::new()
+                } else if kind == "get" || kind == "set" {
+                    String::new()
+                } else {
+                    continue;
+                };
+                let answer = format!(
+                    "<iq type='result' from='{APP_SERVER}' to='{from}' id='{id}'>{reply}</iq>"
+                );
+                if socket.write_all(answer.as_bytes()).await.is_err() {
+                    return;
+                }
+            }
+        });
+        Self {
+            registered,
+            published,
+            task,
+        }
+    }
+
+    async fn registered(&mut self) -> String {
+        tokio::time::timeout(STEP, self.registered.recv())
+            .await
+            .expect("a registration in time")
+            .unwrap()
+    }
+
+    async fn published(&mut self) -> String {
+        tokio::time::timeout(STEP, self.published.recv())
+            .await
+            .expect("a push in time")
+            .unwrap()
+    }
+}
+
+impl Drop for AppServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Reads until the buffer holds `needle`, and takes everything through it.
+async fn read_through(
+    socket: &mut tokio::net::TcpStream,
+    buffer: &mut String,
+    needle: &str,
+) -> String {
+    use tokio::io::AsyncReadExt as _;
+    loop {
+        if let Some(at) = buffer.find(needle) {
+            return buffer.drain(..at + needle.len()).collect();
+        }
+        let mut chunk = [0u8; 4096];
+        let n = socket.read(&mut chunk).await.unwrap();
+        assert!(n > 0, "the server closed the component stream");
+        buffer.push_str(&String::from_utf8_lossy(&chunk[..n]));
+    }
+}
+
+/// The next whole IQ on the stream, as text.
+async fn next_iq(socket: &mut tokio::net::TcpStream, buffer: &mut String) -> String {
+    use tokio::io::AsyncReadExt as _;
+    loop {
+        if let Some(start) = buffer.find("<iq")
+            && let Some(tag_end) = buffer[start..].find('>').map(|i| i + start)
+        {
+            let end = if buffer[..tag_end].ends_with('/') {
+                Some(tag_end + 1)
+            } else {
+                buffer[tag_end..].find("</iq>").map(|i| tag_end + i + 5)
+            };
+            if let Some(end) = end {
+                let iq = buffer[start..end].to_owned();
+                buffer.drain(..end);
+                return iq;
+            }
+        }
+        let mut chunk = [0u8; 4096];
+        let n = socket.read(&mut chunk).await.unwrap();
+        assert!(n > 0, "the server closed the component stream");
+        buffer.push_str(&String::from_utf8_lossy(&chunk[..n]));
+    }
+}
+
+/// The value of an attribute in a bit of XML.
+fn attribute(xml: &str, name: &str) -> Option<String> {
+    let start = xml.find(&format!(" {name}="))? + name.len() + 2;
+    let quote = xml[start..].chars().next()?;
+    let value = &xml[start + 1..];
+    Some(value[..value.find(quote)?].to_owned())
+}
+
+#[tokio::test]
+#[ignore = "needs a local XMPP server; see the module docs"]
+async fn push_wakes_for_messages_that_wait() {
+    let server = server();
+    let alice_jid = server.register("alice").await;
+    let bob_jid = server.register("bob").await;
+    server.befriend(&alice_jid, &bob_jid).await;
+    let mut app_server = AppServer::start().await;
+    let bob = Conflux::sign_in(&server, &bob_jid);
+    bob.online().await;
+    let alice = Conflux::sign_in(&server, &alice_jid);
+    alice.online().await;
+    let saved = Storage::new(alice.dir.path(), false)
+        .unwrap()
+        .account_dir(&alice.id)
+        .unwrap()
+        .join("xmpp-push.json");
+
+    // The server offers the app server among its services, so Alice
+    // registers there and enables push with the node she got.
+    let endpoint = PushEndpoint {
+        url: "https://up.example.net/alice".into(),
+        keys: Some(PushKeys {
+            p256dh: "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4".into(),
+            auth: "BTBZMqHH6r4Tts7J_aSIgg".into(),
+        }),
+    };
+    alice.send(BackendCommand::SetPush(Some(endpoint.clone())));
+    assert_eq!(
+        app_server.registered().await,
+        "https://up.example.net/alice"
+    );
+    tokio::time::timeout(STEP, async {
+        while !saved.exists() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("push enabled and saved");
+
+    // Away, Alice's server pushes for Bob's message.
+    let (jid, id, dir) = alice.shutdown().await;
+    bob.say(&alice_jid, "Are you awake?");
+    assert_eq!(app_server.published().await, "node-alice");
+
+    // Woken by the push long after, Alice still hears of it.
+    tokio::time::sleep(Duration::from_secs(62)).await;
+    let alice = Conflux::start(&jid, id, StartMode::Restore, dir);
+    alice.send(BackendCommand::Pushed(b"{\"wake\":true}".to_vec()));
+    let n = alice.notification("Bob's waiting message", &bob_jid).await;
+    assert_eq!(n.text, "Are you awake?");
+
+    // Each run of the app registers anew, in case the app server lost the
+    // key it sealed the node with.
+    alice.send(BackendCommand::SetPush(Some(endpoint)));
+    assert_eq!(
+        app_server.registered().await,
+        "https://up.example.net/alice"
+    );
+
+    // Without an endpoint, push stops.
+    alice.send(BackendCommand::SetPush(None));
+    tokio::time::timeout(STEP, async {
+        while saved.exists() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("push disabled");
+    alice.shutdown().await;
+    bob.say(&alice_jid, "Never mind");
+    let more = tokio::time::timeout(Duration::from_secs(5), app_server.published.recv()).await;
+    assert!(more.is_err(), "pushed after push was disabled");
+    bob.shutdown().await;
 }

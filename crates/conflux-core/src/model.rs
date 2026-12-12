@@ -153,6 +153,25 @@ pub enum NotifyLevel {
     Off,
 }
 
+/// Where pushes for an account go: a UnifiedPush endpoint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PushEndpoint {
+    pub url: String,
+    /// The Web Push keys to encrypt pushes for the endpoint (RFC 8291),
+    /// when the distributor gave them.
+    pub keys: Option<PushKeys>,
+}
+
+/// A UnifiedPush receiver's Web Push keys, base64url as UnifiedPush gives
+/// them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PushKeys {
+    /// The receiver's P-256 public key.
+    pub p256dh: String,
+    /// The authentication secret.
+    pub auth: String,
+}
+
 /// Something new that the account's notification settings say the user
 /// should hear about: a message from someone else, an invitation or a
 /// contact request.

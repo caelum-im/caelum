@@ -586,8 +586,8 @@ impl ConfluxApp {
         .detach();
     }
 
-    /// Asks for push endpoints for the signed-in accounts whose servers can
-    /// push, and gives up those of accounts signed out.
+    /// Asks for push endpoints for the signed-in accounts, and gives up
+    /// those of accounts signed out.
     fn update_push(&mut self, cx: &mut Context<Self>) {
         let Some(push) = &self.hooks.push else {
             return;
@@ -596,7 +596,6 @@ impl ConfluxApp {
             .chat
             .read(cx)
             .signed_in()
-            .filter(|a| a.protocol == Protocol::Matrix)
             .map(|a| a.id.clone())
             .collect();
         for account in wanted.difference(&self.pushing) {

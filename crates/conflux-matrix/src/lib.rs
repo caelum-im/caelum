@@ -727,7 +727,8 @@ impl Session {
             }
             BackendCommand::SetPush(endpoint) => {
                 let dir = self.ctx.storage.account_dir(&self.ctx.account)?;
-                push::set_pusher(&self.client, &dir, endpoint).await?;
+                // Matrix pushes go through a gateway unencrypted.
+                push::set_pusher(&self.client, &dir, endpoint.map(|e| e.url)).await?;
             }
             BackendCommand::Pushed(content) => {
                 let Some((room, event)) = push::pushed_event(&content) else {

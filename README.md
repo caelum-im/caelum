@@ -91,12 +91,16 @@ and Android. Written in Rust with [GPUI](https://www.gpui.rs/),
 - On Android, Conflux stays connected in the background while an account is
   signed in, through a foreground service with a silent "Connected"
   notification.
-- Push notifications for Matrix on Android through
+- Push notifications on Android through
   [UnifiedPush](https://unifiedpush.org), with a distributor app such as
-  ntfy: once Conflux is closed, the homeserver still tells the phone of
-  each message that notifies, and Conflux starts in the background to fetch
-  and decrypt it and show the notification. Pushes carry only the event's
-  ID, so no message content passes through the push servers.
+  ntfy. Once Conflux is closed, the server still tells the phone of each
+  message that notifies, and Conflux starts in the background to fetch and
+  decrypt it and show the notification. No message content passes through
+  the push servers:
+  - Matrix pushes carry only the event's ID.
+  - XMPP pushes (XEP-0357) go through a push app server,
+    `conflux-push` (a separate repository), and say only, encrypted, that a
+    message waits.
 - Sessions persist. Passwords, tokens and store keys go in the OS keyring:
   Secret Service on Linux, Credential Manager on Windows. On Android they are
   encrypted with a key held in the Android Keystore.
@@ -205,7 +209,12 @@ before the UI starts the account.
   set as default, or asks which one when there are several. Conflux sets a
   pusher on the homeserver for the endpoint the distributor gives it, through
   the Matrix gateway of the push server when it has one (ntfy does), or else
-  UnifiedPush's public gateway at `matrix.gateway.unifiedpush.org`.
+  UnifiedPush's public gateway at `matrix.gateway.unifiedpush.org`. For an
+  XMPP account, it registers the endpoint with a conflux-push app server
+  and enables push on the account's server, which must support XEP-0357
+  (ejabberd's `mod_push`, Prosody's `mod_cloud_notify`). It uses the app
+  server the account's server offers among its services if there is one, or
+  else `push.conflux.rocks`.
 
 ## Project layout
 
@@ -257,7 +266,9 @@ cargo run -p conflux-ui --features demo --example screenshots -- docs/screenshot
 requests, presence after a reconnect, private group chats (invitations,
 bookmarks across devices, leaving, encrypted messages and their archive),
 creating and managing rooms and contacts (configuration, topic, renaming,
-invitations, removing a contact),
+invitations, removing a contact), push through a stand-in app server
+(registering, enabling, the server's push while away, notifying when woken,
+and disabling),
 and OMEMO, between Conflux sessions (several devices, carbons, corrections,
 encrypted files, trust) and with
 [slixmpp-omemo](https://github.com/Syndace/slixmpp-omemo) through
@@ -279,7 +290,8 @@ SSL_CERT_FILE=/path/to/test-ca.pem CONFLUX_TEST_XMPP=127.0.0.1:5222 \
 ```
 
 The server listens on loopback only (5222 for XMPP, 5443 for its HTTP API
-and uploads).
+and uploads, 5347 for the push test's app server, the component
+`push.localhost`).
 
 ### Live Matrix sign-in tests
 
@@ -323,8 +335,10 @@ that expects a refusal there.
   member. A room's configuration beyond its name and privacy, and who
   is a moderator or banned, cannot be changed from Conflux. Contacts'
   roster groups cannot be edited.
-- **Notifications:** without a UnifiedPush distributor, and for XMPP
-  accounts, there is no push: notifications come only while Conflux runs.
+- **Notifications:** without a UnifiedPush distributor there is no push:
+  notifications come only while Conflux runs. XMPP pushes come only for
+  direct messages, as Conflux leaves its rooms when it closes, and need a
+  server with XEP-0357.
   On Android, removing Conflux from the recent apps then quits it until it
   is opened again, and Doze may delay messages. Windows notifications are
   silent. On Wayland, clicking a notification may not

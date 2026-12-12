@@ -20,6 +20,15 @@ listen:
     request_handlers:
       /api: mod_http_api
       /upload: mod_http_upload
+  # A push app server (XEP-0357) connects here as a component: the tests'
+  # stand-in, or conflux-push itself.
+  -
+    port: 5347
+    ip: "127.0.0.1"
+    module: ejabberd_service
+    hosts:
+      push.localhost:
+        password: conflux-test
 acl:
   local:
     user_regexp: ""
@@ -78,6 +87,7 @@ modules:
   mod_offline: {}
   mod_ping: {}
   mod_private: {}
+  mod_push: {}
   mod_pubsub:
     access_createnode: pubsub_createnode
     plugins:

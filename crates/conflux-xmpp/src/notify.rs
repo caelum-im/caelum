@@ -93,7 +93,10 @@ impl Session {
     /// Notifies about a new message from someone else, if its
     /// conversation's level asks for it.
     pub(crate) fn notify_message(&self, jid: &BareJid, group: bool, message: &Message) {
-        if message.own || message.timestamp_ms < self.started_ms - CATCH_UP_GRACE_MS {
+        // A push woke the app for direct messages that waited on the server.
+        // (Rooms send no history on joining.)
+        let waited = self.push.woken && !group;
+        if message.own || (message.timestamp_ms < self.started_ms - CATCH_UP_GRACE_MS && !waited) {
             return;
         }
         let text = match message.kind {

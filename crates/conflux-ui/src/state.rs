@@ -10,8 +10,8 @@ use conflux_core::{
     AccountHandle, AccountId, AttachmentKind, BackendCommand, BackendEvent, BackendTask,
     ConversationDetails, ConversationId, ConversationList, ConversationSecurity, EncryptionStatus,
     IdentityChange, KeyTrust, LoginRequest, Member, MessageState, Notification, NotifyLevel,
-    Protocol, ResetAuth, Runtime, StartMode, Storage, Timeline, Timelines, VerificationPeer,
-    VerificationStage, account_channels,
+    Protocol, PushEndpoint, ResetAuth, Runtime, StartMode, Storage, Timeline, Timelines,
+    VerificationPeer, VerificationStage, account_channels,
 };
 use gpui::{Context, EventEmitter, ImageFormat, Task};
 
@@ -394,7 +394,7 @@ impl ChatState {
     }
 
     /// Has the account's server push to `endpoint`, or stop with `None`.
-    pub fn set_push(&self, account: &AccountId, endpoint: Option<String>) {
+    pub fn set_push(&self, account: &AccountId, endpoint: Option<PushEndpoint>) {
         if let Some(account) = self.account(account) {
             account.handle.send(BackendCommand::SetPush(endpoint));
         }

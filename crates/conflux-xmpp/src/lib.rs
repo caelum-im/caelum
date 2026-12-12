@@ -15,6 +15,7 @@ mod muc;
 mod notify;
 mod omemo;
 mod parse;
+mod push;
 mod timeline;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -223,6 +224,8 @@ struct Session {
     muc: MucSession,
     /// Notification levels the user chose, by conversation.
     notify_levels: HashMap<BareJid, NotifyLevel>,
+    /// Push through a push app server (XEP-0357).
+    push: push::PushSession,
     /// When this session started, in milliseconds since the Unix epoch.
     started_ms: i64,
     counter: u64,
@@ -294,6 +297,7 @@ impl Session {
             e2e: OmemoSession::default(),
             muc: MucSession::default(),
             notify_levels: HashMap::new(),
+            push: push::PushSession::default(),
             started_ms: now_ms(),
             counter: 0,
         })
@@ -398,6 +402,7 @@ impl Session {
                     if reconnected {
                         self.forget_stream_state();
                     }
+                    self.push_stream_started();
                     self.on_new_stream().await?;
                 }
             }
@@ -988,6 +993,8 @@ impl Session {
                     self.on_omemo_iq(kind, Ok(payload)).await?;
                 } else if let Some(kind) = self.muc.iqs.remove(&id) {
                     self.on_muc_iq(kind, Ok(payload)).await?;
+                } else if let Some(kind) = self.push.iqs.remove(&id) {
+                    self.on_push_iq(kind, Ok(payload)).await?;
                 } else if id == "roster" {
                     if let Some(payload) = payload {
                         self.set_roster(Roster::try_from(payload)?, true);
@@ -1021,6 +1028,8 @@ impl Session {
                     self.on_omemo_iq(kind, Err(error)).await?;
                 } else if let Some(kind) = self.muc.iqs.remove(&id) {
                     self.on_muc_iq(kind, Err(error)).await?;
+                } else if let Some(kind) = self.push.iqs.remove(&id) {
+                    self.on_push_iq(kind, Err(error)).await?;
                 } else if let Some(upload) = self.slots.remove(&id) {
                     let reason = error
                         .texts
@@ -1081,6 +1090,7 @@ impl Session {
         }
         if !self.discovering() {
             self.create_waiting_rooms().await?;
+            self.push_services_found().await;
         }
         Ok(())
     }
@@ -1109,6 +1119,10 @@ impl Session {
         if rooms && self.muc.service.is_none() && jid.node().is_none() {
             log::info!("group chat service: {jid}");
             self.muc.service = Some(jid.to_bare());
+        }
+        if info.features.contains(push::NS_PUSH) && jid.node().is_none() {
+            log::info!("push app server: {jid}");
+            self.push.local_service = Some(jid.to_bare());
         }
         if self.upload.is_some() || !info.features.contains(ns::HTTP_UPLOAD) {
             return;
@@ -1824,8 +1838,8 @@ impl Session {
                 self.answer_invitation(BareJid::new(&conversation.0)?, accept)
                     .await?
             }
-            // No XMPP push yet: the connection stays open instead.
-            BackendCommand::SetPush(_) | BackendCommand::Pushed(_) => {}
+            BackendCommand::SetPush(endpoint) => self.set_push(endpoint).await,
+            BackendCommand::Pushed(_) => self.push.woken = true,
             BackendCommand::Logout | BackendCommand::Shutdown => unreachable!(),
         }
         Ok(())

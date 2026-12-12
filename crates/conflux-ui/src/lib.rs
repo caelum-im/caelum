@@ -18,7 +18,7 @@ mod widgets;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use conflux_core::{AccountId, ConversationId, Notification, Storage};
+use conflux_core::{AccountId, ConversationId, Notification, PushEndpoint, Storage};
 use gpui::{App, AppContext as _, Bounds, WindowBounds, WindowOptions, px, size};
 
 pub use app::ConfluxApp;
@@ -123,7 +123,7 @@ pub struct PushHooks {
     pub register: PushRegistrar,
     /// Endpoints as the platform gets them: the account, and its endpoint or
     /// `None` once it has none.
-    pub endpoints: async_channel::Receiver<(String, Option<String>)>,
+    pub endpoints: async_channel::Receiver<(String, Option<PushEndpoint>)>,
 }
 
 /// See [`PlatformHooks::save_download`].
