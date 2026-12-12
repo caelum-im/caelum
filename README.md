@@ -188,6 +188,13 @@ account without the UI (`crates/conflux-android/src/wake.rs`) for 30
 seconds after the last push. If the app is opened meanwhile, that run stops
 before the UI starts the account.
 
+TLS trusts the certificate authorities Android lists in its trust store,
+read once per process through `rocks.conflux.app.TrustStore`: the system's,
+less any the user turned off, and those the user installed. Elsewhere
+Conflux asks the platform's verifier (`rustls-platform-verifier`), which
+on Android is not used: it downloads revocation lists during the
+handshake, and those can be megabytes.
+
 ## Running
 
 - Data lives in the platform data directory:
@@ -344,9 +351,9 @@ that expects a refusal there.
   is a moderator or banned, cannot be changed from Conflux. Contacts'
   roster groups cannot be edited.
 - **Notifications:** without a UnifiedPush distributor there is no push:
-  notifications come only while Conflux runs. XMPP pushes come only for
-  direct messages, as Conflux leaves its rooms when it closes, and need a
-  server with XEP-0357.
+  notifications come only while Conflux runs. XMPP pushes need a server
+  with XEP-0357, and for group chats one that lets streams be resumed
+  (XEP-0198) for long enough.
   On Android, removing Conflux from the recent apps then quits it until it
   is opened again, and Doze may delay messages. Windows notifications are
   silent. On Wayland, clicking a notification may not
@@ -357,9 +364,10 @@ that expects a refusal there.
   dialog to choose where.
 - **Android secrets:** the Keystore key does not leave the device. If the
   app's data is moved to another device, its accounts must sign in again.
-- **Android TLS:** certificates are checked against the bundled Mozilla
-  roots (webpki), not the system trust store. User-installed CAs are
-  ignored.
+- **Android TLS:** Conflux trusts the certificate authorities Android
+  does, user-installed ones included, but does not check whether a
+  certificate was revoked (Android's own TLS checks only answers the server
+  staples to the handshake).
 - **Android composer:** Enter starts a new line, as in most phone chat
   apps; use the Send button to send.
 - **Android debug builds:** wgpu's debug object labels are switched off

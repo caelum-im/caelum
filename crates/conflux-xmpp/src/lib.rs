@@ -2173,10 +2173,55 @@ fn connect(
         };
         DnsConfig::no_srv(host, port)
     };
+    set_tls_config();
     let (connector, attempts) = ReportingConnector::new(dns);
     let jid = own.with_resource_str(resource)?;
     let client = Connection::new(jid.into(), password.to_owned(), connector, saved);
     Ok((client, attempts))
+}
+
+/// Sets what XMPP connections trust, as reqwest does for HTTP: the
+/// certificate authorities the platform gives, where it gives them
+/// (Android), or else the platform's verifier. Once per process.
+fn set_tls_config() {
+    use tokio_xmpp::rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer};
+    static SET: std::sync::Once = std::sync::Once::new();
+    SET.call_once(|| {
+        let config = match conflux_core::tls::trusted_certificates() {
+            Some(trusted) => {
+                let mut roots = RootCertStore::empty();
+                let (_, unusable) = roots.add_parsable_certificates(
+                    trusted
+                        .iter()
+                        .map(|der| CertificateDer::from(der.as_slice())),
+                );
+                if unusable > 0 {
+                    log::info!("{unusable} trusted certificates are unusable");
+                }
+                ClientConfig::builder()
+                    .with_root_certificates(roots)
+                    .with_no_client_auth()
+            }
+            #[cfg(not(target_os = "android"))]
+            None => {
+                use rustls_platform_verifier::ConfigVerifierExt as _;
+                match ClientConfig::with_platform_verifier() {
+                    Ok(config) => config,
+                    Err(e) => {
+                        log::error!("no platform certificate verifier: {e}");
+                        return;
+                    }
+                }
+            }
+            // Its verifier needs Java set up that Conflux leaves out.
+            #[cfg(target_os = "android")]
+            None => {
+                log::error!("no trusted certificates were given");
+                return;
+            }
+        };
+        tokio_xmpp::connect::tls_common::set_client_config(Arc::new(config));
+    });
 }
 
 /// A contact resource's availability from its presence `<show/>`.

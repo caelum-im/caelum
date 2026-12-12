@@ -10,14 +10,16 @@ pub fn client() -> reqwest::Client {
     let builder = reqwest::Client::builder()
         .user_agent("Conflux")
         .connect_timeout(std::time::Duration::from_secs(20));
-    // rustls' platform verifier needs a JNI-initialised Java helper on
-    // Android; use the Mozilla roots there, as the XMPP connection does.
-    #[cfg(target_os = "android")]
-    let builder = builder.tls_certs_only(
-        webpki_root_certs::TLS_SERVER_ROOT_CERTS
-            .iter()
-            .filter_map(|der| reqwest::Certificate::from_der(der.as_ref()).ok()),
-    );
+    // Trusts what the XMPP connection trusts: the authorities the platform
+    // gives (Android), or else the platform's verifier.
+    let builder = match conflux_core::tls::trusted_certificates() {
+        Some(trusted) => builder.tls_certs_only(
+            trusted
+                .iter()
+                .filter_map(|der| reqwest::Certificate::from_der(der).ok()),
+        ),
+        None => builder,
+    };
     builder.build().unwrap_or_default()
 }
 

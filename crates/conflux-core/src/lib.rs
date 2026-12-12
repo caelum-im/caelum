@@ -8,6 +8,7 @@ pub mod media;
 pub mod model;
 pub mod storage;
 pub mod store;
+pub mod tls;
 
 pub use backend::{
     AccountHandle, BackendCommand, BackendContext, BackendEvent, BackendTask, EventSink, Runtime,

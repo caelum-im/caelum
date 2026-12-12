@@ -23,11 +23,6 @@ eyeball-im = "0.9.1"
 getrandom = "0.3"
 mime = "0.3"
 
-# reqwest's platform verifier needs a JNI-initialised Java helper on Android;
-# use Mozilla's root store there instead.
-[target.'cfg(target_os = "android")'.dependencies]
-webpki-root-certs = "1"
-
 [dev-dependencies]
 async-channel.workspace = true
 # The test push gateway.

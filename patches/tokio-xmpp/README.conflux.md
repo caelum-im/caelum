@@ -7,7 +7,8 @@ file keeps its license header). The workspace uses this copy through
 Conflux keeps an XMPP session open on the server while it isn't running,
 so the server can wake it with a push for every message, group chats
 included, without the rooms being left and joined again. The stanza stream
-gets four small changes, each marked "Conflux patch" in the source:
+gets four small changes for this, and TLS a fifth, each marked "Conflux
+patch" in the source:
 
 - `StreamEvent::Reset` carries the stream's XEP-0198 id when the server lets
   it be resumed.
@@ -22,7 +23,12 @@ gets four small changes, each marked "Conflux patch" in the source:
   if the server supports it, again after every new or resumed stream.
   Hibernation always sends `<inactive/>` first, so the server holds back
   presence updates instead of waking the device for each one.
+- `connect::tls_common::set_client_config` sets the TLS configuration of
+  every connection in the process. Conflux sets one with the platform's
+  certificate verifier (`rustls-platform-verifier`), which on Android asks
+  the system's trust store; the crate itself only offers bundled or
+  file-based root certificates.
 
 The changes touch `stanzastream/{mod,worker,connected,stream_management}.rs`,
-`client/worker.rs` and `xmlstream/xmpp.rs`. Drop the patch once upstream
+`client/worker.rs`, `xmlstream/xmpp.rs` and `connect/tls_common.rs`. Drop the patch once upstream
 can do all of this.

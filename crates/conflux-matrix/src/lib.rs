@@ -291,16 +291,20 @@ fn request_server(request: &LoginRequest) -> Result<String> {
 }
 
 async fn build_client(server: &str, store_dir: &Path, passphrase: &str) -> Result<Client> {
-    let builder = Client::builder();
-    #[cfg(target_os = "android")]
-    let builder = builder
-        .disable_built_in_root_certificates()
-        .add_root_certificates(
-            webpki_root_certs::TLS_SERVER_ROOT_CERTS
-                .iter()
-                .filter_map(|der| matrix_sdk::reqwest::Certificate::from_der(der.as_ref()).ok())
-                .collect(),
-        );
+    let mut builder = Client::builder();
+    // Where the platform gives the authorities to trust (Android) rather
+    // than a verifier to ask, only those; otherwise reqwest asks the
+    // platform's verifier.
+    if let Some(trusted) = conflux_core::tls::trusted_certificates() {
+        builder = builder
+            .disable_built_in_root_certificates()
+            .add_root_certificates(
+                trusted
+                    .iter()
+                    .filter_map(|der| matrix_sdk::reqwest::Certificate::from_der(der).ok())
+                    .collect(),
+            );
+    }
     builder
         .server_name_or_homeserver_url(server)
         .sqlite_store(store_dir, Some(passphrase))

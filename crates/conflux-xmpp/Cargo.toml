@@ -23,14 +23,14 @@ sasl = { version = "0.5", default-features = false }
 # HTTP for shared files; the same build matrix-sdk already uses.
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2"] }
 
-# Android has no file-based CA store that rustls-native-certs can read, so it
-# uses the Mozilla roots bundled by webpki-roots.
-[target.'cfg(not(target_os = "android"))'.dependencies]
-tokio-xmpp = { workspace = true, features = ["aws_lc_rs", "starttls", "rustls-native-certs"] }
+# No root certificate feature: what connections trust is set through the
+# patched tokio-xmpp, as for reqwest (see set_tls_config).
+tokio-xmpp = { workspace = true, features = ["aws_lc_rs", "starttls"] }
 
-[target.'cfg(target_os = "android")'.dependencies]
-tokio-xmpp = { workspace = true, features = ["aws_lc_rs", "starttls", "webpki-roots"] }
-webpki-root-certs = "1"
+# The platform's certificate verifier, the version reqwest uses. Android's
+# needs Java set up, so there Conflux passes the trusted authorities instead.
+[target.'cfg(not(target_os = "android"))'.dependencies]
+rustls-platform-verifier = "0.7"
 
 [dev-dependencies]
 env_logger = "0.11"

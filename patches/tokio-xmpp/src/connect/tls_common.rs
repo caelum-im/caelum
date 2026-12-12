@@ -120,6 +120,21 @@ pub async fn establish_tls_connection<S: TlsAsyncStream>(
     Ok((tls_stream, ChannelBinding::None))
 }
 
+/// The TLS client configuration set for the whole process, if any
+/// (Conflux patch).
+#[cfg(all(feature = "rustls-any-backend", not(feature = "native-tls")))]
+static CLIENT_CONFIG: std::sync::OnceLock<Arc<ClientConfig>> = std::sync::OnceLock::new();
+
+/// Sets the TLS client configuration every connection of this process
+/// uses from now on, instead of one built from the root certificates the
+/// crate's features name; for example one with the platform's verifier
+/// (Conflux patch). Only the first call counts; returns whether it was
+/// this one.
+#[cfg(all(feature = "rustls-any-backend", not(feature = "native-tls")))]
+pub fn set_client_config(config: Arc<ClientConfig>) -> bool {
+    CLIENT_CONFIG.set(config).is_ok()
+}
+
 /// Establish TLS connection using rustls
 #[cfg(all(feature = "rustls-any-backend", not(feature = "native-tls")))]
 pub async fn establish_tls_connection<S: TlsAsyncStream>(
@@ -128,22 +143,30 @@ pub async fn establish_tls_connection<S: TlsAsyncStream>(
 ) -> Result<(TlsStream<S>, ChannelBinding), Error> {
     let domain =
         ServerName::try_from(domain.to_owned()).map_err(TlsConnectorError::DnsNameError)?;
-    let mut root_store = RootCertStore::empty();
-
-    #[cfg(feature = "webpki-roots")]
-    {
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    }
-
-    #[cfg(feature = "rustls-native-certs")]
-    {
-        root_store.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
-    }
 
     #[allow(unused_mut, reason = "This config is mutable when using ktls")]
-    let mut config = ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
+    let mut config = match CLIENT_CONFIG.get() {
+        Some(config) => ClientConfig::clone(config),
+        None => {
+            #[allow(unused_mut, reason = "Unchanged without root certificate features")]
+            let mut root_store = RootCertStore::empty();
+
+            #[cfg(feature = "webpki-roots")]
+            {
+                root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            }
+
+            #[cfg(feature = "rustls-native-certs")]
+            {
+                root_store
+                    .add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+            }
+
+            ClientConfig::builder()
+                .with_root_certificates(root_store)
+                .with_no_client_auth()
+        }
+    };
 
     #[cfg(feature = "ktls")]
     let stream = {

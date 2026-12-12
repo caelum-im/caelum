@@ -40,6 +40,7 @@ mod android {
         // Accounts running for a push stop before the UI starts them.
         crate::wake::ui_started();
         let _platform = jni::init_platform(&app);
+        load_trust_store();
         // Secrets are sealed with a key in the Android Keystore.
         let sealer = Arc::new(crate::keystore::KeystoreSealer);
         let storage = match Storage::sealed(data_dir.join("conflux"), sealer) {
@@ -371,6 +372,7 @@ mod android {
         let Some((files_dir, account, content)) = got else {
             return;
         };
+        load_trust_store();
         let started = std::thread::Builder::new()
             .name("conflux-push".into())
             .spawn(move || crate::wake::push(files_dir.into(), account, content));
@@ -406,6 +408,53 @@ mod android {
         unsafe { ndk_context::initialize_android_context(vm.get_raw().cast(), application.cast()) };
         let _ = SET.set(());
         Ok(())
+    }
+
+    /// Has TLS trust the certificate authorities Android trusts, read once
+    /// per process through `rocks.conflux.app.TrustStore`, before any
+    /// account connects. Needs the JNI helpers set up.
+    fn load_trust_store() {
+        static DONE: std::sync::Once = std::sync::Once::new();
+        DONE.call_once(|| {
+            let certificates = jni::with_env(|env| {
+                let class = jni::find_app_class(env, "rocks.conflux.app.TrustStore")?;
+                let array = env
+                    .call_static_method(
+                        &class,
+                        ::jni::jni_str!("certificates"),
+                        ::jni::jni_sig!("()[[B"),
+                        &[],
+                    )
+                    .and_then(|v| v.l())
+                    .and_then(|o| {
+                        env.cast_local::<::jni::objects::JObjectArray<::jni::objects::JByteArray>>(
+                            o,
+                        )
+                    })
+                    .map_err(|e| e.to_string())?;
+                let count = array.len(env).map_err(|e| e.to_string())?;
+                let mut certificates = Vec::with_capacity(count);
+                for i in 0..count {
+                    let der = array
+                        .get_element(env, i)
+                        .and_then(|der| env.convert_byte_array(&der))
+                        .map_err(|e| e.to_string())?;
+                    certificates.push(der);
+                }
+                Ok(certificates)
+            });
+            match certificates {
+                Ok(certificates) => {
+                    log::info!("trusting {} certificate authorities", certificates.len());
+                    conflux_core::tls::set_trusted_certificates(certificates);
+                }
+                Err(e) => {
+                    log::error!("cannot read the trusted certificates: {e}");
+                    // Then nothing verifies, and connections fail.
+                    conflux_core::tls::set_trusted_certificates(Vec::new());
+                }
+            }
+        });
     }
 
     /// Copies a saved file into the user's downloads through
