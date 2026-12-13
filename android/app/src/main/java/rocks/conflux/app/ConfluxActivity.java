@@ -12,6 +12,8 @@ import android.os.Bundle;
 import android.util.Log;
 import android.view.View;
 import android.view.WindowInsets;
+import android.window.OnBackInvokedCallback;
+import android.window.OnBackInvokedDispatcher;
 
 import java.lang.ref.WeakReference;
 
@@ -19,7 +21,7 @@ import dev.gpui.mobile.GpuiInputActivity;
 
 /**
  * The Conflux activity: gpui-mobile's input activity plus soft-keyboard
- * height reporting, Enter handling and opening web pages. gpui-mobile reports
+ * height reporting and opening web pages. gpui-mobile reports
  * the keyboard height on iOS only, so this listens for IME insets and hands
  * the height, above the navigation bar and in density-independent pixels, to
  * the Rust side. Notifications open it with their tag, which goes to Rust.
@@ -29,6 +31,35 @@ public class ConfluxActivity extends GpuiInputActivity {
     private static volatile Context appContext;
 
     private float lastKeyboard = -1f;
+    private boolean canGoBack;
+    private OnBackInvokedCallback backCallback;
+
+    /** Only intercept Back while GPUI has a screen or dialog to leave. */
+    public void setCanGoBack(boolean enabled) {
+        runOnUiThread(() -> {
+            if (isDestroyed() || canGoBack == enabled) return;
+            canGoBack = enabled;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                if (enabled) {
+                    backCallback = ConfluxActivity::nativeBack;
+                    getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                            OnBackInvokedDispatcher.PRIORITY_DEFAULT, backCallback);
+                } else {
+                    getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backCallback);
+                    backCallback = null;
+                }
+            }
+        });
+    }
+
+    // Older Android versions deliver unconsumed Back keys to the activity.
+    @SuppressWarnings("deprecation")
+    @Override public void onBackPressed() {
+        if (canGoBack) nativeBack();
+        else super.onBackPressed();
+    }
+
+    private static native void nativeBack();
 
     /** Opens a web page in the browser. Called from Rust on any thread. */
     public static void openUrl(String url) {
@@ -125,18 +156,7 @@ public class ConfluxActivity extends GpuiInputActivity {
         }
     }
 
-    /** Enter also becomes a key press in the UI, so single-line fields can submit. */
-    @Override protected boolean handlesSoftEnter() {
-        return true;
-    }
-
-    @Override protected void onSoftEnter() {
-        nativeSoftEnter();
-    }
-
     private static native void nativeKeyboardHeight(float height);
-
-    private static native void nativeSoftEnter();
 
     private static native void nativeNotificationOpened(String tag);
 }

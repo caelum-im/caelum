@@ -7,6 +7,8 @@
 #[cfg(target_os = "android")]
 mod audio;
 #[cfg(target_os = "android")]
+mod ime;
+#[cfg(target_os = "android")]
 mod keystore;
 #[cfg(any(target_os = "android", test))]
 mod qr;
@@ -20,7 +22,7 @@ mod android {
 
     use ::jni::objects::JValue;
     use conflux_core::{Notification, PushEndpoint, PushKeys, Storage};
-    use conflux_ui::{Insets, Notifier, PlatformHooks, PushHooks};
+    use conflux_ui::{BackHooks, Insets, Notifier, PlatformHooks, PushHooks};
     use gpui::{App, Application};
     use gpui_mobile::android::jni;
 
@@ -90,22 +92,43 @@ mod android {
         gpui_mobile::set_keyboard_height(height.max(0.));
     }
 
-    /// Enter presses from the soft keyboard, for the current window.
-    static SOFT_ENTER: Mutex<Option<async_channel::Sender<()>>> = Mutex::new(None);
+    static BACK: Mutex<Option<async_channel::Sender<()>>> = Mutex::new(None);
 
-    /// Called by `rocks.conflux.app.ConfluxActivity` on the UI thread when the
-    /// soft keyboard sends Enter, after the text before it was handed over.
+    // The activity runs on Android's UI thread. Navigate on GPUI's thread.
     #[unsafe(no_mangle)]
-    extern "system" fn Java_rocks_conflux_app_ConfluxActivity_nativeSoftEnter(
+    extern "system" fn Java_rocks_conflux_app_ConfluxActivity_nativeBack(
         _env: *mut std::ffi::c_void,
         _class: *mut std::ffi::c_void,
     ) {
-        if let Some(sender) = SOFT_ENTER
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-        {
+        if let Some(sender) = BACK.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             sender.try_send(()).ok();
+        }
+    }
+
+    fn back_hooks() -> BackHooks {
+        let (sender, requested) = async_channel::unbounded();
+        *BACK.lock().unwrap_or_else(|e| e.into_inner()) = Some(sender);
+        BackHooks {
+            requested,
+            set_enabled: Rc::new(|enabled| {
+                let result = jni::with_env(|env| {
+                    let activity = jni::activity(env)?;
+                    env.call_method(
+                        &activity,
+                        ::jni::jni_str!("setCanGoBack"),
+                        ::jni::jni_sig!("(Z)V"),
+                        &[JValue::Bool(enabled)],
+                    )
+                    .map_err(|e| {
+                        env.exception_clear();
+                        e.to_string()
+                    })?;
+                    Ok(())
+                });
+                if let Err(e) = result {
+                    log::warn!("updating Back navigation: {e}");
+                }
+            }),
         }
     }
 
@@ -225,9 +248,6 @@ mod android {
     }
 
     fn hooks() -> PlatformHooks {
-        let (sender, soft_enter) = async_channel::unbounded();
-        // A recreated activity runs android_main again and replaces this.
-        *SOFT_ENTER.lock().unwrap_or_else(|e| e.into_inner()) = Some(sender);
         let (opened_tx, notification_opened) = async_channel::unbounded();
         {
             let mut opened = OPENED.lock().unwrap_or_else(|e| e.into_inner());
@@ -254,7 +274,8 @@ mod android {
                     .unwrap_or_default()
             })),
             keyboard_height: Some(Arc::new(gpui_mobile::keyboard_height)),
-            soft_enter: Some(soft_enter),
+            back: Some(back_hooks()),
+            ime: Some(Rc::new(crate::ime::connect)),
             open_url: Some(Arc::new(|url: &str| {
                 if let Err(e) = open_url(url) {
                     log::error!("opening {url}: {e}");

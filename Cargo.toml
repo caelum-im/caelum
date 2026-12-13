@@ -38,9 +38,13 @@ serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
 
 [profile.release]
+opt-level = 3
 lto = "thin"
 codegen-units = 1
+panic = "abort"
 strip = true
+overflow-checks = true
+incremental = false
 
 # Debug-mode wgpu labels every GPU object (vkSetDebugUtilsObjectNameEXT),
 # which crashes the Android emulator's Vulkan driver, and its validation makes

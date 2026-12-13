@@ -32,6 +32,7 @@
              the keyboard height to the Rust side. -->
         <activity
             android:name=".ConfluxActivity"
+            android:enableOnBackInvokedCallback="true"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density"
             android:exported="true"
             android:launchMode="singleTask"

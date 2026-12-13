@@ -66,6 +66,9 @@ impl SecurityPanel {
         });
         let check_input = cx.new(|cx| InputState::new(window, cx).placeholder("00"));
         let password_input = cx.new(|cx| InputState::new(window, cx).masked(true));
+        for input in [&key_input, &check_input, &password_input] {
+            hooks.bind_input(input, crate::ime::Field::Secret, window, cx);
+        }
         let subscriptions = vec![
             cx.observe_in(&chat, window, |this, chat, window, cx| {
                 let chat = chat.read(cx);
@@ -282,6 +285,45 @@ impl SecurityPanel {
         self.chat.update(cx, |chat, cx| {
             chat.reset_recovery(&account, Some(password), cx)
         });
+    }
+
+    /// A running verification wins, then a key to save, then the dialog
+    /// the user opened. Back must follow the same order as rendering.
+    pub fn dialog_account<'a>(&self, chat: &'a ChatState) -> Option<&'a Account> {
+        chat.accounts
+            .iter()
+            .find(|a| a.verification.is_some())
+            .or_else(|| {
+                chat.accounts
+                    .iter()
+                    .find(|a| matches!(a.recovery, RecoveryTask::NewKey(_)))
+            })
+            .or_else(|| self.open.as_ref().and_then(|id| chat.account(id)))
+    }
+
+    pub fn back(&mut self, cx: &mut Context<Self>) {
+        let Some(account) = self.dialog_account(self.chat.read(cx)) else {
+            return;
+        };
+        if account.verification.is_some() {
+            let id = account.id.clone();
+            self.chat
+                .update(cx, |chat, cx| chat.close_verification(&id, cx));
+            return;
+        }
+        // Don't interrupt a reset or acknowledge a one-time key on a swipe.
+        if matches!(
+            account.recovery,
+            RecoveryTask::NewKey(_) | RecoveryTask::Resetting
+        ) {
+            return;
+        }
+        if self.confirm_reset {
+            self.confirm_reset = false;
+            cx.notify();
+        } else {
+            self.close(cx);
+        }
     }
 
     fn close(&mut self, cx: &mut Context<Self>) {
@@ -1194,34 +1236,20 @@ impl SecurityPanel {
 impl Render for SecurityPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::get(cx);
-        let chat = self.chat.read(cx);
-        // A running verification wins, then a key to save, then the dialog
-        // the user opened.
-        let verification = chat.accounts.iter().find_map(|a| {
-            a.verification
-                .clone()
-                .map(|stage| (a.id.clone(), stage, a.verification_with.clone()))
-        });
-        let new_key = chat.accounts.iter().find_map(|a| match &a.recovery {
-            RecoveryTask::NewKey(key) => Some((a.id.clone(), key.clone())),
-            _ => None,
-        });
-        let opened = self
-            .open
-            .as_ref()
-            .and_then(|id| chat.account(id))
-            .map(|a| (a.id.clone(), a.recovery.clone(), a.encryption));
-        let dialog = if let Some((account, stage, peer)) = verification {
-            Some(self.render_verification(&account, &stage, &peer, &palette, cx))
-        } else if let Some((account, key)) = new_key {
-            Some(self.render_new_key(&account, &key, &palette, cx))
-        } else if let Some((account, recovery, encryption)) = opened {
-            Some(self.render_unlock(account, recovery, encryption, &palette, window, cx))
-        } else {
-            None
-        };
-        let Some(dialog) = dialog else {
+        let Some(account) = self.dialog_account(self.chat.read(cx)) else {
             return div().into_any_element();
+        };
+        let id = account.id.clone();
+        let dialog = if let Some(stage) = account.verification.clone() {
+            let peer = account.verification_with.clone();
+            self.render_verification(&id, &stage, &peer, &palette, cx)
+        } else {
+            match account.recovery.clone() {
+                RecoveryTask::NewKey(key) => self.render_new_key(&id, &key, &palette, cx),
+                recovery => {
+                    self.render_unlock(id, recovery, account.encryption, &palette, window, cx)
+                }
+            }
         };
         div()
             .id("security-overlay")

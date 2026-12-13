@@ -1,49 +1,9 @@
-//! Enter from Android keyboards.
-//!
-//! gpui-mobile hands Enter to GPUI as text: a soft keyboard commits "\n", and
-//! a hardware key arrives as a key press that prefers character input because
-//! Android maps it to '\n'. Either way GPUI skips the key bindings, so a
-//! single-line field drops the newline and never reports Enter. This presses
-//! Enter for those fields.
+//! Android hardware keyboards send Enter as a character, skipping GPUI's
+//! key bindings. Dispatch it as a key press so single-line inputs submit.
 
-use gpui::{AnyWindowHandle, App, InputPreference, Keystroke, Modifiers, Window};
+use gpui::{App, InputPreference, Keystroke, Modifiers, Window};
 
-/// Key context of a field that takes the soft keyboard's newline as typed.
-pub(crate) const MULTI_LINE: &str = "MultiLine";
-
-/// Starts routing Enter for `window`.
-///
-/// `soft_enter` reports Enter from the soft keyboard once its newline has
-/// been queued. gpui-mobile applies queued keyboard edits at the start of each
-/// frame, so the press waits for the next frame to come after the text typed
-/// before it. A [`MULTI_LINE`] field already has its newline by then.
-pub(crate) fn install(
-    window: AnyWindowHandle,
-    soft_enter: Option<async_channel::Receiver<()>>,
-    cx: &mut App,
-) {
-    if let Some(soft_enter) = soft_enter {
-        cx.spawn(async move |cx| {
-            while soft_enter.recv().await.is_ok() {
-                let pressed = window.update(cx, |_, window, _| {
-                    window.on_next_frame(|window, cx| {
-                        let multi_line = window
-                            .context_stack()
-                            .iter()
-                            .any(|c| c.contains(MULTI_LINE));
-                        if !multi_line {
-                            press_enter(false, window, cx);
-                        }
-                    });
-                });
-                if pressed.is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
-    }
-
+pub(crate) fn install(cx: &mut App) {
     // Desktop platforms never send Enter as character input, so this only
     // fires for hardware keyboards on Android.
     cx.intercept_keystrokes(|event, window, cx| {
@@ -58,7 +18,7 @@ pub(crate) fn install(
 }
 
 /// Presses Enter in the focused element as a key binding, not as text.
-fn press_enter(shift: bool, window: &mut Window, cx: &mut App) {
+pub(crate) fn press_enter(shift: bool, window: &mut Window, cx: &mut App) {
     let keystroke = Keystroke {
         key: "enter".into(),
         key_char: None,
@@ -75,8 +35,8 @@ mod tests {
     use std::{cell::RefCell, rc::Rc};
 
     use gpui::{
-        AnyWindowHandle, AppContext as _, Context, Entity, Focusable as _, IntoElement,
-        KeyDownEvent, Keystroke, Render, TestAppContext, VisualTestContext,
+        AppContext as _, Context, Entity, Focusable as _, IntoElement, KeyDownEvent, Keystroke,
+        Render, TestAppContext, VisualTestContext,
     };
     use gpui_base::input::{Input, InputEvent, InputState};
 
@@ -107,7 +67,6 @@ mod tests {
     struct Setup {
         input: Entity<InputState>,
         pressed: Rc<RefCell<u32>>,
-        window: AnyWindowHandle,
         cx: VisualTestContext,
     }
 
@@ -132,7 +91,6 @@ mod tests {
         Setup {
             input: state.unwrap(),
             pressed,
-            window: window.into(),
             cx: VisualTestContext::from_window(window.into(), cx),
         }
     }
@@ -143,7 +101,6 @@ mod tests {
             input,
             pressed,
             mut cx,
-            ..
         } = field(cx);
         input.update_in(&mut cx, |input, window, cx| {
             input.set_value("hi", window, cx)
@@ -157,10 +114,9 @@ mod tests {
         let Setup {
             input,
             pressed,
-            window,
             mut cx,
         } = field(cx);
-        cx.update(|_, cx| super::install(window, None, cx));
+        cx.update(|_, cx| super::install(cx));
         input.update_in(&mut cx, |input, window, cx| {
             input.set_value("hi", window, cx)
         });

@@ -7,6 +7,7 @@
 
 mod app;
 mod icons;
+pub mod ime;
 mod keys;
 mod login;
 mod mention;
@@ -101,8 +102,10 @@ pub fn parse_notification_tag(tag: &str) -> Option<(AccountId, ConversationId, O
 pub struct PlatformHooks {
     pub safe_area: Option<Arc<dyn Fn() -> Insets>>,
     pub keyboard_height: Option<Arc<dyn Fn() -> f32>>,
-    /// Enter pressed on the soft keyboard, which reaches GPUI only as text.
-    pub soft_enter: Option<async_channel::Receiver<()>>,
+    /// System Back gestures and button presses.
+    pub back: Option<BackHooks>,
+    /// Connects a focused field to the platform's soft keyboard.
+    pub ime: Option<ime::Connect>,
     /// Opens a web page in the browser, where GPUI's `open_url` cannot.
     pub open_url: Option<UrlOpener>,
     /// Shows system notifications, where GPUI's do not fit the platform.
@@ -126,6 +129,13 @@ pub struct PlatformHooks {
     pub open_file: Option<FileOpener>,
     /// Scans Matrix sign-in and device verification codes with the camera (Android).
     pub qr_scanner: Option<QrScanner>,
+}
+
+#[derive(Clone)]
+pub struct BackHooks {
+    pub requested: async_channel::Receiver<()>,
+    /// At the root, let the system handle Back itself.
+    pub set_enabled: Rc<dyn Fn(bool)>,
 }
 
 /// See [`PlatformHooks::qr_scanner`].
@@ -298,12 +308,11 @@ pub fn open_main_window(
     .detach();
     // Everything in the window, overlays included, inherits the root's font.
     let font = gpui_base::Theme::global(cx).tokens.typography.sans;
-    let soft_enter = hooks.soft_enter.clone();
-    let window = cx.open_window(options, |window, cx| {
+    cx.open_window(options, |window, cx| {
         let view = cx.new(|cx| ConfluxApp::new(chat, hooks, window, cx));
         cx.new(|cx| gpui::Styled::font_family(gpui_base::Root::new(view, window, cx), font))
     })?;
-    keys::install(window.into(), soft_enter, cx);
+    keys::install(cx);
     cx.activate(true);
     Ok(())
 }

@@ -11,7 +11,7 @@ use gpui_base::input::{InputEvent, InputState};
 use crate::PlatformHooks;
 use crate::state::{ChatEvent, ChatState};
 use crate::theme::Palette;
-use crate::widgets::{ButtonKind, button, text_field};
+use crate::widgets::{ButtonKind, button, selectable, text_field};
 
 pub struct LoginView {
     chat: Entity<ChatState>,
@@ -19,7 +19,7 @@ pub struct LoginView {
     user: Entity<InputState>,
     server: Entity<InputState>,
     password: Entity<InputState>,
-    pending: bool,
+    pub pending: bool,
     qr_login: bool,
     /// The sign-in page open in the browser, while the backend waits for it.
     browser_url: Option<String>,
@@ -41,6 +41,10 @@ impl LoginView {
         let user = cx.new(|cx| InputState::new(window, cx));
         let server = cx.new(|cx| InputState::new(window, cx));
         let password = cx.new(|cx| InputState::new(window, cx).masked(true));
+
+        hooks.bind_input(&user, crate::ime::Field::Address, window, cx);
+        hooks.bind_input(&server, crate::ime::Field::Address, window, cx);
+        hooks.bind_input(&password, crate::ime::Field::Secret, window, cx);
 
         let mut subscriptions =
             vec![
@@ -124,7 +128,7 @@ impl LoginView {
     }
 
     /// Stops a sign-in in progress and returns to the form.
-    fn cancel_pending(&mut self, cx: &mut Context<Self>) {
+    pub fn cancel_pending(&mut self, cx: &mut Context<Self>) {
         if self.pending {
             self.chat.update(cx, |chat, cx| chat.cancel_sign_in(cx));
         }
@@ -371,13 +375,12 @@ impl Render for LoginView {
                             ))
                             .when_some(self.error.clone(), |d, error| {
                                 d.child(
-                                    div()
+                                    selectable("login-error", error)
                                         .p_3()
                                         .rounded(px(8.))
                                         .bg(palette.destructive.opacity(0.12))
                                         .text_color(palette.destructive)
-                                        .text_sm()
-                                        .child(error),
+                                        .text_sm(),
                                 )
                             })
                             .child(
@@ -497,13 +500,12 @@ impl LoginView {
                                          your browser. Conflux carries on once you are done.",
                             ))
                             .child(
-                                div()
+                                selectable("login-url", url)
                                     .text_xs()
                                     .text_color(palette.muted_foreground)
                                     .overflow_hidden()
                                     .text_ellipsis()
-                                    .whitespace_nowrap()
-                                    .child(url),
+                                    .whitespace_nowrap(),
                             )
                             .child(
                                 div()

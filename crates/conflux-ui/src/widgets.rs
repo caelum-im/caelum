@@ -111,6 +111,37 @@ pub fn icon_button_in(
         .child(icons::icon(icon, icon_size, color))
 }
 
+/// Give desktop selections focus so Copy reaches Root even when the composer
+/// has its own selection.
+pub fn selectable(
+    id: impl Into<ElementId>,
+    text: impl Into<SharedString>,
+) -> gpui::Stateful<gpui::Div> {
+    let cell = div().id(id);
+    #[cfg(target_os = "android")]
+    {
+        cell.child(text.into())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        use gpui::StatefulInteractiveElement as _;
+        cell.focusable()
+            .cursor_text()
+            .child(gpui_base::SelectableText::new("text", text))
+    }
+}
+
+/// A drag inside a bubble must not also open its actions.
+pub fn on_text_click(
+    listener: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl Fn(&ClickEvent, &mut Window, &mut App) {
+    move |event, window, cx| {
+        if !gpui_base::TextSelection::has_selection(window, cx) {
+            listener(event, window, cx);
+        }
+    }
+}
+
 /// A labelled single-line text field.
 pub fn text_field(
     id: impl Into<ElementId>,
@@ -175,13 +206,7 @@ pub fn composer_field(
         .bg(palette.background)
         .text_color(palette.foreground)
         .styles(move |s| s.focused(move |f| f.border_color(ring)))
-        .child(
-            div()
-                .key_context(crate::keys::MULTI_LINE)
-                .flex_1()
-                .min_w_0()
-                .child(Textarea::new(state)),
-        )
+        .child(div().flex_1().min_w_0().child(Textarea::new(state)))
 }
 
 /// A round avatar with initials.
@@ -251,4 +276,98 @@ pub fn badge(text: impl Into<SharedString>, bg: Hsla, fg: Hsla) -> impl IntoElem
         .text_xs()
         .font_weight(FontWeight::SEMIBOLD)
         .child(text.into())
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+mod tests {
+    use super::*;
+    use gpui::{
+        AppContext as _, Context, Modifiers, MouseButton, Render, StatefulInteractiveElement as _,
+        TestAppContext, VisualTestContext, point,
+    };
+    use std::{cell::Cell, rc::Rc};
+
+    struct Bubble(Rc<Cell<bool>>);
+
+    impl Render for Bubble {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let clicked = self.0.clone();
+            div()
+                .id("bubble")
+                .on_click(on_text_click(move |_, _, _| clicked.set(true)))
+                .child(selectable("body", "alpha beta").w(px(240.)).h(px(32.)))
+        }
+    }
+
+    struct Composer(Entity<TextareaState>);
+
+    impl Render for Composer {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .flex()
+                .w(px(320.))
+                .child(composer_field(&self.0, &Palette::get(cx), window, cx))
+        }
+    }
+
+    #[gpui::test]
+    fn drag_selects_in_composer(cx: &mut TestAppContext) {
+        cx.update(gpui_base::init);
+        let mut field = None;
+        let window = cx.add_window(|window, cx| {
+            let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 6));
+            input.update(cx, |input, cx| input.set_value("hello world", window, cx));
+            field = Some(input.clone());
+            gpui_base::Root::new(cx.new(|_| Composer(input)), window, cx)
+        });
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let start = point(px(14.), px(18.));
+        let end = point(px(210.), px(18.));
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::default());
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+        assert_eq!(
+            field
+                .unwrap()
+                .read_with(&cx, |input, _| input.selected_value())
+                .as_ref(),
+            "hello world"
+        );
+    }
+
+    #[gpui::test]
+    fn drag_copies_text_and_click_still_opens_actions(cx: &mut TestAppContext) {
+        cx.update(gpui_base::init);
+        let clicked = Rc::new(Cell::new(false));
+        let window = cx.add_window(|window, cx| {
+            gpui_base::Root::new(cx.new(|_| Bubble(clicked.clone())), window, cx)
+        });
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let start = point(px(1.), px(10.));
+        let end = point(px(220.), px(10.));
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::default());
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(!clicked.get());
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-c"
+        } else {
+            "ctrl-c"
+        });
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            Some("alpha beta")
+        );
+        cx.simulate_click(start, Modifiers::default());
+        assert!(clicked.get());
+    }
 }

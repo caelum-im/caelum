@@ -4,10 +4,9 @@
 // gpui-mobile is licensed GPL-3.0-or-later OR AGPL-3.0-or-later OR Apache-2.0;
 // Conflux uses it under GPL-3.0-or-later.
 //
-// Conflux changes: after the newline Enter commits has been sent, the activity
-// hears of it through onSoftEnter(), overridden by ConfluxActivity. Enter from a
-// key event or an editor action first ends the composition, so the newline
-// cannot replace the word being composed.
+// Conflux mirrors the whole focused field in the proxy. Android handles
+// composing spans, suggestions and surrounding-text queries in its EditText.
+// Rust receives the resulting buffer and selection after each batch.
 //
 // The package and class name must stay as they are: gpui-mobile's Rust side
 // exports JNI functions named Java_dev_gpui_mobile_GpuiInputActivity_*.
@@ -79,67 +78,67 @@ public class GpuiInputActivity extends NativeActivity {
         return view;
     }
 
-    /**
-     * Whether to call {@link #onSoftEnter}. Enter reaches the native side as a
-     * typed newline, which a single-line field drops; this lets the app press
-     * Enter there.
-     */
-    protected boolean handlesSoftEnter() {
-        return false;
+    private long keyboardSession;
+    private boolean keyboardRequested;
+
+    // gpui-mobile only reports transitions between zero and one focused
+    // inputs. Conflux also reports direct field switches and app-side edits.
+    public void gpuiShowKeyboard(int keyboardType, long session) {
+        runOnUiThread(() -> {
+            keyboardSession = session;
+            keyboardRequested = true;
+            if (input != null && input.editor != 0) showKeyboard();
+        });
     }
 
-    /** The keyboard pressed Enter; its newline has been sent to the native side. */
-    protected void onSoftEnter() {}
+    private void showKeyboard() {
+        input.requestFocus();
+        InputMethodManager imm = getSystemService(InputMethodManager.class);
+        imm.restartInput(input);
+        imm.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT);
+    }
 
-    public void gpuiShowKeyboard(int keyboardType, long session) {
+    public void confluxSetEditor(long editor, String text, int anchor, int caret,
+                                 int kind, boolean multiline) {
         runOnUiThread(() -> {
             if (input == null) {
                 input = new InputProxy();
                 input.setAlpha(0f);
                 input.setPadding(0, 0, 0, 0);
+                input.setSaveEnabled(false);
+                input.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+                input.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
                 addContentView(input, new ViewGroup.LayoutParams(1, 1));
             }
-            input.reset(session);
-            int type = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE;
-            switch (keyboardType) {
-                case 1: type = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS; break;
-                case 2: type = InputType.TYPE_CLASS_PHONE; break;
-                case 3: type = InputType.TYPE_CLASS_NUMBER; break;
-                case 4: type = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI; break;
-                case 5: type = InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL; break;
-            }
-            input.setInputType(type);
-            input.setImeOptions(EditorInfo.IME_FLAG_NO_EXTRACT_UI);
-            input.requestFocus();
-            InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
-            imm.restartInput(input);
-            imm.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT);
+            input.reset(editor, text, anchor, caret, kind, multiline);
+            if (keyboardRequested) showKeyboard();
         });
     }
 
     public void gpuiHideKeyboard(long session) {
         runOnUiThread(() -> {
+            keyboardSession = session;
+            keyboardRequested = false;
             if (input == null) return;
-            input.reset(session);
-            InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
-            imm.hideSoftInputFromWindow(input.getWindowToken(), 0);
+            input.reset(0, "", 0, 0, 2, false);
+            getSystemService(InputMethodManager.class).hideSoftInputFromWindow(input.getWindowToken(), 0);
             input.clearFocus();
         });
     }
 
     public void gpuiResetComposition(long session) {
         runOnUiThread(() -> {
+            keyboardSession = session;
             if (input == null) return;
-            input.reset(session);
-            ((InputMethodManager) getSystemService(INPUT_METHOD_SERVICE)).restartInput(input);
+            BaseInputConnection.removeComposingSpans(input.getText());
+            getSystemService(InputMethodManager.class).restartInput(input);
         });
     }
 
     private final class InputProxy extends EditText {
-        private long session;
+        private long editor;
         private int depth;
-        private boolean marked;
-        /** Enter whose newline waits for the edit around it to be sent. */
+        private boolean multiline;
         private boolean enterPending;
 
         InputProxy() {
@@ -147,55 +146,67 @@ public class GpuiInputActivity extends NativeActivity {
             addTextChangedListener(new TextWatcher() {
                 public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
                 public void onTextChanged(CharSequence s, int start, int before, int count) {}
-                public void afterTextChanged(Editable text) {
-                    // Hardware keyboards edit the widget directly, outside its
-                    // InputConnection. IME mutations are batched by depth below.
-                    if (depth == 0) { depth++; endEdit(); }
-                }
+                public void afterTextChanged(Editable text) { scheduleUpdate(); }
             });
         }
 
-        @Override public boolean onKeyDown(int code, KeyEvent event) {
-            if (code == KeyEvent.KEYCODE_DEL && getText().length() == 0 && !marked) {
-                nativeIme(session, 3, "", 1, 0);
-                return true;
-            }
-            return super.onKeyDown(code, event);
+        // Hardware keys and the context menu can also edit the widget.
+        // Wait until both the text and the cursor have been updated.
+        private final Runnable update = this::publish;
+        private void scheduleUpdate() {
+            if (editor == 0 || depth != 0) return;
+            removeCallbacks(update);
+            post(update);
         }
 
-        void reset(long nextSession) {
-            depth++;
-            getText().clear();
-            marked = false;
-            enterPending = false;
-            session = nextSession;
+        @Override protected void onSelectionChanged(int start, int end) {
+            super.onSelectionChanged(start, end);
+            scheduleUpdate();
+        }
+
+        void reset(long id, String text, int anchor, int caret, int kind, boolean multiline) {
+            removeCallbacks(update);
+            editor = 0;
             depth = 0;
+            enterPending = false;
+            this.multiline = multiline;
+            int type = InputType.TYPE_CLASS_TEXT;
+            int options = EditorInfo.IME_FLAG_NO_EXTRACT_UI;
+            if (multiline) type |= InputType.TYPE_TEXT_FLAG_MULTI_LINE;
+            else options |= EditorInfo.IME_ACTION_DONE;
+            if (kind == 0) {
+                type |= InputType.TYPE_TEXT_FLAG_AUTO_CORRECT;
+            } else if (kind == 1) {
+                type |= InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS;
+            } else {
+                type |= InputType.TYPE_TEXT_VARIATION_PASSWORD | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+                options |= EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
+            }
+            setImeOptions(options);
+            setInputType(type);
+            setText(text);
+            setSelection(anchor, caret);
+            editor = id;
         }
 
         private void endEdit() {
-            if (--depth != 0) return;
+            if (--depth == 0) publish();
+        }
+
+        private void publish() {
+            if (editor == 0 || depth != 0) return;
+            removeCallbacks(update);
             Editable text = getText();
-            boolean composing = BaseInputConnection.getComposingSpanStart(text) >= 0;
-            if (composing || marked || text.length() > 0) {
-                nativeIme(session, composing ? 0 : 1, text.toString(),
-                        Math.max(0, Selection.getSelectionStart(text)),
-                        Math.max(0, Selection.getSelectionEnd(text)));
-                marked = composing;
-                if (!composing) {
-                    depth++;
-                    text.clear();
-                    depth--;
-                }
-            }
-            if (enterPending) {
-                enterPending = false;
-                onSoftEnter();
-            }
+            nativeEditorChanged(editor, text.toString(),
+                    Selection.getSelectionStart(text), Selection.getSelectionEnd(text),
+                    BaseInputConnection.getComposingSpanStart(text),
+                    BaseInputConnection.getComposingSpanEnd(text), enterPending);
+            enterPending = false;
         }
 
         @Override public boolean onKeyPreIme(int code, KeyEvent event) {
             if (code == KeyEvent.KEYCODE_BACK && event.getAction() == KeyEvent.ACTION_UP) {
-                nativeIme(session, 4, "", 0, 0);
+                nativeIme(keyboardSession, 4, "", 0, 0);
             }
             return super.onKeyPreIme(code, event);
         }
@@ -203,101 +214,87 @@ public class GpuiInputActivity extends NativeActivity {
         @Override public InputConnection onCreateInputConnection(EditorInfo info) {
             InputConnection connection = super.onCreateInputConnection(info);
             if (connection == null) return null;
-            final long connectionSession = session;
+            final long connectionEditor = editor;
             return new InputConnectionWrapper(connection, false) {
                 @Override public boolean beginBatchEdit() {
-                    if (connectionSession != session) return false;
+                    if (connectionEditor != editor) return false;
                     depth++;
                     return super.beginBatchEdit();
                 }
                 @Override public boolean endBatchEdit() {
-                    if (connectionSession != session) return false;
+                    if (connectionEditor != editor) return false;
                     boolean result = super.endBatchEdit();
                     if (depth > 0) endEdit();
                     return result;
                 }
                 @Override public boolean setComposingText(CharSequence text, int cursor) {
-                    if (connectionSession != session) return false;
+                    if (connectionEditor != editor) return false;
                     depth++;
                     try { return super.setComposingText(text, cursor); }
                     finally { endEdit(); }
                 }
                 @Override public boolean setComposingRegion(int start, int end) {
-                    if (connectionSession != session) return false;
+                    if (connectionEditor != editor) return false;
                     depth++;
                     try { return super.setComposingRegion(start, end); }
                     finally { endEdit(); }
                 }
                 @Override public boolean finishComposingText() {
-                    if (connectionSession != session) return false;
+                    if (connectionEditor != editor) return false;
                     depth++;
                     try { return super.finishComposingText(); }
                     finally { endEdit(); }
                 }
                 @Override public boolean commitText(CharSequence text, int cursor) {
-                    if (connectionSession != session) return false;
+                    if (connectionEditor != editor) return false;
                     depth++;
-                    // Keyboards send Enter in a multi-line field as a lone newline.
-                    // A text area takes it as typed; after it is sent, the activity
-                    // hears of it too, for fields that submit on Enter.
-                    if ("\n".contentEquals(text) && handlesSoftEnter()) enterPending = true;
-                    try { return super.commitText(text, cursor); }
-                    finally { endEdit(); }
+                    try {
+                        if ("\n".contentEquals(text)) {
+                            super.finishComposingText();
+                            if (!multiline) {
+                                enterPending = true;
+                                return true;
+                            }
+                        }
+                        return super.commitText(text, cursor);
+                    } finally { endEdit(); }
                 }
                 @Override public boolean setSelection(int start, int end) {
-                    if (connectionSession != session) return false;
+                    if (connectionEditor != editor) return false;
                     depth++;
                     try { return super.setSelection(start, end); }
                     finally { endEdit(); }
                 }
                 @Override public boolean deleteSurroundingText(int before, int after) {
-                    if (connectionSession != session) return false;
-                    if (getText().length() == 0 && !marked) {
-                        nativeIme(session, 2, "", before, after);
-                        return true;
-                    }
+                    if (connectionEditor != editor) return false;
                     depth++;
                     try { return super.deleteSurroundingText(before, after); }
                     finally { endEdit(); }
                 }
                 @Override public boolean deleteSurroundingTextInCodePoints(int before, int after) {
-                    if (connectionSession != session) return false;
-                    if (getText().length() == 0 && !marked) {
-                        nativeIme(session, 3, "", before, after);
-                        return true;
-                    }
+                    if (connectionEditor != editor) return false;
                     depth++;
                     try { return super.deleteSurroundingTextInCodePoints(before, after); }
                     finally { endEdit(); }
                 }
                 @Override public boolean sendKeyEvent(KeyEvent event) {
-                    if (connectionSession != session) return false;
-                    if (event.getKeyCode() == KeyEvent.KEYCODE_DEL) {
-                        if (event.getAction() == KeyEvent.ACTION_DOWN) deleteSurroundingText(1, 0);
-                        return true;
-                    }
+                    if (connectionEditor != editor) return false;
                     if (event.getKeyCode() == KeyEvent.KEYCODE_ENTER) {
-                        if (event.getAction() == KeyEvent.ACTION_DOWN) {
-                            finishComposingText();
-                            commitText("\n", 1);
-                        }
+                        if (event.getAction() == KeyEvent.ACTION_DOWN) commitText("\n", 1);
                         return true;
                     }
                     return super.sendKeyEvent(event);
                 }
                 @Override public boolean performEditorAction(int action) {
-                    if (connectionSession != session) return false;
-                    if (action == EditorInfo.IME_ACTION_DONE) {
-                        finishComposingText();
-                        nativeIme(session, 4, "", 0, 0);
-                        return true;
-                    }
-                    finishComposingText();
+                    if (connectionEditor != editor) return false;
                     return commitText("\n", 1);
                 }
             };
         }
     }
+
+    private static native void nativeEditorChanged(long editor, String text, int anchor, int caret,
+                                                   int start, int end, boolean enter);
 
     private static native void nativeIme(long session, int kind, String text, int start, int end);
 
