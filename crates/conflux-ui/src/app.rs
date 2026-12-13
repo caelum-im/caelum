@@ -1267,38 +1267,44 @@ impl ConfluxApp {
             let selected = active.as_ref() == Some(&account.id);
             let protocol = account.protocol;
             let ring = palette.primary;
+            // The status dot is a sibling of the button rather than its child:
+            // GPUI paints an element's border after its children, so the
+            // selection ring would otherwise draw over the dot.
             rail = rail.child(
-                Button::new(gpui::ElementId::Name(format!("acct-{}", account.id).into()))
-                    .accessibility_label(format!(
-                        "{} account {}",
-                        protocol.label(),
-                        account.user_id
-                    ))
+                div()
                     .relative()
-                    .p(px(3.))
-                    .rounded_full()
-                    .border_2()
-                    .border_color(if selected {
-                        ring
-                    } else {
-                        gpui::transparent_black()
-                    })
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.confirm_sign_out = false;
-                        this.clear_conversation_ui();
-                        this.chat
-                            .update(cx, |chat, cx| chat.select_account(id.clone(), cx));
-                        this.shown.clear();
-                        this.timeline.reset(0);
-                    }))
-                    .child(avatar_or_image(
-                        account.avatar_image(account.avatar.as_deref()),
-                        &account.user_id,
-                        &account.user_id,
-                        40.,
-                        palette,
-                    ))
+                    .child(
+                        Button::new(gpui::ElementId::Name(format!("acct-{}", account.id).into()))
+                            .accessibility_label(format!(
+                                "{} account {}",
+                                protocol.label(),
+                                account.user_id
+                            ))
+                            .p(px(3.))
+                            .rounded_full()
+                            .border_2()
+                            .border_color(if selected {
+                                ring
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.confirm_sign_out = false;
+                                this.clear_conversation_ui();
+                                this.chat
+                                    .update(cx, |chat, cx| chat.select_account(id.clone(), cx));
+                                this.shown.clear();
+                                this.timeline.reset(0);
+                            }))
+                            .child(avatar_or_image(
+                                account.avatar_image(account.avatar.as_deref()),
+                                &account.user_id,
+                                &account.user_id,
+                                40.,
+                                palette,
+                            )),
+                    )
                     .child(
                         div()
                             .absolute()
