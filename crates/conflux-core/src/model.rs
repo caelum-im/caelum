@@ -146,6 +146,9 @@ pub struct Conversation {
     pub peer: Option<PeerIdentity>,
     /// What in this conversation notifies the user.
     pub notify: NotifyLevel,
+    /// Its picture, by the key `FetchAvatar` loads it with: the room's or
+    /// the contact's.
+    pub avatar: Option<String>,
 }
 
 /// What in a conversation notifies the user. Matrix keeps it in the
@@ -338,7 +341,106 @@ impl Conversation {
             invite: None,
             peer: None,
             notify: NotifyLevel::Default,
+            avatar: None,
         }
+    }
+}
+
+/// Whether `text` holds every word of `query`, ignoring case: how message
+/// search matches where no index does it.
+pub fn matches_query(text: &str, query: &str) -> bool {
+    let text = text.to_lowercase();
+    let mut words = query.split_whitespace().peekable();
+    words.peek().is_some() && words.all(|word| text.contains(&word.to_lowercase()))
+}
+
+/// A Matrix space the user joined: a group of rooms, to show only those.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Space {
+    pub id: ConversationId,
+    pub name: String,
+    /// Its picture, as for [`Conversation::avatar`].
+    pub avatar: Option<String>,
+    /// 0 for a space at the top, 1 for one inside it.
+    pub level: u8,
+    /// The joined rooms it holds: its own children for a space at the top,
+    /// everything below it for one inside.
+    pub rooms: Vec<ConversationId>,
+}
+
+/// A room listed in a space, joined or not.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpaceChild {
+    pub id: ConversationId,
+    pub name: String,
+    pub topic: Option<String>,
+    pub avatar: Option<String>,
+    /// How many people joined it.
+    pub members: u64,
+    pub joined: bool,
+    /// It is a space itself.
+    pub space: bool,
+}
+
+/// What a link points at, as a message shows it under its text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkPreview {
+    pub url: String,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    /// The site's name.
+    pub site: Option<String>,
+    /// The page's picture.
+    pub image: Option<std::sync::Arc<Vec<u8>>>,
+}
+
+/// The answer to `FetchLinkPreview`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LinkPreviewResult {
+    Ready(LinkPreview),
+    /// The page says nothing to show.
+    Nothing,
+    /// Fetching it would tell someone the user did not choose to trust
+    /// about the user: the user asks for it first.
+    AskFirst,
+    Failed(String),
+}
+
+/// A poll in a message (Matrix, MSC3381).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Poll {
+    pub question: String,
+    pub answers: Vec<PollAnswer>,
+    /// How many answers each person may choose.
+    pub max_selections: u32,
+    /// The votes show while the poll runs, not only once it ended.
+    pub disclosed: bool,
+    pub ended: bool,
+    /// How many people voted.
+    pub voters: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PollAnswer {
+    /// What a vote for it names.
+    pub id: String,
+    pub text: String,
+    pub votes: usize,
+    /// The user voted for it.
+    pub own: bool,
+}
+
+impl Poll {
+    /// Whether the counts may show: once the user voted or the poll ended,
+    /// or all along when its votes are disclosed.
+    pub fn shows_results(&self) -> bool {
+        self.ended || (self.disclosed && self.answers.iter().any(|a| a.own))
+    }
+
+    /// The answers with the most votes, once the poll ended.
+    pub fn is_winner(&self, answer: &PollAnswer) -> bool {
+        let most = self.answers.iter().map(|a| a.votes).max().unwrap_or(0);
+        self.ended && most > 0 && answer.votes == most
     }
 }
 
@@ -449,6 +551,11 @@ pub struct Message {
     pub attachment: Option<Attachment>,
     /// The thread of replies this message starts, if it has any.
     pub thread: Option<ThreadSummary>,
+    /// The sender's picture, as for [`Conversation::avatar`], where the
+    /// protocol gives one.
+    pub sender_avatar: Option<String>,
+    /// The poll this message asks, if it is one.
+    pub poll: Option<Poll>,
 }
 
 /// A thread in the room’s paginated directory.
@@ -472,6 +579,9 @@ impl Message {
     /// One line for conversation lists and reply quotes: the text, or a
     /// summary of the attachment when there is no caption.
     pub fn preview(&self) -> String {
+        if let Some(poll) = &self.poll {
+            return format!("Poll: {}", poll.question);
+        }
         match &self.attachment {
             Some(attachment) if self.body.is_empty() => attachment.summary(),
             _ => self.body.clone(),
@@ -529,6 +639,8 @@ pub struct Attachment {
     pub waveform: Vec<u16>,
     /// The audio is a recorded voice message (Matrix MSC3245).
     pub voice: bool,
+    /// The image is a sticker: shown on its own, without a bubble (Matrix).
+    pub sticker: bool,
 }
 
 impl Attachment {
@@ -539,6 +651,9 @@ impl Attachment {
                 Some(ms) => format!("Voice message ({})", format_duration(ms)),
                 None => "Voice message".to_owned(),
             };
+        }
+        if self.sticker {
+            return format!("Sticker: {}", self.name);
         }
         format!("{}: {}", self.kind.label(), self.name)
     }
@@ -619,6 +734,8 @@ impl Message {
             reply_to: None,
             attachment: None,
             thread: None,
+            sender_avatar: None,
+            poll: None,
         }
     }
 }

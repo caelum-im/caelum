@@ -4,6 +4,7 @@
 //! Nothing here depends on GPUI or on a specific protocol.
 
 pub mod backend;
+pub mod links;
 pub mod media;
 pub mod model;
 pub mod storage;

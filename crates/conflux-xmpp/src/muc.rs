@@ -393,6 +393,7 @@ impl Session {
         let mut conversation = Conversation::new(jid.as_str(), name, ConversationKind::Group);
         conversation.encrypted = self.encryption_enabled(jid);
         conversation.notify = self.notify_level(jid);
+        conversation.avatar = self.avatar_of(jid);
         if let Some((preview, at)) = room.and_then(|r| r.preview.clone()) {
             conversation.last_message = Some(preview);
             conversation.last_activity_ms = Some(at);
@@ -884,6 +885,17 @@ impl Session {
                     return Ok(());
                 };
                 let info = DiscoInfoResult::try_from(payload)?;
+                if !self.rooms.contains_key(&jid) {
+                    return Ok(());
+                }
+                // The room's picture (XEP-0486), from its vCard.
+                let avatar = info
+                    .extensions
+                    .iter()
+                    .flat_map(|form| &form.fields)
+                    .find(|field| field.var.as_deref() == Some(crate::avatar::ROOM_AVATAR_FIELD))
+                    .and_then(|field| field.values.first().cloned());
+                self.set_room_avatar(&jid, avatar);
                 let Some(room) = self.rooms.get_mut(&jid) else {
                     return Ok(());
                 };

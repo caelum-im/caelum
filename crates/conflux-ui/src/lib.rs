@@ -6,6 +6,7 @@
 //! [`PlatformHooks`], so this crate does not depend on gpui-mobile.
 
 mod app;
+mod drafts;
 mod icons;
 pub mod ime;
 mod keys;

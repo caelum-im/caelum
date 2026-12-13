@@ -8,10 +8,11 @@ use std::sync::Arc;
 use async_channel::Sender;
 use conflux_core::{
     AccountHandle, AccountId, AttachmentKind, BackendCommand, BackendEvent, BackendTask,
-    ConversationDetails, ConversationId, ConversationList, ConversationSecurity, EncryptionStatus,
-    IdentityChange, KeyTrust, LoginRequest, Member, MessageState, Notification, NotifyLevel,
-    Protocol, PushEndpoint, ResetAuth, Runtime, StartMode, Storage, Timeline, Timelines,
-    VerificationPeer, VerificationStage, account_channels,
+    Conversation, ConversationDetails, ConversationId, ConversationList, ConversationSecurity,
+    EncryptionStatus, IdentityChange, KeyTrust, LinkPreviewResult, LoginRequest, Member, Message,
+    MessageKind, MessageState, Notification, NotifyLevel, Protocol, PushEndpoint, ResetAuth,
+    Runtime, Space, SpaceChild, StartMode, Storage, Timeline, Timelines, VerificationPeer,
+    VerificationStage, account_channels,
 };
 use gpui::{Context, EventEmitter, ImageFormat, Task};
 
@@ -74,6 +75,12 @@ pub struct Account {
     /// The last members found to mention: in which conversation, for what
     /// the user typed, and who.
     pub member_matches: Option<(ConversationId, String, Vec<Member>)>,
+    /// The account's own picture, by its key.
+    pub avatar: Option<String>,
+    /// Pictures of conversations and people, by key.
+    pub avatars: HashMap<String, Avatar>,
+    /// The spaces the user joined (Matrix).
+    pub spaces: Vec<Space>,
     handle: AccountHandle,
     /// The backend task; `None` for demo accounts, or once shutdown took it.
     task: Option<BackendTask>,
@@ -83,6 +90,70 @@ impl Account {
     pub fn send(&self, command: BackendCommand) {
         self.handle.send(command);
     }
+
+    /// The picture known by `key`, once loaded.
+    pub fn avatar_image(&self, key: Option<&str>) -> Option<Arc<gpui::Image>> {
+        match self.avatars.get(key?)? {
+            Avatar::Ready(image) => Some(image.clone()),
+            Avatar::Loading | Avatar::Failed => None,
+        }
+    }
+
+    /// Asks for the pictures not asked for yet.
+    fn request_avatars<'a>(&mut self, keys: impl IntoIterator<Item = &'a String>) {
+        for key in keys {
+            if !self.avatars.contains_key(key) {
+                self.avatars.insert(key.clone(), Avatar::Loading);
+                self.handle.send(BackendCommand::FetchAvatar(key.clone()));
+            }
+        }
+    }
+}
+
+/// A picture of a conversation or a person.
+#[derive(Clone)]
+pub enum Avatar {
+    Loading,
+    Ready(Arc<gpui::Image>),
+    /// Initials show instead.
+    Failed,
+}
+
+/// The rooms of a space, as the user browses them.
+pub struct SpaceRooms {
+    pub space: ConversationId,
+    pub rooms: Vec<SpaceChild>,
+    pub loading: bool,
+    pub more: bool,
+    pub error: Option<String>,
+}
+
+/// A search of the open conversation.
+#[derive(Default)]
+pub struct Search {
+    /// What was searched for; empty before the first search.
+    pub query: String,
+    pub loading: bool,
+    pub messages: Vec<Message>,
+    pub note: Option<String>,
+    pub error: Option<String>,
+}
+
+/// What a link in a message shows under it.
+#[derive(Clone)]
+pub enum LinkPreview {
+    Loading,
+    Ready {
+        url: String,
+        title: Option<String>,
+        description: Option<String>,
+        site: Option<String>,
+        image: Option<Arc<gpui::Image>>,
+    },
+    /// Loading it would tell someone about the user; the user may ask.
+    AskFirst,
+    /// Nothing to show.
+    None,
 }
 
 /// How long a notice shows.
@@ -94,6 +165,8 @@ pub enum ChatEvent {
     TimelineChanged(AccountId, ConversationId),
     /// The preview of a message's image loaded or failed.
     PreviewChanged(AccountId, ConversationId, String),
+    /// What a link in the conversation shows changed.
+    LinkPreviewChanged(AccountId, ConversationId, String),
     LoginSucceeded(AccountId),
     LoginFailed(String),
     /// Sign-in continues on this web page.
@@ -192,6 +265,16 @@ pub struct ChatState {
     notified: HashSet<(AccountId, ConversationId, Option<String>)>,
     /// The platform scans QR codes (see [`ChatState::with_camera`]).
     can_scan_qr: bool,
+    /// Text written and not sent, by conversation and thread.
+    drafts: crate::drafts::Drafts,
+    /// The space whose rooms the conversation list shows, if one.
+    pub space: Option<ConversationId>,
+    /// The rooms of a space the user browses, to join them.
+    pub space_rooms: Option<SpaceRooms>,
+    /// The search of the open conversation, while it shows.
+    pub search: Option<Search>,
+    /// What links show, by account, conversation and link.
+    link_previews: HashMap<(AccountId, ConversationId, String), LinkPreview>,
     _pump: Task<()>,
 }
 
@@ -226,6 +309,7 @@ impl ChatState {
                 }
             }
         });
+        let drafts = crate::drafts::Drafts::load(storage.root().join("drafts.json"));
         let mut state = Self {
             runtime,
             storage,
@@ -243,6 +327,11 @@ impl ChatState {
             previews: HashMap::new(),
             notified: HashSet::new(),
             can_scan_qr,
+            drafts,
+            space: None,
+            space_rooms: None,
+            search: None,
+            link_previews: HashMap::new(),
             _pump: pump,
         };
         for stored in state.storage.load_accounts() {
@@ -257,6 +346,27 @@ impl ChatState {
         // Files left from saves the app did not finish.
         let _ = std::fs::remove_dir_all(state.staging_dir());
         state
+    }
+
+    /// The text written and not sent in a conversation or thread.
+    pub fn draft(&self, key: &crate::drafts::DraftKey) -> Option<&str> {
+        self.drafts.get(key)
+    }
+
+    /// Keeps the text written in a conversation or thread, or forgets it
+    /// when empty.
+    pub fn set_draft(&mut self, key: crate::drafts::DraftKey, text: &str) {
+        self.drafts.set(key, text);
+    }
+
+    /// Where the composer writes now: the open conversation, or its open
+    /// thread.
+    pub fn draft_key(&self) -> Option<crate::drafts::DraftKey> {
+        Some((
+            self.active_account.clone()?,
+            self.active_conversation.clone()?,
+            self.thread_root(),
+        ))
     }
 
     fn staging_dir(&self) -> PathBuf {
@@ -379,6 +489,9 @@ impl ChatState {
             details: HashMap::new(),
             identity_changes: HashMap::new(),
             member_matches: None,
+            avatar: None,
+            avatars: HashMap::new(),
+            spaces: Vec::new(),
             handle,
             task: Some(task),
         });
@@ -507,8 +620,143 @@ impl ChatState {
         if self.active_account.as_ref() != Some(&id) {
             self.close_conversation(cx);
             self.active_account = Some(id);
+            self.space = None;
+            self.space_rooms = None;
             cx.notify();
         }
+    }
+
+    /// The conversations the list shows: all of the active account's, or
+    /// those of the chosen space.
+    pub fn listed(&self) -> impl Iterator<Item = &Conversation> {
+        let account = self.active();
+        let space = self
+            .space
+            .as_ref()
+            .and_then(|id| account?.spaces.iter().find(|s| &s.id == id));
+        account
+            .into_iter()
+            .flat_map(|a| a.conversations.items())
+            .filter(move |c| space.is_none_or(|s| s.rooms.contains(&c.id)))
+    }
+
+    /// Shows only the conversations of `space`, or all with `None`.
+    pub fn select_space(&mut self, space: Option<ConversationId>, cx: &mut Context<Self>) {
+        self.space = space;
+        cx.notify();
+    }
+
+    /// Lists the rooms of `space`, joined or not.
+    pub fn browse_space(&mut self, space: ConversationId, cx: &mut Context<Self>) {
+        if let Some(account) = self.active() {
+            account.send(BackendCommand::ListSpaceRooms {
+                space: space.clone(),
+                more: false,
+            });
+        }
+        self.space_rooms = Some(SpaceRooms {
+            space,
+            rooms: Vec::new(),
+            loading: true,
+            more: false,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    /// Loads more of the rooms of the space being browsed.
+    pub fn more_space_rooms(&mut self, cx: &mut Context<Self>) {
+        let Some(listing) = self.space_rooms.as_mut() else {
+            return;
+        };
+        listing.loading = true;
+        let space = listing.space.clone();
+        if let Some(account) = self.active() {
+            account.send(BackendCommand::ListSpaceRooms { space, more: true });
+        }
+        cx.notify();
+    }
+
+    pub fn close_space_rooms(&mut self, cx: &mut Context<Self>) {
+        self.space_rooms = None;
+        cx.notify();
+    }
+
+    /// Shows the search of the open conversation.
+    pub fn open_search(&mut self, cx: &mut Context<Self>) {
+        if self.active_conversation.is_some() && self.search.is_none() {
+            self.search = Some(Search::default());
+            cx.notify();
+        }
+    }
+
+    pub fn close_search(&mut self, cx: &mut Context<Self>) {
+        self.search = None;
+        cx.notify();
+    }
+
+    /// Searches the open conversation for `query`.
+    pub fn search(&mut self, query: String, cx: &mut Context<Self>) {
+        let query = query.trim().to_owned();
+        let search = self.search.get_or_insert_with(Search::default);
+        search.messages.clear();
+        search.note = None;
+        search.error = None;
+        search.loading = !query.is_empty();
+        search.query = query.clone();
+        if !query.is_empty() {
+            self.send_to_open(|conversation| BackendCommand::Search {
+                conversation,
+                query,
+            });
+        }
+        cx.notify();
+    }
+
+    /// Votes in a poll of the open conversation, replacing the user's vote.
+    pub fn vote(&mut self, message_id: String, answers: Vec<String>) {
+        self.send_to_open(|conversation| BackendCommand::VotePoll {
+            conversation,
+            message_id,
+            answers,
+        });
+    }
+
+    /// Ends a poll the user started.
+    pub fn end_poll(&mut self, message_id: String) {
+        self.send_to_open(|conversation| BackendCommand::EndPoll {
+            conversation,
+            message_id,
+        });
+    }
+
+    /// What `url`, in a message of the open conversation, shows.
+    pub fn link_preview(&self, url: &str) -> Option<&LinkPreview> {
+        let key = (
+            self.active_account.clone()?,
+            self.active_conversation.clone()?,
+            url.to_owned(),
+        );
+        self.link_previews.get(&key)
+    }
+
+    /// Loads what `url` shows, which the user asked for.
+    pub fn show_link_preview(&mut self, url: String) {
+        let (Some(account), Some(conversation)) = (
+            self.active_account.clone(),
+            self.active_conversation.clone(),
+        ) else {
+            return;
+        };
+        self.link_previews.insert(
+            (account, conversation.clone(), url.clone()),
+            LinkPreview::Loading,
+        );
+        self.send_to_open(|conversation| BackendCommand::FetchLinkPreview {
+            conversation,
+            url,
+            asked: true,
+        });
     }
 
     pub fn open_conversation(&mut self, conversation: ConversationId, cx: &mut Context<Self>) {
@@ -643,6 +891,7 @@ impl ChatState {
         }
         self.marked_read = None;
         self.previews.clear();
+        self.search = None;
         cx.notify();
     }
 
@@ -785,6 +1034,51 @@ impl ChatState {
         }
         for message_id in wanted {
             self.previews.insert(message_id, Preview::Loading);
+        }
+        self.request_link_previews();
+    }
+
+    /// Asks what the links of the open conversation's messages show.
+    fn request_link_previews(&mut self) {
+        let (Some(account_id), Some(conversation)) = (
+            self.active_account.clone(),
+            self.active_conversation.clone(),
+        ) else {
+            return;
+        };
+        let Some(timeline) = self.active_timeline() else {
+            return;
+        };
+        let links: Vec<String> = timeline
+            .messages()
+            .iter()
+            .filter_map(message_link)
+            .map(str::to_owned)
+            .filter(|url| {
+                !self.link_previews.contains_key(&(
+                    account_id.clone(),
+                    conversation.clone(),
+                    url.clone(),
+                ))
+            })
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let Some(account) = self.account(&account_id) else {
+            return;
+        };
+        for url in &links {
+            account.send(BackendCommand::FetchLinkPreview {
+                conversation: conversation.clone(),
+                url: url.clone(),
+                asked: false,
+            });
+        }
+        for url in links {
+            self.link_previews.insert(
+                (account_id.clone(), conversation.clone(), url),
+                LinkPreview::Loading,
+            );
         }
     }
 
@@ -1331,6 +1625,9 @@ impl ChatState {
             details: HashMap::new(),
             identity_changes: HashMap::new(),
             member_matches: None,
+            avatar: None,
+            avatars: HashMap::new(),
+            spaces: Vec::new(),
             handle,
             task: None,
         });
@@ -1356,6 +1653,9 @@ impl ChatState {
             account != id
         });
         self.accounts.retain(|a| &a.id != id);
+        self.drafts.remove_account(id);
+        self.link_previews
+            .retain(|(account, _, _), _| account != id);
         if self.active_account.as_ref() == Some(id) {
             let next = self.signed_in().next().map(|a| a.id.clone());
             self.active_account = next;
@@ -1412,6 +1712,7 @@ impl ChatState {
                 account.connection = Connection::Online;
                 let invited = invited(account);
                 let read = read_since(account, &list);
+                account.request_avatars(list.iter().filter_map(|c| c.avatar.as_ref()));
                 account.conversations.reset(list);
                 for (conversation, thread) in read {
                     self.dismiss_notification(&id, &conversation, thread, cx);
@@ -1429,6 +1730,7 @@ impl ChatState {
                 }
                 let invited = invited(account);
                 let read = read_since(account, std::slice::from_ref(&conversation));
+                account.request_avatars(conversation.avatar.as_ref());
                 account.conversations.upsert(conversation);
                 for (conversation, thread) in read {
                     self.dismiss_notification(&id, &conversation, thread, cx);
@@ -1446,6 +1748,7 @@ impl ChatState {
                 conversation,
                 messages,
             } => {
+                account.request_avatars(messages.iter().filter_map(|m| m.sender_avatar.as_ref()));
                 account
                     .timelines
                     .entry(conversation.clone())
@@ -1458,6 +1761,7 @@ impl ChatState {
                 conversation,
                 messages,
             } => {
+                account.request_avatars(messages.iter().filter_map(|m| m.sender_avatar.as_ref()));
                 account
                     .timelines
                     .entry(conversation.clone())
@@ -1520,6 +1824,7 @@ impl ChatState {
                 messages,
             } => {
                 let open = is_active && active_conversation.as_ref() == Some(&conversation);
+                account.request_avatars(messages.iter().filter_map(|m| m.sender_avatar.as_ref()));
                 if let Some(thread) = self.thread.as_mut().filter(|t| open && t.root == root) {
                     thread.timeline.reset(messages);
                     self.mark_new_messages_read(&id, &conversation);
@@ -1596,10 +1901,105 @@ impl ChatState {
                 members,
             } => account.member_matches = Some((conversation, query, members)),
             BackendEvent::LoggedOut => self.remove_account(&id, cx),
+            BackendEvent::Avatar { key, result } => {
+                let avatar = match result.map(|bytes| Preview::decode(&bytes)) {
+                    Ok(Preview::Ready { image, .. }) => Avatar::Ready(image),
+                    _ => Avatar::Failed,
+                };
+                account.avatars.insert(key, avatar);
+            }
+            BackendEvent::OwnAvatar(key) => {
+                account.request_avatars(key.as_ref());
+                account.avatar = key;
+            }
+            BackendEvent::Spaces(spaces) => {
+                account.request_avatars(spaces.iter().filter_map(|s| s.avatar.as_ref()));
+                account.spaces = spaces;
+                if is_active
+                    && let Some(space) = &self.space
+                    && !self
+                        .active()
+                        .is_some_and(|a| a.spaces.iter().any(|s| &s.id == space))
+                {
+                    self.space = None;
+                }
+            }
+            BackendEvent::SpaceRooms {
+                space,
+                rooms,
+                more,
+                error,
+            } => {
+                account.request_avatars(rooms.iter().filter_map(|r| r.avatar.as_ref()));
+                if let Some(listing) = self
+                    .space_rooms
+                    .as_mut()
+                    .filter(|l| is_active && l.space == space)
+                {
+                    listing.rooms = rooms;
+                    listing.more = more;
+                    listing.error = error;
+                    listing.loading = false;
+                }
+            }
+            BackendEvent::SearchResults {
+                conversation,
+                query,
+                messages,
+                note,
+                error,
+            } => {
+                let open = is_active && active_conversation.as_ref() == Some(&conversation);
+                if let Some(search) = self.search.as_mut().filter(|s| open && s.query == query) {
+                    search.messages = messages;
+                    search.note = note;
+                    search.error = error;
+                    search.loading = false;
+                }
+            }
+            BackendEvent::LinkPreview {
+                conversation,
+                url,
+                result,
+            } => {
+                let preview = match result {
+                    LinkPreviewResult::Ready(page) => LinkPreview::Ready {
+                        url: page.url,
+                        title: page.title,
+                        description: page.description,
+                        site: page.site,
+                        image: page.image.and_then(|bytes| match Preview::decode(&bytes) {
+                            Preview::Ready { image, .. } => Some(image),
+                            _ => None,
+                        }),
+                    },
+                    LinkPreviewResult::AskFirst => LinkPreview::AskFirst,
+                    LinkPreviewResult::Nothing => LinkPreview::None,
+                    LinkPreviewResult::Failed(reason) => {
+                        log::debug!("link preview of {url}: {reason}");
+                        LinkPreview::None
+                    }
+                };
+                self.link_previews
+                    .insert((id.clone(), conversation.clone(), url.clone()), preview);
+                cx.emit(ChatEvent::LinkPreviewChanged(id, conversation, url));
+            }
             BackendEvent::Notify(notification) => self.notify(id, notification, cx),
             BackendEvent::PushKey(key) => cx.emit(ChatEvent::PushKey(id, key)),
         }
     }
+}
+
+/// The link a message shows a preview of: the first in its text, unless it
+/// has an attachment.
+pub fn message_link(message: &Message) -> Option<&str> {
+    if message.attachment.is_some()
+        || message.poll.is_some()
+        || !matches!(message.kind, MessageKind::Text | MessageKind::Notice)
+    {
+        return None;
+    }
+    conflux_core::links::first_link(&message.body)
 }
 
 /// Reading one thread elsewhere can leave the rest of its room unread.
@@ -2187,6 +2587,254 @@ mod tests {
             assert_eq!(chat.member_matches("an"), std::slice::from_ref(&ann));
             // A stale answer for what the user typed before shows nothing.
             assert!(chat.member_matches("ann").is_empty());
+        });
+    }
+
+    /// A 1×1 PNG: enough for the header GPUI and the decoder read.
+    const PIXEL: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    fn fetched(commands: &async_channel::Receiver<BackendCommand>) -> Vec<String> {
+        std::iter::from_fn(|| commands.try_recv().ok())
+            .filter_map(|c| match c {
+                BackendCommand::FetchAvatar(key) => Some(key),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[gpui::test]
+    fn avatars_are_fetched_once_and_shown_when_they_decode(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path(), false).unwrap();
+        let chat = cx.new(|cx| ChatState::new(storage, cx));
+        chat.update(cx, |chat, cx| {
+            let (id, commands) =
+                chat.add_offline_account(Protocol::Matrix, "@me:example.org", vec![], cx);
+            while commands.try_recv().is_ok() {}
+            let mut room = Conversation::new(
+                "!room:example.org",
+                "Room",
+                conflux_core::ConversationKind::Group,
+            );
+            room.avatar = Some("mxc://example.org/room".into());
+            chat.apply(
+                id.clone(),
+                BackendEvent::ConversationUpserted(room.clone()),
+                cx,
+            );
+            chat.apply(id.clone(), BackendEvent::ConversationUpserted(room), cx);
+            chat.apply(
+                id.clone(),
+                BackendEvent::OwnAvatar(Some("mxc://example.org/me".into())),
+                cx,
+            );
+            assert_eq!(
+                fetched(&commands),
+                ["mxc://example.org/room", "mxc://example.org/me"]
+            );
+            let account = chat.account(&id).unwrap();
+            assert!(
+                account
+                    .avatar_image(Some("mxc://example.org/room"))
+                    .is_none()
+            );
+            chat.apply(
+                id.clone(),
+                BackendEvent::Avatar {
+                    key: "mxc://example.org/room".into(),
+                    result: Ok(Arc::new(PIXEL.to_vec())),
+                },
+                cx,
+            );
+            chat.apply(
+                id.clone(),
+                BackendEvent::Avatar {
+                    key: "mxc://example.org/me".into(),
+                    result: Err("gone".into()),
+                },
+                cx,
+            );
+            let account = chat.account(&id).unwrap();
+            assert!(
+                account
+                    .avatar_image(Some("mxc://example.org/room"))
+                    .is_some()
+            );
+            // Initials stand in, and the picture is not asked for again.
+            assert!(account.avatar_image(account.avatar.as_deref()).is_none());
+            chat.apply(
+                id.clone(),
+                BackendEvent::OwnAvatar(Some("mxc://example.org/me".into())),
+                cx,
+            );
+            assert!(fetched(&commands).is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn a_chosen_space_lists_only_its_rooms_while_it_exists(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path(), false).unwrap();
+        let chat = cx.new(|cx| ChatState::new(storage, cx));
+        chat.update(cx, |chat, cx| {
+            let (id, commands) = chat.add_offline_account(
+                Protocol::Matrix,
+                "@me:example.org",
+                vec![listed("!a:example.org"), listed("!b:example.org")],
+                cx,
+            );
+            let space = ConversationId("!space:example.org".into());
+            let spaces = BackendEvent::Spaces(vec![Space {
+                id: space.clone(),
+                name: "Space".into(),
+                avatar: None,
+                level: 0,
+                rooms: vec![ConversationId("!b:example.org".into())],
+            }]);
+            chat.apply(id.clone(), spaces, cx);
+            assert_eq!(chat.listed().count(), 2);
+            chat.select_space(Some(space.clone()), cx);
+            let names: Vec<&str> = chat.listed().map(|c| c.id.0.as_str()).collect();
+            assert_eq!(names, ["!b:example.org"]);
+
+            while commands.try_recv().is_ok() {}
+            chat.browse_space(space.clone(), cx);
+            assert!(matches!(
+                commands.try_recv(),
+                Ok(BackendCommand::ListSpaceRooms { space: s, more: false }) if s == space
+            ));
+            let child = SpaceChild {
+                id: ConversationId("!c:example.org".into()),
+                name: "C".into(),
+                topic: None,
+                avatar: None,
+                members: 3,
+                joined: false,
+                space: false,
+            };
+            chat.apply(
+                id.clone(),
+                BackendEvent::SpaceRooms {
+                    space: space.clone(),
+                    rooms: vec![child.clone()],
+                    more: true,
+                    error: None,
+                },
+                cx,
+            );
+            let listing = chat.space_rooms.as_ref().unwrap();
+            assert_eq!(listing.rooms, [child]);
+            assert!(listing.more && !listing.loading);
+
+            // Leaving the space shows every conversation again.
+            chat.apply(id.clone(), BackendEvent::Spaces(Vec::new()), cx);
+            assert_eq!(chat.space, None);
+            assert_eq!(chat.listed().count(), 2);
+        });
+    }
+
+    #[gpui::test]
+    fn search_results_answer_the_open_conversation_and_query(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path(), false).unwrap();
+        let chat = cx.new(|cx| ChatState::new(storage, cx));
+        chat.update(cx, |chat, cx| {
+            let room = ConversationId("!room:example.org".into());
+            let (id, commands) = chat.add_offline_account(
+                Protocol::Matrix,
+                "@me:example.org",
+                vec![listed(&room.0)],
+                cx,
+            );
+            chat.open_conversation(room.clone(), cx);
+            chat.open_search(cx);
+            while commands.try_recv().is_ok() {}
+            chat.search(" lunch ".into(), cx);
+            assert!(matches!(
+                commands.try_recv(),
+                Ok(BackendCommand::Search { conversation, query })
+                    if conversation == room && query == "lunch"
+            ));
+            assert!(chat.search.as_ref().unwrap().loading);
+            let results = |query: &str| BackendEvent::SearchResults {
+                conversation: room.clone(),
+                query: query.into(),
+                messages: vec![Message::text("1", "@ann:example.org", "lunch?", 1)],
+                note: Some("Only loaded messages.".into()),
+                error: None,
+            };
+            chat.apply(id.clone(), results("dinner"), cx);
+            assert!(chat.search.as_ref().unwrap().messages.is_empty());
+            chat.apply(id.clone(), results("lunch"), cx);
+            let search = chat.search.as_ref().unwrap();
+            assert_eq!(search.messages.len(), 1);
+            assert!(!search.loading);
+            assert_eq!(search.note.as_deref(), Some("Only loaded messages."));
+            chat.close_conversation(cx);
+            assert!(chat.search.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn link_previews_are_asked_for_and_can_wait_for_the_user(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path(), false).unwrap();
+        let chat = cx.new(|cx| ChatState::new(storage, cx));
+        chat.update(cx, |chat, cx| {
+            let room = ConversationId("!room:example.org".into());
+            let (id, commands) = chat.add_offline_account(
+                Protocol::Matrix,
+                "@me:example.org",
+                vec![listed(&room.0)],
+                cx,
+            );
+            chat.open_conversation(room.clone(), cx);
+            while commands.try_recv().is_ok() {}
+            let url = "https://example.org/page";
+            chat.apply(
+                id.clone(),
+                BackendEvent::TimelineReset {
+                    conversation: room.clone(),
+                    messages: vec![
+                        Message::text("1", "@ann:example.org", format!("see {url}."), 1),
+                        Message::text("2", "@ann:example.org", format!("again {url}"), 2),
+                    ],
+                },
+                cx,
+            );
+            let asked: Vec<(String, bool)> = std::iter::from_fn(|| commands.try_recv().ok())
+                .filter_map(|c| match c {
+                    BackendCommand::FetchLinkPreview { url, asked, .. } => Some((url, asked)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(asked, [(url.to_owned(), false)]);
+            assert!(matches!(chat.link_preview(url), Some(LinkPreview::Loading)));
+            chat.apply(
+                id.clone(),
+                BackendEvent::LinkPreview {
+                    conversation: room.clone(),
+                    url: url.into(),
+                    result: LinkPreviewResult::AskFirst,
+                },
+                cx,
+            );
+            assert!(matches!(
+                chat.link_preview(url),
+                Some(LinkPreview::AskFirst)
+            ));
+            chat.show_link_preview(url.into());
+            assert!(matches!(
+                commands.try_recv(),
+                Ok(BackendCommand::FetchLinkPreview { url: u, asked: true, .. }) if u == url
+            ));
+            assert!(matches!(chat.link_preview(url), Some(LinkPreview::Loading)));
         });
     }
 }

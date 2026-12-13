@@ -72,6 +72,7 @@ impl LoginView {
                     }
                     ChatEvent::TimelineChanged(..)
                     | ChatEvent::PreviewChanged(..)
+                    | ChatEvent::LinkPreviewChanged(..)
                     | ChatEvent::Notify(..)
                     | ChatEvent::DismissNotification(..)
                     | ChatEvent::PushKey(..)

@@ -232,6 +232,26 @@ pub fn avatar(seed: &str, name: &str, size: f32, palette: &Palette) -> impl Into
         .child(initials)
 }
 
+/// A round avatar: the picture when there is one, else initials.
+pub fn avatar_or_image(
+    image: Option<std::sync::Arc<gpui::Image>>,
+    seed: &str,
+    name: &str,
+    size: f32,
+    palette: &Palette,
+) -> gpui::AnyElement {
+    use gpui::StyledImage as _;
+    match image {
+        Some(image) => gpui::img(image)
+            .flex_none()
+            .size(px(size))
+            .rounded_full()
+            .object_fit(gpui::ObjectFit::Cover)
+            .into_any_element(),
+        None => avatar(seed, name, size, palette).into_any_element(),
+    }
+}
+
 /// A colored dot over the bottom-right of an avatar of `size`, for presence.
 pub fn with_status_dot(
     avatar: impl IntoElement,

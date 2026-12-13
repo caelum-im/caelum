@@ -12,6 +12,7 @@ conflux-omemo.workspace = true
 anyhow.workspace = true
 async-channel.workspace = true
 futures-util.workspace = true
+base64 = "0.22"
 getrandom = "0.3"
 # Combine both XMPP service records before selecting a transport.
 hickory-resolver = "0.26"
@@ -20,6 +21,8 @@ log.workspace = true
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# Checks avatars against the hash they are known by (XEP-0084, XEP-0153).
+sha1 = "0.10"
 # Only for the `ChannelBinding` type in the `ServerConnector` signature; keep
 # in step with tokio-xmpp's own dependency.
 sasl = { version = "0.5", default-features = false }
@@ -37,7 +40,5 @@ rustls-platform-verifier = "0.7"
 
 [dev-dependencies]
 env_logger = "0.11"
-# The component handshake of the push test's stand-in app server.
-sha1 = "0.10"
 tempfile = "3"
 tokio = { workspace = true, features = ["net", "process", "io-util"] }

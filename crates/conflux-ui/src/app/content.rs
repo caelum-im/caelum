@@ -1,0 +1,330 @@
+//! What a message shows beyond its text: a poll to vote in, and what its
+//! link points at.
+
+use conflux_core::{Message, Poll};
+use gpui::{
+    AnyElement, Context, FontWeight, Hsla, InteractiveElement as _, IntoElement,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, StyledImage as _, div, img,
+    prelude::FluentBuilder as _, px, relative,
+};
+use gpui_base::Button;
+
+use super::{ConfluxApp, action_chip};
+use crate::icons::{Icon, icon};
+use crate::state::{LinkPreview, message_link};
+use crate::theme::Palette;
+
+/// The answers a vote for `answer` leaves chosen: only it in a poll of one
+/// choice; otherwise the user's choices with it added or taken away, up
+/// to as many as the poll allows.
+pub(super) fn vote_for(poll: &Poll, answer: &str) -> Vec<String> {
+    if poll.max_selections <= 1 {
+        return vec![answer.to_owned()];
+    }
+    let mut chosen: Vec<String> = poll
+        .answers
+        .iter()
+        .filter(|a| a.own)
+        .map(|a| a.id.clone())
+        .collect();
+    match chosen.iter().position(|id| id == answer) {
+        Some(ix) => {
+            chosen.remove(ix);
+        }
+        None if chosen.len() < poll.max_selections as usize => chosen.push(answer.to_owned()),
+        None => {}
+    }
+    chosen
+}
+
+impl ConfluxApp {
+    /// A poll in its bubble: the question, the answers to tap, and how the
+    /// votes stand once they may show.
+    pub(super) fn render_poll(
+        &self,
+        message: &Message,
+        poll: &Poll,
+        fg: Hsla,
+        palette: &Palette,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let results = poll.shows_results();
+        let total: usize = poll.answers.iter().map(|a| a.votes).sum::<usize>().max(1);
+        let answers = poll.answers.iter().enumerate().map(|(ix, answer)| {
+            let chosen = answer.own;
+            let winner = poll.is_winner(answer);
+            let share = answer.votes as f32 / total as f32;
+            let id = message.id.clone();
+            let votes = vote_for(poll, &answer.id);
+            Button::new(gpui::ElementId::Name(
+                format!("poll-{}-{ix}", message.id).into(),
+            ))
+            .accessibility_label(answer.text.clone())
+            .flex()
+            .flex_col()
+            .items_start()
+            .justify_start()
+            .text_left()
+            .gap_1()
+            .w_full()
+            .px_2()
+            .py_1()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(if chosen { fg } else { fg.opacity(0.3) })
+            .when(!poll.ended, |d| {
+                d.cursor_pointer()
+                    .hover(move |s| s.bg(fg.opacity(0.1)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.chat
+                            .update(cx, |chat, _| chat.vote(id.clone(), votes.clone()));
+                        cx.stop_propagation();
+                    }))
+            })
+            .child(
+                div()
+                    .flex()
+                    .w_full()
+                    .items_center()
+                    .gap_2()
+                    .child(icon(
+                        if chosen {
+                            Icon::CircleCheck
+                        } else {
+                            Icon::Circle
+                        },
+                        14.,
+                        fg,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_sm()
+                            .when(winner, |d| d.font_weight(FontWeight::SEMIBOLD))
+                            .child(answer.text.clone()),
+                    )
+                    .when(results, |d| {
+                        d.child(div().text_xs().child(answer.votes.to_string()))
+                    }),
+            )
+            .when(results, |d| {
+                d.child(
+                    div()
+                        .h(px(4.))
+                        .w_full()
+                        .rounded_full()
+                        .bg(fg.opacity(0.2))
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(share))
+                                .rounded_full()
+                                .bg(if winner { palette.read_receipt() } else { fg }),
+                        ),
+                )
+            })
+        });
+        let mut footer = match poll.voters {
+            1 => "1 vote".to_owned(),
+            n => format!("{n} votes"),
+        };
+        if poll.ended {
+            footer.push_str(" · Ended");
+        } else if !results && poll.disclosed {
+            footer.push_str(" · Vote to see the results");
+        } else if !poll.disclosed {
+            footer.push_str(" · Results show when it ends");
+        }
+        if poll.max_selections > 1 {
+            footer = format!("Choose up to {} · {footer}", poll.max_selections);
+        }
+        let id = message.id.clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .min_w(px(220.))
+            .mb_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(icon(Icon::ChartBar, 14., fg))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(poll.question.clone()),
+                    ),
+            )
+            .children(answers)
+            .child(div().text_xs().opacity(0.75).child(footer))
+            .when(message.own && !poll.ended, |d| {
+                d.child(
+                    div().flex().child(
+                        action_chip(
+                            format!("end-poll-{}", message.id),
+                            "End poll",
+                            None,
+                            palette,
+                        )
+                        .h(px(28.))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.chat.update(cx, |chat, _| chat.end_poll(id.clone()));
+                            cx.stop_propagation();
+                        })),
+                    ),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// What the message's link points at, under its text: a card once
+    /// loaded, or an offer to load it where that is the user's choice.
+    pub(super) fn render_link_preview(
+        &self,
+        message: &Message,
+        fg: Hsla,
+        palette: &Palette,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let url = message_link(message)?.to_owned();
+        let preview = self.chat.read(cx).link_preview(&url)?.clone();
+        match preview {
+            LinkPreview::Ready {
+                url,
+                title,
+                description,
+                site,
+                image,
+            } => {
+                let open = url.clone();
+                Some(
+                    div()
+                        .id(gpui::ElementId::Name(format!("link-{}", message.id).into()))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .mt_1()
+                        .max_w(px(360.))
+                        .pl_2()
+                        .border_l_2()
+                        .border_color(fg.opacity(0.5))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.hooks.open_url(&open, cx);
+                            cx.stop_propagation();
+                        }))
+                        .when_some(site, |d, site| {
+                            d.child(div().text_xs().opacity(0.75).truncate().child(site))
+                        })
+                        .when_some(title, |d, title| {
+                            d.child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .line_clamp(2)
+                                    .child(title),
+                            )
+                        })
+                        .when_some(description, |d, description| {
+                            d.child(
+                                div()
+                                    .text_xs()
+                                    .opacity(0.85)
+                                    .line_clamp(3)
+                                    .child(description),
+                            )
+                        })
+                        .when_some(image, |d, image| {
+                            d.child(
+                                img(image)
+                                    .mt_1()
+                                    .w_full()
+                                    .max_w(px(320.))
+                                    .h(px(150.))
+                                    .rounded(px(8.))
+                                    .object_fit(gpui::ObjectFit::Cover),
+                            )
+                        })
+                        .into_any_element(),
+                )
+            }
+            LinkPreview::AskFirst => {
+                let host = url
+                    .split_once("://")
+                    .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or(rest))
+                    .unwrap_or(&url)
+                    .to_owned();
+                let hover = palette.accent;
+                Some(
+                    div()
+                        .flex()
+                        .mt_1()
+                        .child(
+                            Button::new(gpui::ElementId::Name(
+                                format!("ask-link-{}", message.id).into(),
+                            ))
+                            .accessibility_label(format!("Show a preview of {host}"))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .px_2()
+                            .h(px(26.))
+                            .rounded_full()
+                            .bg(palette.background)
+                            .text_xs()
+                            .text_color(palette.foreground)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.chat
+                                    .update(cx, |chat, _| chat.show_link_preview(url.clone()));
+                                cx.stop_propagation();
+                            }))
+                            .child(icon(Icon::Link, 12., palette.foreground))
+                            .child(format!("Preview {host}")),
+                        )
+                        .into_any_element(),
+                )
+            }
+            LinkPreview::Loading | LinkPreview::None => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use conflux_core::PollAnswer;
+
+    use super::*;
+
+    fn poll(max: u32, own: &[&str]) -> Poll {
+        Poll {
+            question: "Lunch?".into(),
+            answers: ["a", "b", "c"]
+                .into_iter()
+                .map(|id| PollAnswer {
+                    id: id.into(),
+                    text: id.into(),
+                    votes: 0,
+                    own: own.contains(&id),
+                })
+                .collect(),
+            max_selections: max,
+            disclosed: true,
+            ended: false,
+            voters: 0,
+        }
+    }
+
+    #[test]
+    fn votes_replace_or_toggle_choices() {
+        assert_eq!(vote_for(&poll(1, &["a"]), "b"), ["b"]);
+        assert_eq!(vote_for(&poll(2, &["a"]), "b"), ["a", "b"]);
+        assert_eq!(vote_for(&poll(2, &["a", "b"]), "a"), ["b"]);
+        // No more than the poll allows.
+        assert_eq!(vote_for(&poll(2, &["a", "b"]), "c"), ["a", "b"]);
+    }
+}

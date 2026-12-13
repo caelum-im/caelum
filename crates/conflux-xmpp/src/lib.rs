@@ -7,6 +7,7 @@
 //! states, delivery receipts and displayed markers, corrections,
 //! retractions, reactions and replies.
 
+mod avatar;
 mod connection;
 mod connector;
 mod hibernate;
@@ -16,7 +17,9 @@ mod muc;
 mod notify;
 mod omemo;
 mod parse;
+mod preview;
 mod push;
+mod search;
 mod timeline;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -232,6 +235,10 @@ struct Session {
     /// The session an earlier run left to the server, until the stream
     /// resumes it or a new one replaces it.
     saved_session: Option<hibernate::SavedSession>,
+    /// Pictures of contacts, rooms and the user.
+    avatars: avatar::AvatarSession,
+    /// Searches of the archive.
+    search: search::SearchSession,
 }
 
 impl Session {
@@ -311,12 +318,15 @@ impl Session {
             started_ms: now_ms(),
             counter: 0,
             saved_session,
+            avatars: avatar::AvatarSession::default(),
+            search: search::SearchSession::default(),
         })
     }
 
     async fn run(mut self) {
         self.load_notify_levels();
         self.load_rooms();
+        self.load_avatars();
         let mut tick = tokio::time::interval(Duration::from_secs(5));
         loop {
             tokio::select! {
@@ -423,6 +433,7 @@ impl Session {
                     }
                     self.push_stream_started();
                     self.on_new_stream().await?;
+                    self.fetch_waiting_avatars().await?;
                 } else if let Some(saved) = saved {
                     // A stream an earlier run left to the server.
                     log::info!("resumed the session left to the server");
@@ -573,13 +584,25 @@ impl Session {
             self.on_message_error(&message);
             return Ok(());
         }
-        if self.on_bookmarks_event(&message).await? || self.on_pep_event(&message).await? {
+        if self.on_avatar_event(&message)
+            || self.on_bookmarks_event(&message).await?
+            || self.on_pep_event(&message).await?
+        {
             return Ok(());
         }
         if self.on_invitation(&message) || self.on_room_notice(&message).await? {
             return Ok(());
         }
         let mut unwrapped = parse::unwrap(message, &self.own);
+        if let Envelope::Archive {
+            query_id: Some(query_id),
+            ..
+        } = &unwrapped.envelope
+            && self.search.is_search(query_id)
+        {
+            self.on_search_result(unwrapped);
+            return Ok(());
+        }
         let mut archive_query = None;
         if let Envelope::Archive {
             query_id, archive, ..
@@ -975,6 +998,7 @@ impl Session {
         conversation.contact_request = self.requests.contains(jid);
         conversation.encrypted = self.encryption_enabled(jid);
         conversation.notify = self.notify_level(jid);
+        conversation.avatar = self.avatar_of(jid);
         conversation
     }
 
@@ -1050,6 +1074,10 @@ impl Session {
             } => {
                 if let Some(kind) = self.e2e.iqs.remove(&id) {
                     self.on_omemo_iq(kind, Ok(payload)).await?;
+                } else if let Some(kind) = self.avatars.iqs.remove(&id) {
+                    self.on_avatar_iq(kind, Ok(payload));
+                } else if let Some(kind) = self.search.iqs.remove(&id) {
+                    self.on_search_iq(kind, Ok(payload)).await?;
                 } else if let Some(kind) = self.muc.iqs.remove(&id) {
                     self.on_muc_iq(kind, Ok(payload)).await?;
                 } else if let Some(kind) = self.push.iqs.remove(&id) {
@@ -1085,6 +1113,10 @@ impl Session {
                 }
                 if let Some(kind) = self.e2e.iqs.remove(&id) {
                     self.on_omemo_iq(kind, Err(error)).await?;
+                } else if let Some(kind) = self.avatars.iqs.remove(&id) {
+                    self.on_avatar_iq(kind, Err(error));
+                } else if let Some(kind) = self.search.iqs.remove(&id) {
+                    self.on_search_iq(kind, Err(error)).await?;
                 } else if let Some(kind) = self.muc.iqs.remove(&id) {
                     self.on_muc_iq(kind, Err(error)).await?;
                 } else if let Some(kind) = self.push.iqs.remove(&id) {
@@ -1382,6 +1414,7 @@ impl Session {
             duration_ms,
             waveform: waveform.unwrap_or_default(),
             voice: voice_message,
+            sticker: false,
         });
         if let Some(room) = self.rooms.get(&to) {
             echo.sender_name = room.nick.clone();
@@ -1552,6 +1585,7 @@ impl Session {
             entry.encrypted = fresh.encrypted;
             entry.contact = fresh.contact;
             entry.contact_request = fresh.contact_request;
+            entry.avatar = fresh.avatar;
             if !full {
                 self.ctx
                     .events
@@ -1577,6 +1611,9 @@ impl Session {
         let bare = from.to_bare();
         if self.rooms.contains_key(&bare) {
             return self.on_room_presence(from, bare, presence).await;
+        }
+        if presence.type_ == PresenceType::None {
+            self.on_vcard_update(&bare, &presence);
         }
         if bare == self.own {
             return Ok(());
@@ -1937,6 +1974,41 @@ impl Session {
                     .await?
             }
             BackendCommand::SetPush(endpoint) => self.set_push(endpoint).await,
+            BackendCommand::FetchAvatar(key) => self.fetch_avatar(key).await?,
+            BackendCommand::Search {
+                conversation,
+                query,
+            } => self.search(BareJid::new(&conversation.0)?, query).await?,
+            BackendCommand::FetchLinkPreview {
+                conversation,
+                url,
+                asked,
+            } => {
+                // This device loads the page, which tells the site the
+                // user's address: only when the user asks.
+                if !asked {
+                    self.ctx.events.send(BackendEvent::LinkPreview {
+                        conversation,
+                        url,
+                        result: conflux_core::LinkPreviewResult::AskFirst,
+                    });
+                    return Ok(());
+                }
+                let http = self.http.clone();
+                let events = self.ctx.events.clone();
+                tokio::spawn(async move {
+                    let result = preview::fetch(&http, &url).await;
+                    events.send(BackendEvent::LinkPreview {
+                        conversation,
+                        url,
+                        result,
+                    });
+                });
+            }
+            // Matrix polls and spaces.
+            BackendCommand::VotePoll { .. }
+            | BackendCommand::EndPoll { .. }
+            | BackendCommand::ListSpaceRooms { .. } => {}
             BackendCommand::Pushed(_) => {
                 self.push.woken = true;
                 // Run for a push: what is not urgent may wait.
@@ -2326,6 +2398,7 @@ fn disco_info(node: Option<String>) -> DiscoInfoResult {
             omemo::DEVICE_LIST_NOTIFY,
             omemo::DEVICE_LIST_NOTIFY_2,
             muc::BOOKMARKS_NOTIFY,
+            avatar::METADATA_NOTIFY,
         ]
         .into_iter()
         .map(String::from)

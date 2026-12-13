@@ -1,9 +1,12 @@
 //! Canned accounts and conversations for screenshots and offline UI work.
 
+use std::sync::Arc;
+
 use conflux_core::{
     Attachment, AttachmentKind, BackendEvent, ContactStatus, Conversation, ConversationId,
-    ConversationKind, ConversationSecurity, DeviceKey, IdentityTrust, Invite, KeyTrust, Message,
-    MessageKind, MessageState, PeerIdentity, Presence, Protocol, Reaction, ReplyPreview, now_ms,
+    ConversationKind, ConversationSecurity, DeviceKey, IdentityTrust, Invite, KeyTrust,
+    LinkPreview, LinkPreviewResult, Message, MessageKind, MessageState, PeerIdentity, Poll,
+    PollAnswer, Presence, Protocol, Reaction, ReplyPreview, Space, SpaceChild, now_ms,
 };
 use gpui::{App, Entity};
 
@@ -61,6 +64,149 @@ pub fn sample_image() -> Vec<u8> {
         }
     }
     bmp
+}
+
+/// The Matrix room with a poll, a sticker and a link.
+pub fn rust_room() -> ConversationId {
+    ConversationId("!rust:example.org".into())
+}
+
+/// The Matrix space the demo rooms belong to.
+pub fn space() -> ConversationId {
+    ConversationId("!conflux:example.org".into())
+}
+
+const BLOG: &str = "https://example.org/blog/gpui-0-3";
+
+fn rust_timeline() -> Vec<Message> {
+    let mut link = message(
+        "r1",
+        "@kofi:example.org",
+        "Kofi",
+        &format!("gpui 0.3 is out: {BLOG}"),
+        70,
+        false,
+    );
+    link.sender_avatar = Some("mxc://example.org/kofi".into());
+    let mut poll = message("r2", "@me:example.org", "Me", "", 64, true);
+    poll.state = MessageState::Read;
+    poll.poll = Some(Poll {
+        question: "Which toolkit for the settings screen?".into(),
+        answers: vec![
+            PollAnswer {
+                id: "a".into(),
+                text: "Stay with gpui-base".into(),
+                votes: 3,
+                own: true,
+            },
+            PollAnswer {
+                id: "b".into(),
+                text: "Write our own controls".into(),
+                votes: 1,
+                own: false,
+            },
+            PollAnswer {
+                id: "c".into(),
+                text: "Wait for the next release".into(),
+                votes: 0,
+                own: false,
+            },
+        ],
+        max_selections: 1,
+        disclosed: true,
+        ended: false,
+        voters: 4,
+    });
+    let mut sticker = message("r3", "@kofi:example.org", "Kofi", "", 61, false);
+    sticker.sender_avatar = Some("mxc://example.org/kofi".into());
+    sticker.attachment = Some(Attachment {
+        kind: AttachmentKind::Image,
+        name: "Sunset".into(),
+        dimensions: Some((320, 200)),
+        sticker: true,
+        ..Default::default()
+    });
+    let mut reply = message(
+        "r4",
+        "@lee:example.org",
+        "Lee",
+        "Voted. The text layout fixes alone are worth it.",
+        60,
+        false,
+    );
+    reply.reactions = vec![Reaction {
+        key: "🦀".into(),
+        count: 2,
+        own: true,
+    }];
+    vec![link, poll, sticker, reply]
+}
+
+/// What a backend answers when the demo browses [`space`].
+pub fn space_rooms() -> BackendEvent {
+    let room = |id: &str, name: &str, topic: Option<&str>, members, joined, space| SpaceChild {
+        id: ConversationId(id.into()),
+        name: name.into(),
+        topic: topic.map(Into::into),
+        avatar: None,
+        members,
+        joined,
+        space,
+    };
+    BackendEvent::SpaceRooms {
+        space: space(),
+        rooms: vec![
+            room(
+                "!design:example.org",
+                "Design review",
+                Some("Screens before they ship"),
+                6,
+                true,
+                false,
+            ),
+            room("!rust:example.org", "Rust GUI", None, 41, true, false),
+            room(
+                "!releases:example.org",
+                "Releases",
+                Some("Announcements only"),
+                1_204,
+                false,
+                false,
+            ),
+            room(
+                "!android:example.org",
+                "Android",
+                Some("Builds, keyboards and push"),
+                87,
+                false,
+                false,
+            ),
+            room(
+                "!translate:example.org",
+                "Translations",
+                None,
+                19,
+                false,
+                true,
+            ),
+        ],
+        more: false,
+        error: None,
+    }
+}
+
+/// What a backend answers when the demo searches [`rust_room`].
+pub fn search_results(query: &str) -> BackendEvent {
+    BackendEvent::SearchResults {
+        conversation: rust_room(),
+        query: query.into(),
+        messages: rust_timeline()
+            .into_iter()
+            .filter(|m| conflux_core::matches_query(&m.body, query))
+            .collect(),
+        note: Some("Searched the messages this device has loaded.".into()),
+        error: None,
+    }
 }
 
 /// Adds a Matrix and an XMPP account. Returns the conversation to open.
@@ -324,6 +470,20 @@ pub fn populate(chat: &Entity<ChatState>, cx: &mut App) -> ConversationId {
         inviter_address: None,
     });
 
+    let mut rust = conversation(
+        "!rust:example.org",
+        "Rust GUI",
+        ConversationKind::Group,
+        14,
+        "Lee: Voted. The text layout fixes",
+        60,
+    );
+    rust.avatar = Some("mxc://example.org/rust".into());
+    let picture = Arc::new(sample_image());
+    let avatar = |key: &str| BackendEvent::Avatar {
+        key: key.into(),
+        result: Ok(picture.clone()),
+    };
     let matrix_events = vec![
         BackendEvent::LoggedIn {
             user_id: "@me:example.org".into(),
@@ -332,14 +492,7 @@ pub fn populate(chat: &Entity<ChatState>, cx: &mut App) -> ConversationId {
             design,
             ana,
             film,
-            conversation(
-                "!rust:example.org",
-                "Rust GUI",
-                ConversationKind::Group,
-                14,
-                "Kofi: gpui 0.3 is out",
-                60,
-            ),
+            rust,
             conversation(
                 "!home:example.org",
                 "Home",
@@ -358,6 +511,42 @@ pub fn populate(chat: &Entity<ChatState>, cx: &mut App) -> ConversationId {
             conversation: room.clone(),
             users: vec!["Kofi".into()],
         },
+        BackendEvent::TimelineReset {
+            conversation: rust_room(),
+            messages: rust_timeline(),
+        },
+        BackendEvent::HistoryExhausted(rust_room()),
+        avatar("mxc://example.org/rust"),
+        avatar("mxc://example.org/kofi"),
+        BackendEvent::LinkPreview {
+            conversation: rust_room(),
+            url: BLOG.into(),
+            result: LinkPreviewResult::Ready(LinkPreview {
+                url: BLOG.into(),
+                title: Some("GPUI 0.3 released".into()),
+                description: Some(
+                    "Faster text layout, image fitting and a new list element.".into(),
+                ),
+                site: Some("Example Blog".into()),
+                image: Some(picture.clone()),
+            }),
+        },
+        BackendEvent::Spaces(vec![
+            Space {
+                id: space(),
+                name: "Conflux".into(),
+                avatar: None,
+                level: 0,
+                rooms: vec![room.clone(), rust_room()],
+            },
+            Space {
+                id: ConversationId("!friends:example.org".into()),
+                name: "Friends".into(),
+                avatar: None,
+                level: 0,
+                rooms: vec![ConversationId("!home:example.org".into())],
+            },
+        ]),
     ];
     let xmpp_events = vec![
         BackendEvent::LoggedIn {

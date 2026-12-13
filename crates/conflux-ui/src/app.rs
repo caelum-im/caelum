@@ -32,8 +32,8 @@ use crate::security::SecurityPanel;
 use crate::state::{ChatEvent, ChatState, Connection, Preview};
 use crate::theme::Palette;
 use crate::widgets::{
-    ButtonKind, avatar, badge, button, composer_field, icon_button, icon_button_in, on_text_click,
-    selectable, text_field, with_status_dot,
+    ButtonKind, avatar, avatar_or_image, badge, button, composer_field, icon_button,
+    icon_button_in, on_text_click, selectable, text_field, with_status_dot,
 };
 
 /// Windows narrower than this use the stacked phone layout.
@@ -50,6 +50,8 @@ const GROUP_WINDOW_MS: i64 = 5 * 60 * 1000;
 const TYPING_IDLE: Duration = Duration::from_secs(5);
 /// The reactions offered on a selected message.
 const QUICK_REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "🎉", "😮", "😢"];
+/// The longest side of a sticker.
+const STICKER_MAX: f32 = 160.;
 
 /// A change made from a conversation's details panel.
 #[derive(Clone, Copy, PartialEq)]
@@ -68,7 +70,11 @@ enum AddBox {
     Create,
 }
 
+mod content;
+mod emoji;
 mod media;
+mod search;
+mod spaces;
 
 /// The visible layer that owns the next system Back action.
 enum BackTarget {
@@ -76,6 +82,7 @@ enum BackTarget {
     SignIn,
     AddAccount,
     Chat,
+    SpaceRooms,
     SignOut,
     AddBox,
 }
@@ -112,6 +119,10 @@ pub struct ConfluxApp {
     replying_to: Option<(String, ReplyPreview)>,
     /// The own message whose text the composer is editing.
     editing: Option<String>,
+    /// What the composer held before the edit began, to bring back after.
+    editing_draft: Option<String>,
+    /// The conversation or thread the composer's text belongs to.
+    composer_target: Option<crate::drafts::DraftKey>,
     /// The "@name" being typed in the composer of a group chat: its byte
     /// range and the name so far.
     mention_at: Option<(std::ops::Range<usize>, String)>,
@@ -138,6 +149,13 @@ pub struct ConfluxApp {
     kept_alive: Option<bool>,
     /// Ends "typing" after a pause in keystrokes.
     typing_idle: Option<Task<()>>,
+    /// The search field of the open conversation.
+    search_input: Entity<InputState>,
+    /// What the emoji picker, if showing, picks for.
+    emoji: Option<emoji::EmojiTarget>,
+    /// The emoji picker's search field, and the rows it shows.
+    emoji_input: Entity<InputState>,
+    emoji_rows: Rc<Vec<emoji::EmojiRow>>,
     /// Ids of the messages the list currently shows, to compute splices.
     shown: Vec<Message>,
     timeline: ListState,
@@ -171,8 +189,16 @@ impl ConfluxApp {
         let topic_input = cx.new(|cx| InputState::new(window, cx).placeholder("What it is about"));
         let invite_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("friend@example.org"));
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Words to find"));
+        let emoji_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search emoji"));
         hooks.bind_input(&composer, Field::Prose, window, cx);
-        for input in [&create_name_input, &rename_input, &topic_input] {
+        for input in [
+            &create_name_input,
+            &rename_input,
+            &topic_input,
+            &search_input,
+            &emoji_input,
+        ] {
             hooks.bind_input(input, Field::Prose, window, cx);
         }
         for input in [
@@ -264,6 +290,10 @@ impl ConfluxApp {
                 this.update_push(cx);
                 cx.notify()
             }),
+            // Each conversation and thread keeps its own unsent text.
+            cx.observe_in(&chat, window, |this, _, window, cx| {
+                this.follow_composer(window, cx)
+            }),
             cx.observe(&security, |_, _, cx| cx.notify()),
             cx.observe(&login, |this, login, cx| {
                 if login.read(cx).cancelled {
@@ -288,6 +318,25 @@ impl ConfluxApp {
                     {
                         // The row changes height once the image is in.
                         this.timeline.splice(ix..ix + 1, 1);
+                        cx.notify();
+                    }
+                }
+                ChatEvent::LinkPreviewChanged(account, conversation, url) => {
+                    let chat = chat.read(cx);
+                    if chat.active_account.as_ref() == Some(account)
+                        && chat.active_conversation.as_ref() == Some(conversation)
+                    {
+                        // The rows change height with the preview in.
+                        let rows: Vec<usize> = this
+                            .shown
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, m)| crate::state::message_link(m) == Some(url.as_str()))
+                            .map(|(ix, _)| ix)
+                            .collect();
+                        for ix in rows {
+                            this.timeline.splice(ix..ix + 1, 1);
+                        }
                         cx.notify();
                     }
                 }
@@ -406,8 +455,22 @@ impl ConfluxApp {
                     }
                 },
             ),
+            cx.subscribe(&search_input, |this, _, event: &InputEvent, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    this.submit_search(cx);
+                }
+            }),
+            cx.subscribe(&emoji_input, |this, _, event: &InputEvent, cx| {
+                if let InputEvent::Change = event {
+                    this.emoji_query_changed(cx);
+                }
+            }),
             cx.observe_window_activation(window, |this, window, cx| {
                 let active = window.is_window_active();
+                // The app may be closed while in the background.
+                if !active {
+                    this.save_draft(cx);
+                }
                 this.chat
                     .update(cx, |chat, cx| chat.set_window_active(active, cx));
             }),
@@ -446,6 +509,8 @@ impl ConfluxApp {
             confirm_leave: false,
             replying_to: None,
             editing: None,
+            editing_draft: None,
+            composer_target: None,
             mention_at: None,
             mentions: Vec::new(),
             downloads: HashMap::new(),
@@ -457,6 +522,10 @@ impl ConfluxApp {
             confirm_remove: false,
             kept_alive: None,
             typing_idle: None,
+            search_input,
+            emoji: None,
+            emoji_input,
+            emoji_rows: Rc::new(Vec::new()),
             shown: Vec::new(),
             timeline,
             _subscriptions: subscriptions,
@@ -508,6 +577,22 @@ impl ConfluxApp {
             );
             self.show_security = true;
         }
+    }
+
+    /// Shows the emoji picker for the composer.
+    #[cfg(feature = "demo")]
+    pub fn demo_emoji(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_emoji(emoji::EmojiTarget::Composer, window, cx);
+    }
+
+    /// Searches the open conversation for `query`, as if the user typed it.
+    #[cfg(feature = "demo")]
+    pub fn demo_search(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_search(window, cx);
+        self.search_input.update(cx, |input, cx| {
+            input.set_value(query.to_owned(), window, cx)
+        });
+        self.submit_search(cx);
     }
 
     /// Opens the "verify this device" dialog for the active account.
@@ -570,6 +655,7 @@ impl ConfluxApp {
         self.typing_idle = None;
         self.mention_at = None;
         self.mentions.clear();
+        self.emoji = None;
     }
 
     fn back_target(&self, cx: &gpui::App) -> Option<BackTarget> {
@@ -585,6 +671,8 @@ impl ConfluxApp {
             }
         } else if chat.active_conversation.is_some() {
             Some(BackTarget::Chat)
+        } else if chat.space_rooms.is_some() {
+            Some(BackTarget::SpaceRooms)
         } else if self.confirm_sign_out {
             Some(BackTarget::SignOut)
         } else {
@@ -603,8 +691,13 @@ impl ConfluxApp {
             BackTarget::AddAccount => self.adding_account = false,
             BackTarget::SignOut => self.confirm_sign_out = false,
             BackTarget::AddBox => self.add_box = None,
+            BackTarget::SpaceRooms => self.chat.update(cx, |chat, cx| chat.close_space_rooms(cx)),
             BackTarget::Chat => {
-                if self.confirm_delete {
+                if self.emoji.is_some() {
+                    self.emoji = None;
+                } else if self.chat.read(cx).search.is_some() {
+                    self.close_search(cx);
+                } else if self.confirm_delete {
                     self.cancel_delete(cx);
                 } else if let Some(id) = self.selected.clone() {
                     self.toggle_selected(id, cx);
@@ -656,8 +749,8 @@ impl ConfluxApp {
                 self.chat.update(cx, |chat, _| chat.edit_message(id, body));
             }
             self.chat.update(cx, |chat, _| chat.set_typing(false));
-            self.composer
-                .update(cx, |s, cx| s.set_value("", window, cx));
+            let draft = self.editing_draft.take().unwrap_or_default();
+            self.set_composer(draft, window, cx);
             self.mention_at = None;
             self.mentions.clear();
             cx.notify();
@@ -670,7 +763,59 @@ impl ConfluxApp {
             .update(cx, |chat, _| chat.send_text(body, reply_to, mentions));
         self.composer
             .update(cx, |s, cx| s.set_value("", window, cx));
+        if let Some(key) = self.composer_target.clone() {
+            self.chat.update(cx, |chat, _| chat.set_draft(key, ""));
+        }
         self.timeline.scroll_to_end();
+    }
+
+    /// Puts `text` in the composer, with the cursor after it.
+    fn set_composer(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        let end = text.len();
+        self.composer.update(cx, |s, cx| {
+            s.set_value(text, window, cx);
+            s.set_selected_range(end..end, cx);
+        });
+    }
+
+    /// The text the composer holds for its conversation: while an own
+    /// message is edited, what it held before.
+    fn written(&self, cx: &gpui::App) -> String {
+        match &self.editing_draft {
+            Some(draft) => draft.clone(),
+            None => self.composer.read(cx).value().to_string(),
+        }
+    }
+
+    /// Keeps the composer's text as the draft of its conversation.
+    fn save_draft(&mut self, cx: &mut Context<Self>) {
+        if let Some(key) = self.composer_target.clone() {
+            let written = self.written(cx);
+            self.chat
+                .update(cx, |chat, _| chat.set_draft(key, &written));
+        }
+    }
+
+    /// Once another conversation or thread is open, keeps what was written
+    /// in the one before and brings back what was written in this one.
+    fn follow_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self.chat.read(cx).draft_key();
+        if target == self.composer_target {
+            return;
+        }
+        self.save_draft(cx);
+        self.editing = None;
+        self.editing_draft = None;
+        self.mention_at = None;
+        self.mentions.clear();
+        let restored = target
+            .as_ref()
+            .and_then(|key| self.chat.read(cx).draft(key))
+            .unwrap_or_default()
+            .to_owned();
+        self.composer_target = target;
+        self.set_composer(restored, window, cx);
+        cx.notify();
     }
 
     /// Lets the user pick a file and sends it to the open conversation.
@@ -812,6 +957,9 @@ impl ConfluxApp {
     /// Puts an own message's text in the composer to correct it.
     fn start_editing(&mut self, message: &Message, window: &mut Window, cx: &mut Context<Self>) {
         self.replying_to = None;
+        if self.editing_draft.is_none() {
+            self.editing_draft = Some(self.composer.read(cx).value().to_string());
+        }
         self.editing = Some(message.id.clone());
         let body = message.body.clone();
         self.composer
@@ -822,8 +970,8 @@ impl ConfluxApp {
 
     fn cancel_editing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.editing.take().is_some() {
-            self.composer
-                .update(cx, |s, cx| s.set_value("", window, cx));
+            let draft = self.editing_draft.take().unwrap_or_default();
+            self.set_composer(draft, window, cx);
         }
         cx.notify();
     }
@@ -1144,7 +1292,13 @@ impl ConfluxApp {
                         this.shown.clear();
                         this.timeline.reset(0);
                     }))
-                    .child(avatar(&account.user_id, &account.user_id, 40., palette))
+                    .child(avatar_or_image(
+                        account.avatar_image(account.avatar.as_deref()),
+                        &account.user_id,
+                        &account.user_id,
+                        40.,
+                        palette,
+                    ))
                     .child(
                         div()
                             .absolute()
@@ -1193,7 +1347,13 @@ impl ConfluxApp {
             Connection::Offline(reason) => format!("Offline: {reason}"),
         };
         let offline = matches!(account.connection, Connection::Offline(_));
-        let count = account.conversations.items().len();
+        let count = chat.listed().count();
+        let filtered = chat.space.is_some();
+        let space_filter = self.render_space_filter(account, chat.space.as_ref(), palette, cx);
+        let space_rooms = chat
+            .space_rooms
+            .as_ref()
+            .map(|listing| self.render_space_rooms(account, listing, palette, cx));
         let sizes = Rc::new(vec![size(px(SIDEBAR_WIDTH), px(CONVERSATION_ROW)); count]);
         let protocol = account.protocol;
         let user_id = account.user_id.clone();
@@ -1307,6 +1467,7 @@ impl ConfluxApp {
                             )),
                     )
                     .children(strip)
+                    .children(space_filter)
                     .children(security)
                     .when(self.confirm_sign_out, |d| {
                         d.child(
@@ -1410,8 +1571,20 @@ impl ConfluxApp {
                         })
                     }),
             )
-            // Conversation list.
-            .child(if count == 0 {
+            // Conversation list, or the rooms of a space to join.
+            .child(if let Some(space_rooms) = space_rooms {
+                space_rooms
+            } else if count == 0 && filtered {
+                div()
+                    .flex_1()
+                    .p_6()
+                    .text_sm()
+                    .text_color(palette.muted_foreground)
+                    .child(div().w_full().text_center().child(
+                        "You have joined none of this space's rooms. See them with All rooms.",
+                    ))
+                    .into_any_element()
+            } else if count == 0 {
                 div()
                     .flex_1()
                     .flex()
@@ -1475,7 +1648,13 @@ impl ConfluxApp {
                     this.chat
                         .update(cx, |chat, cx| chat.select_account(id.clone(), cx));
                 }))
-                .child(avatar(&account.user_id, &account.user_id, 28., palette)),
+                .child(avatar_or_image(
+                    account.avatar_image(account.avatar.as_deref()),
+                    &account.user_id,
+                    &account.user_id,
+                    28.,
+                    palette,
+                )),
             );
         }
         strip.child(
@@ -1504,7 +1683,7 @@ impl ConfluxApp {
         let Some(account) = chat.active() else {
             return div().into_any_element();
         };
-        let Some(conversation) = account.conversations.items().get(ix) else {
+        let Some(conversation) = chat.listed().nth(ix) else {
             return div().into_any_element();
         };
         let selected = chat.active_conversation.as_ref() == Some(&conversation.id);
@@ -1543,7 +1722,13 @@ impl ConfluxApp {
         .hover(move |s| s.bg(hover))
         .on_click(cx.listener(move |this, _, _, cx| this.open_conversation(id.clone(), cx)))
         .child(with_status_dot(
-            avatar(&conversation.id.0, &conversation.name, 40., palette),
+            avatar_or_image(
+                account.avatar_image(conversation.avatar.as_deref()),
+                &conversation.id.0,
+                &conversation.name,
+                40.,
+                palette,
+            ),
             40.,
             conversation.presence.map(|p| palette.presence(p)),
             if selected {
@@ -2539,6 +2724,9 @@ impl ConfluxApp {
         if let Some(list) = &chat.thread_list {
             return self.render_threads(&conversation, list, palette, cx);
         }
+        if let Some(search) = &chat.search {
+            return self.render_search(&conversation, search, palette, window, cx);
+        }
         let timeline = chat.active_timeline();
         let loading = timeline.is_some_and(|t| t.loading_older);
         let at_start = timeline.is_some_and(|t| t.at_start);
@@ -2579,6 +2767,7 @@ impl ConfluxApp {
         let own_verified = account
             .encryption
             .is_some_and(|e| e.device == DeviceTrust::Verified);
+        let header_image = account.avatar_image(conversation.avatar.as_deref());
         let contact_banner = self.render_contact_banner(&conversation, own_verified, palette, cx);
         let identity_banner =
             self.render_identity_changes(&conversation, own_verified, palette, cx);
@@ -2730,7 +2919,13 @@ impl ConfluxApp {
                         ))
                     })
                     .child(with_status_dot(
-                        avatar(&conversation.id.0, &conversation.name, 32., palette),
+                        avatar_or_image(
+                            header_image,
+                            &conversation.id.0,
+                            &conversation.name,
+                            32.,
+                            palette,
+                        ),
                         32.,
                         conversation
                             .presence
@@ -2813,6 +3008,17 @@ impl ConfluxApp {
                                 this.show_security = !this.show_security;
                                 cx.notify();
                             }),
+                        ))
+                    })
+                    .when(!in_thread && invited.is_none(), |d| {
+                        d.child(icon_button_in(
+                            "search",
+                            Icon::Search,
+                            18.,
+                            palette.muted_foreground,
+                            "Search",
+                            palette,
+                            cx.listener(|this, _, window, cx| this.open_search(window, cx)),
                         ))
                     })
                     .when(
@@ -2970,6 +3176,9 @@ impl ConfluxApp {
                                         .child(note),
                                 ),
                         )
+                    })
+                    .when(self.emoji.is_some(), |d| {
+                        d.child(self.render_emoji_picker(palette, window, cx))
                     }),
             )
             .when_some(typing, |d, typing| {
@@ -3020,6 +3229,25 @@ impl ConfluxApp {
                                     .rounded_full(),
                                 )
                                 .child(composer_field(&self.composer, palette, window, cx))
+                                .child(
+                                    icon_button_in(
+                                        "composer-emoji",
+                                        Icon::FaceSlightlySmiling,
+                                        18.,
+                                        palette.muted_foreground,
+                                        "Emoji",
+                                        palette,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.toggle_emoji(
+                                                emoji::EmojiTarget::Composer,
+                                                window,
+                                                cx,
+                                            )
+                                        }),
+                                    )
+                                    .size(px(40.))
+                                    .rounded_full(),
+                                )
                                 .child(
                                     if voice {
                                         icon_button_in(
@@ -3223,11 +3451,28 @@ impl ConfluxApp {
         });
         let new_day = previous.is_none_or(|p| day(p.timestamp_ms) != day(message.timestamp_ms));
         let own = message.own;
-        let (bubble_bg, bubble_fg) = if own {
+        // A sticker shows on its own, without a bubble.
+        let sticker = message.attachment.as_ref().is_some_and(|a| a.sticker);
+        let (bubble_bg, bubble_fg) = if sticker {
+            (gpui::transparent_black(), palette.foreground)
+        } else if own {
             (palette.primary, palette.primary_foreground)
         } else {
             (palette.bubble(), palette.foreground)
         };
+        // In group chats, others' messages show who sent them by picture.
+        let (group, sender_image) = {
+            let chat = self.chat.read(cx);
+            let account = chat.active();
+            let group = account
+                .zip(chat.active_conversation.as_ref())
+                .and_then(|(a, id)| a.conversations.get(id))
+                .is_some_and(|c| c.kind == ConversationKind::Group);
+            let image = account.and_then(|a| a.avatar_image(message.sender_avatar.as_deref()));
+            (group, image)
+        };
+        let first = !continued || new_day;
+        let indent = group && !own;
         let italic = matches!(
             message.kind,
             MessageKind::Undecryptable | MessageKind::Redacted | MessageKind::Unsupported
@@ -3276,6 +3521,11 @@ impl ConfluxApp {
                 self.render_thread_summary(message, root.clone(), summary, &palette, cx)
             });
         let actions = selected.then(|| self.render_actions(message, features, &palette, cx));
+        let poll = message
+            .poll
+            .as_ref()
+            .map(|poll| self.render_poll(message, poll, bubble_fg, &palette, cx));
+        let link = self.render_link_preview(message, bubble_fg, &palette, cx);
         let reply = message.reply_to.clone().map(|reply| {
             div()
                 .flex()
@@ -3300,7 +3550,20 @@ impl ConfluxApp {
             .attachment
             .as_ref()
             .map(|a| self.render_attachment(message, a, bubble_fg, &palette, cx));
-        let show_body = !body.is_empty() || message.attachment.is_none();
+        let show_body = poll.is_none() && (!body.is_empty() || message.attachment.is_none());
+        let avatar_slot = indent.then(|| {
+            if first {
+                avatar_or_image(
+                    sender_image,
+                    &message.sender_id,
+                    &message.sender_name,
+                    28.,
+                    &palette,
+                )
+            } else {
+                div().w(px(28.)).flex_none().into_any_element()
+            }
+        });
 
         div()
             .flex()
@@ -3318,7 +3581,7 @@ impl ConfluxApp {
                         .child(format_day(message.timestamp_ms)),
                 )
             })
-            .when((!continued || new_day) && !own, |d| {
+            .when(first && !own, |d| {
                 d.child(
                     selectable(
                         gpui::ElementId::Name(format!("sender-{}", message.id).into()),
@@ -3326,61 +3589,81 @@ impl ConfluxApp {
                     )
                     .px_1()
                     .pb(px(2.))
+                    .when(indent, |d| d.pl(px(40.)))
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(palette.sender(&message.sender_id)),
                 )
             })
             .child(
-                div().flex().w_full().when(own, |d| d.justify_end()).child(
-                    div()
-                        .id(gpui::ElementId::Name(format!("msg-{}", message.id).into()))
-                        .flex()
-                        .flex_col()
-                        .max_w(relative(0.8))
-                        .px_3()
-                        .py_2()
-                        .rounded(px(14.))
-                        .bg(bubble_bg)
-                        .text_color(bubble_fg)
-                        .when(message.state == MessageState::Failed, |d| {
-                            d.border_1().border_color(palette.destructive)
-                        })
-                        .when(selected, |d| d.border_2().border_color(palette.ring))
-                        .when(actionable, |d| {
-                            d.cursor_pointer().on_click(on_text_click(cx.listener(
-                                move |this, _, _, cx| this.toggle_selected(message_id.clone(), cx),
-                            )))
-                        })
-                        .children(reply)
-                        .children(attachment)
-                        .when(show_body, |d| {
-                            d.child(
-                                selectable("body", body)
-                                    .text_sm()
-                                    .when(italic, |d| d.italic().opacity(0.8))
-                                    .when(message.kind == MessageKind::Notice, |d| d.opacity(0.85)),
-                            )
-                        })
-                        .child(
-                            div()
-                                .flex()
-                                .justify_end()
-                                .items_center()
-                                .gap_1()
-                                .text_xs()
-                                .opacity(0.7)
-                                .when(message.encrypted, |d| {
-                                    d.child(icon(Icon::Lock, 11., bubble_fg))
-                                })
-                                .child(meta)
-                                .children(receipt),
-                        ),
-                ),
+                div()
+                    .flex()
+                    .gap_2()
+                    .w_full()
+                    .when(own, |d| d.justify_end())
+                    .children(avatar_slot)
+                    .child(
+                        div()
+                            .id(gpui::ElementId::Name(format!("msg-{}", message.id).into()))
+                            .flex()
+                            .flex_col()
+                            .max_w(relative(0.8))
+                            .when(!sticker, |d| d.px_3())
+                            .py_2()
+                            .rounded(px(14.))
+                            .bg(bubble_bg)
+                            .text_color(bubble_fg)
+                            .when(message.state == MessageState::Failed, |d| {
+                                d.border_1().border_color(palette.destructive)
+                            })
+                            .when(selected, |d| d.border_2().border_color(palette.ring))
+                            .when(actionable, |d| {
+                                d.cursor_pointer().on_click(on_text_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.toggle_selected(message_id.clone(), cx)
+                                    },
+                                )))
+                            })
+                            .children(reply)
+                            .children(attachment)
+                            .children(poll)
+                            .when(show_body, |d| {
+                                d.child(
+                                    selectable("body", body)
+                                        .text_sm()
+                                        .when(italic, |d| d.italic().opacity(0.8))
+                                        .when(message.kind == MessageKind::Notice, |d| {
+                                            d.opacity(0.85)
+                                        }),
+                                )
+                            })
+                            .children(link)
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_end()
+                                    .items_center()
+                                    .gap_1()
+                                    .text_xs()
+                                    .opacity(0.7)
+                                    .when(message.encrypted, |d| {
+                                        d.child(icon(Icon::Lock, 11., bubble_fg))
+                                    })
+                                    .child(meta)
+                                    .children(receipt),
+                            ),
+                    ),
             )
-            .children(reactions)
-            .children(thread)
-            .children(actions)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .when(indent, |d| d.pl(px(36.)))
+                    .children(reactions)
+                    .children(thread)
+                    .children(actions),
+            )
             .into_any_element()
     }
 
@@ -3465,6 +3748,12 @@ impl ConfluxApp {
                 Some(Preview::Ready { size, .. }) => Some(*size),
                 _ => attachment.dimensions,
             });
+            let (w, h) = if attachment.sticker {
+                let scale = (STICKER_MAX / w).min(STICKER_MAX / h).min(1.);
+                (w * scale, h * scale)
+            } else {
+                (w, h)
+            };
             let frame = div()
                 .mb_1()
                 .w(px(w))
@@ -3734,6 +4023,29 @@ impl ConfluxApp {
                         .child(key),
                     );
             }
+            let id = message.id.clone();
+            row = row.child(
+                Button::new(gpui::ElementId::Name(
+                    format!("react-more-{}", message.id).into(),
+                ))
+                .accessibility_label("More reactions")
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(34.))
+                .rounded_full()
+                .bg(palette.muted)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.toggle_emoji(emoji::EmojiTarget::Reaction(id.clone()), window, cx)
+                }))
+                .child(icon(
+                    Icon::FaceSlightlySmilingPlus,
+                    16.,
+                    palette.foreground,
+                )),
+            );
         }
         if features.replies {
             let message = message.clone();
@@ -3802,6 +4114,7 @@ impl ConfluxApp {
         }
         let editable = matches!(message.kind, MessageKind::Text | MessageKind::Emote)
             && message.attachment.is_none()
+            && message.poll.is_none()
             && message.state != MessageState::Sending;
         if message.own && features.edits && editable {
             let message = message.clone();
@@ -4193,6 +4506,82 @@ mod tests {
             crate::state::RecoveryTask::NewKey(_)
         )));
         assert!(changes.is_empty());
+    }
+
+    #[gpui::test]
+    fn each_conversation_keeps_its_own_draft(cx: &mut TestAppContext) {
+        cx.update(gpui_base::init);
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path(), false).unwrap();
+        let chat = cx.new(|cx| ChatState::new(storage, cx));
+        let mut view = None;
+        let window = cx.add_window(|window, cx| {
+            let app =
+                cx.new(|cx| ConfluxApp::new(chat.clone(), PlatformHooks::default(), window, cx));
+            view = Some(app.clone());
+            gpui_base::Root::new(app, window, cx)
+        });
+        let app = view.unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let ana = Conversation::new("ana@example.net", "Ana", ConversationKind::Direct);
+        let bo = Conversation::new("bo@example.net", "Bo", ConversationKind::Direct);
+        let (a, b) = (ana.id.clone(), bo.id.clone());
+        chat.update(&mut cx, |chat, cx| {
+            chat.add_demo_account(
+                Protocol::Xmpp,
+                "me@example.net",
+                vec![
+                    BackendEvent::ConversationUpserted(ana),
+                    BackendEvent::ConversationUpserted(bo),
+                ],
+                cx,
+            );
+        });
+        let write = |cx: &mut VisualTestContext, text: &str| {
+            app.update_in(cx, |app, window, cx| {
+                app.composer
+                    .update(cx, |s, cx| s.set_value(text.to_owned(), window, cx))
+            });
+        };
+        let open = |cx: &mut VisualTestContext, id: &conflux_core::ConversationId| {
+            app.update(cx, |app, cx| app.open_conversation(id.clone(), cx));
+            cx.run_until_parked();
+        };
+        let written = |cx: &mut VisualTestContext| {
+            app.read_with(cx, |app, cx| app.composer.read(cx).value().to_string())
+        };
+
+        open(&mut cx, &a);
+        write(&mut cx, "for Ana");
+        open(&mut cx, &b);
+        assert_eq!(
+            written(&mut cx),
+            "",
+            "Ana's text does not follow into Bo's chat"
+        );
+        write(&mut cx, "for Bo");
+        open(&mut cx, &a);
+        assert_eq!(written(&mut cx), "for Ana");
+
+        // Editing a message borrows the composer; leaving keeps the draft
+        // from before the edit, not the edited text.
+        let mut own = Message::text("m1", "me@example.net", "sent earlier", 1);
+        own.own = true;
+        app.update_in(&mut cx, |app, window, cx| {
+            app.start_editing(&own, window, cx)
+        });
+        assert_eq!(written(&mut cx), "sent earlier");
+        open(&mut cx, &b);
+        assert_eq!(written(&mut cx), "for Bo");
+        open(&mut cx, &a);
+        assert_eq!(written(&mut cx), "for Ana");
+
+        // Drafts outlive the app.
+        chat.read_with(&cx, |chat, _| {
+            let account = chat.active_account.clone().unwrap();
+            let reloaded = crate::drafts::Drafts::load(dir.path().join("drafts.json"));
+            assert_eq!(reloaded.get(&(account, b.clone(), None)), Some("for Bo"));
+        });
     }
 
     fn m(id: &str) -> Message {

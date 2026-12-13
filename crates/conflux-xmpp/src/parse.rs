@@ -288,6 +288,8 @@ pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
             reply_to: None,
             attachment: media.map(|(_, attachment)| attachment),
             thread: None,
+            sender_avatar: None,
+            poll: None,
         },
     })
 }

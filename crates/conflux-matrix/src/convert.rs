@@ -4,13 +4,16 @@ use std::sync::Arc;
 
 use conflux_core::{
     Attachment, AttachmentKind, Conversation, ConversationKind, IdentityTrust, Invite, Message,
-    MessageKind, MessageState, PeerIdentity, Reaction, ReplyPreview, ThreadSummary, WAVEFORM_MAX,
+    MessageKind, MessageState, PeerIdentity, Poll, PollAnswer, Reaction, ReplyPreview,
+    ThreadSummary, WAVEFORM_MAX,
 };
 use matrix_sdk::encryption::identities::UserIdentity;
 use matrix_sdk::media::{MediaFormat, MediaRequestParameters, MediaThumbnailSettings};
+use matrix_sdk::ruma::events::poll::start::PollKind;
 use matrix_sdk::ruma::events::room::MediaSource;
 use matrix_sdk::ruma::events::room::message::MessageType;
-use matrix_sdk::ruma::{OwnedEventId, OwnedUserId, UInt, UserId};
+use matrix_sdk::ruma::media::Method;
+use matrix_sdk::ruma::{OwnedEventId, OwnedMxcUri, OwnedUserId, UInt, UserId};
 use matrix_sdk::{Room, RoomState};
 use matrix_sdk_ui::timeline::{
     EmbeddedEvent, EventSendState, EventTimelineItem, MsgLikeKind, Profile, TimelineDetails,
@@ -95,6 +98,13 @@ pub fn conversation(
     c.unread = room.num_unread_messages();
     c.last_activity_ms = room.latest_event_timestamp().map(|ts| i64::from(ts.0));
     c.encrypted = room.encryption_state().is_encrypted();
+    // A direct chat without a picture of its own shows the other person's.
+    c.avatar = room.avatar_url().map(|url| url.to_string()).or_else(|| {
+        let user = direct_peer(room)?;
+        let info = room.clone_info();
+        let hero = info.heroes().iter().find(|hero| hero.user_id == user)?;
+        hero.avatar_url.as_ref().map(|url| url.to_string())
+    });
     c.peer = peer.map(|(user, trust)| PeerIdentity {
         user_id: user.to_string(),
         trust,
@@ -143,6 +153,13 @@ pub fn messages(items: &[Arc<TimelineItem>], own: &UserId) -> Vec<Message> {
 pub fn message(item: &TimelineItem, own: &UserId) -> Option<Message> {
     let event = item.as_event()?;
     let (kind, body, edited, attachment) = content(event.content())?;
+    let poll = event
+        .content()
+        .as_msglike()
+        .and_then(|msg_like| match &msg_like.kind {
+            MsgLikeKind::Poll(state) => Some(poll(state, own)),
+            _ => None,
+        });
     Some(Message {
         id: item.unique_id().0.clone(),
         event_id: event.event_id().map(ToString::to_string),
@@ -167,7 +184,39 @@ pub fn message(item: &TimelineItem, own: &UserId) -> Option<Message> {
         reply_to: reply_preview(event),
         attachment,
         thread: thread_summary(event),
+        sender_avatar: match event.sender_profile() {
+            TimelineDetails::Ready(profile) => profile.avatar_url.as_ref().map(|u| u.to_string()),
+            _ => None,
+        },
+        poll,
     })
+}
+
+/// A poll as it stands, with the user's own votes.
+fn poll(state: &matrix_sdk_ui::timeline::PollState, own: &UserId) -> Poll {
+    let results = state.results();
+    let voters: std::collections::HashSet<&OwnedUserId> =
+        results.votes.values().flatten().collect();
+    Poll {
+        answers: results
+            .answers
+            .iter()
+            .map(|answer| {
+                let votes = results.votes.get(&answer.id);
+                PollAnswer {
+                    id: answer.id.clone(),
+                    text: answer.text.clone(),
+                    votes: votes.map_or(0, Vec::len),
+                    own: votes.is_some_and(|v| v.iter().any(|u| u == own)),
+                }
+            })
+            .collect(),
+        question: results.question,
+        max_selections: u32::try_from(results.max_selections).unwrap_or(1).max(1),
+        disclosed: matches!(results.kind, PollKind::Disclosed),
+        ended: results.end_time.is_some(),
+        voters: voters.len(),
+    }
 }
 
 /// One line for a message quoted in another: its text, or what it sends.
@@ -274,8 +323,38 @@ fn content(content: &TimelineItemContent) -> Option<Content> {
             false,
             None,
         ),
-        MsgLikeKind::Sticker(_) => (MessageKind::Unsupported, "Sticker".to_owned(), false, None),
-        MsgLikeKind::Poll(_) => (MessageKind::Unsupported, "Poll".to_owned(), false, None),
+        MsgLikeKind::Sticker(sticker) => {
+            let content = sticker.content();
+            let info = &content.info;
+            let dimensions = info
+                .width
+                .zip(info.height)
+                .and_then(|(w, h)| Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?)));
+            (
+                MessageKind::Text,
+                String::new(),
+                false,
+                Some(Attachment {
+                    kind: AttachmentKind::Image,
+                    name: if content.body.trim().is_empty() {
+                        "Sticker".to_owned()
+                    } else {
+                        content.body.clone()
+                    },
+                    mime: info.mimetype.clone(),
+                    size: info.size.map(u64::from),
+                    dimensions,
+                    sticker: true,
+                    ..Default::default()
+                }),
+            )
+        }
+        MsgLikeKind::Poll(state) => (
+            MessageKind::Text,
+            state.results().question,
+            state.is_edit(),
+            None,
+        ),
         _ => (
             MessageKind::Unsupported,
             "Unsupported message".to_owned(),
@@ -398,6 +477,38 @@ pub fn message_type(msgtype: &MessageType) -> (MessageKind, String, Option<Attac
 
 /// Longest side of the thumbnails Conflux asks the server for.
 const THUMBNAIL_SIZE: u32 = 800;
+/// Side of the avatars Conflux asks the server for: twice the largest it
+/// shows, for sharp ones on dense screens.
+const AVATAR_SIZE: u32 = 96;
+
+/// How to download a picture by its `mxc://` URI: a small square thumbnail.
+pub fn avatar_request(key: &str) -> Option<MediaRequestParameters> {
+    let uri: OwnedMxcUri = key.into();
+    uri.is_valid().then(|| MediaRequestParameters {
+        source: MediaSource::Plain(uri),
+        format: MediaFormat::Thumbnail(MediaThumbnailSettings::with_method(
+            Method::Crop,
+            AVATAR_SIZE.into(),
+            AVATAR_SIZE.into(),
+        )),
+    })
+}
+
+/// How to download a sticker, or a thumbnail of it.
+pub fn sticker_request(
+    sticker: &matrix_sdk_ui::timeline::Sticker,
+    thumbnail: bool,
+) -> MediaRequestParameters {
+    let source = MediaSource::from(sticker.content().source.clone());
+    let format = match (&source, thumbnail) {
+        (MediaSource::Plain(_), true) => MediaFormat::Thumbnail(MediaThumbnailSettings::new(
+            THUMBNAIL_SIZE.into(),
+            THUMBNAIL_SIZE.into(),
+        )),
+        _ => MediaFormat::File,
+    };
+    MediaRequestParameters { source, format }
+}
 
 /// How to download a media message's file, or a thumbnail of an image.
 /// Encrypted images have no server thumbnails, so without one from the

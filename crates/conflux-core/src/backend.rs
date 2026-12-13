@@ -148,6 +148,40 @@ pub enum BackendEvent {
     /// or `None` if it signs none. Only XMPP accounts have one: Matrix push
     /// gateways do not sign.
     PushKey(Option<String>),
+    /// The content of a picture `FetchAvatar` asked for, by its key.
+    Avatar {
+        key: String,
+        result: Result<std::sync::Arc<Vec<u8>>, String>,
+    },
+    /// The account's own picture, by its key, or none.
+    OwnAvatar(Option<String>),
+    /// The spaces the user joined, replacing the earlier list (Matrix).
+    Spaces(Vec<crate::model::Space>),
+    /// The rooms of a space, as `ListSpaceRooms` asked: all pages loaded so
+    /// far.
+    SpaceRooms {
+        space: ConversationId,
+        rooms: Vec<crate::model::SpaceChild>,
+        /// More pages can be loaded.
+        more: bool,
+        error: Option<String>,
+    },
+    /// The answer to `Search`: matching messages, newest first.
+    SearchResults {
+        conversation: ConversationId,
+        query: String,
+        messages: Vec<Message>,
+        /// Said about how far the search went, such as that only the
+        /// messages loaded on this device were searched.
+        note: Option<String>,
+        error: Option<String>,
+    },
+    /// What a link in a message points at, as `FetchLinkPreview` asked.
+    LinkPreview {
+        conversation: ConversationId,
+        url: String,
+        result: crate::model::LinkPreviewResult,
+    },
     /// The account logged out; the backend task has ended.
     LoggedOut,
 }
@@ -206,6 +240,41 @@ pub enum BackendCommand {
         conversation: ConversationId,
         message_id: String,
         thumbnail: bool,
+    },
+    /// Load a picture: a conversation's, a sender's or the account's own,
+    /// by its key; answered by `Avatar`.
+    FetchAvatar(String),
+    /// Vote in a poll, replacing the user's earlier vote (Matrix).
+    VotePoll {
+        conversation: ConversationId,
+        message_id: String,
+        /// The ids of the answers chosen.
+        answers: Vec<String>,
+    },
+    /// End a poll the user started (Matrix).
+    EndPoll {
+        conversation: ConversationId,
+        message_id: String,
+    },
+    /// List the rooms of a space the user joined, or load more of them;
+    /// answered by `SpaceRooms`. `Join` joins one (Matrix).
+    ListSpaceRooms {
+        space: ConversationId,
+        more: bool,
+    },
+    /// Messages in a conversation that contain `query`, ignoring case;
+    /// answered by `SearchResults`.
+    Search {
+        conversation: ConversationId,
+        query: String,
+    },
+    /// What a link in a message of the conversation points at, answered
+    /// by `LinkPreview`. Without `asked`, the backend answers `AskFirst`
+    /// where fetching it would tell someone not trusted about the user.
+    FetchLinkPreview {
+        conversation: ConversationId,
+        url: String,
+        asked: bool,
     },
     /// Download a message's attachment to a file.
     SaveMedia {

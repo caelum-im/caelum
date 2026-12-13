@@ -129,6 +129,30 @@ impl Timelines {
         }
     }
 
+    /// The messages of `conversation` seen this session that hold every
+    /// word of `query`, newest first.
+    pub fn search(&self, conversation: &BareJid, query: &str) -> Vec<Message> {
+        let mut found: Vec<Message> = self
+            .conversations
+            .get(conversation)
+            .map(|c| {
+                c.records
+                    .values()
+                    .map(|r| &r.message)
+                    .filter(|m| {
+                        matches!(
+                            m.kind,
+                            MessageKind::Text | MessageKind::Emote | MessageKind::Notice
+                        ) && conflux_core::matches_query(&m.body, query)
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        found.sort_by_key(|m| std::cmp::Reverse(m.timestamp_ms));
+        found
+    }
+
     pub fn get(&self, conversation: &BareJid, id: &str) -> Option<&Message> {
         Some(&self.record(conversation, id)?.message)
     }

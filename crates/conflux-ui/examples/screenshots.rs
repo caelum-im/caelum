@@ -40,6 +40,14 @@ enum Security {
     PersonEmojis,
     /// A direct chat whose verified peer changed their identity.
     IdentityChanged,
+    /// Not a prompt: a room with a poll, a sticker and a link preview.
+    Room,
+    /// Not a prompt: the emoji picker over that room.
+    EmojiPicker,
+    /// Not a prompt: a search of that room.
+    Search,
+    /// Not a prompt: the rooms of a space, to join.
+    SpaceRooms,
 }
 
 const SHOTS: &[Shot] = &[
@@ -142,13 +150,54 @@ const SHOTS: &[Shot] = &[
         open: false,
         security: Security::Omemo,
     },
+    Shot {
+        name: "room-extras",
+        width: 1100.,
+        height: 900.,
+        dark: false,
+        demo: true,
+        open: false,
+        security: Security::Room,
+    },
+    Shot {
+        name: "phone-emoji-picker",
+        width: 390.,
+        height: 800.,
+        dark: true,
+        demo: true,
+        open: false,
+        security: Security::EmojiPicker,
+    },
+    Shot {
+        name: "search",
+        width: 1100.,
+        height: 700.,
+        dark: true,
+        demo: true,
+        open: false,
+        security: Security::Search,
+    },
+    Shot {
+        name: "phone-space-rooms",
+        width: 390.,
+        height: 800.,
+        dark: false,
+        demo: true,
+        open: false,
+        security: Security::SpaceRooms,
+    },
 ];
 
 /// Canned events for a shot's encryption prompt.
 fn security_events(security: Security) -> Vec<BackendEvent> {
     let status = |device, recovery| BackendEvent::Encryption(EncryptionStatus { device, recovery });
     match security {
-        Security::None | Security::Omemo => vec![],
+        Security::None
+        | Security::Omemo
+        | Security::Room
+        | Security::EmojiPicker
+        | Security::Search
+        | Security::SpaceRooms => vec![],
         Security::Unlock => vec![
             status(DeviceTrust::Unverified, RecoveryStatus::Incomplete),
             BackendEvent::RecoveryFailed("That recovery key or passphrase is not correct.".into()),
@@ -239,7 +288,8 @@ fn main() -> anyhow::Result<()> {
             for event in security_events(shot.security) {
                 chat.update(cx, |chat, cx| chat.demo_event(Protocol::Matrix, event, cx));
             }
-            let view = cx.new(|cx| ConfluxApp::new(chat, PlatformHooks::default(), window, cx));
+            let view =
+                cx.new(|cx| ConfluxApp::new(chat.clone(), PlatformHooks::default(), window, cx));
             if let Some(room) = room.filter(|_| shot.open) {
                 view.update(cx, |view, cx| view.demo_open(room, cx));
             }
@@ -252,6 +302,31 @@ fn main() -> anyhow::Result<()> {
             if shot.security == Security::IdentityChanged {
                 let ana = conflux_ui::demo::ana().id;
                 view.update(cx, |view, cx| view.demo_open(ana, cx));
+            }
+            if matches!(
+                shot.security,
+                Security::Room | Security::EmojiPicker | Security::Search
+            ) {
+                let room = conflux_ui::demo::rust_room();
+                view.update(cx, |view, cx| view.demo_open(room, cx));
+            }
+            if shot.security == Security::EmojiPicker {
+                view.update(cx, |view, cx| view.demo_emoji(window, cx));
+            }
+            if shot.security == Security::Search {
+                view.update(cx, |view, cx| view.demo_search("text layout", window, cx));
+                let results = conflux_ui::demo::search_results("text layout");
+                chat.update(cx, |chat, cx| {
+                    chat.demo_event(Protocol::Matrix, results, cx)
+                });
+            }
+            if shot.security == Security::SpaceRooms {
+                chat.update(cx, |chat, cx| {
+                    let space = conflux_ui::demo::space();
+                    chat.select_space(Some(space.clone()), cx);
+                    chat.browse_space(space, cx);
+                    chat.demo_event(Protocol::Matrix, conflux_ui::demo::space_rooms(), cx);
+                });
             }
             cx.new(|cx| gpui_base::Root::new(view, window, cx))
         })?;

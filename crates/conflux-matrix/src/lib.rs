@@ -10,9 +10,12 @@ mod identity;
 mod manage;
 mod mention;
 mod notify;
+mod preview;
 mod push;
 mod qr_login;
 mod recovery;
+mod search;
+mod spaces;
 mod threads;
 
 use std::collections::{HashMap, HashSet};
@@ -48,6 +51,8 @@ use matrix_sdk::room::edit::EditedContent;
 use matrix_sdk::ruma::api::client::receipt::create_receipt::v3::ReceiptType;
 use matrix_sdk::ruma::events::AnySyncMessageLikeEvent;
 use matrix_sdk::ruma::events::key::verification::request::ToDeviceKeyVerificationRequestEvent;
+use matrix_sdk::ruma::events::poll::unstable_end::UnstablePollEndEventContent;
+use matrix_sdk::ruma::events::poll::unstable_response::UnstablePollResponseEventContent;
 use matrix_sdk::ruma::events::room::message::{
     MessageType, OriginalSyncRoomMessageEvent, RoomMessageEventContentWithoutRelation,
 };
@@ -61,7 +66,11 @@ use matrix_sdk::utils::local_server::{
 };
 use matrix_sdk::{Client, Room, RoomState, ThreadingSupport};
 use matrix_sdk_ui::room_list_service::RoomListLoadingState;
-use matrix_sdk_ui::room_list_service::filters::new_filter_non_left;
+use matrix_sdk_ui::room_list_service::filters::{
+    new_filter_all, new_filter_any, new_filter_invite, new_filter_non_left, new_filter_not,
+    new_filter_space,
+};
+use matrix_sdk_ui::spaces::SpaceService;
 use matrix_sdk_ui::sync_service::{self, SyncService};
 use matrix_sdk_ui::timeline::{
     AttachmentConfig, EventTimelineItem, RoomExt as _, Timeline, TimelineFocus, TimelineItem,
@@ -75,6 +84,9 @@ const ROOM_PAGE_SIZE: usize = 200;
 const BACK_PAGINATION: u16 = 30;
 /// Pages fetched at most for one "load older" that turns up no messages.
 const MAX_EMPTY_PAGES: usize = 10;
+/// Pictures downloaded at once, so that a long room list does not hold up
+/// the downloads a user is waiting for.
+const AVATAR_FETCHES: usize = 6;
 /// Starts the ids of a thread's messages, which the room's timeline numbers
 /// without one: commands about a message find it in the right timeline.
 const THREAD_IDS: &str = "thread-";
@@ -331,6 +343,14 @@ async fn build_client(server: &str, store_dir: &Path, passphrase: &str) -> Resul
     builder
         .server_name_or_homeserver_url(server)
         .sqlite_store(store_dir, Some(passphrase))
+        // Message search, in an index of the messages this device loaded,
+        // encrypted like the stores.
+        .search_index_store(
+            matrix_sdk::search_index::SearchIndexStoreKind::EncryptedDirectory(
+                store_dir.join("search"),
+                passphrase.to_owned(),
+            ),
+        )
         .handle_refresh_tokens()
         // Thread summaries, and timelines of one thread.
         .with_threading_support(ThreadingSupport::Enabled {
@@ -406,6 +426,12 @@ struct Session {
     notify_settings: matrix_sdk::notification_settings::NotificationSettings,
     /// Events notified, from the sync or from pushes.
     notified: push::Notified,
+    /// The spaces the user joined, and the rooms in them.
+    spaces: Arc<SpaceService>,
+    /// The rooms of the space the user browses.
+    space_listing: Option<spaces::Listing>,
+    /// Limits how many pictures download at once.
+    avatar_fetches: Arc<tokio::sync::Semaphore>,
 }
 
 impl Session {
@@ -516,6 +542,7 @@ impl Session {
             })
             .await;
         let notify_settings = client.notification_settings().await;
+        let spaces = Arc::new(SpaceService::new(client.clone()).await);
         Ok(Self {
             client,
             ctx,
@@ -532,6 +559,9 @@ impl Session {
             open_invites: HashSet::new(),
             notify_settings,
             notified,
+            spaces,
+            space_listing: None,
+            avatar_fetches: Arc::new(tokio::sync::Semaphore::new(AVATAR_FETCHES)),
         })
     }
 
@@ -563,7 +593,21 @@ impl Session {
         let room_list_service = self.sync.room_list_service();
         let all_rooms = room_list_service.all_rooms().await?;
         let (room_stream, controller) = all_rooms.entries_with_dynamic_adapters(ROOM_PAGE_SIZE);
-        controller.set_filter(Box::new(new_filter_non_left()));
+        // Spaces the user joined show as filters (`Spaces`) rather than as
+        // conversations; invitations to them do show, to be answered.
+        controller.set_filter(Box::new(new_filter_all(vec![
+            Box::new(new_filter_non_left()),
+            Box::new(new_filter_any(vec![
+                Box::new(new_filter_not(Box::new(new_filter_space()))),
+                Box::new(new_filter_invite()),
+            ])),
+        ])));
+        let (filters, mut filter_updates) = self.spaces.subscribe_to_space_filters().await;
+        let mut space_filters = filters;
+        events.send(BackendEvent::Spaces(spaces::spaces(
+            &space_filters.iter().cloned().collect::<Vec<_>>(),
+        )));
+        self.send_own_avatar();
         let mut room_stream = pin!(room_stream);
         // "Syncing…" lasts until the room list first loads, as it does for an
         // account without rooms too. `start` has already set the service to
@@ -715,6 +759,14 @@ impl Session {
                     events.send(BackendEvent::Encryption(self.encryption));
                 }
                 Some(request) = self.incoming.recv() => self.follow(request).await,
+                Some(diffs) = filter_updates.next() => {
+                    for diff in diffs {
+                        diff.apply(&mut space_filters);
+                    }
+                    events.send(BackendEvent::Spaces(spaces::spaces(
+                        &space_filters.iter().cloned().collect::<Vec<_>>(),
+                    )));
+                }
                 command = self.ctx.commands.recv() => {
                     let Ok(command) = command else { break };
                     match command {
@@ -927,6 +979,109 @@ impl Session {
                     });
                 });
             }
+            BackendCommand::FetchAvatar(key) => {
+                let client = self.client.clone();
+                let events = self.ctx.events.clone();
+                let fetches = self.avatar_fetches.clone();
+                tokio::spawn(async move {
+                    let _permit = fetches.acquire().await;
+                    let result = match convert::avatar_request(&key) {
+                        Some(request) => client
+                            .media()
+                            .get_media_content(&request, true)
+                            .await
+                            .map(Arc::new)
+                            .map_err(|e| e.to_string()),
+                        None => Err("not a Matrix media address".into()),
+                    };
+                    events.send(BackendEvent::Avatar { key, result });
+                });
+            }
+            BackendCommand::VotePoll {
+                conversation,
+                message_id,
+                answers,
+            } => {
+                let (timeline, event) = self.find_message(&conversation, &message_id).await?;
+                let poll = event
+                    .event_id()
+                    .ok_or_else(|| anyhow!("that poll is still sending"))?
+                    .to_owned();
+                let content = UnstablePollResponseEventContent::new(answers, poll);
+                timeline.send(content.into()).await?;
+            }
+            BackendCommand::EndPoll {
+                conversation,
+                message_id,
+            } => {
+                let (timeline, event) = self.find_message(&conversation, &message_id).await?;
+                let poll = event
+                    .event_id()
+                    .ok_or_else(|| anyhow!("that poll is still sending"))?
+                    .to_owned();
+                let content = UnstablePollEndEventContent::new("The poll has ended.", poll);
+                timeline.send(content.into()).await?;
+            }
+            BackendCommand::ListSpaceRooms { space, more } => match &self.space_listing {
+                Some(listing) if more && listing.space == space => listing.more(),
+                _ => {
+                    self.space_listing = None;
+                    self.space_listing = Some(
+                        spaces::Listing::start(&self.spaces, space, self.ctx.events.clone())
+                            .await?,
+                    );
+                }
+            },
+            BackendCommand::Search {
+                conversation,
+                query,
+            } => {
+                let room = self.room(&conversation)?;
+                let own = self.client.user_id().context("no user id")?.to_owned();
+                let events = self.ctx.events.clone();
+                tokio::spawn(async move {
+                    let (messages, error) = match search::search(&room, &query, &own).await {
+                        Ok(messages) => (messages, None),
+                        Err(e) => (Vec::new(), Some(format!("{e:#}"))),
+                    };
+                    events.send(BackendEvent::SearchResults {
+                        conversation,
+                        query,
+                        messages,
+                        note: Some("Searched the messages this device has loaded.".into()),
+                        error,
+                    });
+                });
+            }
+            BackendCommand::FetchLinkPreview {
+                conversation,
+                url,
+                asked,
+            } => {
+                // The homeserver fetches the page: in an encrypted room it
+                // would learn a link it cannot otherwise read.
+                let encrypted = self
+                    .room(&conversation)
+                    .is_ok_and(|room| room.encryption_state().is_encrypted());
+                if encrypted && !asked {
+                    self.ctx.events.send(BackendEvent::LinkPreview {
+                        conversation,
+                        url,
+                        result: conflux_core::LinkPreviewResult::AskFirst,
+                    });
+                    return Ok(());
+                }
+                let client = self.client.clone();
+                let events = self.ctx.events.clone();
+                tokio::spawn(async move {
+                    let result = preview::fetch(&client, &url).await;
+                    events.send(BackendEvent::LinkPreview {
+                        conversation,
+                        url,
+                        result,
+                    });
+                });
+            }
             BackendCommand::SaveMedia {
                 conversation,
                 message_id,
@@ -1045,7 +1200,14 @@ impl Session {
             BackendCommand::Join(target) => {
                 let target = <&RoomOrAliasId>::try_from(target.trim())
                     .map_err(|_| anyhow!("not a room ID or alias: {target}"))?;
-                let room = self.client.join_room_by_id_or_alias(target, &[]).await?;
+                // A room listed in a space joins through the servers the
+                // space named for it.
+                let via = self
+                    .space_listing
+                    .as_ref()
+                    .map(|listing| listing.via(target.as_str()))
+                    .unwrap_or_default();
+                let room = self.client.join_room_by_id_or_alias(target, &via).await?;
                 self.ctx
                     .events
                     .send(BackendEvent::ConversationReady(ConversationId(
@@ -1642,6 +1804,20 @@ impl Session {
             thread.task.abort();
         }
     }
+
+    /// Tells the UI the account's own picture.
+    fn send_own_avatar(&self) {
+        let client = self.client.clone();
+        let events = self.ctx.events.clone();
+        tokio::spawn(async move {
+            match client.account().get_avatar_url().await {
+                Ok(url) => {
+                    events.send(BackendEvent::OwnAvatar(url.map(|u| u.to_string())));
+                }
+                Err(e) => log::debug!("own avatar: {e}"),
+            }
+        });
+    }
 }
 
 /// Ends the encryption sync's long poll by sending this device an empty
@@ -1752,12 +1928,20 @@ impl Session {
         thumbnail: bool,
     ) -> Result<MediaRequestParameters> {
         let (_, event) = self.find_message(conversation, message_id).await?;
-        let message = event
+        let msg_like = event
             .content()
-            .as_message()
+            .as_msglike()
             .ok_or_else(|| anyhow!("that message has no attachment"))?;
-        convert::media_request(message.msgtype(), thumbnail)
-            .ok_or_else(|| anyhow!("that message has no attachment"))
+        match &msg_like.kind {
+            matrix_sdk_ui::timeline::MsgLikeKind::Sticker(sticker) => {
+                Ok(convert::sticker_request(sticker, thumbnail))
+            }
+            matrix_sdk_ui::timeline::MsgLikeKind::Message(message) => {
+                convert::media_request(message.msgtype(), thumbnail)
+                    .ok_or_else(|| anyhow!("that message has no attachment"))
+            }
+            _ => Err(anyhow!("that message has no attachment")),
+        }
     }
 }
 

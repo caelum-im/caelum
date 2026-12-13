@@ -22,6 +22,19 @@ and Android. Written in Rust with [GPUI](https://www.gpui.rs/),
 
 - Several accounts at once, from either network, with one conversation list
   per account.
+- Pictures of people, rooms and your own account where they have one, and
+  initials where they do not. In Matrix group chats, other people's
+  messages show their sender's picture.
+- Text you write and do not send stays with its conversation, or thread,
+  as a draft, also across restarts.
+- Search the open conversation from the magnifier in its header, and tap
+  a result to see it in the timeline when it is loaded.
+- An emoji picker, by group or searched by name: the smiley after a
+  message's quick reactions reacts with any emoji, and the smiley beside
+  the composer writes one.
+- Link previews: a message's first link shows the page's title,
+  description and picture under it. Where loading the preview would tell
+  someone about you, it waits until you tap **Preview**.
 - **Matrix:**
   - Password login, or signing in with the browser on servers that use
     OAuth 2.0 (the Matrix Authentication Service, MSC3861).
@@ -45,6 +58,16 @@ and Android. Written in Rust with [GPUI](https://www.gpui.rs/),
     encrypted rooms).
   - Reactions (MSC2677), replies, and editing and deleting your own
     messages: tap or click a message for its actions.
+  - Spaces: chips over the conversation list show one space's rooms at a
+    time, and **All rooms** lists all of a space's rooms, joined or not,
+    to join them.
+  - Polls (MSC3381): vote, change your vote, and end your own polls. The
+    votes show once you have voted, or for some polls once they end.
+  - Stickers, as small pictures without a bubble.
+  - Search through an encrypted index, on the device, of the messages it
+    has loaded, encrypted rooms included.
+  - Link previews come from your homeserver; in encrypted rooms only
+    once you tap them, as the server learns the link.
   - Threads (MSC3440): replies in a thread stay out of the room's
     timeline, and the message that starts one shows how many replies it
     has and the latest. Tapping that, or a message's Thread action, opens
@@ -93,7 +116,12 @@ and Android. Written in Rust with [GPUI](https://www.gpui.rs/),
     The lock in a chat's header shows fingerprints to verify, and turns
     encryption off or on for that chat.
   - Message Carbons, so messages sent from other clients show up too.
-  - History from the server archive (MAM).
+  - History from the server archive (MAM), which search also asks where
+    the server supports full-text search (XEP-0431).
+  - Pictures of contacts and of yourself (XEP-0084, or the vCard picture
+    of XEP-0153) and of rooms (XEP-0486), each checked against its hash.
+  - Link previews are loaded by Conflux itself, and only once you tap
+    them, as the site learns your IP address.
   - Stream Management.
 - Notifications for new messages in chats you are not looking at, with the
   sender and the start of the message. Clicking one opens the chat, and
@@ -377,6 +405,12 @@ that expects a refusal there.
   verifying Conflux on a computer with another device that has no camera
   means comparing emojis. A recovery passphrase cannot be chosen; Conflux
   makes a recovery key.
+- **Matrix:** polls cannot be created and stickers cannot be sent, and
+  spaces cannot be created or changed. Search finds only messages this
+  device has received or loaded by scrolling back, not older history on
+  the server.
+- **Pictures:** your own picture cannot be changed from Conflux, on
+  either network.
 - **XMPP:** public rooms cannot be encrypted, as OMEMO needs to know every
   member. A room's configuration beyond its name and privacy, and who
   is a moderator or banned, cannot be changed from Conflux. Contacts'
