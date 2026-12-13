@@ -2,6 +2,8 @@
 //! set up recovery, and the dialogs for recovery keys, resetting a lost
 //! one, and verification by emoji or QR code.
 
+use std::time::Duration;
+
 use conflux_core::{
     AccountId, DeviceTrust, EncryptionStatus, GrantAction, LoginGrant, RecoveryStatus,
     VerificationPeer, VerificationStage,
@@ -14,9 +16,10 @@ use gpui::{
 use gpui_base::input::{InputEvent, InputState};
 
 use crate::PlatformHooks;
+use crate::icons::{Icon, icon};
 use crate::state::{Account, ChatState, RecoveryTask};
-use crate::theme::Palette;
-use crate::widgets::{ButtonKind, button, text_field};
+use crate::theme::{Palette, Type as _};
+use crate::widgets::{ButtonKind, button, icon_label_button, text_field, text_field_with};
 
 pub struct SecurityPanel {
     chat: Entity<ChatState>,
@@ -33,7 +36,28 @@ pub struct SecurityPanel {
     approval_opened: Option<String>,
     /// The reset was asking for the password at the last change.
     asked_password: bool,
+    /// The dialog last shown, drawn again while it fades away.
+    last_shown: Option<Shown>,
     _subscriptions: Vec<gpui::Subscription>,
+}
+
+/// Which dialog is up, with what it shows.
+#[derive(Clone)]
+enum Shown {
+    Verification {
+        account: AccountId,
+        stage: VerificationStage,
+        peer: VerificationPeer,
+    },
+    NewKey {
+        account: AccountId,
+        key: String,
+    },
+    Unlock {
+        account: AccountId,
+        recovery: RecoveryTask,
+        encryption: Option<EncryptionStatus>,
+    },
 }
 
 /// What the banner for an account asks the user to do.
@@ -123,6 +147,7 @@ impl SecurityPanel {
             check_input,
             password_input,
             open: None,
+            last_shown: None,
             copied: false,
             confirm_reset: false,
             approval_opened: None,
@@ -190,15 +215,23 @@ impl SecurityPanel {
             div()
                 .flex()
                 .items_center()
-                .gap_2()
-                .p_2()
-                .rounded(px(8.))
-                .bg(palette.primary.opacity(0.1))
+                .gap_3()
+                .p_3()
+                .rounded(px(10.))
+                .bg(palette.brand_wash)
+                .child(icon(
+                    match ask {
+                        Ask::SetUpRecovery => Icon::KeyRound,
+                        _ => Icon::ShieldCheck,
+                    },
+                    18.,
+                    palette.brand,
+                ))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .text_xs()
+                        .t_small()
                         .text_color(palette.foreground)
                         .child(text),
                 )
@@ -1051,19 +1084,28 @@ impl SecurityPanel {
         let unlocking = recovery == RecoveryTask::Unlocking;
         let can_use_device = encryption.is_some_and(|s| s.device == DeviceTrust::Unverified);
         let chat = self.chat.clone();
+        let invalid = error.is_some();
         let body = div()
             .flex()
             .flex_col()
             .gap_3()
-            .child(text_field(
+            .child(text_field_with(
                 "recovery-key-field",
                 "Recovery key or passphrase",
                 &self.key_input,
+                None,
+                invalid,
                 palette,
                 window,
                 cx,
             ))
-            .children(error.map(|e| div().text_sm().text_color(palette.destructive).child(e)))
+            .children(error.map(|e| {
+                div()
+                    .mt(px(-4.))
+                    .t_small()
+                    .text_color(palette.destructive)
+                    .child(e)
+            }))
             .child(
                 button(
                     "unlock",
@@ -1072,28 +1114,49 @@ impl SecurityPanel {
                     palette,
                     cx.listener(|this, _, _, cx| this.unlock(cx)),
                 )
+                .h(px(40.))
                 .disabled(unlocking),
             )
             .when(can_use_device, |d| {
                 d.child(
                     div()
-                        .text_xs()
-                        .text_color(palette.muted_foreground)
                         .flex()
-                        .justify_center()
-                        .child("or"),
+                        .items_center()
+                        .gap_3()
+                        .child(div().flex_1().h(px(1.)).bg(palette.border))
+                        .child(
+                            div()
+                                .t_meta()
+                                .text_color(palette.muted_foreground)
+                                .child("or"),
+                        )
+                        .child(div().flex_1().h(px(1.)).bg(palette.border)),
                 )
-                .child(button(
-                    "verify-with-device",
-                    "Verify with another device",
-                    ButtonKind::Secondary,
-                    palette,
-                    move |_, _, cx| {
-                        chat.update(cx, |chat, cx| chat.start_verification(&id, cx));
-                    },
-                ))
+                .child(
+                    icon_label_button(
+                        "verify-with-device",
+                        Icon::MonitorSmartphone,
+                        "Verify with another device",
+                        ButtonKind::Outline,
+                        palette,
+                        move |_, _, cx| {
+                            chat.update(cx, |chat, cx| chat.start_verification(&id, cx));
+                        },
+                    )
+                    .h(px(40.)),
+                )
             })
-            .child(
+            .into_any_element();
+        card(
+            palette,
+            "Verify this device",
+            "Encrypted messages can only be read on devices you trust. Enter the recovery key \
+             you saved when you set up encryption, or verify with a device that is \
+             already signed in, by QR code or emojis.",
+            Some(body),
+            vec![
+                // On the left, away from Cancel: the way out when nothing
+                // above works.
                 button(
                     "lost-key",
                     "Lost your recovery key?",
@@ -1104,17 +1167,11 @@ impl SecurityPanel {
                         cx.notify();
                     }),
                 )
-                .disabled(unlocking),
-            )
-            .into_any_element();
-        card(
-            palette,
-            "Verify this device",
-            "Encrypted messages can only be read on devices you trust. Enter the recovery key \
-             you saved when you set up encryption, or verify with a device that is \
-             already signed in, by QR code or emojis.",
-            Some(body),
-            vec![
+                .text_color(palette.brand)
+                .px_2()
+                .mr_auto()
+                .disabled(unlocking)
+                .into_any_element(),
                 button(
                     "unlock-cancel",
                     "Cancel",
@@ -1236,20 +1293,55 @@ impl SecurityPanel {
 impl Render for SecurityPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::get(cx);
-        let Some(account) = self.dialog_account(self.chat.read(cx)) else {
-            return div().into_any_element();
-        };
-        let id = account.id.clone();
-        let dialog = if let Some(stage) = account.verification.clone() {
-            let peer = account.verification_with.clone();
-            self.render_verification(&id, &stage, &peer, &palette, cx)
-        } else {
-            match account.recovery.clone() {
-                RecoveryTask::NewKey(key) => self.render_new_key(&id, &key, &palette, cx),
-                recovery => {
-                    self.render_unlock(id, recovery, account.encryption, &palette, window, cx)
+        let current = self.dialog_account(self.chat.read(cx)).map(|account| {
+            let id = account.id.clone();
+            if let Some(stage) = account.verification.clone() {
+                Shown::Verification {
+                    account: id,
+                    stage,
+                    peer: account.verification_with.clone(),
+                }
+            } else {
+                match account.recovery.clone() {
+                    RecoveryTask::NewKey(key) => Shown::NewKey { account: id, key },
+                    recovery => Shown::Unlock {
+                        account: id,
+                        recovery,
+                        encryption: account.encryption,
+                    },
                 }
             }
+        });
+        let closing = current.is_none();
+        let Some(shown) = crate::motion::presence(
+            "security-dialog",
+            !closing,
+            Duration::from_millis(200),
+            window,
+            cx,
+        ) else {
+            // Gone: forget it, a one-time recovery key included.
+            self.last_shown = None;
+            return div().into_any_element();
+        };
+        if current.is_some() {
+            self.last_shown = current;
+        }
+        let Some(showing) = self.last_shown.clone() else {
+            return div().into_any_element();
+        };
+        let dialog = match showing {
+            Shown::Verification {
+                account,
+                stage,
+                peer,
+            } => self.render_verification(&account, &stage, &peer, &palette, cx),
+            Shown::NewKey { account, key } => self.render_new_key(&account, &key, &palette, cx),
+            Shown::Unlock {
+                account,
+                recovery,
+                encryption,
+            } => self.render_unlock(account, recovery, encryption, &palette, window, cx),
         };
         div()
             .id("security-overlay")
@@ -1260,9 +1352,19 @@ impl Render for SecurityPanel {
             .justify_center()
             .p_4()
             .pb(px(16. + self.hooks.keyboard_height()))
-            .bg(gpui::black().opacity(0.5))
-            .occlude()
-            .child(dialog)
+            .bg(gpui::black().opacity(0.5 * shown))
+            .when(!closing, |d| d.occlude())
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .top(px(8. * (1. - shown)))
+                    .opacity(shown)
+                    .child(dialog)
+                    .children(crate::motion::inert(closing)),
+            )
             .into_any_element()
     }
 }
@@ -1321,14 +1423,13 @@ fn card(
         .shadow_lg()
         .child(
             div()
-                .text_lg()
-                .font_weight(FontWeight::SEMIBOLD)
+                .t_title()
                 .text_color(palette.foreground)
                 .child(title.into()),
         )
         .child(
             div()
-                .text_sm()
+                .t_small()
                 .text_color(palette.muted_foreground)
                 .child(text.into()),
         )
@@ -1338,6 +1439,7 @@ fn card(
                 .flex()
                 .flex_wrap()
                 .justify_end()
+                .items_center()
                 .gap_2()
                 .children(buttons),
         )

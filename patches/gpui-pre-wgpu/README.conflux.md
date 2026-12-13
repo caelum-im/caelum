@@ -1,0 +1,15 @@
+# gpui-pre-wgpu 0.3.12, patched for Conflux
+
+Upstream: <https://crates.io/crates/gpui-pre-wgpu> (Apache-2.0). The workspace
+uses this copy through `[patch.crates-io]`; it must stay at the version the
+other GPUI crates pin.
+
+The patch lets an emoji font be a font fallback. `load_family` skips every
+face without a glyph for `m`, so that the editor can measure with it, and the
+fallback chain loads its families through the same function. Emoji fonts have
+no `m`, so "Noto Color Emoji" never joined the chain. Text then fell back to
+cosmic-text's list, which tries DejaVu Sans first: it draws the common smileys
+as black outlines. The check now applies only to the primary font
+(`cosmic_text_system.rs`, the `primary` argument of `load_family`).
+
+Drop this patch when upstream skips the check for fallbacks.

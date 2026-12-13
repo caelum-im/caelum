@@ -23,6 +23,7 @@ use gpui::{
 use super::ConfluxApp;
 use crate::PlaybackStatus;
 use crate::icons::{Icon, icon};
+use crate::motion::HoverFadeExt as _;
 use crate::theme::Palette;
 use crate::widgets::icon_button_in;
 
@@ -565,6 +566,14 @@ impl ConfluxApp {
         let id = message.id.clone();
         let mime = self.audio_mime(message);
         let tap = message.clone();
+        let palette = crate::theme::Palette::get(cx);
+        // A filled button: the brand colour on others' messages, and white
+        // on the user's own, which are already in the brand colour.
+        let (button_bg, button_fg, played_bar) = if message.own {
+            (fg, palette.primary, fg)
+        } else {
+            (palette.primary, palette.primary_foreground, palette.brand)
+        };
         let button = div()
             .id(gpui::ElementId::Name(format!("play-{}", message.id).into()))
             .flex()
@@ -573,10 +582,16 @@ impl ConfluxApp {
             .justify_center()
             .size(px(36.))
             .rounded_full()
-            .bg(fg.opacity(0.15))
+            .hover_fade(
+                button_bg,
+                if sendable {
+                    button_bg.opacity(0.88)
+                } else {
+                    button_bg
+                },
+            )
             .when(sendable, |d| {
                 d.cursor_pointer()
-                    .hover(move |s| s.bg(fg.opacity(0.25)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle_play(&tap, cx);
                         cx.stop_propagation();
@@ -591,7 +606,7 @@ impl ConfluxApp {
                     Icon::Play
                 },
                 16.,
-                fg,
+                button_fg,
             ));
         let shown = bars(&attachment.waveform, BARS);
         let mut wave = div()
@@ -627,7 +642,13 @@ impl ConfluxApp {
                             .w(px(3.))
                             .h(relative(0.15 + 0.85 * level))
                             .rounded_full()
-                            .bg(if lit { fg } else { fg.opacity(0.4) }),
+                            .bg(if lit {
+                                played_bar
+                            } else if current.is_some() {
+                                fg.opacity(0.3)
+                            } else {
+                                fg.opacity(0.6)
+                            }),
                     ),
             );
         }
@@ -743,8 +764,7 @@ impl ConfluxApp {
                 )
                 .size(px(40.))
                 .rounded_full()
-                .bg(palette.primary)
-                .hover(move |s| s.bg(send_hover)),
+                .colors(palette.primary, send_hover),
             )
             .into_any_element()
     }

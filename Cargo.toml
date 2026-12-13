@@ -74,3 +74,5 @@ debug = false
 ndk-context = { path = "patches/ndk-context" }
 # Streams left for the server to resume: see patches/tokio-xmpp/README.conflux.md.
 tokio-xmpp = { path = "patches/tokio-xmpp" }
+# Emoji fonts as font fallbacks: see patches/gpui-pre-wgpu/README.conflux.md.
+gpui-pre-wgpu = { path = "patches/gpui-pre-wgpu" }

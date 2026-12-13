@@ -24,6 +24,7 @@ fn main() -> anyhow::Result<()> {
         .with_assets(conflux_ui::Assets)
         .run(move |cx| {
             conflux_ui::init(cx);
+            follow_reduced_motion(cx);
             if let Err(e) = conflux_ui::open_main_window(storage, hooks(), false, cx) {
                 log::error!("cannot open window: {e:#}");
                 cx.quit();
@@ -47,4 +48,27 @@ fn hooks() -> conflux_ui::PlatformHooks {
         hooks.notification_opened = Some(opened);
     }
     hooks
+}
+
+/// Keeps animations still when the desktop turns them off: GNOME's
+/// `enable-animations`, which other desktops built on GTK follow too.
+fn follow_reduced_motion(cx: &mut gpui::App) {
+    if !cfg!(any(target_os = "linux", target_os = "freebsd")) {
+        return;
+    }
+    let asked = cx.background_executor().spawn(async {
+        std::process::Command::new("gsettings")
+            .args(["get", "org.gnome.desktop.interface", "enable-animations"])
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .is_some_and(|out| String::from_utf8_lossy(&out.stdout).trim() == "false")
+    });
+    cx.spawn(async move |cx| {
+        if asked.await {
+            log::info!("the desktop turned animations off");
+            cx.update(|cx| cx.set_reduce_motion(true));
+        }
+    })
+    .detach();
 }

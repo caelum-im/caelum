@@ -75,6 +75,9 @@ pub struct Account {
     /// The last members found to mention: in which conversation, for what
     /// the user typed, and who.
     pub member_matches: Option<(ConversationId, String, Vec<Member>)>,
+    /// Everyone in open group conversations, once listed for their
+    /// details.
+    pub members: HashMap<ConversationId, Vec<Member>>,
     /// The account's own picture, by its key.
     pub avatar: Option<String>,
     /// Pictures of conversations and people, by key.
@@ -275,7 +278,15 @@ pub struct ChatState {
     pub search: Option<Search>,
     /// What links show, by account, conversation and link.
     link_previews: HashMap<(AccountId, ConversationId, String), LinkPreview>,
+    /// Recent emojis and the skin tone, kept on this device.
+    emoji_prefs: EmojiPrefs,
     _pump: Task<()>,
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct EmojiPrefs {
+    recent: Vec<String>,
+    tone: Option<u8>,
 }
 
 impl EventEmitter<ChatEvent> for ChatState {}
@@ -310,6 +321,10 @@ impl ChatState {
             }
         });
         let drafts = crate::drafts::Drafts::load(storage.root().join("drafts.json"));
+        let emoji_prefs = std::fs::read(storage.root().join("emoji.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
         let mut state = Self {
             runtime,
             storage,
@@ -332,6 +347,7 @@ impl ChatState {
             space_rooms: None,
             search: None,
             link_previews: HashMap::new(),
+            emoji_prefs,
             _pump: pump,
         };
         for stored in state.storage.load_accounts() {
@@ -489,6 +505,7 @@ impl ChatState {
             details: HashMap::new(),
             identity_changes: HashMap::new(),
             member_matches: None,
+            members: HashMap::new(),
             avatar: None,
             avatars: HashMap::new(),
             spaces: Vec::new(),
@@ -634,10 +651,15 @@ impl ChatState {
             .space
             .as_ref()
             .and_then(|id| account?.spaces.iter().find(|s| &s.id == id));
-        account
-            .into_iter()
-            .flat_map(|a| a.conversations.items())
-            .filter(move |c| space.is_none_or(|s| s.rooms.contains(&c.id)))
+        let in_space = move |c: &&Conversation| space.is_none_or(|s| s.rooms.contains(&c.id));
+        let items = account.map_or(&[][..], |a| a.conversations.items());
+        // Invitations and contact requests wait for an answer at the top.
+        let request = |c: &&Conversation| c.invite.is_some() || c.contact_request;
+        items
+            .iter()
+            .filter(in_space)
+            .filter(request)
+            .chain(items.iter().filter(in_space).filter(move |c| !request(c)))
     }
 
     /// Shows only the conversations of `space`, or all with `None`.
@@ -930,6 +952,56 @@ impl ChatState {
                 Some(conversation) == self.active_conversation.as_ref() && found_for == query
             })
             .map_or(&[], |(_, _, members)| members.as_slice())
+    }
+
+    /// Asks for everyone in the open conversation, for its details.
+    pub fn list_members(&mut self) {
+        self.send_to_open(BackendCommand::ListMembers);
+    }
+
+    /// Everyone in the open conversation, once listed.
+    pub fn open_members(&self) -> Option<&[Member]> {
+        let conversation = self.active_conversation.as_ref()?;
+        self.active()?.members.get(conversation).map(Vec::as_slice)
+    }
+
+    /// The emojis the user picked lately, most recent first.
+    pub fn recent_emoji(&self) -> &[String] {
+        &self.emoji_prefs.recent
+    }
+
+    /// The skin tone the user picked for emojis that have them, if any:
+    /// 1 (light) to 5 (dark).
+    pub fn skin_tone(&self) -> Option<u8> {
+        self.emoji_prefs.tone
+    }
+
+    pub fn set_skin_tone(&mut self, tone: Option<u8>, cx: &mut Context<Self>) {
+        self.emoji_prefs.tone = tone;
+        self.save_emoji_prefs();
+        cx.notify();
+    }
+
+    /// Puts `emoji` first among the recent ones.
+    pub fn used_emoji(&mut self, emoji: &str) {
+        const KEPT: usize = 24;
+        let recent = &mut self.emoji_prefs.recent;
+        recent.retain(|e| e != emoji);
+        recent.insert(0, emoji.to_owned());
+        recent.truncate(KEPT);
+        self.save_emoji_prefs();
+    }
+
+    fn save_emoji_prefs(&self) {
+        let path = self.storage.root().join("emoji.json");
+        match serde_json::to_vec(&self.emoji_prefs) {
+            Ok(bytes) => {
+                if let Err(e) = std::fs::write(&path, bytes) {
+                    log::warn!("could not save {}: {e}", path.display());
+                }
+            }
+            Err(e) => log::warn!("could not encode the emoji choices: {e}"),
+        }
     }
 
     pub fn send_file(&mut self, path: PathBuf) {
@@ -1268,6 +1340,11 @@ impl ChatState {
         let Some(conversation) = self.active_conversation.clone() else {
             return;
         };
+        self.answer_invite_for(conversation, accept);
+    }
+
+    /// Joins or declines the invitation to `conversation`, from the list.
+    pub fn answer_invite_for(&mut self, conversation: ConversationId, accept: bool) {
         if let Some(account) = self.active() {
             account.send(BackendCommand::AnswerInvite {
                 conversation,
@@ -1342,6 +1419,11 @@ impl ChatState {
         let Some(conversation) = self.active_conversation.clone() else {
             return;
         };
+        self.answer_contact_request_for(conversation, accept);
+    }
+
+    /// Accepts or declines `conversation`'s contact request, from the list.
+    pub fn answer_contact_request_for(&mut self, conversation: ConversationId, accept: bool) {
         if let Some(account) = self.active() {
             account.send(BackendCommand::AnswerContactRequest {
                 conversation,
@@ -1625,6 +1707,7 @@ impl ChatState {
             details: HashMap::new(),
             identity_changes: HashMap::new(),
             member_matches: None,
+            members: HashMap::new(),
             avatar: None,
             avatars: HashMap::new(),
             spaces: Vec::new(),
@@ -1900,6 +1983,12 @@ impl ChatState {
                 query,
                 members,
             } => account.member_matches = Some((conversation, query, members)),
+            BackendEvent::Members {
+                conversation,
+                members,
+            } => {
+                account.members.insert(conversation, members);
+            }
             BackendEvent::LoggedOut => self.remove_account(&id, cx),
             BackendEvent::Avatar { key, result } => {
                 let avatar = match result.map(|bytes| Preview::decode(&bytes)) {

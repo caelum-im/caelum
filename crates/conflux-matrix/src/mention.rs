@@ -41,6 +41,32 @@ impl Session {
         });
         Ok(())
     }
+
+    /// Answers `ListMembers` with the room's joined and invited members,
+    /// the user first, then by name.
+    pub(crate) async fn list_members(&self, conversation: ConversationId) -> Result<()> {
+        let room = self.room(&conversation)?;
+        let own = self.client.user_id();
+        let mut members: Vec<(bool, String, Member)> = room
+            .members(RoomMemberships::JOIN | RoomMemberships::INVITE)
+            .await
+            .context("listing the room's members")?
+            .into_iter()
+            .map(|m| {
+                let member = Member {
+                    id: m.user_id().to_string(),
+                    name: m.name().to_owned(),
+                };
+                (Some(m.user_id()) != own, member.name.to_lowercase(), member)
+            })
+            .collect();
+        members.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        self.ctx.events.send(BackendEvent::Members {
+            conversation,
+            members: members.into_iter().map(|(_, _, m)| m).collect(),
+        });
+        Ok(())
+    }
 }
 
 /// A text message from the composer's Markdown. It always says whom it

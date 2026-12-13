@@ -69,6 +69,10 @@ mod android {
             .run(move |cx: &mut App| {
                 conflux_ui::init(cx);
                 use_night_mode(cx);
+                if animations_off() {
+                    log::info!("the system turned animations off");
+                    cx.set_reduce_motion(true);
+                }
                 conflux_ui::observe_theme(color_system_bars, cx);
                 if let Err(e) = conflux_ui::open_main_window(storage, hooks(), true, cx) {
                     log::error!("cannot open window: {e:#}");
@@ -109,6 +113,54 @@ mod android {
             },
             cx,
         );
+    }
+
+    /// Whether the system turned animations off ("Remove animations" in
+    /// Accessibility, or the animator scale in Developer options).
+    fn animations_off() -> bool {
+        use ::jni::objects::JValue;
+
+        let scale = jni::with_env(|env| {
+            let activity = jni::activity(env)?;
+            let resolver = env
+                .call_method(
+                    &activity,
+                    ::jni::jni_str!("getContentResolver"),
+                    ::jni::jni_sig!("()Landroid/content/ContentResolver;"),
+                    &[],
+                )
+                .and_then(|value| value.l())
+                .map_err(|e| {
+                    env.exception_clear();
+                    e.to_string()
+                })?;
+            let settings = jni::find_app_class(env, "android.provider.Settings$Global")?;
+            let name = env
+                .new_string("animator_duration_scale")
+                .map_err(|e| e.to_string())?;
+            env.call_static_method(
+                &settings,
+                ::jni::jni_str!("getFloat"),
+                ::jni::jni_sig!("(Landroid/content/ContentResolver;Ljava/lang/String;F)F"),
+                &[
+                    JValue::Object(&resolver),
+                    JValue::Object(&name),
+                    JValue::Float(1.0),
+                ],
+            )
+            .and_then(|value| value.f())
+            .map_err(|e| {
+                env.exception_clear();
+                e.to_string()
+            })
+        });
+        match scale {
+            Ok(scale) => scale == 0.0,
+            Err(e) => {
+                log::warn!("reading the animation scale: {e}");
+                false
+            }
+        }
     }
 
     /// Paints the status and navigation bars in the theme's background, with

@@ -1,17 +1,67 @@
 //! Searching the open conversation, in place of its timeline.
 
+use std::ops::Range;
+use std::time::Duration;
+
 use conflux_core::{Conversation, Message};
 use gpui::{
-    AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _,
+    AnyElement, Context, Focusable as _, FontWeight, HighlightStyle, InteractiveElement as _,
+    IntoElement, ParentElement as _, StatefulInteractiveElement as _, Styled as _, StyledText,
+    Window, div, prelude::FluentBuilder as _, px,
 };
-use gpui_base::Button;
+use gpui_base::input::Input;
+use gpui_base::{Button, InputBase};
 
 use super::{ConfluxApp, format_day, format_time};
-use crate::icons::Icon;
+use crate::icons::{Icon, icon};
+use crate::motion::HoverFadeExt as _;
 use crate::state::Search;
-use crate::theme::Palette;
-use crate::widgets::{ButtonKind, button, icon_button, text_field};
+use crate::theme::{Palette, Type as _};
+use crate::widgets::{ButtonKind, button, empty_state, icon_button, icon_button_in};
+
+/// How long after the last keystroke the search runs.
+const SEARCH_PAUSE: Duration = Duration::from_millis(350);
+
+/// Where the words of `query` occur in `text`, ignoring case, merged and in
+/// order.
+pub(super) fn match_ranges(text: &str, query: &str) -> Vec<Range<usize>> {
+    let lower = text.to_lowercase();
+    // Lowercasing can change byte lengths outside ASCII; only highlight when
+    // the offsets still line up.
+    if lower.len() != text.len() {
+        return Vec::new();
+    }
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    for word in query.split_whitespace().map(str::to_lowercase) {
+        if word.is_empty() {
+            continue;
+        }
+        let mut from = 0;
+        while let Some(at) = lower[from..].find(&word) {
+            let start = from + at;
+            let end = start + word.len();
+            if text.is_char_boundary(start) && text.is_char_boundary(end) {
+                ranges.push(start..end);
+            }
+            from = end;
+        }
+    }
+    ranges.sort_by_key(|r| r.start);
+    let mut merged: Vec<Range<usize>> = Vec::new();
+    for range in ranges {
+        match merged.last_mut() {
+            // Words found next to each other read as one phrase.
+            Some(last)
+                if range.start <= last.end
+                    || text[last.end..range.start].chars().all(char::is_whitespace) =>
+            {
+                last.end = last.end.max(range.end)
+            }
+            _ => merged.push(range),
+        }
+    }
+    merged
+}
 
 impl ConfluxApp {
     /// Shows the search of the open conversation, its field focused.
@@ -34,6 +84,25 @@ impl ConfluxApp {
     pub(super) fn submit_search(&mut self, cx: &mut Context<Self>) {
         let query = self.search_input.read(cx).value().to_string();
         self.chat.update(cx, |chat, cx| chat.search(query, cx));
+    }
+
+    /// Searches a moment after the user stops typing.
+    pub(super) fn search_typed(&mut self, cx: &mut Context<Self>) {
+        self.search_debounce = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SEARCH_PAUSE).await;
+            let _ = this.update(cx, |this, cx| {
+                this.search_debounce = None;
+                this.submit_search(cx);
+            });
+        }));
+    }
+
+    /// Loads older messages, then searches again, for a server that only
+    /// lets the loaded messages be searched.
+    fn search_further_back(&mut self, cx: &mut Context<Self>) {
+        self.search_reload = true;
+        self.chat.update(cx, |chat, cx| chat.load_older(cx));
+        cx.notify();
     }
 
     /// Back to the timeline at a message found, if it is loaded.
@@ -69,6 +138,32 @@ impl ConfluxApp {
         cx: &Context<Self>,
     ) -> AnyElement {
         let hover = palette.accent;
+        let mark = HighlightStyle {
+            background_color: Some(
+                palette
+                    .primary
+                    .opacity(if palette.dark { 0.55 } else { 0.18 }),
+            ),
+            font_weight: Some(FontWeight::SEMIBOLD),
+            ..Default::default()
+        };
+        let at_start = self
+            .chat
+            .read(cx)
+            .active_timeline()
+            .is_none_or(|t| t.at_start);
+        let loading_older = self
+            .chat
+            .read(cx)
+            .active_timeline()
+            .is_some_and(|t| t.loading_older);
+        let focused = self
+            .search_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        let ring = palette.ring;
+        let has_query = !self.search_input.read(cx).value().trim().is_empty();
         let results = search
             .messages
             .iter()
@@ -86,7 +181,7 @@ impl ConfluxApp {
                     .border_b_1()
                     .border_color(palette.border)
                     .cursor_pointer()
-                    .hover(move |s| s.bg(hover))
+                    .hover_fade(gpui::transparent_black(), hover)
                     .on_click(cx.listener(move |this, _, _, cx| this.show_found(&tap, cx)))
                     .child(
                         div()
@@ -97,7 +192,7 @@ impl ConfluxApp {
                                 div()
                                     .flex_1()
                                     .truncate()
-                                    .text_sm()
+                                    .t_small()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(palette.sender(&message.sender_id))
                                     .child(message.sender_name.clone()),
@@ -105,7 +200,7 @@ impl ConfluxApp {
                             .child(
                                 div()
                                     .flex_none()
-                                    .text_xs()
+                                    .t_meta()
                                     .text_color(palette.muted_foreground)
                                     .child(format!(
                                         "{}, {}",
@@ -115,11 +210,13 @@ impl ConfluxApp {
                             ),
                     )
                     .child(
-                        div()
-                            .w_full()
-                            .text_sm()
-                            .line_clamp(3)
-                            .child(message.body.clone()),
+                        div().w_full().t_small().line_clamp(3).child(
+                            StyledText::new(message.body.clone()).with_highlights(
+                                match_ranges(&message.body, &search.query)
+                                    .into_iter()
+                                    .map(|range| (range, mark)),
+                            ),
+                        ),
                     )
             })
             .collect::<Vec<_>>();
@@ -147,21 +244,52 @@ impl ConfluxApp {
                         palette,
                         cx.listener(|this, _, _, cx| this.close_search(cx)),
                     ))
-                    .child(div().flex_1().min_w_0().child(text_field(
-                        "search-field",
-                        format!("Search {}", conversation.name),
-                        &self.search_input,
-                        palette,
-                        window,
-                        cx,
-                    )))
-                    .child(button(
-                        "search-submit",
-                        "Search",
-                        ButtonKind::Primary,
-                        palette,
-                        cx.listener(|this, _, _, cx| this.submit_search(cx)),
-                    )),
+                    .child(
+                        InputBase::new("search-field")
+                            .accessibility_label(format!("Search {}", conversation.name))
+                            .focused(focused)
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .h(px(40.))
+                            .px_3()
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(palette.input)
+                            .bg(palette.background)
+                            .text_color(palette.foreground)
+                            .t_body()
+                            .styles(move |s| s.focused(move |f| f.border_color(ring)))
+                            .child(icon(Icon::Search, 16., palette.muted_foreground))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.search_input)),
+                            )
+                            .when(has_query, |d| {
+                                d.child(
+                                    icon_button_in(
+                                        "search-clear",
+                                        Icon::X,
+                                        14.,
+                                        palette.muted_foreground,
+                                        "Clear",
+                                        palette,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.search_input.update(cx, |input, cx| {
+                                                input.set_value("", window, cx)
+                                            });
+                                            this.search_debounce = None;
+                                            this.submit_search(cx);
+                                        }),
+                                    )
+                                    .size(px(24.)),
+                                )
+                            }),
+                    ),
             )
             .child(
                 div()
@@ -172,12 +300,41 @@ impl ConfluxApp {
                     .when_some(search.note.clone().filter(|_| searched), |d, note| {
                         d.child(
                             div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
                                 .px_3()
                                 .py_2()
-                                .text_xs()
-                                .text_color(palette.muted_foreground)
                                 .bg(palette.muted)
-                                .child(note),
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(200.))
+                                        .t_meta()
+                                        .text_color(palette.muted_foreground)
+                                        .child(note),
+                                )
+                                .when(!at_start, |d| {
+                                    d.child(
+                                        button(
+                                            "search-older",
+                                            if loading_older || self.search_reload {
+                                                "Loading older messages…"
+                                            } else {
+                                                "Search older messages"
+                                            },
+                                            ButtonKind::Secondary,
+                                            palette,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.search_further_back(cx)
+                                            }),
+                                        )
+                                        .disabled(loading_older || self.search_reload)
+                                        .bg(palette.background)
+                                        .h(px(32.)),
+                                    )
+                                }),
                         )
                     })
                     .children(results)
@@ -185,6 +342,7 @@ impl ConfluxApp {
                         d.child(
                             div()
                                 .p_4()
+                                .t_small()
                                 .text_color(palette.muted_foreground)
                                 .child("Searching…"),
                         )
@@ -200,24 +358,43 @@ impl ConfluxApp {
                     .when(
                         searched && search.messages.is_empty() && search.error.is_none(),
                         |d| {
-                            d.child(
-                                div()
-                                    .p_4()
-                                    .text_color(palette.muted_foreground)
-                                    .child("No messages match."),
-                            )
+                            d.child(div().flex().justify_center().pt_10().child(empty_state(
+                                Icon::SearchX,
+                                "No messages match",
+                                format!(
+                                    "Nothing in {} says “{}”.",
+                                    conversation.name, search.query
+                                ),
+                                Vec::new(),
+                                palette,
+                            )))
                         },
                     )
                     .when(search.query.is_empty() && !search.loading, |d| {
-                        d.child(
-                            div()
-                                .p_4()
-                                .text_sm()
-                                .text_color(palette.muted_foreground)
-                                .child("Find messages in this conversation by their words."),
-                        )
+                        d.child(div().flex().justify_center().pt_10().child(empty_state(
+                            Icon::Search,
+                            format!("Search {}", conversation.name),
+                            "Results show as you type. Choose one to see it in the conversation.",
+                            Vec::new(),
+                            palette,
+                        )))
                     }),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::match_ranges;
+
+    #[test]
+    fn match_ranges_find_every_word_ignoring_case() {
+        assert_eq!(
+            match_ranges("Text layout fixes for the layout", "LAYOUT text"),
+            vec![0..11, 26..32]
+        );
+        assert!(match_ranges("nothing here", "absent").is_empty());
+        assert!(match_ranges("anything", "  ").is_empty());
     }
 }

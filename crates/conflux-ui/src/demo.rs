@@ -209,6 +209,37 @@ pub fn search_results(query: &str) -> BackendEvent {
     }
 }
 
+/// The design review room's topic and what the user may change, and who is
+/// in it, as the backend reports them when its details open.
+pub fn design_details() -> Vec<BackendEvent> {
+    let conversation = ConversationId("!design:example.org".into());
+    let member = |id: &str, name: &str| conflux_core::Member {
+        id: id.into(),
+        name: name.into(),
+    };
+    vec![
+        BackendEvent::Details(conflux_core::ConversationDetails {
+            conversation: conversation.clone(),
+            topic: Some("Screens before they ship".into()),
+            can_rename: true,
+            can_set_topic: true,
+            can_invite: true,
+            can_remove: false,
+        }),
+        BackendEvent::Members {
+            conversation,
+            members: vec![
+                member("@me:example.org", "Me"),
+                member("@ana:example.org", "Ana"),
+                member("@kofi:example.org", "Kofi"),
+                member("@lee:example.org", "Lee"),
+                member("@mira:example.org", "Mira"),
+                member("@sam:example.org", "Sam"),
+            ],
+        },
+    ]
+}
+
 /// Adds a Matrix and an XMPP account. Returns the conversation to open.
 /// The direct chat with Ana, a verified Matrix user.
 pub fn ana() -> Conversation {

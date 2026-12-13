@@ -11,8 +11,9 @@ use gpui_base::Button;
 
 use super::{ConfluxApp, action_chip};
 use crate::icons::{Icon, icon};
+use crate::motion::HoverFadeExt as _;
 use crate::state::{LinkPreview, message_link};
-use crate::theme::Palette;
+use crate::theme::{Palette, Type as _};
 
 /// The answers a vote for `answer` leaves chosen: only it in a poll of one
 /// choice; otherwise the user's choices with it added or taken away, up
@@ -72,9 +73,16 @@ impl ConfluxApp {
             .rounded(px(8.))
             .border_1()
             .border_color(if chosen { fg } else { fg.opacity(0.3) })
+            .hover_fade(
+                gpui::transparent_black(),
+                if poll.ended {
+                    gpui::transparent_black()
+                } else {
+                    fg.opacity(0.1)
+                },
+            )
             .when(!poll.ended, |d| {
                 d.cursor_pointer()
-                    .hover(move |s| s.bg(fg.opacity(0.1)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.chat
                             .update(cx, |chat, _| chat.vote(id.clone(), votes.clone()));
@@ -99,7 +107,8 @@ impl ConfluxApp {
                     .child(
                         div()
                             .flex_1()
-                            .text_sm()
+                            .min_w_0()
+                            .t_small()
                             .when(winner, |d| d.font_weight(FontWeight::SEMIBOLD))
                             .child(answer.text.clone()),
                     )
@@ -114,13 +123,13 @@ impl ConfluxApp {
                         .w_full()
                         .rounded_full()
                         .bg(fg.opacity(0.2))
-                        .child(
-                            div()
-                                .h_full()
-                                .w(relative(share))
-                                .rounded_full()
-                                .bg(if winner { palette.read_receipt() } else { fg }),
-                        ),
+                        .child(div().h_full().w(relative(share)).rounded_full().bg(
+                            match (winner, message.own) {
+                                (true, false) => palette.brand,
+                                (true, true) => fg,
+                                (false, _) => fg.opacity(0.55),
+                            },
+                        )),
                 )
             })
         });
@@ -148,18 +157,21 @@ impl ConfluxApp {
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(icon(Icon::ChartBar, 14., fg))
+                    .items_start()
+                    .gap_2()
+                    .w_full()
+                    .child(div().pt(px(3.)).child(icon(Icon::ChartBar, 14., fg)))
                     .child(
                         div()
-                            .text_sm()
+                            .flex_1()
+                            .min_w_0()
+                            .t_body()
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(poll.question.clone()),
                     ),
             )
             .children(answers)
-            .child(div().text_xs().opacity(0.75).child(footer))
+            .child(div().t_meta().opacity(0.75).child(footer))
             .when(message.own && !poll.ended, |d| {
                 d.child(
                     div().flex().child(
@@ -273,11 +285,10 @@ impl ConfluxApp {
                             .px_2()
                             .h(px(26.))
                             .rounded_full()
-                            .bg(palette.background)
                             .text_xs()
                             .text_color(palette.foreground)
                             .cursor_pointer()
-                            .hover(move |s| s.bg(hover))
+                            .hover_fade(palette.background, hover)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.chat
                                     .update(cx, |chat, _| chat.show_link_preview(url.clone()));

@@ -48,6 +48,12 @@ enum Security {
     Search,
     /// Not a prompt: the rooms of a space, to join.
     SpaceRooms,
+    /// Not a prompt: a room's details beside it.
+    RoomInfo,
+    /// Not a prompt: the open room's menu.
+    RoomMenu,
+    /// Not a prompt: the conversation switcher.
+    Switcher,
 }
 
 const SHOTS: &[Shot] = &[
@@ -186,6 +192,33 @@ const SHOTS: &[Shot] = &[
         open: false,
         security: Security::SpaceRooms,
     },
+    Shot {
+        name: "room-info",
+        width: 1100.,
+        height: 700.,
+        dark: false,
+        demo: true,
+        open: true,
+        security: Security::RoomInfo,
+    },
+    Shot {
+        name: "phone-room-menu",
+        width: 390.,
+        height: 800.,
+        dark: false,
+        demo: true,
+        open: true,
+        security: Security::RoomMenu,
+    },
+    Shot {
+        name: "switcher",
+        width: 1100.,
+        height: 700.,
+        dark: true,
+        demo: true,
+        open: true,
+        security: Security::Switcher,
+    },
 ];
 
 /// Canned events for a shot's encryption prompt.
@@ -197,7 +230,9 @@ fn security_events(security: Security) -> Vec<BackendEvent> {
         | Security::Room
         | Security::EmojiPicker
         | Security::Search
-        | Security::SpaceRooms => vec![],
+        | Security::SpaceRooms
+        | Security::Switcher => vec![],
+        Security::RoomInfo | Security::RoomMenu => conflux_ui::demo::design_details(),
         Security::Unlock => vec![
             status(DeviceTrust::Unverified, RecoveryStatus::Incomplete),
             BackendEvent::RecoveryFailed("That recovery key or passphrase is not correct.".into()),
@@ -263,7 +298,13 @@ fn main() -> anyhow::Result<()> {
             .unwrap_or_else(|| "screenshots".into()),
     );
     std::fs::create_dir_all(&out)?;
-    for shot in SHOTS {
+    // `SHOTS=phone-chat,desktop-light` takes only those.
+    let only = std::env::var("SHOTS").ok();
+    let wanted = |name: &str| {
+        only.as_deref()
+            .is_none_or(|only| only.split(',').any(|n| n.trim() == name))
+    };
+    for shot in SHOTS.iter().filter(|shot| wanted(shot.name)) {
         let text_system = Arc::new(gpui_wgpu::CosmicTextSystem::new("Noto Sans"));
         let mut cx =
             HeadlessAppContext::with_platform(text_system, Arc::new(conflux_ui::Assets), || {
@@ -273,6 +314,8 @@ fn main() -> anyhow::Result<()> {
         let storage = Storage::new(data.path(), false)?;
         cx.update(|cx| {
             conflux_ui::init(cx);
+            // One frame is taken: animations show where they end.
+            cx.set_reduce_motion(true);
             conflux_ui::set_appearance(
                 if shot.dark {
                     WindowAppearance::Dark
@@ -319,6 +362,19 @@ fn main() -> anyhow::Result<()> {
                 chat.update(cx, |chat, cx| {
                     chat.demo_event(Protocol::Matrix, results, cx)
                 });
+            }
+            if shot.security == Security::RoomInfo {
+                view.update(cx, |view, cx| view.demo_details(window, cx));
+                for event in conflux_ui::demo::design_details() {
+                    chat.update(cx, |chat, cx| chat.demo_event(Protocol::Matrix, event, cx));
+                }
+            }
+            if shot.security == Security::RoomMenu {
+                let at = gpui::point(px(shot.width - 24.), px(30.));
+                view.update(cx, |view, cx| view.demo_room_menu(at, cx));
+            }
+            if shot.security == Security::Switcher {
+                view.update(cx, |view, cx| view.demo_switcher(window, cx));
             }
             if shot.security == Security::SpaceRooms {
                 chat.update(cx, |chat, cx| {

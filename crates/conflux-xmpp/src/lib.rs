@@ -1906,6 +1906,9 @@ impl Session {
             } => {
                 self.find_members(conversation, query);
             }
+            BackendCommand::ListMembers(conversation) => {
+                self.list_members(conversation);
+            }
             BackendCommand::AnswerContactRequest {
                 conversation,
                 accept,

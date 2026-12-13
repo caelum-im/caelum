@@ -10,8 +10,9 @@ use gpui_base::Button;
 
 use super::ConfluxApp;
 use crate::icons::{Icon, icon};
+use crate::motion::HoverFadeExt as _;
 use crate::state::{Account, SpaceRooms};
-use crate::theme::Palette;
+use crate::theme::{Palette, Type as _};
 use crate::widgets::{ButtonKind, avatar_or_image, button, icon_button};
 
 impl ConfluxApp {
@@ -47,16 +48,19 @@ impl ConfluxApp {
                 .h(px(30.))
                 .rounded_full()
                 .border_1()
-                .border_color(if on { palette.primary } else { palette.border })
-                .bg(if on {
-                    palette.accent
-                } else {
-                    palette.background
-                })
-                .text_sm()
+                .border_color(if on { palette.brand } else { palette.border })
+                .t_small()
+                .when(on, |d| d.font_weight(FontWeight::MEDIUM))
                 .text_color(palette.foreground)
                 .cursor_pointer()
-                .hover(move |s| s.bg(hover))
+                .hover_fade(
+                    if on {
+                        palette.brand_wash
+                    } else {
+                        palette.background
+                    },
+                    hover,
+                )
                 .children(image)
                 .child(div().max_w(px(140.)).truncate().child(label))
         };
@@ -90,23 +94,27 @@ impl ConfluxApp {
         );
         for space in &top_level {
             row = row.child(space_chip(space));
-        }
-        let inner = parent.map(|parent| {
-            let mut inner = div()
-                .id("subspaces")
-                .flex()
-                .gap_1()
-                .overflow_x_scroll()
-                .pl_2();
+            if parent.is_none_or(|p| p.id != space.id) {
+                continue;
+            }
+            // Inside the chosen space, right after it on the same row: its
+            // own spaces and a way to see all its rooms.
+            row = row.child(div().flex().flex_none().items_center().child(icon(
+                Icon::ChevronRight,
+                14.,
+                palette.muted_foreground,
+            )));
             // A space inside two others is listed under each.
             let mut seen = std::collections::HashSet::new();
-            for space in account.spaces.iter().filter(|s| {
-                s.level > 0 && parent.rooms.contains(&s.id) && seen.insert(s.id.clone())
-            }) {
-                inner = inner.child(space_chip(space));
+            for inner in account
+                .spaces
+                .iter()
+                .filter(|s| s.level > 0 && space.rooms.contains(&s.id) && seen.insert(s.id.clone()))
+            {
+                row = row.child(space_chip(inner));
             }
-            let browsed = chosen.cloned().unwrap_or_else(|| parent.id.clone());
-            inner.child(
+            let browsed = chosen.cloned().unwrap_or_else(|| space.id.clone());
+            row = row.child(
                 chip(
                     "space-browse".into(),
                     "All rooms".into(),
@@ -118,17 +126,9 @@ impl ConfluxApp {
                     this.chat
                         .update(cx, |chat, cx| chat.browse_space(space, cx));
                 })),
-            )
-        });
-        Some(
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(row)
-                .children(inner)
-                .into_any_element(),
-        )
+            );
+        }
+        Some(row.into_any_element())
     }
 
     /// The rooms of a space, joined or not, in place of the conversation
@@ -166,9 +166,17 @@ impl ConfluxApp {
                     .py_2()
                     .border_b_1()
                     .border_color(palette.border)
+                    .hover_fade(
+                        gpui::transparent_black(),
+                        if joined && !room.space {
+                            hover
+                        } else {
+                            gpui::transparent_black()
+                        },
+                    )
                     .when(joined && !room.space, |d| {
                         let id = id.clone();
-                        d.cursor_pointer().hover(move |s| s.bg(hover)).on_click(
+                        d.cursor_pointer().on_click(
                             cx.listener(move |this, _, _, cx| {
                                 this.open_conversation(id.clone(), cx)
                             }),

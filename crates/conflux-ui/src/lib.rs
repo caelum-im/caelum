@@ -12,6 +12,7 @@ pub mod ime;
 mod keys;
 mod login;
 mod mention;
+mod motion;
 mod security;
 mod state;
 mod theme;
@@ -256,6 +257,7 @@ pub fn observe_theme(f: impl Fn(bool, gpui::Rgba) + 'static, cx: &mut App) {
 /// Global setup; call once before opening windows.
 pub fn init(cx: &mut App) {
     gpui_base::init(cx);
+    app::bind_keys(cx);
     theme::apply(cx.window_appearance(), cx);
     theme::apply_ui_font(cx);
 }

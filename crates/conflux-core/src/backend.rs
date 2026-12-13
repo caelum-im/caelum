@@ -140,6 +140,12 @@ pub enum BackendEvent {
         query: String,
         members: Vec<Member>,
     },
+    /// The answer to `ListMembers`: everyone in a group conversation, the
+    /// user included, by name.
+    Members {
+        conversation: ConversationId,
+        members: Vec<Member>,
+    },
     /// Something to tell the user about, as the account's notification
     /// settings decide. The UI shows it unless the conversation is in front.
     Notify(Notification),
@@ -211,6 +217,9 @@ pub enum BackendCommand {
         conversation: ConversationId,
         query: String,
     },
+    /// Everyone in a group conversation, for its details; answered by
+    /// `Members`.
+    ListMembers(ConversationId),
     /// Add the user's reaction `key` to a message, or remove it if present.
     ToggleReaction {
         conversation: ConversationId,

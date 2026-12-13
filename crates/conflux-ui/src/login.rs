@@ -1,17 +1,27 @@
 //! The sign-in form for a new Matrix or XMPP account.
 
+use std::sync::Arc;
+
 use conflux_core::{LoginRequest, Protocol};
 use gpui::{
-    AnyElement, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
-    div, prelude::FluentBuilder as _, px,
+    AnyElement, AppContext as _, Context, Entity, FontWeight, Image, ImageFormat,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, img,
+    prelude::FluentBuilder as _, px,
 };
 use gpui_base::input::{InputEvent, InputState};
 
 use crate::PlatformHooks;
+use crate::icons::Icon;
+use crate::motion::HoverFadeExt as _;
 use crate::state::{ChatEvent, ChatState};
-use crate::theme::Palette;
-use crate::widgets::{ButtonKind, button, selectable, text_field};
+use crate::theme::{Palette, Type as _};
+use crate::widgets::{
+    ButtonKind, button, icon_button_in, icon_label_button, selectable, text_field, text_field_with,
+};
+
+/// Conflux's mark: a Matrix and an XMPP speech bubble.
+const LOGO: &[u8] = include_bytes!("../assets/logo.svg");
 
 pub struct LoginView {
     chat: Entity<ChatState>,
@@ -25,6 +35,11 @@ pub struct LoginView {
     browser_url: Option<String>,
     hooks: PlatformHooks,
     error: Option<String>,
+    /// Whether the server field shows when it is not needed.
+    show_server: bool,
+    /// Whether the password shows as typed rather than as dots.
+    password_shown: bool,
+    logo: Arc<Image>,
     /// Whether a "Cancel" button is shown (accounts already exist).
     pub can_cancel: bool,
     pub cancelled: bool,
@@ -90,8 +105,11 @@ impl LoginView {
                 input,
                 window,
                 |this, _, event: &InputEvent, window, cx| {
-                    if let InputEvent::PressEnter { .. } = event {
-                        this.submit(window, cx);
+                    match event {
+                        InputEvent::PressEnter { .. } => this.submit(window, cx),
+                        // Whether the server is needed follows what is typed.
+                        InputEvent::Change => cx.notify(),
+                        _ => {}
                     }
                 },
             ));
@@ -107,6 +125,9 @@ impl LoginView {
             browser_url: None,
             hooks,
             error: None,
+            show_server: false,
+            password_shown: false,
+            logo: Arc::new(Image::from_bytes(ImageFormat::Svg, LOGO.to_vec())),
             can_cancel: false,
             cancelled: false,
             _subscriptions: subscriptions,
@@ -125,6 +146,9 @@ impl LoginView {
         self.qr_login = false;
         self.browser_url = None;
         self.cancelled = false;
+        self.password_shown = false;
+        self.password
+            .update(cx, |input, cx| input.set_masked(true, window, cx));
         cx.notify();
     }
 
@@ -141,12 +165,10 @@ impl LoginView {
 
     fn set_protocol(&mut self, protocol: Protocol, window: &mut Window, cx: &mut Context<Self>) {
         self.protocol = protocol;
+        self.show_server = false;
         let (user, server) = match protocol {
-            Protocol::Matrix => (
-                "@you:matrix.org or you",
-                "matrix.org (optional with a full ID)",
-            ),
-            Protocol::Xmpp => ("you@example.org", "Host[:port] or xmpps://host[:port]"),
+            Protocol::Matrix => ("@you:matrix.org", "matrix.org"),
+            Protocol::Xmpp => ("you@example.org", "host[:port] or xmpps://host[:port]"),
         };
         self.user
             .update(cx, |s, cx| s.set_placeholder(user, window, cx));
@@ -205,7 +227,8 @@ impl LoginView {
         let server = self.server.read(cx).value().trim().to_string();
         let password = self.password.read(cx).value().to_string();
         if browser && user.is_empty() && server.is_empty() {
-            self.error = Some("Enter your homeserver, or your full user ID.".into());
+            self.error = Some("Enter your full user ID, or your homeserver.".into());
+            self.show_server = true;
             cx.notify();
             return;
         }
@@ -251,12 +274,7 @@ impl Render for LoginView {
                 .justify_center()
                 .gap_4()
                 .text_color(palette.foreground)
-                .child(
-                    div()
-                        .text_xl()
-                        .font_weight(FontWeight::BOLD)
-                        .child("Sign in with a QR code"),
-                )
+                .child(div().t_heading().child("Sign in with a QR code"))
                 .child(div().max_w(px(360.)).text_center().child(status))
                 .child(button(
                     "qr-login-cancel",
@@ -287,13 +305,78 @@ impl Render for LoginView {
             .selected(selected)
             .flex_1()
         };
-        let server_label = match protocol {
-            Protocol::Matrix => "Homeserver",
-            Protocol::Xmpp => "Server",
+        let user_text = self.user.read(cx).value().trim().to_owned();
+        let server_text = self.server.read(cx).value().trim().to_owned();
+        // A Matrix user name without its server needs the homeserver; with a
+        // full ID, and on XMPP, the server is found from the address.
+        let bare_name =
+            protocol == Protocol::Matrix && !user_text.is_empty() && !user_text.contains(':');
+        let show_server = bare_name || self.show_server || !server_text.is_empty();
+        let (server_label, server_hint) = match protocol {
+            Protocol::Matrix => (
+                "Homeserver",
+                (!bare_name).then_some("Only needed when your ID doesn't find it."),
+            ),
+            Protocol::Xmpp => (
+                "Connect to host",
+                Some("Only needed when your server's DNS doesn't name its host."),
+            ),
         };
         let user_label = match protocol {
             Protocol::Matrix => "User ID",
-            Protocol::Xmpp => "JID",
+            Protocol::Xmpp => "Address (JID)",
+        };
+        let masked = !self.password_shown;
+        let eye = icon_button_in(
+            "login-reveal",
+            if masked { Icon::Eye } else { Icon::EyeOff },
+            16.,
+            palette.muted_foreground,
+            if masked {
+                "Show the password"
+            } else {
+                "Hide the password"
+            },
+            &palette,
+            cx.listener(|this, _, window, cx| {
+                this.password_shown = !this.password_shown;
+                let masked = !this.password_shown;
+                this.password
+                    .update(cx, |input, cx| input.set_masked(masked, window, cx));
+                cx.notify();
+            }),
+        )
+        .size(px(32.))
+        .into_any_element();
+        let link = |id: &'static str, label: &'static str| {
+            let hover = palette.accent;
+            gpui_base::Button::new(id)
+                .accessibility_label(label)
+                .self_start()
+                .px_1()
+                .h(px(28.))
+                .rounded(px(6.))
+                .t_small()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette.brand)
+                .cursor_pointer()
+                .hover_fade(gpui::transparent_black(), hover)
+                .child(label)
+        };
+        let other_ways = protocol == Protocol::Matrix;
+        let divider = |palette: &Palette| {
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(div().flex_1().h(px(1.)).bg(palette.border))
+                .child(
+                    div()
+                        .t_meta()
+                        .text_color(palette.muted_foreground)
+                        .child("or"),
+                )
+                .child(div().flex_1().h(px(1.)).bg(palette.border))
         };
 
         div()
@@ -326,16 +409,16 @@ impl Render for LoginView {
                                     .flex()
                                     .flex_col()
                                     .gap_1()
+                                    .child(img(self.logo.clone()).w(px(56.)).h(px(48.)).mb_3())
                                     .child(
                                         div()
-                                            .text_xl()
-                                            .font_weight(FontWeight::BOLD)
+                                            .t_heading()
                                             .text_color(palette.foreground)
                                             .child("Sign in to Conflux"),
                                     )
                                     .child(
                                         div()
-                                            .text_sm()
+                                            .t_small()
                                             .text_color(palette.muted_foreground)
                                             .child("Add a Matrix or XMPP account."),
                                     ),
@@ -358,22 +441,59 @@ impl Render for LoginView {
                                 window,
                                 cx,
                             ))
-                            .child(text_field(
-                                "login-server",
-                                server_label,
-                                &self.server,
-                                &palette,
-                                window,
-                                cx,
-                            ))
-                            .child(text_field(
+                            .when(show_server, |d| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(text_field(
+                                            "login-server",
+                                            server_label,
+                                            &self.server,
+                                            &palette,
+                                            window,
+                                            cx,
+                                        ))
+                                        .when_some(server_hint, |d, hint| {
+                                            d.child(
+                                                div()
+                                                    .t_meta()
+                                                    .text_color(palette.muted_foreground)
+                                                    .child(hint),
+                                            )
+                                        }),
+                                )
+                            })
+                            .child(text_field_with(
                                 "login-password",
                                 "Password",
                                 &self.password,
+                                Some(eye),
+                                false,
                                 &palette,
                                 window,
                                 cx,
                             ))
+                            .when(!show_server, |d| {
+                                d.child(
+                                    link(
+                                        "login-show-server",
+                                        match protocol {
+                                            Protocol::Matrix => "Use another homeserver",
+                                            Protocol::Xmpp => "Connect to a specific host",
+                                        },
+                                    )
+                                    .mt(px(-8.))
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| {
+                                            this.show_server = true;
+                                            this.server.update(cx, |s, cx| s.focus(window, cx));
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                            })
                             .when_some(self.error.clone(), |d, error| {
                                 d.child(
                                     selectable("login-error", error)
@@ -381,7 +501,7 @@ impl Render for LoginView {
                                         .rounded(px(8.))
                                         .bg(palette.destructive.opacity(0.12))
                                         .text_color(palette.destructive)
-                                        .text_sm(),
+                                        .t_small(),
                                 )
                             })
                             .child(
@@ -393,7 +513,7 @@ impl Render for LoginView {
                                             button(
                                                 "login-cancel",
                                                 "Cancel",
-                                                ButtonKind::Secondary,
+                                                ButtonKind::Outline,
                                                 &palette,
                                                 cx.listener(|this, _, _, cx| {
                                                     this.cancel_pending(cx);
@@ -401,6 +521,7 @@ impl Render for LoginView {
                                                     cx.notify();
                                                 }),
                                             )
+                                            .h(px(40.))
                                             .flex_1(),
                                         )
                                     })
@@ -419,35 +540,45 @@ impl Render for LoginView {
                                             }),
                                         )
                                         .disabled(self.pending)
+                                        .h(px(40.))
                                         .flex_1(),
                                     ),
                             )
-                            .when(
-                                protocol == Protocol::Matrix && self.hooks.qr_scanner.is_some(),
-                                |d| {
-                                    d.child(
-                                        button(
-                                            "login-qr",
-                                            "Sign in with a QR code",
-                                            ButtonKind::Secondary,
+                            .when(other_ways, |d| {
+                                d.child(divider(&palette))
+                                    .child(
+                                        icon_label_button(
+                                            "login-browser",
+                                            Icon::Globe,
+                                            "Continue in the browser",
+                                            ButtonKind::Outline,
                                             &palette,
-                                            cx.listener(|this, _, _, cx| this.scan_login(cx)),
+                                            cx.listener(|this, _, _, cx| this.sign_in(true, cx)),
                                         )
+                                        .h(px(40.))
                                         .disabled(self.pending),
                                     )
-                                },
-                            )
-                            .when(protocol == Protocol::Matrix, |d| {
-                                d.child(
-                                    button(
-                                        "login-browser",
-                                        "Sign in with the browser",
-                                        ButtonKind::Ghost,
-                                        &palette,
-                                        cx.listener(|this, _, _, cx| this.sign_in(true, cx)),
+                                    .when(self.hooks.qr_scanner.is_some(), |d| {
+                                        d.child(
+                                            icon_label_button(
+                                                "login-qr",
+                                                Icon::QrCode,
+                                                "Scan a QR code",
+                                                ButtonKind::Outline,
+                                                &palette,
+                                                cx.listener(|this, _, _, cx| this.scan_login(cx)),
+                                            )
+                                            .h(px(40.))
+                                            .disabled(self.pending),
+                                        )
+                                    })
+                                    .child(
+                                        div().t_meta().text_color(palette.muted_foreground).child(
+                                            "The browser is how homeservers with single \
+                                                 sign-on, or that use their own account page, \
+                                                 let you in.",
+                                        ),
                                     )
-                                    .disabled(self.pending),
-                                )
                             }),
                     ),
             )

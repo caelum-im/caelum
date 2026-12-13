@@ -14,33 +14,76 @@ use conflux_core::{
     ReplyPreview, ThreadSummary, format_size, group_fingerprint,
 };
 use gpui::{
-    AnyElement, AppContext as _, Context, Entity, FollowMode, FontWeight, Hsla,
-    InteractiveElement as _, IntoElement, ListAlignment, ListState, ObjectFit, ParentElement as _,
-    PathPromptOptions, Pixels, Render, StatefulInteractiveElement as _, Styled as _,
-    StyledImage as _, Subscription, Task, Window, div, img, list, prelude::FluentBuilder as _, px,
-    relative, size,
+    AnyElement, AppContext as _, Context, Entity, FocusHandle, Focusable as _, FollowMode,
+    FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyBinding, ListAlignment, ListState,
+    ObjectFit, ParentElement as _, PathPromptOptions, Pixels, Point, Render,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription, Task, Window,
+    div, img, list, prelude::FluentBuilder as _, px, relative, size,
 };
-use gpui_base::input::{InputEvent, InputState, TextareaState};
-use gpui_base::{Button, v_virtual_list};
+use gpui_base::input::{Input, InputEvent, InputState, TextareaState};
+use gpui_base::{Button, InputBase, v_virtual_list};
 
 use crate::PlatformHooks;
 use crate::icons::{Icon, icon};
 use crate::ime::Field;
 use crate::login::LoginView;
 use crate::mention;
+use crate::motion::HoverFadeExt as _;
 use crate::security::SecurityPanel;
 use crate::state::{ChatEvent, ChatState, Connection, Preview};
-use crate::theme::Palette;
+use crate::theme::{Palette, Type as _};
 use crate::widgets::{
-    ButtonKind, avatar, avatar_or_image, badge, button, composer_field, icon_button,
-    icon_button_in, on_text_click, selectable, text_field, with_status_dot,
+    ButtonKind, Tone, avatar, avatar_or_image, badge, button, composer_field, empty_state,
+    icon_button, icon_button_in, notice, on_text_click, selectable, text_field, with_status_dot,
+    with_tooltip,
 };
+
+gpui::actions!(
+    conflux,
+    [
+        /// Find a conversation by name and open it.
+        QuickSwitch,
+        /// Open the conversation below the open one in the list.
+        NextConversation,
+        /// Open the conversation above the open one in the list.
+        PreviousConversation,
+        /// Close the topmost panel, picker or dialog.
+        Dismiss,
+    ]
+);
+
+/// The keyboard shortcuts of the main window.
+pub fn bind_keys(cx: &mut gpui::App) {
+    let context = Some("ConfluxApp");
+    cx.bind_keys([
+        KeyBinding::new("ctrl-k", QuickSwitch, context),
+        KeyBinding::new("cmd-k", QuickSwitch, context),
+        KeyBinding::new("alt-down", NextConversation, context),
+        KeyBinding::new("alt-up", PreviousConversation, context),
+        KeyBinding::new("ctrl-tab", NextConversation, context),
+        KeyBinding::new("ctrl-shift-tab", PreviousConversation, context),
+        KeyBinding::new("escape", Dismiss, context),
+    ]);
+}
+
+/// Which floating menu is open.
+#[derive(Clone, Copy, PartialEq)]
+enum MenuKind {
+    /// The account's actions, and on phones the other accounts.
+    Account,
+    /// Ways to start a conversation.
+    NewChat,
+    /// The open conversation's actions.
+    Room,
+}
 
 /// Windows narrower than this use the stacked phone layout.
 const WIDE_LAYOUT: f32 = 720.;
 const RAIL_WIDTH: f32 = 64.;
 const SIDEBAR_WIDTH: f32 = 300.;
-const CONVERSATION_ROW: f32 = 64.;
+const CONVERSATION_ROW: f32 = 68.;
+/// A row that waits for an answer, with its Accept and Decline buttons.
+const REQUEST_ROW: f32 = 112.;
 /// Whether Enter sends in the composer. Phones follow the mobile convention:
 /// Enter starts a new line and the Send button sends.
 const ENTER_SENDS: bool = !cfg!(target_os = "android");
@@ -72,7 +115,9 @@ enum AddBox {
 
 mod content;
 mod emoji;
+mod info;
 mod media;
+mod overlays;
 mod search;
 mod spaces;
 
@@ -156,9 +201,41 @@ pub struct ConfluxApp {
     /// The emoji picker's search field, and the rows it shows.
     emoji_input: Entity<InputState>,
     emoji_rows: Rc<Vec<emoji::EmojiRow>>,
+    /// The open menu, and where it was asked for.
+    menu: Option<(MenuKind, Point<Pixels>)>,
+    /// The menu last open, shown while it fades away.
+    menu_last: Option<(MenuKind, Point<Pixels>)>,
+    /// When the phone list came back from a conversation, to slide it in.
+    list_returned: Option<std::time::Instant>,
+    /// Whether the last frame showed a conversation on a phone.
+    showed_chat: bool,
+    /// Messages that arrived while the conversation was open, and when.
+    arrived: HashMap<String, std::time::Instant>,
+    /// Narrows the conversation list to names containing its text.
+    list_filter: Entity<InputState>,
+    /// The quick switcher is showing, and which of its matches is chosen.
+    switcher: bool,
+    switcher_input: Entity<InputState>,
+    switcher_ix: usize,
+    /// The encryption panel asks to confirm turning encryption off.
+    confirm_encryption_off: bool,
+    /// The encryption panel lists every device.
+    show_devices: bool,
+    /// The details panel lists every member, not just the first.
+    all_members: bool,
+    /// Searches again once older messages have loaded.
+    search_reload: bool,
+    /// Searches a moment after the user stops typing.
+    search_debounce: Option<Task<()>>,
+    /// The emoji picker's list, to jump to a group.
+    emoji_scroll: gpui_base::VirtualListScrollHandle,
+    /// Receives key bindings when nothing inside has focus.
+    focus: FocusHandle,
     /// Ids of the messages the list currently shows, to compute splices.
     shown: Vec<Message>,
     timeline: ListState,
+    /// The conversation list's last order, so rows can move to new places.
+    reorder: std::cell::RefCell<crate::motion::Reorder<conflux_core::ConversationId>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -191,6 +268,9 @@ impl ConfluxApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("friend@example.org"));
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Words to find"));
         let emoji_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search emoji"));
+        let list_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Search chats"));
+        let switcher_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Go to a conversation"));
         hooks.bind_input(&composer, Field::Prose, window, cx);
         for input in [
             &create_name_input,
@@ -198,6 +278,8 @@ impl ConfluxApp {
             &topic_input,
             &search_input,
             &emoji_input,
+            &list_filter,
+            &switcher_input,
         ] {
             hooks.bind_input(input, Field::Prose, window, cx);
         }
@@ -307,7 +389,14 @@ impl ConfluxApp {
                     if chat.active_account.as_ref() == Some(account)
                         && chat.active_conversation.as_ref() == Some(conversation)
                     {
+                        let research = this.search_reload
+                            && chat.search.is_some()
+                            && chat.active_timeline().is_some_and(|t| !t.loading_older);
                         this.sync_timeline(cx);
+                        if research {
+                            this.search_reload = false;
+                            this.submit_search(cx);
+                        }
                     }
                 }
                 ChatEvent::PreviewChanged(account, conversation, message_id) => {
@@ -455,11 +544,34 @@ impl ConfluxApp {
                     }
                 },
             ),
-            cx.subscribe(&search_input, |this, _, event: &InputEvent, cx| {
-                if let InputEvent::PressEnter { .. } = event {
-                    this.submit_search(cx);
+            cx.subscribe(
+                &search_input,
+                |this, _, event: &InputEvent, cx| match event {
+                    InputEvent::PressEnter { .. } => {
+                        this.search_debounce = None;
+                        this.submit_search(cx);
+                    }
+                    InputEvent::Change => this.search_typed(cx),
+                    _ => {}
+                },
+            ),
+            cx.subscribe(&list_filter, |_, _, event: &InputEvent, cx| {
+                if let InputEvent::Change = event {
+                    cx.notify();
                 }
             }),
+            cx.subscribe_in(
+                &switcher_input,
+                window,
+                |this, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::PressEnter { .. } => this.switcher_open_chosen(window, cx),
+                    InputEvent::Change => {
+                        this.switcher_ix = 0;
+                        cx.notify();
+                    }
+                    _ => {}
+                },
+            ),
             cx.subscribe(&emoji_input, |this, _, event: &InputEvent, cx| {
                 if let InputEvent::Change = event {
                     this.emoji_query_changed(cx);
@@ -485,6 +597,11 @@ impl ConfluxApp {
         cx.background_executor()
             .spawn(async move { media::prune(&old_media) })
             .detach();
+        // A conversation open from the start gets its draft and placeholder
+        // too.
+        cx.defer_in(window, |this: &mut Self, window, cx| {
+            this.follow_composer(window, cx)
+        });
 
         Self {
             chat,
@@ -526,8 +643,25 @@ impl ConfluxApp {
             emoji: None,
             emoji_input,
             emoji_rows: Rc::new(Vec::new()),
+            menu: None,
+            menu_last: None,
+            list_returned: None,
+            showed_chat: false,
+            arrived: HashMap::new(),
+            list_filter,
+            switcher: false,
+            switcher_input,
+            switcher_ix: 0,
+            confirm_encryption_off: false,
+            show_devices: false,
+            all_members: false,
+            search_reload: false,
+            search_debounce: None,
+            emoji_scroll: gpui_base::VirtualListScrollHandle::new(),
+            focus: cx.focus_handle(),
             shown: Vec::new(),
             timeline,
+            reorder: Default::default(),
             _subscriptions: subscriptions,
         }
     }
@@ -544,6 +678,16 @@ impl ConfluxApp {
         let (start, end_old, end_new) = changed_range(&self.shown, &messages);
         if start != end_old || start != end_new {
             self.timeline.splice(start..end_old, end_new - start);
+        }
+        // Messages added at the end of the open conversation arrive with a
+        // little motion; a first load or older history just appears.
+        let now = cx.background_executor().now();
+        self.arrived
+            .retain(|_, at| now.saturating_duration_since(*at) < crate::motion::ARRIVE);
+        if !self.shown.is_empty() && start == self.shown.len() && end_old == start {
+            for message in &messages[start..end_new] {
+                self.arrived.insert(message.id.clone(), now);
+            }
         }
         self.shown = messages;
         cx.notify();
@@ -593,6 +737,25 @@ impl ConfluxApp {
             input.set_value(query.to_owned(), window, cx)
         });
         self.submit_search(cx);
+    }
+
+    /// Opens the details of the open conversation.
+    #[cfg(feature = "demo")]
+    pub fn demo_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_details(window, cx);
+    }
+
+    /// Opens the open conversation's menu, as if its button were clicked at
+    /// `at`.
+    #[cfg(feature = "demo")]
+    pub fn demo_room_menu(&mut self, at: gpui::Point<Pixels>, cx: &mut Context<Self>) {
+        self.toggle_menu(MenuKind::Room, at, cx);
+    }
+
+    /// Opens the conversation switcher.
+    #[cfg(feature = "demo")]
+    pub fn demo_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_switcher(window, cx);
     }
 
     /// Opens the "verify this device" dialog for the active account.
@@ -652,10 +815,15 @@ impl ConfluxApp {
         self.show_notify = false;
         self.show_details = false;
         self.confirm_remove = false;
+        self.confirm_encryption_off = false;
+        self.show_devices = false;
+        self.all_members = false;
+        self.search_reload = false;
         self.typing_idle = None;
         self.mention_at = None;
         self.mentions.clear();
         self.emoji = None;
+        self.menu = None;
     }
 
     fn back_target(&self, cx: &gpui::App) -> Option<BackTarget> {
@@ -815,6 +983,22 @@ impl ConfluxApp {
             .to_owned();
         self.composer_target = target;
         self.set_composer(restored, window, cx);
+        // The empty composer says where the message goes.
+        let hint = {
+            let chat = self.chat.read(cx);
+            let name = chat
+                .active()
+                .zip(chat.active_conversation.as_ref())
+                .and_then(|(account, id)| account.conversations.get(id))
+                .map(|c| c.name.clone());
+            match (chat.thread.is_some(), name) {
+                (true, _) => "Reply in the thread".to_owned(),
+                (false, Some(name)) if !name.is_empty() => format!("Message {name}"),
+                _ => "Message".to_owned(),
+            }
+        };
+        self.composer
+            .update(cx, |s, cx| s.set_placeholder(hint, window, cx));
         cx.notify();
     }
 
@@ -1186,9 +1370,22 @@ impl ConfluxApp {
     fn toggle_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_details = !self.show_details;
         self.confirm_remove = false;
+        self.confirm_leave = false;
+        self.all_members = false;
         if self.show_details {
             self.show_security = false;
             self.show_notify = false;
+            self.emoji = None;
+            let group = {
+                let chat = self.chat.read(cx);
+                chat.active()
+                    .zip(chat.active_conversation.as_ref())
+                    .and_then(|(account, id)| account.conversations.get(id))
+                    .is_some_and(|c| c.kind == ConversationKind::Group && c.invite.is_none())
+            };
+            if group {
+                self.chat.update(cx, |chat, _| chat.list_members());
+            }
             let chat = self.chat.read(cx);
             let name = chat
                 .active()
@@ -1266,14 +1463,15 @@ impl ConfluxApp {
             let id = account.id.clone();
             let selected = active.as_ref() == Some(&account.id);
             let protocol = account.protocol;
-            let ring = palette.primary;
-            // The status dot is a sibling of the button rather than its child:
+            let unread = !selected && account.conversations.items().iter().any(|c| c.unread > 0);
+            let label = format!("{} · {}", protocol.label(), account.user_id);
+            // The badges are siblings of the button rather than its children:
             // GPUI paints an element's border after its children, so the
-            // selection ring would otherwise draw over the dot.
+            // selection ring would otherwise draw over them.
             rail = rail.child(
                 div()
                     .relative()
-                    .child(
+                    .child(with_tooltip(
                         Button::new(gpui::ElementId::Name(format!("acct-{}", account.id).into()))
                             .accessibility_label(format!(
                                 "{} account {}",
@@ -1284,7 +1482,7 @@ impl ConfluxApp {
                             .rounded_full()
                             .border_2()
                             .border_color(if selected {
-                                ring
+                                palette.ring
                             } else {
                                 gpui::transparent_black()
                             })
@@ -1299,39 +1497,71 @@ impl ConfluxApp {
                             }))
                             .child(avatar_or_image(
                                 account.avatar_image(account.avatar.as_deref()),
-                                &account.user_id,
+                                &account.id.0,
                                 &account.user_id,
                                 40.,
                                 palette,
                             )),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .bottom_0()
-                            .right_0()
-                            .size(px(14.))
-                            .rounded_full()
-                            .border_2()
-                            .border_color(palette.muted)
-                            .bg(palette.protocol(protocol)),
-                    ),
+                        label,
+                    ))
+                    .child(protocol_badge(protocol, 18., palette.muted, palette))
+                    .when(unread, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .right_0()
+                                .size(px(12.))
+                                .rounded_full()
+                                .border_2()
+                                .border_color(palette.muted)
+                                .bg(palette.primary),
+                        )
+                    }),
             );
         }
+        let hover = palette.accent;
         rail.child(
             icon_button_in(
                 "add-account",
                 Icon::Plus,
-                22.,
-                palette.foreground,
+                20.,
+                palette.muted_foreground,
                 "Add account",
                 palette,
                 cx.listener(|this, _, window, cx| this.start_adding_account(window, cx)),
             )
             .size(px(44.))
             .rounded_full()
-            .bg(palette.background),
+            .border_1()
+            .border_color(palette.border)
+            .colors(gpui::transparent_black(), hover),
         )
+    }
+
+    /// The conversations the list shows: the account's or a space's,
+    /// requests first, narrowed to what the search field holds.
+    fn shown_conversations(&self, cx: &gpui::App) -> Vec<conflux_core::ConversationId> {
+        let query = self.list_filter.read(cx).value().trim().to_lowercase();
+        self.chat
+            .read(cx)
+            .listed()
+            .filter(|c| {
+                query.is_empty()
+                    || c.name.to_lowercase().contains(&query)
+                    || c.id.0.to_lowercase().contains(&query)
+            })
+            .map(|c| c.id.clone())
+            .collect()
+    }
+
+    /// Opens `kind`'s menu where the user clicked, or closes it.
+    fn toggle_menu(&mut self, kind: MenuKind, at: Point<Pixels>, cx: &mut Context<Self>) {
+        self.menu = match self.menu {
+            Some((open, _)) if open == kind => None,
+            _ => Some((kind, at)),
+        };
+        cx.notify();
     }
 
     fn render_sidebar(
@@ -1341,7 +1571,8 @@ impl ConfluxApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let strip = narrow.then(|| self.render_account_strip(palette, cx).into_any_element());
+        let shown = Rc::new(self.shown_conversations(cx));
+        let filtering = !self.list_filter.read(cx).value().trim().is_empty();
         let chat = self.chat.read(cx);
         let Some(account) = chat.active() else {
             return div().into_any_element();
@@ -1353,20 +1584,302 @@ impl ConfluxApp {
             Connection::Offline(reason) => format!("Offline: {reason}"),
         };
         let offline = matches!(account.connection, Connection::Offline(_));
-        let count = chat.listed().count();
+        let total = chat.listed().count();
         let filtered = chat.space.is_some();
         let space_filter = self.render_space_filter(account, chat.space.as_ref(), palette, cx);
         let space_rooms = chat
             .space_rooms
             .as_ref()
             .map(|listing| self.render_space_rooms(account, listing, palette, cx));
-        let sizes = Rc::new(vec![size(px(SIDEBAR_WIDTH), px(CONVERSATION_ROW)); count]);
+        let sizes = Rc::new(
+            shown
+                .iter()
+                .map(|id| {
+                    let request = account
+                        .conversations
+                        .get(id)
+                        .is_some_and(|c| c.invite.is_some() || c.contact_request);
+                    size(
+                        px(SIDEBAR_WIDTH),
+                        px(if request {
+                            REQUEST_ROW
+                        } else {
+                            CONVERSATION_ROW
+                        }),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+        {
+            // Filtering, or switching account or space, lists other rows:
+            // that is not a reorder.
+            use std::hash::{Hash as _, Hasher as _};
+            let mut context = std::collections::hash_map::DefaultHasher::new();
+            account.id.hash(&mut context);
+            chat.space.hash(&mut context);
+            self.list_filter.read(cx).value().trim().hash(&mut context);
+            let heights: Vec<Pixels> = sizes.iter().map(|s| s.height).collect();
+            self.reorder.borrow_mut().update(
+                &shown,
+                &heights,
+                context.finish(),
+                cx.background_executor().now(),
+            );
+        }
         let protocol = account.protocol;
         let user_id = account.user_id.clone();
         let entity = cx.entity();
         let security = SecurityPanel::banner(&self.security, account, palette, cx);
+        let account_avatar = avatar_or_image(
+            account.avatar_image(account.avatar.as_deref()),
+            &account.id.0,
+            &account.user_id,
+            36.,
+            palette,
+        );
+        let field_ring = palette.ring;
+        let filter_focused = self
+            .list_filter
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+
+        let header_row =
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .when(narrow, |d| {
+                    d.child(
+                        Button::new("account-switch")
+                            .accessibility_label(format!("Accounts: {user_id}"))
+                            .relative()
+                            .rounded_full()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
+                                this.toggle_menu(MenuKind::Account, event.position(), cx)
+                            }))
+                            .child(account_avatar)
+                            .child(protocol_badge(protocol, 16., palette.surface, palette)),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            selectable("account-id", user_id.clone())
+                                .truncate()
+                                .t_name()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.foreground),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .min_w_0()
+                                .t_meta()
+                                .child(div().flex_none().size(px(8.)).rounded_full().bg(
+                                    if offline {
+                                        palette.destructive
+                                    } else {
+                                        palette.protocol(protocol)
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_color(if offline {
+                                            palette.destructive
+                                        } else {
+                                            palette.muted_foreground
+                                        })
+                                        .child(format!("{} · {status}", protocol.label())),
+                                ),
+                        ),
+                )
+                .when(!narrow, |d| {
+                    d.child(icon_button(
+                        "new-chat",
+                        Icon::SquarePen,
+                        "New conversation",
+                        palette,
+                        cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
+                            this.toggle_menu(MenuKind::NewChat, event.position(), cx)
+                        }),
+                    ))
+                })
+                .child(icon_button(
+                    "account-menu",
+                    Icon::EllipsisVertical,
+                    "Account menu",
+                    palette,
+                    cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
+                        this.toggle_menu(MenuKind::Account, event.position(), cx)
+                    }),
+                ));
+
+        let filter = (total > 0 && space_rooms.is_none()).then(|| {
+            InputBase::new("list-filter")
+                .accessibility_label("Search chats")
+                .focused(filter_focused)
+                .flex()
+                .items_center()
+                .gap_2()
+                .h(px(36.))
+                .px_3()
+                .rounded(px(10.))
+                .border_1()
+                .border_color(palette.muted)
+                .bg(palette.muted)
+                .text_color(palette.foreground)
+                .t_small()
+                .styles(move |s| s.focused(move |f| f.border_color(field_ring)))
+                .child(icon(Icon::Search, 15., palette.muted_foreground))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(&self.list_filter)),
+                )
+                .when(filtering, |d| {
+                    d.child(
+                        icon_button_in(
+                            "list-filter-clear",
+                            Icon::X,
+                            14.,
+                            palette.muted_foreground,
+                            "Clear the search",
+                            palette,
+                            cx.listener(|this, _, window, cx| {
+                                this.list_filter
+                                    .update(cx, |input, cx| input.set_value("", window, cx));
+                            }),
+                        )
+                        .size(px(24.)),
+                    )
+                })
+        });
+
+        let body = if let Some(space_rooms) = space_rooms {
+            space_rooms
+        } else if shown.is_empty() && filtering {
+            let query = self.list_filter.read(cx).value().trim().to_owned();
+            div()
+                .flex_1()
+                .flex()
+                .justify_center()
+                .pt_10()
+                .child(empty_state(
+                    Icon::SearchX,
+                    "No matches",
+                    format!("No conversation here is called “{query}”."),
+                    Vec::new(),
+                    palette,
+                ))
+                .into_any_element()
+        } else if total == 0 && filtered {
+            div()
+                .flex_1()
+                .flex()
+                .justify_center()
+                .pt_10()
+                .child(empty_state(
+                    Icon::LayoutGrid,
+                    "None of this space's rooms yet",
+                    "Browse the space's rooms with All rooms, and join the ones you want.",
+                    Vec::new(),
+                    palette,
+                ))
+                .into_any_element()
+        } else if total == 0 {
+            let loading = !matches!(account.connection, Connection::Online);
+            let actions = if loading {
+                Vec::new()
+            } else {
+                vec![
+                    button(
+                        "empty-start",
+                        match protocol {
+                            Protocol::Matrix => "Start a chat",
+                            Protocol::Xmpp => "Add a contact",
+                        },
+                        ButtonKind::Primary,
+                        palette,
+                        cx.listener(|this, _, window, cx| {
+                            this.toggle_add_box(AddBox::Contact, window, cx)
+                        }),
+                    )
+                    .into_any_element(),
+                    button(
+                        "empty-join",
+                        "Join a group chat",
+                        ButtonKind::Secondary,
+                        palette,
+                        cx.listener(|this, _, window, cx| {
+                            this.toggle_add_box(AddBox::Room, window, cx)
+                        }),
+                    )
+                    .into_any_element(),
+                ]
+            };
+            div()
+                .flex_1()
+                .flex()
+                .justify_center()
+                .pt_10()
+                .child(if loading {
+                    empty_state(
+                        Icon::Loader,
+                        "Loading conversations",
+                        "They show here as the server sends them.",
+                        actions,
+                        palette,
+                    )
+                } else {
+                    empty_state(
+                        Icon::MessageCircle,
+                        "No conversations yet",
+                        "Start one with someone, or join a group chat by its address.",
+                        actions,
+                        palette,
+                    )
+                })
+                .into_any_element()
+        } else {
+            let rows = shown.clone();
+            v_virtual_list(
+                entity,
+                "conversations",
+                sizes,
+                move |this, range, window, cx| {
+                    let palette = Palette::get(cx);
+                    let now = cx.background_executor().now();
+                    let still = cx.reduce_motion();
+                    if !still && this.reorder.borrow().running(now) {
+                        window.request_animation_frame();
+                    }
+                    range
+                        .filter_map(|ix| rows.get(ix).cloned())
+                        .map(|id| {
+                            let motion = (!still)
+                                .then(|| this.reorder.borrow().motion(&id, now))
+                                .flatten();
+                            this.render_conversation_row(&id, motion, &palette, cx)
+                        })
+                        .collect::<Vec<_>>()
+                },
+            )
+            .flex_1()
+            .into_any_element()
+        };
 
         div()
+            .relative()
             .flex()
             .flex_col()
             .h_full()
@@ -1378,101 +1891,17 @@ impl ConfluxApp {
                     .border_color(palette.border)
             })
             .bg(palette.surface)
-            // Header: account and actions.
+            // Header: account, actions and the list's filters.
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap_2()
+                    .gap_3()
                     .p_3()
                     .border_b_1()
                     .border_color(palette.border)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(badge(
-                                                protocol.label(),
-                                                palette.protocol(protocol),
-                                                gpui::white(),
-                                            ))
-                                            .child(
-                                                selectable("account-id", user_id)
-                                                    .truncate()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(palette.foreground),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_xs()
-                                            .text_color(if offline {
-                                                palette.destructive
-                                            } else {
-                                                palette.muted_foreground
-                                            })
-                                            .child(status),
-                                    ),
-                            )
-                            .child(icon_button(
-                                "add-contact",
-                                Icon::UserPlus,
-                                match protocol {
-                                    Protocol::Matrix => "Start a chat",
-                                    Protocol::Xmpp => "Add a contact",
-                                },
-                                palette,
-                                cx.listener(|this, _, window, cx| {
-                                    this.toggle_add_box(AddBox::Contact, window, cx)
-                                }),
-                            ))
-                            .child(icon_button(
-                                "join",
-                                Icon::Hash,
-                                "Join or create a group chat",
-                                palette,
-                                cx.listener(|this, _, window, cx| {
-                                    this.toggle_add_box(AddBox::Room, window, cx)
-                                }),
-                            ))
-                            .when(account.encryption.is_some(), |d| {
-                                let panel = self.security.clone();
-                                let id = account.id.clone();
-                                d.child(icon_button(
-                                    "encryption",
-                                    Icon::KeyRound,
-                                    "Encryption",
-                                    palette,
-                                    move |_, window, cx| {
-                                        panel.update(cx, |panel, cx| panel.open(&id, window, cx));
-                                    },
-                                ))
-                            })
-                            .child(icon_button(
-                                "sign-out",
-                                Icon::LogOut,
-                                "Sign out",
-                                palette,
-                                cx.listener(|this, _, _, cx| {
-                                    this.confirm_sign_out = !this.confirm_sign_out;
-                                    cx.notify();
-                                }),
-                            )),
-                    )
-                    .children(strip)
+                    .child(header_row)
+                    .children(filter)
                     .children(space_filter)
                     .children(security)
                     .when(self.confirm_sign_out, |d| {
@@ -1481,15 +1910,15 @@ impl ConfluxApp {
                                 .flex()
                                 .flex_col()
                                 .gap_2()
-                                .p_2()
-                                .rounded(px(8.))
+                                .p_3()
+                                .rounded(px(10.))
                                 .bg(palette.destructive.opacity(0.1))
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(palette.foreground)
-                                        .child("Sign out and delete this account's local data?"),
-                                )
+                                .child(div().t_small().text_color(palette.foreground).child(
+                                    format!(
+                                        "Sign out of {user_id}? This device forgets the \
+                                             account and its messages."
+                                    ),
+                                ))
                                 .child(
                                     div()
                                         .flex()
@@ -1558,130 +1987,56 @@ impl ConfluxApp {
                                     cx.listener(|this, _, window, cx| {
                                         this.submit_add_box(window, cx)
                                     }),
+                                ))
+                                .child(icon_button_in(
+                                    "add-box-close",
+                                    Icon::X,
+                                    16.,
+                                    palette.muted_foreground,
+                                    "Close",
+                                    palette,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.add_box = None;
+                                        cx.notify();
+                                    }),
                                 )),
                         )
-                        .when(kind == AddBox::Room, |d| {
-                            d.child(
-                                action_chip(
-                                    "new-group".into(),
-                                    "New group chat",
-                                    Some(icon(Icon::Plus, 14., palette.foreground)),
-                                    palette,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.toggle_add_box(AddBox::Create, window, cx)
-                                    },
-                                )),
-                            )
-                        })
                     }),
             )
             // Conversation list, or the rooms of a space to join.
-            .child(if let Some(space_rooms) = space_rooms {
-                space_rooms
-            } else if count == 0 && filtered {
-                div()
-                    .flex_1()
-                    .p_6()
-                    .text_sm()
-                    .text_color(palette.muted_foreground)
-                    .child(div().w_full().text_center().child(
-                        "You have joined none of this space's rooms. See them with All rooms.",
-                    ))
-                    .into_any_element()
-            } else if count == 0 {
-                div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .p_6()
-                    .text_sm()
-                    .text_color(palette.muted_foreground)
-                    // The text needs a box of the list's width to wrap in;
-                    // on its own it is laid out on one line and centered,
-                    // which cuts off both ends on a phone.
-                    .child(div().w_full().text_center().child(
-                        if !matches!(account.connection, Connection::Online) {
-                            "Loading conversations…"
-                        } else if protocol == Protocol::Xmpp {
-                            "No conversations yet. Add a contact, or join or create a group chat with #."
-                        } else {
-                            "No conversations yet. Start a chat, or join or create a group chat with #."
-                        },
-                    ))
-                    .into_any_element()
-            } else {
-                v_virtual_list(
-                    entity,
-                    "conversations",
-                    sizes,
-                    |this, range, _window, cx| {
-                        let palette = Palette::get(cx);
-                        range
-                            .map(|ix| this.render_conversation_row(ix, &palette, cx))
-                            .collect::<Vec<_>>()
-                    },
+            .child(body)
+            .when(narrow && !space_rooms_open(chat), |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .right(px(16.))
+                        .bottom(px(16.))
+                        .child(with_tooltip(
+                            Button::new("new-chat-fab")
+                                .accessibility_label("New conversation")
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(56.))
+                                .rounded(px(18.))
+                                .bg(palette.primary)
+                                .shadow_lg()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
+                                    this.toggle_menu(MenuKind::NewChat, event.position(), cx)
+                                }))
+                                .child(icon(Icon::SquarePen, 22., palette.primary_foreground)),
+                            "New conversation",
+                        )),
                 )
-                .flex_1()
-                .into_any_element()
             })
             .into_any_element()
     }
 
-    /// Account switcher for the phone layout, where there is no rail.
-    fn render_account_strip(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let chat = self.chat.read(cx);
-        let active = chat.active_account.clone();
-        let mut strip = div().flex().gap_2().items_center();
-        for account in chat.signed_in() {
-            let id = account.id.clone();
-            let selected = active.as_ref() == Some(&account.id);
-            strip = strip.child(
-                Button::new(gpui::ElementId::Name(
-                    format!("strip-{}", account.id).into(),
-                ))
-                .accessibility_label(account.user_id.clone())
-                .rounded_full()
-                .border_2()
-                .border_color(if selected {
-                    palette.primary
-                } else {
-                    gpui::transparent_black()
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.chat
-                        .update(cx, |chat, cx| chat.select_account(id.clone(), cx));
-                }))
-                .child(avatar_or_image(
-                    account.avatar_image(account.avatar.as_deref()),
-                    &account.user_id,
-                    &account.user_id,
-                    28.,
-                    palette,
-                )),
-            );
-        }
-        strip.child(
-            icon_button_in(
-                "strip-add",
-                Icon::Plus,
-                16.,
-                palette.foreground,
-                "Add account",
-                palette,
-                cx.listener(|this, _, window, cx| this.start_adding_account(window, cx)),
-            )
-            .size(px(32.))
-            .rounded_full()
-            .bg(palette.muted),
-        )
-    }
-
     fn render_conversation_row(
         &self,
-        ix: usize,
+        id: &conflux_core::ConversationId,
+        motion: Option<crate::motion::RowMotion>,
         palette: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1689,111 +2044,239 @@ impl ConfluxApp {
         let Some(account) = chat.active() else {
             return div().into_any_element();
         };
-        let Some(conversation) = chat.listed().nth(ix) else {
+        let Some(conversation) = account.conversations.get(id) else {
             return div().into_any_element();
         };
         let selected = chat.active_conversation.as_ref() == Some(&conversation.id);
         let id = conversation.id.clone();
         let hover = palette.accent;
         let request = conversation.contact_request || conversation.invite.is_some();
+        let muted = conversation.notify == NotifyLevel::Off;
+        let unread = conversation.unread > 0;
         let preview = if let Some(invite) = &conversation.invite {
             match (conversation.kind, &invite.inviter) {
                 (ConversationKind::Direct, _) => "Wants to chat with you".to_owned(),
-                (ConversationKind::Group, Some(inviter)) => format!("Invitation from {inviter}"),
-                (ConversationKind::Group, None) => "Invitation".to_owned(),
+                (ConversationKind::Group, Some(inviter)) => format!("{inviter} invited you"),
+                (ConversationKind::Group, None) => "You are invited".to_owned(),
             }
         } else if conversation.contact_request {
             "Wants to add you as a contact".to_owned()
         } else {
-            conversation
-                .last_message
-                .clone()
-                .unwrap_or_else(|| match conversation.kind {
-                    ConversationKind::Direct => conversation.id.0.clone(),
-                    ConversationKind::Group => "Group".into(),
-                })
+            conversation.last_message.clone().unwrap_or_else(|| {
+                match (&conversation.peer, conversation.kind) {
+                    // A Matrix room's own ID would mean nothing here.
+                    (Some(peer), _) => peer.user_id.clone(),
+                    (None, ConversationKind::Direct) if !conversation.id.0.starts_with('!') => {
+                        conversation.id.0.clone()
+                    }
+                    _ => "No messages yet".into(),
+                }
+            })
         };
+        let when = conversation.last_activity_ms.map(format_when);
+        let answers = request.then(|| {
+            let (decline, accept) = (id.clone(), id.clone());
+            let invite = conversation.invite.is_some();
+            let join = invite && conversation.kind == ConversationKind::Group;
+            div()
+                .flex()
+                .w_full()
+                .gap_2()
+                .pl(px(52.))
+                .child(
+                    button(
+                        gpui::ElementId::Name(format!("row-decline-{id}").into()),
+                        "Decline",
+                        ButtonKind::Outline,
+                        palette,
+                        cx.listener(move |this, _, _, cx| {
+                            let id = decline.clone();
+                            this.chat.update(cx, |chat, _| {
+                                if invite {
+                                    chat.answer_invite_for(id, false)
+                                } else {
+                                    chat.answer_contact_request_for(id, false)
+                                }
+                            });
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .h(px(32.))
+                    .flex_1(),
+                )
+                .child(
+                    button(
+                        gpui::ElementId::Name(format!("row-accept-{id}").into()),
+                        if join { "Join" } else { "Accept" },
+                        ButtonKind::Primary,
+                        palette,
+                        cx.listener(move |this, _, _, cx| {
+                            let id = accept.clone();
+                            this.chat.update(cx, |chat, _| {
+                                if invite {
+                                    chat.answer_invite_for(id, true)
+                                } else {
+                                    chat.answer_contact_request_for(id, true)
+                                }
+                            });
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .h(px(32.))
+                    .flex_1(),
+                )
+        });
         Button::new(gpui::ElementId::Name(
             format!("conv-{}", conversation.id).into(),
         ))
         .accessibility_label(conversation.name.clone())
         .flex()
-        .items_center()
-        .gap_3()
-        .h(px(CONVERSATION_ROW))
+        .flex_col()
+        .justify_center()
+        .gap_2()
+        .h(px(if request {
+            REQUEST_ROW
+        } else {
+            CONVERSATION_ROW
+        }))
         .px_3()
         .w_full()
         .cursor_pointer()
-        .when(selected, |d| d.bg(palette.accent))
-        .hover(move |s| s.bg(hover))
-        .on_click(cx.listener(move |this, _, _, cx| this.open_conversation(id.clone(), cx)))
-        .child(with_status_dot(
-            avatar_or_image(
-                account.avatar_image(conversation.avatar.as_deref()),
-                &conversation.id.0,
-                &conversation.name,
-                40.,
-                palette,
-            ),
-            40.,
-            conversation.presence.map(|p| palette.presence(p)),
+        .hover_fade(
             if selected {
                 palette.accent
+            } else if request {
+                palette.brand_wash
             } else {
-                palette.surface
+                gpui::transparent_black()
             },
-        ))
+            hover,
+        )
+        .when_some(motion, |d, motion| {
+            d.relative().top(motion.offset).opacity(motion.opacity)
+        })
+        .on_click(cx.listener(move |this, _, _, cx| this.open_conversation(id.clone(), cx)))
         .child(
             div()
                 .flex()
-                .flex_col()
-                .flex_1()
-                .min_w_0()
+                .items_center()
+                .gap_3()
+                .w_full()
+                .child(with_status_dot(
+                    avatar_or_image(
+                        account.avatar_image(conversation.avatar.as_deref()),
+                        &conversation.id.0,
+                        &conversation.name,
+                        40.,
+                        palette,
+                    ),
+                    40.,
+                    conversation.presence.map(|p| palette.presence(p)),
+                    if selected {
+                        palette.accent
+                    } else {
+                        palette.surface
+                    },
+                ))
                 .child(
                     div()
                         .flex()
-                        .items_center()
-                        .gap_1()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
                         .child(
                             div()
-                                .flex_1()
-                                .truncate()
-                                .line_height(px(22.))
-                                .font_weight(if conversation.unread > 0 {
-                                    FontWeight::BOLD
-                                } else {
-                                    FontWeight::MEDIUM
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .t_name()
+                                        .font_weight(if unread || request {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(palette.foreground)
+                                        .child(conversation.name.clone()),
+                                )
+                                .when(request, |d| {
+                                    d.child(
+                                        div()
+                                            .flex_none()
+                                            .px_2()
+                                            .rounded_full()
+                                            .bg(palette.primary)
+                                            .text_color(palette.primary_foreground)
+                                            .t_meta()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(if conversation.invite.is_some() {
+                                                "Invite"
+                                            } else {
+                                                "Request"
+                                            }),
+                                    )
                                 })
-                                .text_color(palette.foreground)
-                                .child(conversation.name.clone()),
+                                .when_some(when.filter(|_| !request), |d, when| {
+                                    d.child(
+                                        div()
+                                            .flex_none()
+                                            .t_meta()
+                                            .text_color(if unread && !muted {
+                                                palette.brand
+                                            } else {
+                                                palette.muted_foreground
+                                            })
+                                            .when(unread && !muted, |d| {
+                                                d.font_weight(FontWeight::SEMIBOLD)
+                                            })
+                                            .child(when),
+                                    )
+                                }),
                         )
-                        .when(conversation.notify == NotifyLevel::Off, |d| {
-                            d.child(icon(Icon::BellOff, 12., palette.muted_foreground))
-                        })
-                        .when(conversation.encrypted, |d| {
-                            d.child(icon(Icon::Lock, 12., palette.muted_foreground))
-                        }),
-                )
-                .child(
-                    div()
-                        .truncate()
-                        .text_sm()
-                        .line_height(px(20.))
-                        .text_color(if request {
-                            palette.primary
-                        } else {
-                            palette.muted_foreground
-                        })
-                        .child(preview),
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .t_small()
+                                        .text_color(if unread {
+                                            palette.foreground
+                                        } else {
+                                            palette.muted_foreground
+                                        })
+                                        .child(preview),
+                                )
+                                .when(muted, |d| {
+                                    d.child(icon(Icon::BellOff, 14., palette.muted_foreground))
+                                })
+                                .when(unread, |d| {
+                                    d.child(badge(
+                                        conversation.unread.min(999).to_string(),
+                                        if muted {
+                                            palette.muted_foreground.opacity(0.35)
+                                        } else {
+                                            palette.primary
+                                        },
+                                        if muted {
+                                            palette.foreground
+                                        } else {
+                                            palette.primary_foreground
+                                        },
+                                    ))
+                                }),
+                        ),
                 ),
         )
-        .when(conversation.unread > 0, |d| {
-            d.child(badge(
-                conversation.unread.min(999).to_string(),
-                palette.primary,
-                palette.primary_foreground,
-            ))
-        })
+        .children(answers)
         .into_any_element()
     }
 
@@ -1807,7 +2290,7 @@ impl ConfluxApp {
         palette: &Palette,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let (text, actions) = if self.confirm_leave {
+        let (tone, mark, text, actions) = if self.confirm_leave {
             let elsewhere =
                 if self.chat.read(cx).active().map(|a| a.protocol) == Some(Protocol::Xmpp) {
                     " Your other devices leave it too."
@@ -1815,6 +2298,8 @@ impl ConfluxApp {
                     ""
                 };
             (
+                Tone::Warning,
+                Icon::DoorOpen,
                 format!(
                     "Leave {}? You will stop getting its messages.{elsewhere}",
                     conversation.name
@@ -1823,7 +2308,7 @@ impl ConfluxApp {
                     button(
                         "leave-cancel",
                         "Cancel",
-                        ButtonKind::Ghost,
+                        ButtonKind::Outline,
                         palette,
                         cx.listener(|this, _, _, cx| {
                             this.confirm_leave = false;
@@ -1858,12 +2343,14 @@ impl ConfluxApp {
                 (None, false) => format!("You are invited to join {}.", conversation.name),
             };
             (
+                Tone::Action,
+                Icon::Inbox,
                 text,
                 vec![
                     button(
                         "invite-decline",
                         "Decline",
-                        ButtonKind::Secondary,
+                        ButtonKind::Outline,
                         palette,
                         answer(false),
                     ),
@@ -1884,6 +2371,8 @@ impl ConfluxApp {
                 })
             };
             (
+                Tone::Action,
+                Icon::UserPlus,
                 format!(
                     "{} wants to add you as a contact and see when you are online.",
                     conversation.name
@@ -1892,7 +2381,7 @@ impl ConfluxApp {
                     button(
                         "contact-decline",
                         "Decline",
-                        ButtonKind::Secondary,
+                        ButtonKind::Outline,
                         palette,
                         answer(false),
                     ),
@@ -1911,6 +2400,8 @@ impl ConfluxApp {
             .filter(|p| p.trust == IdentityTrust::Changed)
         {
             (
+                Tone::Warning,
+                Icon::ShieldAlert,
                 format!(
                     "{}'s identity changed since you verified them. Verify them again, or \
                      withdraw the verification to keep chatting unverified.",
@@ -1921,6 +2412,8 @@ impl ConfluxApp {
         } else if conversation.contact == Some(ContactStatus::NotAdded) {
             let address = conversation.id.0.clone();
             (
+                Tone::Info,
+                Icon::UserPlus,
                 format!("{} is not in your contacts.", conversation.name),
                 vec![button(
                     "contact-add",
@@ -1937,26 +2430,14 @@ impl ConfluxApp {
             return None;
         };
         Some(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .px_4()
-                .py_2()
-                .flex_none()
-                .border_b_1()
-                .border_color(palette.border)
-                .bg(palette.muted)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_sm()
-                        .text_color(palette.foreground)
-                        .child(text),
-                )
-                .children(actions)
-                .into_any_element(),
+            notice(
+                tone,
+                mark,
+                text,
+                actions.into_iter().map(|b| b.into_any_element()).collect(),
+                palette,
+            )
+            .into_any_element(),
         )
     }
 
@@ -1987,16 +2468,7 @@ impl ConfluxApp {
         if changes.is_empty() {
             return None;
         }
-        let mut banner = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .px_4()
-            .py_2()
-            .flex_none()
-            .border_b_1()
-            .border_color(palette.border)
-            .bg(palette.destructive.opacity(0.08));
+        let mut banner = div().flex().flex_col().flex_none();
         for (i, change) in changes.into_iter().enumerate() {
             let text = if change.verified_before {
                 format!(
@@ -2016,7 +2488,7 @@ impl ConfluxApp {
                 actions.push(button(
                     ("identity-change-withdraw", i),
                     "Withdraw verification",
-                    ButtonKind::Secondary,
+                    ButtonKind::Outline,
                     palette,
                     cx.listener(move |this, _, _, cx| {
                         let user = user.clone();
@@ -2042,7 +2514,7 @@ impl ConfluxApp {
                 actions.push(button(
                     ("identity-change-ok", i),
                     "OK",
-                    ButtonKind::Secondary,
+                    ButtonKind::Outline,
                     palette,
                     cx.listener(move |this, _, _, cx| {
                         let user = user.clone();
@@ -2050,21 +2522,17 @@ impl ConfluxApp {
                     }),
                 ));
             }
-            banner = banner.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_sm()
-                            .text_color(palette.foreground)
-                            .child(text),
-                    )
-                    .children(actions),
-            );
+            banner = banner.child(notice(
+                if change.verified_before {
+                    Tone::Warning
+                } else {
+                    Tone::Info
+                },
+                Icon::ShieldAlert,
+                text,
+                actions.into_iter().map(|b| b.into_any_element()).collect(),
+                palette,
+            ));
         }
         Some(banner.into_any_element())
     }
@@ -2079,14 +2547,14 @@ impl ConfluxApp {
         can_verify: bool,
         palette: &Palette,
         cx: &mut Context<Self>,
-    ) -> Vec<Button> {
+    ) -> Vec<crate::motion::HoverFade<Button>> {
         let mut actions = Vec::new();
         if peer.trust == IdentityTrust::Changed {
             let user = peer.user_id.clone();
             actions.push(button(
                 "identity-withdraw",
                 "Withdraw verification",
-                ButtonKind::Secondary,
+                ButtonKind::Outline,
                 palette,
                 cx.listener(move |this, _, _, cx| {
                     let user = user.clone();
@@ -2175,7 +2643,8 @@ impl ConfluxApp {
             })
     }
 
-    /// The open conversation's notification level, to choose from.
+    /// The open conversation's notification level, to choose from, in a
+    /// strip under its header.
     fn render_notify(
         &self,
         conversation: &Conversation,
@@ -2183,45 +2652,6 @@ impl ConfluxApp {
         palette: &Palette,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let group = conversation.kind == ConversationKind::Group;
-        let explanation = match (conversation.notify, protocol) {
-            (NotifyLevel::Default, Protocol::Matrix) => {
-                "Follows your account's notification settings."
-            }
-            (NotifyLevel::Default, Protocol::Xmpp) if group => {
-                "Every message in private group chats; in public ones, only messages that \
-                 mention you."
-            }
-            (NotifyLevel::Default, Protocol::Xmpp) | (NotifyLevel::All, _) => {
-                "Every new message notifies you."
-            }
-            (NotifyLevel::Mentions, Protocol::Matrix) => {
-                "Only messages that mention you or one of your keywords notify you."
-            }
-            (NotifyLevel::Mentions, Protocol::Xmpp) => {
-                "Only messages that mention your nickname notify you."
-            }
-            (NotifyLevel::Off, _) => "Nothing here notifies you.",
-        };
-        let mut choices = div().flex().flex_wrap().gap_2();
-        for (level, label) in [
-            (NotifyLevel::Default, "Default"),
-            (NotifyLevel::All, "All messages"),
-            (NotifyLevel::Mentions, "Mentions"),
-            (NotifyLevel::Off, "Off"),
-        ] {
-            let chosen = conversation.notify == level;
-            let mut chip = action_chip(format!("notify-{label}"), label, None, palette);
-            if chosen {
-                chip = chip
-                    .bg(palette.primary)
-                    .text_color(palette.primary_foreground);
-            }
-            choices = choices.child(chip.on_click(cx.listener(move |this, _, _, cx| {
-                this.chat.update(cx, |chat, _| chat.set_notify(level));
-                cx.notify();
-            })));
-        }
         div()
             .id("notify-panel")
             .flex()
@@ -2232,201 +2662,36 @@ impl ConfluxApp {
             .py_3()
             .border_b_1()
             .border_color(palette.border)
-            .bg(palette.muted.opacity(0.5))
+            .bg(palette.surface)
             .child(
                 div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(palette.foreground)
-                    .child("Notifications"),
-            )
-            .child(choices)
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(palette.muted_foreground)
-                    .child(explanation),
-            )
-    }
-
-    /// The details panel under a chat's header: the topic, and what the
-    /// user may change: the name and topic, who is invited, or whether
-    /// the contact stays.
-    fn render_details(
-        &self,
-        details: &ConversationDetails,
-        conversation: &Conversation,
-        protocol: Protocol,
-        palette: &Palette,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let group = conversation.kind == ConversationKind::Group;
-        let muted = palette.muted_foreground;
-        let row = |id: &'static str,
-                   label: &'static str,
-                   input: &Entity<InputState>,
-                   action: &'static str,
-                   detail: Detail| {
-            div()
-                .flex()
-                .items_end()
-                .gap_2()
-                .child(
-                    div()
-                        .flex_1()
-                        .child(text_field(id, label, input, palette, window, cx)),
-                )
-                .child(button(
-                    format!("{id}-submit"),
-                    action,
-                    ButtonKind::Secondary,
-                    palette,
-                    cx.listener(move |this, _, window, cx| this.submit_detail(detail, window, cx)),
-                ))
-        };
-        let mut panel = div()
-            .id("details-panel")
-            .flex()
-            .flex_col()
-            .flex_none()
-            .gap_3()
-            .px_4()
-            .py_3()
-            .border_b_1()
-            .border_color(palette.border)
-            .bg(palette.muted.opacity(0.5))
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(palette.foreground)
-                    .child("Details"),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(muted)
-                    .child(conversation.id.0.clone()),
-            );
-        if !details.can_set_topic
-            && let Some(topic) = &details.topic
-        {
-            panel = panel.child(
-                selectable("room-topic", topic.clone())
-                    .text_sm()
-                    .text_color(palette.foreground),
-            );
-        }
-        if details.can_rename {
-            let label = if group {
-                "Name"
-            } else {
-                "Name in your contacts"
-            };
-            panel = panel.child(row(
-                "rename",
-                label,
-                &self.rename_input,
-                "Rename",
-                Detail::Name,
-            ));
-        }
-        if details.can_set_topic {
-            panel = panel.child(row(
-                "topic",
-                "Topic",
-                &self.topic_input,
-                "Set",
-                Detail::Topic,
-            ));
-        }
-        if details.can_invite {
-            let label = match protocol {
-                Protocol::Matrix => "Invite by user ID",
-                Protocol::Xmpp => "Invite by address",
-            };
-            panel = panel.child(row(
-                "invite",
-                label,
-                &self.invite_input,
-                "Invite",
-                Detail::Invite,
-            ));
-        }
-        if group && !details.can_rename && !details.can_set_topic && !details.can_invite {
-            panel = panel.child(
-                div()
-                    .text_xs()
-                    .text_color(muted)
-                    .child("Only the room's owners and moderators can change it."),
-            );
-        }
-        if details.can_remove {
-            panel =
-                panel.child(if self.confirm_remove {
-                    div()
                     .flex()
-                    .flex_col()
-                    .gap_2()
-                    .p_2()
-                    .rounded(px(8.))
-                    .bg(palette.destructive.opacity(0.1))
-                    .child(div().text_sm().text_color(palette.foreground).child(format!(
-                        "Remove {} from your contacts? You will stop seeing each other's \
-                         status. The chat history stays.",
-                        conversation.name
-                    )))
+                    .items_center()
                     .child(
                         div()
-                            .flex()
-                            .gap_2()
-                            .child(
-                                button(
-                                    "remove-cancel",
-                                    "Cancel",
-                                    ButtonKind::Secondary,
-                                    palette,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.confirm_remove = false;
-                                        cx.notify();
-                                    }),
-                                )
-                                .flex_1(),
-                            )
-                            .child(
-                                button(
-                                    "remove-confirm",
-                                    "Remove",
-                                    ButtonKind::Danger,
-                                    palette,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.confirm_remove = false;
-                                        this.show_details = false;
-                                        this.chat.update(cx, |chat, _| chat.remove_contact());
-                                        cx.notify();
-                                    }),
-                                )
-                                .flex_1(),
-                            ),
+                            .flex_1()
+                            .t_small()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette.foreground)
+                            .child("Notifications"),
                     )
-                } else {
-                    div().flex().child(
-                        action_chip(
-                            "remove-contact".into(),
-                            "Remove contact",
-                            Some(icon(Icon::UserMinus, 14., palette.destructive)),
+                    .child(
+                        icon_button_in(
+                            "notify-close",
+                            Icon::X,
+                            16.,
+                            palette.muted_foreground,
+                            "Close",
                             palette,
+                            cx.listener(|this, _, _, cx| {
+                                this.show_notify = false;
+                                cx.notify();
+                            }),
                         )
-                        .text_color(palette.destructive)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.confirm_remove = true;
-                            cx.notify();
-                        })),
-                    )
-                });
-        }
-        panel
+                        .size(px(28.)),
+                    ),
+            )
+            .child(self.notify_choices(conversation, protocol, palette, cx))
     }
 
     /// The box for creating a group chat: its name, who may join, and
@@ -2443,7 +2708,7 @@ impl ConfluxApp {
             let mut chip = action_chip(format!("create-{label}"), label, None, palette);
             if self.create_private == private {
                 chip = chip
-                    .bg(palette.primary)
+                    .colors(palette.primary, palette.primary.opacity(0.88))
                     .text_color(palette.primary_foreground);
             }
             choices = choices.child(chip.on_click(cx.listener(move |this, _, _, cx| {
@@ -2560,16 +2825,25 @@ impl ConfluxApp {
             ),
         };
         let muted = palette.muted_foreground;
-        let mut devices = div().flex().flex_col().gap_2();
-        if security.devices.is_empty() {
-            devices = devices.child(
-                div()
-                    .text_xs()
-                    .text_color(muted)
-                    .child("No devices known yet."),
-            );
-        }
-        for device in security.devices {
+        let mono = gpui_base::Theme::global(cx).tokens.typography.mono.clone();
+        let total = security.devices.len();
+        let verified = security
+            .devices
+            .iter()
+            .filter(|d| d.trust == KeyTrust::Verified)
+            .count();
+        let undecided = security
+            .devices
+            .iter()
+            .filter(|d| d.active && d.trust == KeyTrust::Undecided)
+            .count();
+        let summary = match total {
+            0 => "No devices known yet".to_owned(),
+            1 => format!("1 device · {verified} verified"),
+            n => format!("{n} devices · {verified} verified"),
+        };
+        let mut devices = div().flex().flex_col().gap_3();
+        for device in security.devices.iter().filter(|_| self.show_devices) {
             let owner = if device.owner == own {
                 "Your other device".to_owned()
             } else if group {
@@ -2577,7 +2851,7 @@ impl ConfluxApp {
             } else {
                 format!("{name}'s device")
             };
-            let mut label = format!("{owner} · {}", trust_label(device.trust));
+            let mut label = owner;
             if !device.active {
                 label.push_str(" · no longer in use");
             }
@@ -2592,29 +2866,46 @@ impl ConfluxApp {
                         continue;
                     }
                     let (owner, id) = (device.owner.clone(), device.device.clone());
+                    let danger = trust == KeyTrust::Untrusted;
                     chips = chips.child(
-                        action_chip(format!("trust-{text}-{key}"), text, None, palette).on_click(
-                            cx.listener(move |this, _, _, cx| {
+                        action_chip(format!("trust-{text}-{key}"), text, None, palette)
+                            .when(danger, |d| {
+                                d.text_color(palette.destructive)
+                                    .border_color(palette.destructive.opacity(0.4))
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
                                 let (owner, id) = (owner.clone(), id.clone());
                                 this.chat
                                     .update(cx, |chat, _| chat.set_key_trust(owner, id, trust));
-                            }),
-                        ),
+                            })),
                     );
                 }
             }
+            let (mark, mark_color) = match device.trust {
+                KeyTrust::Verified => (Icon::ShieldCheck, palette.brand),
+                KeyTrust::Untrusted => (Icon::ShieldX, palette.destructive),
+                _ => (Icon::Shield, muted),
+            };
             devices = devices.child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap_3()
+                    .when(!device.active, |d| d.opacity(0.6))
+                    .child(icon(mark, 18., mark_color))
                     .child(
                         div()
                             .flex()
                             .flex_col()
+                            .gap(px(2.))
                             .flex_1()
                             .min_w_0()
-                            .child(div().text_xs().text_color(muted).child(label))
+                            .child(
+                                div()
+                                    .t_meta()
+                                    .text_color(muted)
+                                    .child(format!("{label} · {}", trust_label(device.trust))),
+                            )
                             .child(
                                 selectable(
                                     gpui::ElementId::Name(format!("fingerprint-{key}").into()),
@@ -2623,13 +2914,40 @@ impl ConfluxApp {
                                         None => "Key not fetched yet".to_owned(),
                                     },
                                 )
-                                .text_xs()
+                                .when(device.fingerprint.is_some(), |d| {
+                                    d.font_family(mono.clone())
+                                })
+                                .t_meta()
                                 .text_color(palette.foreground),
                             ),
                     )
                     .child(chips),
             );
         }
+
+        let toggle = {
+            button(
+                "encryption-toggle",
+                if enabled { "Turn off…" } else { "Turn on" },
+                if enabled {
+                    ButtonKind::Outline
+                } else {
+                    ButtonKind::Primary
+                },
+                palette,
+                cx.listener(move |this, _, _, cx| {
+                    if enabled {
+                        this.confirm_encryption_off = true;
+                        cx.notify();
+                    } else {
+                        this.chat.update(cx, |chat, _| chat.set_encryption(true));
+                    }
+                }),
+            )
+            .into_any_element()
+        };
+        let show_devices = self.show_devices;
+        let hover = palette.accent;
 
         div()
             .id("encryption-panel")
@@ -2639,64 +2957,179 @@ impl ConfluxApp {
             .gap_3()
             .px_4()
             .py_3()
-            .max_h(px(320.))
+            .max_h(px(380.))
             .overflow_y_scroll()
             .border_b_1()
             .border_color(palette.border)
-            .bg(palette.muted.opacity(0.5))
+            .bg(palette.surface)
             .child(
                 div()
                     .flex()
-                    .items_center()
+                    .items_start()
                     .gap_3()
+                    .child(div().pt(px(2.)).child(icon(
+                        if enabled { Icon::Lock } else { Icon::LockOpen },
+                        18.,
+                        if enabled && security.available {
+                            palette.brand
+                        } else {
+                            palette.warning
+                        },
+                    )))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_sm()
+                            .t_small()
                             .text_color(palette.foreground)
                             .child(status),
                     )
-                    .child(button(
-                        "encryption-toggle",
-                        if enabled { "Turn off" } else { "Turn on" },
-                        if enabled {
-                            ButtonKind::Secondary
-                        } else {
-                            ButtonKind::Primary
-                        },
+                    .when(!self.confirm_encryption_off, |d| d.child(toggle))
+                    .child(icon_button_in(
+                        "encryption-close",
+                        Icon::X,
+                        16.,
+                        muted,
+                        "Close",
                         palette,
-                        cx.listener(move |this, _, _, cx| {
-                            this.chat
-                                .update(cx, |chat, _| chat.set_encryption(!enabled));
+                        cx.listener(|this, _, _, cx| {
+                            this.show_security = false;
+                            this.confirm_encryption_off = false;
+                            cx.notify();
                         }),
                     )),
             )
+            .when(self.confirm_encryption_off, |d| {
+                d.child(self.render_encryption_confirm(palette, cx))
+            })
             .child(
                 div()
                     .flex()
                     .flex_col()
+                    .gap(px(2.))
                     .child(
                         div()
-                            .text_xs()
+                            .t_meta()
                             .text_color(muted)
-                            .child(format!("This device ({})", security.own_device)),
+                            .child(format!("This device · {}", security.own_device)),
                     )
                     .child(
                         selectable(
                             "own-fingerprint",
                             group_fingerprint(&security.own_fingerprint),
                         )
-                        .text_xs()
+                        .font_family(mono)
+                        .t_meta()
                         .text_color(palette.foreground),
                     ),
             )
-            .child(devices)
-            .child(div().text_xs().text_color(muted).child(format!(
-                "Compare these fingerprints with the ones {name}'s devices show, then verify \
-                 them. Once a device is verified, new devices are not encrypted for until you \
-                 verify them too."
-            )))
+            .child(
+                Button::new("devices-toggle")
+                    .hover_fade(
+                        gpui::transparent_black(),
+                        if total > 0 {
+                            hover
+                        } else {
+                            gpui::transparent_black()
+                        },
+                    )
+                    .accessibility_label(if show_devices {
+                        "Hide devices"
+                    } else {
+                        "Show devices"
+                    })
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .h(px(36.))
+                    .px_2()
+                    .mx(px(-8.))
+                    .rounded_md()
+                    .when(total > 0, |d| {
+                        d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
+                            this.show_devices = !this.show_devices;
+                            cx.notify();
+                        }))
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .t_small()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette.foreground)
+                            .child(summary),
+                    )
+                    .when(undecided > 0, |d| {
+                        d.child(badge(
+                            format!("{undecided} new"),
+                            palette.warning,
+                            palette.background,
+                        ))
+                    })
+                    .when(total > 0, |d| {
+                        d.child(icon(
+                            if show_devices {
+                                Icon::ChevronUp
+                            } else {
+                                Icon::ChevronDown
+                            },
+                            16.,
+                            muted,
+                        ))
+                    }),
+            )
+            .when(show_devices, |d| {
+                d.child(devices)
+                    .child(div().t_meta().text_color(muted).child(format!(
+                        "Compare these fingerprints with the ones {name}'s devices show, then \
+                     verify them. Once a device is verified, new ones aren't encrypted for \
+                     until you verify them too."
+                    )))
+            })
+    }
+
+    /// The question before encryption is turned off.
+    fn render_encryption_confirm(&self, palette: &Palette, cx: &Context<Self>) -> AnyElement {
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .p_3()
+            .rounded_lg()
+            .bg(palette.warning.opacity(0.12))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(200.))
+                    .t_small()
+                    .text_color(palette.foreground)
+                    .child(
+                        "Turn off encryption? What you send from now on can be read on the \
+                         servers it passes through.",
+                    ),
+            )
+            .child(button(
+                "encryption-off-cancel",
+                "Keep it on",
+                ButtonKind::Outline,
+                palette,
+                cx.listener(|this, _, _, cx| {
+                    this.confirm_encryption_off = false;
+                    cx.notify();
+                }),
+            ))
+            .child(button(
+                "encryption-off",
+                "Turn off",
+                ButtonKind::Danger,
+                palette,
+                cx.listener(|this, _, _, cx| {
+                    this.confirm_encryption_off = false;
+                    this.chat.update(cx, |chat, _| chat.set_encryption(false));
+                }),
+            ))
+            .into_any_element()
     }
 
     fn render_chat(
@@ -2705,16 +3138,15 @@ impl ConfluxApp {
         narrow: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> AnyElement {
         let send_hover = palette.primary.opacity(0.85);
+        let written = !self.composer.read(cx).value().trim().is_empty();
         // With nothing typed, the button records a voice message instead.
-        let voice = self.hooks.audio.is_some()
-            && self.editing.is_none()
-            && self.composer.read(cx).value().trim().is_empty();
+        let voice = self.hooks.audio.is_some() && self.editing.is_none() && !written;
         let chat = self.chat.read(cx);
         let Some(account) = chat.active() else {
             return self
-                .render_placeholder(palette, "Add an account to start chatting.")
+                .render_placeholder(palette, false, cx)
                 .into_any_element();
         };
         let Some(conversation) = chat
@@ -2724,15 +3156,135 @@ impl ConfluxApp {
             .cloned()
         else {
             return self
-                .render_placeholder(palette, "Select a conversation.")
+                .render_placeholder(palette, true, cx)
                 .into_any_element();
         };
+        let details = account.details.get(&conversation.id).cloned();
+        let protocol = account.protocol;
+        let invited = conversation.invite.clone();
+        if self.show_details && invited.is_none() {
+            let info = self.render_info(
+                &conversation,
+                details.as_ref(),
+                protocol,
+                narrow,
+                palette,
+                window,
+                cx,
+            );
+            use gpui::AnimationExt as _;
+            if narrow {
+                // On phones the details slide in over the conversation.
+                return div()
+                    .relative()
+                    .size_full()
+                    .child(info)
+                    .with_animation(
+                        gpui::ElementId::Name(format!("info-open-{}", conversation.id).into()),
+                        gpui::Animation::new(Duration::from_millis(220))
+                            .with_easing(gpui::ease_out_quint()),
+                        |d, t| d.opacity(0.4 + 0.6 * t).left(px(48. * (1. - t))),
+                    )
+                    .into_any_element();
+            }
+            // Beside the conversation, the details panel eases in from the
+            // right edge.
+            let info = div()
+                .relative()
+                .flex_none()
+                .h_full()
+                .child(info)
+                .with_animation(
+                    gpui::ElementId::Name(format!("info-open-{}", conversation.id).into()),
+                    gpui::Animation::new(Duration::from_millis(200))
+                        .with_easing(gpui::ease_out_quint()),
+                    |d, t| d.opacity(t).left(px(24. * (1. - t))),
+                );
+            let pane = self.render_chat_column(
+                &conversation,
+                details,
+                palette,
+                narrow,
+                written,
+                voice,
+                send_hover,
+                window,
+                cx,
+            );
+            return switch_fade(
+                &conversation.id,
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(pane)
+                    .child(info),
+            );
+        }
+        let pane = self.render_chat_column(
+            &conversation,
+            details,
+            palette,
+            narrow,
+            written,
+            voice,
+            send_hover,
+            window,
+            cx,
+        );
+        if narrow {
+            // On phones the conversation slides in over the list.
+            use gpui::AnimationExt as _;
+            return div()
+                .relative()
+                .size_full()
+                .child(pane)
+                .with_animation(
+                    gpui::ElementId::Name(format!("chat-open-{}", conversation.id).into()),
+                    gpui::Animation::new(Duration::from_millis(220))
+                        .with_easing(gpui::ease_out_quint()),
+                    |d, t| d.opacity(0.4 + 0.6 * t).left(px(48. * (1. - t))),
+                )
+                .into_any_element();
+        }
+        switch_fade(
+            &conversation.id,
+            div().flex().flex_1().min_w_0().h_full().child(pane),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_chat_column(
+        &self,
+        conversation: &Conversation,
+        details: Option<ConversationDetails>,
+        palette: &Palette,
+        narrow: bool,
+        written: bool,
+        voice: bool,
+        send_hover: Hsla,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let emoji_shown = crate::motion::presence(
+            "emoji-picker",
+            self.emoji.is_some(),
+            Duration::from_millis(200),
+            window,
+            cx,
+        );
+        let chat = self.chat.read(cx);
+        let Some(account) = chat.active() else {
+            return div().into_any_element();
+        };
         if let Some(list) = &chat.thread_list {
-            return self.render_threads(&conversation, list, palette, cx);
+            return self.render_threads(conversation, list, palette, cx);
         }
         if let Some(search) = &chat.search {
-            return self.render_search(&conversation, search, palette, window, cx);
+            return self.render_search(conversation, search, palette, window, cx);
         }
+        let conversation = conversation.clone();
         let timeline = chat.active_timeline();
         let loading = timeline.is_some_and(|t| t.loading_older);
         let at_start = timeline.is_some_and(|t| t.at_start);
@@ -2740,6 +3292,7 @@ impl ConfluxApp {
         let typing = timeline.and_then(|t| typing_line(&t.typing));
         let security = chat.open_security().cloned();
         let keyboard = self.hooks.keyboard_height();
+        let group = conversation.kind == ConversationKind::Group;
         // A Matrix direct chat shows the person's ID rather than the room's,
         // which before joining only the invitation knows.
         let invited_by = conversation
@@ -2753,19 +3306,27 @@ impl ConfluxApp {
             .map(|p| p.user_id.as_str())
             .or(invited_by)
             .unwrap_or(conversation.id.0.as_str());
-        let details = account.details.get(&conversation.id).cloned();
         let topic = details.as_ref().and_then(|d| d.topic.clone());
-        let subtitle = match (conversation.presence, conversation.contact) {
-            _ if conversation.kind == ConversationKind::Group && topic.is_some() => {
-                topic.unwrap_or_default()
+        let members = chat.open_members().map(<[_]>::len);
+        // A room's own ID means nothing to people: the topic, else how many
+        // are in it. A person's address does, so it stays.
+        let subtitle = if group {
+            topic
+                .or_else(|| {
+                    members.map(|n| match n {
+                        1 => "1 member".to_owned(),
+                        n => format!("{n} members"),
+                    })
+                })
+                .unwrap_or_default()
+        } else {
+            match (conversation.presence, conversation.contact) {
+                (Some(presence), _) => format!("{} · {address}", presence.label()),
+                (None, Some(ContactStatus::Requested)) => {
+                    format!("Contact request sent · {address}")
+                }
+                _ => address.to_owned(),
             }
-            (Some(presence), _) if conversation.kind == ConversationKind::Direct => {
-                format!("{} · {address}", presence.label())
-            }
-            (None, Some(ContactStatus::Requested)) => {
-                format!("Contact request sent · {address}")
-            }
-            _ => address.to_owned(),
         };
         let own_id = account.user_id.clone();
         let protocol = account.protocol;
@@ -2798,7 +3359,7 @@ impl ConfluxApp {
                         .py_1()
                         .rounded(px(6.))
                         .cursor_pointer()
-                        .hover(|s| s.bg(palette.muted))
+                        .hover_fade(gpui::transparent_black(), palette.muted)
                         .child(avatar(&member.id, &member.name, 24., palette))
                         .child(
                             div()
@@ -2894,45 +3455,66 @@ impl ConfluxApp {
                 ))
         });
 
-        div()
+        let title_hover = palette.accent;
+        let changed = conversation
+            .peer
+            .as_ref()
+            .is_some_and(|p| p.trust == IdentityTrust::Changed);
+        let header = div()
             .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .bg(palette.background)
+            .items_center()
+            .gap_1()
+            .h(px(60.))
+            .px_2()
+            .flex_none()
+            .border_b_1()
+            .border_color(palette.border)
+            .when(narrow || in_thread, |d| {
+                d.child(icon_button(
+                    "back",
+                    Icon::ArrowLeft,
+                    if in_thread {
+                        "Back to the conversation"
+                    } else {
+                        "Back"
+                    },
+                    palette,
+                    cx.listener(|this, _, window, cx| this.back(window, cx)),
+                ))
+            })
             .child(
-                div()
+                Button::new("chat-title")
+                    .hover_fade(
+                        gpui::transparent_black(),
+                        if invited.is_none() && !in_thread {
+                            title_hover
+                        } else {
+                            gpui::transparent_black()
+                        },
+                    )
+                    .accessibility_label(format!("{}: details", conversation.name))
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .h(px(56.))
-                    .px_3()
-                    .flex_none()
-                    .border_b_1()
-                    .border_color(palette.border)
-                    .when(narrow || in_thread, |d| {
-                        d.child(icon_button(
-                            "back",
-                            Icon::ArrowLeft,
-                            if in_thread {
-                                "Back to the conversation"
-                            } else {
-                                "Back"
-                            },
-                            palette,
-                            cx.listener(|this, _, window, cx| this.back(window, cx)),
-                        ))
+                    .gap_3()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(48.))
+                    .px_2()
+                    .rounded(px(10.))
+                    .when(invited.is_none() && !in_thread, |d| {
+                        d.cursor_pointer().on_click(
+                            cx.listener(|this, _, window, cx| this.toggle_details(window, cx)),
+                        )
                     })
                     .child(with_status_dot(
                         avatar_or_image(
                             header_image,
                             &conversation.id.0,
                             &conversation.name,
-                            32.,
+                            36.,
                             palette,
                         ),
-                        32.,
+                        36.,
                         conversation
                             .presence
                             .filter(|_| conversation.kind == ConversationKind::Direct)
@@ -2946,178 +3528,323 @@ impl ConfluxApp {
                             .flex_1()
                             .min_w_0()
                             .child(
-                                selectable(
-                                    "chat-title",
-                                    if in_thread {
+                                div()
+                                    .truncate()
+                                    .t_name()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette.foreground)
+                                    .child(if in_thread {
                                         "Thread".to_owned()
                                     } else {
                                         conversation.name.clone()
-                                    },
-                                )
-                                .truncate()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(palette.foreground),
+                                    }),
                             )
-                            .child(
-                                selectable(
-                                    "chat-subtitle",
-                                    if in_thread {
-                                        conversation.name.clone()
-                                    } else {
-                                        subtitle
-                                    },
+                            .when(in_thread || !subtitle.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .truncate()
+                                        .t_meta()
+                                        .text_color(palette.muted_foreground)
+                                        .child(if in_thread {
+                                            conversation.name.clone()
+                                        } else {
+                                            subtitle.clone()
+                                        }),
                                 )
-                                .truncate()
-                                .text_xs()
-                                .text_color(palette.muted_foreground),
-                            ),
-                    )
-                    .when_some(conversation.peer.as_ref(), |d, peer| {
-                        let (glyph, color, label) = match peer.trust {
-                            IdentityTrust::Verified => {
-                                (Icon::ShieldCheck, palette.foreground, "Verified")
-                            }
-                            IdentityTrust::Unverified => {
-                                (Icon::Shield, palette.muted_foreground, "Not verified")
-                            }
-                            IdentityTrust::Changed => {
-                                (Icon::ShieldAlert, palette.destructive, "Identity changed")
-                            }
-                        };
-                        d.child(icon_button_in(
-                            "identity",
-                            glyph,
-                            18.,
-                            color,
-                            label,
-                            palette,
-                            cx.listener(|this, _, _, cx| {
-                                this.show_security = !this.show_security;
-                                cx.notify();
                             }),
-                        ))
-                    })
-                    .when_some(security.as_ref(), |d, security| {
-                        let (glyph, color) = if security.enabled {
-                            (Icon::Lock, palette.foreground)
-                        } else {
-                            (Icon::LockOpen, palette.muted_foreground)
-                        };
-                        d.child(icon_button_in(
-                            "encryption",
-                            glyph,
-                            18.,
-                            color,
-                            "Encryption",
-                            palette,
-                            cx.listener(|this, _, _, cx| {
-                                this.show_security = !this.show_security;
-                                cx.notify();
-                            }),
-                        ))
-                    })
-                    .when(!in_thread && invited.is_none(), |d| {
-                        d.child(icon_button_in(
-                            "search",
-                            Icon::Search,
-                            18.,
-                            palette.muted_foreground,
-                            "Search",
-                            palette,
-                            cx.listener(|this, _, window, cx| this.open_search(window, cx)),
-                        ))
-                    })
-                    .when(
-                        protocol.features().threads && !in_thread && invited.is_none(),
-                        |d| {
-                            d.child(icon_button_in(
-                                "threads",
-                                Icon::MessagesSquare,
-                                18.,
-                                if conversation.thread_unread.is_empty() {
-                                    palette.muted_foreground
-                                } else {
-                                    palette.primary
-                                },
-                                "Threads",
-                                palette,
-                                cx.listener(|this, _, window, cx| {
-                                    this.leave_timeline(window, cx);
-                                    this.clear_conversation_ui();
-                                    this.chat
-                                        .update(cx, |chat, cx| chat.list_threads(false, cx));
-                                }),
-                            ))
-                        },
-                    )
-                    .when(invited.is_none(), |d| {
-                        let glyph = match conversation.notify {
-                            NotifyLevel::Off => Icon::BellOff,
-                            NotifyLevel::Mentions => Icon::AtSign,
-                            NotifyLevel::Default | NotifyLevel::All => Icon::Bell,
-                        };
-                        d.child(icon_button_in(
-                            "notifications",
-                            glyph,
-                            18.,
-                            palette.muted_foreground,
-                            "Notifications",
-                            palette,
-                            cx.listener(|this, _, _, cx| {
-                                this.show_notify = !this.show_notify;
-                                this.show_security = false;
-                                this.show_details = false;
-                                cx.notify();
-                            }),
-                        ))
-                    })
-                    .when(details.is_some() && invited.is_none(), |d| {
-                        d.child(icon_button_in(
-                            "details",
-                            Icon::Info,
-                            18.,
-                            palette.muted_foreground,
-                            "Details",
-                            palette,
-                            cx.listener(|this, _, window, cx| this.toggle_details(window, cx)),
-                        ))
-                    })
-                    .when(
-                        conversation.kind == ConversationKind::Group && invited.is_none(),
-                        |d| {
-                            d.child(icon_button_in(
-                                "leave",
-                                Icon::DoorOpen,
-                                18.,
-                                palette.muted_foreground,
-                                "Leave",
-                                palette,
-                                cx.listener(|this, _, _, cx| {
-                                    this.confirm_leave = true;
-                                    cx.notify();
-                                }),
-                            ))
-                        },
                     ),
             )
+            .when(changed, |d| {
+                d.child(icon_button_in(
+                    "identity",
+                    Icon::ShieldAlert,
+                    18.,
+                    palette.destructive,
+                    "Identity changed",
+                    palette,
+                    cx.listener(|this, _, _, cx| {
+                        this.show_security = !this.show_security;
+                        cx.notify();
+                    }),
+                ))
+            })
+            .when(!in_thread && invited.is_none(), |d| {
+                d.child(icon_button_in(
+                    "search",
+                    Icon::Search,
+                    18.,
+                    palette.muted_foreground,
+                    "Search this conversation",
+                    palette,
+                    cx.listener(|this, _, window, cx| this.open_search(window, cx)),
+                ))
+            })
+            .when(
+                !narrow && protocol.features().threads && !in_thread && invited.is_none(),
+                |d| {
+                    d.child(icon_button_in(
+                        "threads",
+                        Icon::MessagesSquare,
+                        18.,
+                        if conversation.thread_unread.is_empty() {
+                            palette.muted_foreground
+                        } else {
+                            palette.brand
+                        },
+                        "Threads",
+                        palette,
+                        cx.listener(|this, _, window, cx| {
+                            this.leave_timeline(window, cx);
+                            this.clear_conversation_ui();
+                            this.chat
+                                .update(cx, |chat, cx| chat.list_threads(false, cx));
+                        }),
+                    ))
+                },
+            )
+            .when(invited.is_none() && !in_thread, |d| {
+                d.child(icon_button_in(
+                    "room-menu",
+                    Icon::EllipsisVertical,
+                    18.,
+                    palette.muted_foreground,
+                    "More",
+                    palette,
+                    cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
+                        this.toggle_menu(MenuKind::Room, event.position(), cx)
+                    }),
+                ))
+            });
+
+        let timeline_area = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .child(
+                list(
+                    self.timeline.clone(),
+                    cx.processor(|this, ix: usize, _window, cx| this.render_message(ix, cx)),
+                )
+                .size_full()
+                .px_3(),
+            )
+            .when(loading && invited.is_none(), |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top_2()
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .px_3()
+                                .py_1()
+                                .rounded_full()
+                                .bg(palette.muted)
+                                .t_meta()
+                                .text_color(palette.muted_foreground)
+                                .child(icon(Icon::Loader, 12., palette.muted_foreground))
+                                .child("Loading history…"),
+                        ),
+                )
+            })
+            .when(empty && !loading && invited.is_none(), |d| {
+                let (title, text) = if at_start {
+                    (
+                        format!("This is the start of {}", conversation.name),
+                        if group {
+                            "Say hello, or share something with the room.".to_owned()
+                        } else {
+                            format!("Messages you send to {} show here.", conversation.name)
+                        },
+                    )
+                } else {
+                    (
+                        "Loading messages".to_owned(),
+                        "They show here in a moment.".to_owned(),
+                    )
+                };
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(empty_state(
+                            if at_start {
+                                Icon::MessageCircle
+                            } else {
+                                Icon::Loader
+                            },
+                            title,
+                            text,
+                            Vec::new(),
+                            palette,
+                        )),
+                )
+            })
+            .when_some(emoji_shown, |d, shown| {
+                let closing = self.emoji.is_none();
+                let scrim = if palette.dark { 0.4 } else { 0.12 };
+                d.child(
+                    div()
+                        .id("emoji-scrim")
+                        .absolute()
+                        .inset_0()
+                        .bg(gpui::black().opacity(scrim * shown))
+                        .when(!closing, |d| {
+                            d.occlude().on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.emoji = None;
+                                    cx.notify();
+                                }),
+                            )
+                        }),
+                )
+                .child(self.render_emoji_picker(palette, shown, window, cx))
+            });
+
+        let typing_row = typing.map(|typing| self.render_typing(typing, palette, cx));
+
+        let composer = invited.is_none().then(|| {
+            let editable_last = self.last_editable(cx);
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_3()
+                .pb(px(12. + keyboard))
+                .flex_none()
+                .border_t_1()
+                .border_color(palette.border)
+                .children(mention_list)
+                .children(reply_bar)
+                .children(edit_bar)
+                .child(if self.media.recording() {
+                    self.render_recording(palette, cx)
+                } else {
+                    div()
+                        .flex()
+                        .items_end()
+                        .gap_2()
+                        .child(
+                            icon_button_in(
+                                "attach",
+                                Icon::Paperclip,
+                                18.,
+                                palette.muted_foreground,
+                                "Send a file",
+                                palette,
+                                cx.listener(|this, _, _, cx| this.attach(cx)),
+                            )
+                            .size(px(40.))
+                            .rounded_full(),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_1()
+                                .min_w_0()
+                                // Up in an empty composer edits the last
+                                // message the user sent.
+                                .capture_key_down(cx.listener(
+                                    move |this, event: &gpui::KeyDownEvent, window, cx| {
+                                        let k = &event.keystroke;
+                                        if k.key == "up"
+                                            && !k.modifiers.modified()
+                                            && this.editing.is_none()
+                                            && this.composer.read(cx).value().is_empty()
+                                            && let Some(message) = editable_last.clone()
+                                        {
+                                            this.start_editing(&message, window, cx);
+                                            cx.stop_propagation();
+                                        }
+                                    },
+                                ))
+                                .child(composer_field(&self.composer, palette, window, cx)),
+                        )
+                        .child(
+                            icon_button_in(
+                                "composer-emoji",
+                                Icon::FaceSlightlySmiling,
+                                18.,
+                                palette.muted_foreground,
+                                "Emoji",
+                                palette,
+                                cx.listener(|this, _, window, cx| {
+                                    this.toggle_emoji(emoji::EmojiTarget::Composer, window, cx)
+                                }),
+                            )
+                            .size(px(40.))
+                            .rounded_full(),
+                        )
+                        .child(if voice {
+                            icon_button_in(
+                                "record",
+                                Icon::Mic,
+                                18.,
+                                palette.primary_foreground,
+                                "Record a voice message",
+                                palette,
+                                cx.listener(|this, _, _, cx| this.start_recording(cx)),
+                            )
+                            .size(px(40.))
+                            .rounded_full()
+                            .colors(palette.primary, send_hover)
+                        } else if written {
+                            icon_button_in(
+                                "send",
+                                Icon::Send,
+                                18.,
+                                palette.primary_foreground,
+                                "Send",
+                                palette,
+                                cx.listener(|this, _, window, cx| this.send(window, cx)),
+                            )
+                            .size(px(40.))
+                            .rounded_full()
+                            .colors(palette.primary, send_hover)
+                        } else {
+                            // Nothing to send yet: the button rests.
+                            icon_button_in(
+                                "send",
+                                Icon::Send,
+                                18.,
+                                palette.muted_foreground,
+                                "Write a message to send",
+                                palette,
+                                |_, _, _| {},
+                            )
+                            .size(px(40.))
+                            .rounded_full()
+                            .bg(palette.muted)
+                            .cursor_default()
+                            .disabled(true)
+                        })
+                        .into_any_element()
+                })
+        });
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .bg(palette.background)
+            .child(header)
             .children(contact_banner)
             .children(identity_banner)
             .when(self.show_notify && invited.is_none(), |d| {
                 d.child(self.render_notify(&conversation, protocol, palette, cx))
             })
-            .when_some(
-                details.filter(|_| self.show_details && invited.is_none()),
-                |d, details| {
-                    d.child(self.render_details(
-                        &details,
-                        &conversation,
-                        protocol,
-                        palette,
-                        window,
-                        cx,
-                    ))
-                },
-            )
             .when_some(security.filter(|_| self.show_security), |d, security| {
                 d.child(self.render_encryption(
                     security,
@@ -3140,153 +3867,91 @@ impl ConfluxApp {
                     ))
                 },
             )
+            .child(timeline_area)
+            .children(typing_row)
+            .children(composer)
+            .into_any_element()
+    }
+
+    /// The last message the user sent that can still be edited, for Up in
+    /// an empty composer.
+    fn last_editable(&self, cx: &gpui::App) -> Option<Message> {
+        let edits = self
+            .chat
+            .read(cx)
+            .active()
+            .is_some_and(|a| a.protocol.features().edits);
+        if !edits {
+            return None;
+        }
+        self.shown
+            .iter()
+            .rev()
+            .find(|m| {
+                m.own
+                    && matches!(m.kind, MessageKind::Text | MessageKind::Emote)
+                    && m.attachment.is_none()
+                    && m.poll.is_none()
+                    && m.state != MessageState::Sending
+            })
+            .cloned()
+    }
+
+    /// "Kofi is typing" with three dots that pulse, in a small bubble where
+    /// the next message will show.
+    fn render_typing(&self, typing: String, palette: &Palette, cx: &Context<Self>) -> AnyElement {
+        use gpui::AnimationExt as _;
+        let still = cx.reduce_motion();
+        let dots = (0..3u32).map(|i| {
+            let dot = div()
+                .size(px(6.))
+                .rounded_full()
+                .bg(palette.muted_foreground);
+            if still {
+                dot.into_any_element()
+            } else {
+                dot.with_animation(
+                    ("typing-dot", i),
+                    gpui::Animation::new(Duration::from_millis(1200)).repeat(),
+                    move |d, t| {
+                        // Each dot brightens in turn.
+                        let phase = (t * 3. - i as f32).rem_euclid(3.);
+                        let lit = if phase < 1. {
+                            1. - (phase - 0.5).abs() * 2.
+                        } else {
+                            0.
+                        };
+                        d.opacity(0.35 + 0.65 * lit)
+                    },
+                )
+                .into_any_element()
+            }
+        });
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_4()
+            .pb_2()
             .child(
                 div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .child(
-                        list(
-                            self.timeline.clone(),
-                            cx.processor(|this, ix: usize, _window, cx| {
-                                this.render_message(ix, cx)
-                            }),
-                        )
-                        .size_full()
-                        .px_3(),
-                    )
-                    .when((loading || empty) && invited.is_none(), |d| {
-                        let note = if loading {
-                            "Loading history…"
-                        } else if at_start {
-                            "No messages yet."
-                        } else {
-                            "Loading…"
-                        };
-                        d.child(
-                            div()
-                                .absolute()
-                                .top_2()
-                                .left_0()
-                                .right_0()
-                                .flex()
-                                .justify_center()
-                                .child(
-                                    div()
-                                        .px_3()
-                                        .py_1()
-                                        .rounded_full()
-                                        .bg(palette.muted)
-                                        .text_xs()
-                                        .text_color(palette.muted_foreground)
-                                        .child(note),
-                                ),
-                        )
-                    })
-                    .when(self.emoji.is_some(), |d| {
-                        d.child(self.render_emoji_picker(palette, window, cx))
-                    }),
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .px_3()
+                    .h(px(26.))
+                    .rounded_full()
+                    .bg(palette.bubble())
+                    .children(dots),
             )
-            .when_some(typing, |d, typing| {
-                d.child(
-                    div()
-                        .flex_none()
-                        .px_4()
-                        .pb_1()
-                        .truncate()
-                        .text_xs()
-                        .italic()
-                        .text_color(palette.muted_foreground)
-                        .child(typing),
-                )
-            })
-            .when(invited.is_none(), |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .p_3()
-                        .pb(px(12. + keyboard))
-                        .flex_none()
-                        .border_t_1()
-                        .border_color(palette.border)
-                        .children(mention_list)
-                        .children(reply_bar)
-                        .children(edit_bar)
-                        .child(if self.media.recording() {
-                            self.render_recording(palette, cx)
-                        } else {
-                            div()
-                                .flex()
-                                .items_end()
-                                .gap_2()
-                                .child(
-                                    icon_button_in(
-                                        "attach",
-                                        Icon::Paperclip,
-                                        18.,
-                                        palette.muted_foreground,
-                                        "Send a file",
-                                        palette,
-                                        cx.listener(|this, _, _, cx| this.attach(cx)),
-                                    )
-                                    .size(px(40.))
-                                    .rounded_full(),
-                                )
-                                .child(composer_field(&self.composer, palette, window, cx))
-                                .child(
-                                    icon_button_in(
-                                        "composer-emoji",
-                                        Icon::FaceSlightlySmiling,
-                                        18.,
-                                        palette.muted_foreground,
-                                        "Emoji",
-                                        palette,
-                                        cx.listener(|this, _, window, cx| {
-                                            this.toggle_emoji(
-                                                emoji::EmojiTarget::Composer,
-                                                window,
-                                                cx,
-                                            )
-                                        }),
-                                    )
-                                    .size(px(40.))
-                                    .rounded_full(),
-                                )
-                                .child(
-                                    if voice {
-                                        icon_button_in(
-                                            "record",
-                                            Icon::Mic,
-                                            18.,
-                                            palette.primary_foreground,
-                                            "Record a voice message",
-                                            palette,
-                                            cx.listener(|this, _, _, cx| this.start_recording(cx)),
-                                        )
-                                    } else {
-                                        icon_button_in(
-                                            "send",
-                                            Icon::Send,
-                                            18.,
-                                            palette.primary_foreground,
-                                            "Send",
-                                            palette,
-                                            cx.listener(|this, _, window, cx| {
-                                                this.send(window, cx)
-                                            }),
-                                        )
-                                    }
-                                    .size(px(40.))
-                                    .rounded_full()
-                                    .bg(palette.primary)
-                                    .hover(move |s| s.bg(send_hover)),
-                                )
-                                .into_any_element()
-                        }),
-                )
-            })
+            .child(
+                div()
+                    .truncate()
+                    .t_meta()
+                    .text_color(palette.muted_foreground)
+                    .child(typing),
+            )
             .into_any_element()
     }
 
@@ -3309,6 +3974,7 @@ impl ConfluxApp {
                     n => format!("{n} replies"),
                 };
                 Button::new(("thread-entry", ix))
+                    .hover_fade(gpui::transparent_black(), hover)
                     .accessibility_label(format!("{} · {} · {replies}", entry.sender, entry.body))
                     .w_full()
                     .flex()
@@ -3319,7 +3985,6 @@ impl ConfluxApp {
                     .border_b_1()
                     .border_color(palette.border)
                     .cursor_pointer()
-                    .hover(move |s| s.bg(hover))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_thread(root.clone(), window, cx)
                     }))
@@ -3467,16 +4132,27 @@ impl ConfluxApp {
             (palette.bubble(), palette.foreground)
         };
         // In group chats, others' messages show who sent them by picture.
-        let (group, sender_image) = {
+        let (group, encrypted_room, own_verified, account_id, sender_image) = {
             let chat = self.chat.read(cx);
             let account = chat.active();
-            let group = account
+            let conversation = account
                 .zip(chat.active_conversation.as_ref())
-                .and_then(|(a, id)| a.conversations.get(id))
-                .is_some_and(|c| c.kind == ConversationKind::Group);
+                .and_then(|(a, id)| a.conversations.get(id));
+            let group = conversation.is_some_and(|c| c.kind == ConversationKind::Group);
+            let encrypted = conversation.is_some_and(|c| c.encrypted);
+            let verified = account
+                .and_then(|a| a.encryption)
+                .is_none_or(|e| e.device == DeviceTrust::Verified);
             let image = account.and_then(|a| a.avatar_image(message.sender_avatar.as_deref()));
-            (group, image)
+            (
+                group,
+                encrypted,
+                verified,
+                account.map(|a| a.id.clone()),
+                image,
+            )
         };
+        let undecryptable = message.kind == MessageKind::Undecryptable;
         let first = !continued || new_day;
         let indent = group && !own;
         let italic = matches!(
@@ -3540,7 +4216,7 @@ impl ConfluxApp {
                 .pl_2()
                 .border_l_2()
                 .border_color(bubble_fg.opacity(0.5))
-                .text_xs()
+                .t_meta()
                 .opacity(0.85)
                 .when(!reply.sender_name.is_empty(), |d| {
                     d.child(
@@ -3556,7 +4232,66 @@ impl ConfluxApp {
             .attachment
             .as_ref()
             .map(|a| self.render_attachment(message, a, bubble_fg, &palette, cx));
-        let show_body = poll.is_none() && (!body.is_empty() || message.attachment.is_none());
+        let show_body =
+            poll.is_none() && !undecryptable && (!body.is_empty() || message.attachment.is_none());
+        // A message that could not be read says why, and what may help.
+        let unreadable = undecryptable.then(|| {
+            let why = if own_verified {
+                "Couldn't decrypt this message. The sender's device may not have shared \
+                 its key with this one yet; it often arrives in a moment."
+            } else {
+                "Couldn't decrypt this message. Verify this device to read messages \
+                 sent before it signed in."
+            };
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .max_w(px(320.))
+                .child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap_2()
+                        .child(
+                            div()
+                                .pt(px(2.))
+                                .child(icon(Icon::LockKeyhole, 14., bubble_fg)),
+                        )
+                        .child(div().flex_1().min_w_0().t_small().child(why)),
+                )
+                .when_some(
+                    account_id.clone().filter(|_| !own_verified),
+                    |d, account| {
+                        d.child(
+                            button(
+                                gpui::ElementId::Name(format!("utd-{}", message.id).into()),
+                                "Verify this device",
+                                ButtonKind::Outline,
+                                &palette,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.security
+                                        .update(cx, |panel, cx| panel.open(&account, window, cx));
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .h(px(32.)),
+                        )
+                    },
+                )
+        });
+        // Only what stands out is marked: a message sent in the clear in an
+        // encrypted conversation.
+        let in_clear = encrypted_room
+            && !message.encrypted
+            && !matches!(
+                message.kind,
+                MessageKind::Redacted | MessageKind::Undecryptable
+            );
+        // Short text puts its time beside the words, as other chat apps do;
+        // anything taller puts it below.
+        let inline_meta =
+            show_body && message.attachment.is_none() && link.is_none() && reply.is_none();
         let avatar_slot = indent.then(|| {
             if first {
                 avatar_or_image(
@@ -3571,7 +4306,7 @@ impl ConfluxApp {
             }
         });
 
-        div()
+        let row = div()
             .flex()
             .flex_col()
             .w_full()
@@ -3582,7 +4317,8 @@ impl ConfluxApp {
                         .flex()
                         .justify_center()
                         .py_2()
-                        .text_xs()
+                        .t_meta()
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(palette.muted_foreground)
                         .child(format_day(message.timestamp_ms)),
                 )
@@ -3596,7 +4332,7 @@ impl ConfluxApp {
                     .px_1()
                     .pb(px(2.))
                     .when(indent, |d| d.pl(px(40.)))
-                    .text_xs()
+                    .t_meta()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(palette.sender(&message.sender_id)),
                 )
@@ -3613,6 +4349,7 @@ impl ConfluxApp {
                             .id(gpui::ElementId::Name(format!("msg-{}", message.id).into()))
                             .flex()
                             .flex_col()
+                            .min_w_0()
                             .max_w(relative(0.8))
                             .when(!sticker, |d| d.px_3())
                             .py_2()
@@ -3633,31 +4370,53 @@ impl ConfluxApp {
                             .children(reply)
                             .children(attachment)
                             .children(poll)
-                            .when(show_body, |d| {
-                                d.child(
-                                    selectable("body", body)
-                                        .text_sm()
-                                        .when(italic, |d| d.italic().opacity(0.8))
-                                        .when(message.kind == MessageKind::Notice, |d| {
-                                            d.opacity(0.85)
-                                        }),
-                                )
-                            })
-                            .children(link)
-                            .child(
-                                div()
+                            .children(unreadable)
+                            .map(|d| {
+                                let meta_row = div()
                                     .flex()
+                                    .flex_none()
                                     .justify_end()
                                     .items_center()
                                     .gap_1()
-                                    .text_xs()
-                                    .opacity(0.7)
-                                    .when(message.encrypted, |d| {
-                                        d.child(icon(Icon::Lock, 11., bubble_fg))
+                                    .ml_auto()
+                                    .t_meta()
+                                    .opacity(0.72)
+                                    .when(in_clear, |d| {
+                                        d.child(
+                                            div()
+                                                .id(gpui::ElementId::Name(
+                                                    format!("clear-{}", message.id).into(),
+                                                ))
+                                                .child(icon(Icon::LockOpen, 11., bubble_fg))
+                                                .map(|d| with_tooltip(d, "Not encrypted")),
+                                        )
                                     })
                                     .child(meta)
-                                    .children(receipt),
-                            ),
+                                    .children(receipt);
+                                // Without `min_w_0` a flex item is at least as wide
+                                // as its longest line, so the text never wraps and
+                                // runs out of the bubble.
+                                let text = selectable("body", body)
+                                    .min_w_0()
+                                    .t_body()
+                                    .when(italic, |d| d.italic().opacity(0.8))
+                                    .when(message.kind == MessageKind::Notice, |d| d.opacity(0.85));
+                                if inline_meta {
+                                    d.child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_end()
+                                            .gap_x_3()
+                                            .child(text)
+                                            .child(meta_row.pt(px(4.))),
+                                    )
+                                } else {
+                                    d.when(show_body, |d| d.child(text))
+                                        .children(link)
+                                        .child(meta_row)
+                                }
+                            }),
                     ),
             )
             .child(
@@ -3669,6 +4428,24 @@ impl ConfluxApp {
                     .children(reactions)
                     .children(thread)
                     .children(actions),
+            );
+        let arriving = self.arrived.get(&message.id).is_some_and(|at| {
+            cx.background_executor()
+                .now()
+                .saturating_duration_since(*at)
+                < crate::motion::ARRIVE
+        });
+        if !arriving {
+            return row.into_any_element();
+        }
+        // Rises into place; `top` moves it without changing the list's
+        // measured height.
+        use gpui::AnimationExt as _;
+        row.relative()
+            .with_animation(
+                gpui::ElementId::Name(format!("arrive-{}", message.id).into()),
+                gpui::Animation::new(crate::motion::ARRIVE).with_easing(gpui::ease_out_quint()),
+                |d, t| d.opacity(t).top(px(10. * (1. - t))),
             )
             .into_any_element()
     }
@@ -3709,7 +4486,7 @@ impl ConfluxApp {
                 .border_1()
                 .border_color(palette.border)
                 .cursor_pointer()
-                .hover(move |s| s.bg(hover))
+                .hover_fade(gpui::transparent_black(), hover)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.open_thread(root.clone(), window, cx);
                 }))
@@ -3812,8 +4589,7 @@ impl ConfluxApp {
                                 palette,
                             )
                             .h(px(28.))
-                            .bg(palette.background)
-                            .hover(move |s| s.bg(hover))
+                            .colors(palette.background, hover)
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     this.chat.update(cx, |chat, _| chat.load_media(id.clone()));
@@ -3934,15 +4710,24 @@ impl ConfluxApp {
                 } else {
                     palette.border
                 })
-                .bg(if reaction.own {
-                    palette.accent
-                } else {
-                    palette.background
-                })
+                .hover_fade(
+                    if reaction.own {
+                        palette.accent
+                    } else {
+                        palette.background
+                    },
+                    if can_react {
+                        hover
+                    } else if reaction.own {
+                        palette.accent
+                    } else {
+                        palette.background
+                    },
+                )
                 .text_xs()
                 .text_color(palette.foreground)
                 .when(can_react, |d| {
-                    d.cursor_pointer().hover(move |s| s.bg(hover)).on_click(
+                    d.cursor_pointer().on_click(
                         cx.listener(move |this, _, _, cx| this.react(id.clone(), key.clone(), cx)),
                     )
                 })
@@ -3989,9 +4774,8 @@ impl ConfluxApp {
                         Some(icon(Icon::Trash2, 14., palette.destructive_foreground)),
                         palette,
                     )
-                    .bg(palette.destructive)
+                    .colors(palette.destructive, destructive_hover)
                     .text_color(palette.destructive_foreground)
-                    .hover(move |s| s.bg(destructive_hover))
                     .on_click(cx.listener(move |this, _, _, cx| this.delete(id.clone(), cx))),
                 )
                 .child(
@@ -4001,7 +4785,6 @@ impl ConfluxApp {
                         None,
                         palette,
                     )
-                    .hover(move |s| s.bg(hover))
                     .on_click(cx.listener(|this, _, _, cx| this.cancel_delete(cx))),
                 )
                 .into_any_element();
@@ -4020,9 +4803,8 @@ impl ConfluxApp {
                         .justify_center()
                         .size(px(34.))
                         .rounded_full()
-                        .bg(palette.muted)
                         .cursor_pointer()
-                        .hover(move |s| s.bg(hover))
+                        .hover_fade(palette.muted, hover)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.react(id.clone(), key.to_owned(), cx)
                         }))
@@ -4040,9 +4822,8 @@ impl ConfluxApp {
                 .justify_center()
                 .size(px(34.))
                 .rounded_full()
-                .bg(palette.muted)
                 .cursor_pointer()
-                .hover(move |s| s.bg(hover))
+                .hover_fade(palette.muted, hover)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.toggle_emoji(emoji::EmojiTarget::Reaction(id.clone()), window, cx)
                 }))
@@ -4066,11 +4847,10 @@ impl ConfluxApp {
                 .px_3()
                 .h(px(34.))
                 .rounded_full()
-                .bg(palette.muted)
                 .text_sm()
                 .text_color(palette.foreground)
                 .cursor_pointer()
-                .hover(move |s| s.bg(hover))
+                .hover_fade(palette.muted, hover)
                 .on_click(
                     cx.listener(move |this, _, window, cx| this.reply_to(&message, window, cx)),
                 )
@@ -4095,7 +4875,6 @@ impl ConfluxApp {
                     palette,
                 )
                 .accessibility_label("Reply in a thread")
-                .hover(move |s| s.bg(hover))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.open_thread(root.clone(), window, cx);
                     this.composer
@@ -4114,7 +4893,6 @@ impl ConfluxApp {
                     Some(icon(Icon::Download, 14., palette.foreground)),
                     palette,
                 )
-                .hover(move |s| s.bg(hover))
                 .on_click(cx.listener(move |this, _, _, cx| this.save(&message, cx))),
             );
         }
@@ -4132,7 +4910,6 @@ impl ConfluxApp {
                         Some(icon(Icon::Pencil, 14., palette.foreground)),
                         palette,
                     )
-                    .hover(move |s| s.bg(hover))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.start_editing(&message, window, cx)
                     })),
@@ -4148,7 +4925,6 @@ impl ConfluxApp {
                     palette,
                 )
                 .text_color(palette.destructive)
-                .hover(move |s| s.bg(hover))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.confirm_delete = true;
                     if let Some(ix) = this.shown.iter().position(|m| m.id == id) {
@@ -4161,7 +4937,55 @@ impl ConfluxApp {
         row.into_any_element()
     }
 
-    fn render_placeholder(&self, palette: &Palette, text: &'static str) -> impl IntoElement {
+    /// The pane where a conversation would be: what to do to see one.
+    fn render_placeholder(
+        &self,
+        palette: &Palette,
+        signed_in: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let shortcut = if cfg!(target_os = "macos") {
+            "⌘K"
+        } else {
+            "Ctrl+K"
+        };
+        let (glyph, title, text, actions) = if signed_in {
+            (
+                Icon::MessagesSquare,
+                "Pick a conversation".to_owned(),
+                format!(
+                    "Choose one on the left, or press {shortcut} to find one by name. \
+                     Alt+↑ and Alt+↓ move through the list."
+                ),
+                vec![
+                    button(
+                        "placeholder-new",
+                        "New conversation",
+                        ButtonKind::Primary,
+                        palette,
+                        cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
+                            this.toggle_menu(MenuKind::NewChat, event.position(), cx)
+                        }),
+                    )
+                    .into_any_element(),
+                    button(
+                        "placeholder-find",
+                        format!("Find ({shortcut})"),
+                        ButtonKind::Outline,
+                        palette,
+                        cx.listener(|this, _, window, cx| this.open_switcher(window, cx)),
+                    )
+                    .into_any_element(),
+                ],
+            )
+        } else {
+            (
+                Icon::UserPlus,
+                "No account yet".to_owned(),
+                "Add a Matrix or XMPP account to start chatting.".to_owned(),
+                Vec::new(),
+            )
+        };
         div()
             .flex_1()
             .h_full()
@@ -4169,8 +4993,7 @@ impl ConfluxApp {
             .items_center()
             .justify_center()
             .bg(palette.background)
-            .text_color(palette.muted_foreground)
-            .child(text)
+            .child(empty_state(glyph, title, text, actions, palette))
     }
 
     /// The error banner. It floats over the content, so it keeps clear of
@@ -4255,6 +5078,11 @@ impl Render for ConfluxApp {
         let chat = self.chat.read(cx);
         let has_accounts = chat.signed_in().next().is_some();
         let conversation_open = chat.active_conversation.is_some();
+        let showing_chat = narrow && conversation_open;
+        if narrow && !conversation_open && self.showed_chat {
+            self.list_returned = Some(cx.background_executor().now());
+        }
+        self.showed_chat = showing_chat;
 
         let content = if !has_accounts || self.adding_account {
             // Shrink the login area above the soft keyboard so the focused
@@ -4269,7 +5097,28 @@ impl Render for ConfluxApp {
                 self.render_chat(&palette, true, window, cx)
                     .into_any_element()
             } else {
-                self.render_sidebar(&palette, true, window, cx)
+                // Back from a conversation, the list slides in from the
+                // side it left by. The wrapper stays put otherwise, so the
+                // list keeps its state; at launch it rests.
+                let returning = self.list_returned.is_some_and(|at| {
+                    cx.background_executor().now().saturating_duration_since(at)
+                        < Duration::from_millis(220)
+                });
+                let list = self.render_sidebar(&palette, true, window, cx);
+                use gpui::AnimationExt as _;
+                div()
+                    .relative()
+                    .size_full()
+                    .child(list)
+                    .with_animation(
+                        "phone-list",
+                        gpui::Animation::new(Duration::from_millis(220))
+                            .with_easing(gpui::ease_out_quint()),
+                        move |d, t| {
+                            let t = if returning { t } else { 1. };
+                            d.opacity(0.4 + 0.6 * t).left(px(-48. * (1. - t)))
+                        },
+                    )
                     .into_any_element()
             }
         } else {
@@ -4282,19 +5131,70 @@ impl Render for ConfluxApp {
                 .into_any_element()
         };
 
+        let menu_shown = crate::motion::presence(
+            "menu",
+            self.menu.is_some(),
+            Duration::from_millis(160),
+            window,
+            cx,
+        );
+        if self.menu.is_some() {
+            self.menu_last = self.menu;
+        }
+        let menu =
+            menu_shown.and_then(|shown| self.render_menu(&palette, narrow, shown, window, cx));
+        if menu_shown.is_none() {
+            self.menu_last = None;
+        }
+        let switcher_shown = crate::motion::presence(
+            "switcher",
+            self.switcher,
+            Duration::from_millis(180),
+            window,
+            cx,
+        );
+        let switcher =
+            switcher_shown.and_then(|shown| self.render_switcher(&palette, shown, window, cx));
+        let ui_font = gpui_base::Theme::global(cx).tokens.typography.sans.clone();
         div()
+            .id("conflux")
+            .key_context("ConfluxApp")
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &QuickSwitch, window, cx| {
+                if this.chat.read(cx).signed_in().next().is_some() {
+                    this.open_switcher(window, cx)
+                }
+            }))
+            .on_action(
+                cx.listener(|this, _: &NextConversation, _, cx| this.step_conversation(1, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &PreviousConversation, _, cx| this.step_conversation(-1, cx)),
+            )
+            .on_action(
+                cx.listener(move |this, _: &Dismiss, window, cx| this.dismiss(narrow, window, cx)),
+            )
             .relative()
             .size_full()
             .flex()
             .flex_col()
             .bg(palette.background)
             .text_color(palette.foreground)
+            .font(gpui::Font {
+                family: ui_font,
+                features: Default::default(),
+                fallbacks: Some(crate::theme::font_fallbacks()),
+                weight: Default::default(),
+                style: Default::default(),
+            })
             .pt(px(insets.top))
             .pb(px(insets.bottom))
             .pl(px(insets.left))
             .pr(px(insets.right))
             .child(div().flex_1().min_h_0().child(content))
             .when(has_accounts, |d| d.child(self.security.clone()))
+            .children(menu)
+            .children(switcher)
             .children(self.render_error(&palette, insets, cx))
     }
 }
@@ -4315,6 +5215,19 @@ pub fn changed_range(old: &[Message], new: &[Message]) -> (usize, usize, usize) 
     (prefix, old.len() - suffix, new.len() - suffix)
 }
 
+/// On desktop, a conversation chosen from the list fades in over where the
+/// last one was. Keyed by the conversation, so opening its details beside
+/// it does not fade it again.
+fn switch_fade(id: &conflux_core::ConversationId, pane: gpui::Div) -> AnyElement {
+    use gpui::AnimationExt as _;
+    pane.with_animation(
+        gpui::ElementId::Name(format!("chat-switch-{id}").into()),
+        gpui::Animation::new(Duration::from_millis(160)).with_easing(gpui::ease_out_quint()),
+        |d, t| d.opacity(0.25 + 0.75 * t),
+    )
+    .into_any_element()
+}
+
 /// Largest size an image shows at in a bubble.
 const IMAGE_MAX: (f32, f32) = (260., 320.);
 
@@ -4329,7 +5242,58 @@ fn image_box(size: Option<(u32, u32)>) -> (f32, f32) {
     ((w * scale).max(48.), (h * scale).max(48.))
 }
 
-/// A rounded text button in a message's action row.
+/// The corner mark that tells which network an account is on: its
+/// letter, in Matrix green or XMPP blue, ringed in `ring`.
+fn protocol_badge(
+    protocol: Protocol,
+    size: f32,
+    ring: Hsla,
+    palette: &Palette,
+) -> impl IntoElement {
+    div()
+        .absolute()
+        .bottom(px(-2.))
+        .right(px(-2.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(size))
+        .rounded_full()
+        .border_2()
+        .border_color(ring)
+        .bg(palette.protocol(protocol))
+        .text_color(gpui::white())
+        .text_size(px(size * 0.5))
+        .line_height(px(size * 0.5))
+        .font_weight(FontWeight::BOLD)
+        .child(match protocol {
+            Protocol::Matrix => "M",
+            Protocol::Xmpp => "X",
+        })
+}
+
+/// Whether the sidebar shows a space's rooms to join instead of the list.
+fn space_rooms_open(chat: &ChatState) -> bool {
+    chat.space_rooms.is_some()
+}
+
+/// When a conversation was last active, short enough for its row: the time
+/// today, "Yesterday", the weekday within a week, else the date.
+fn format_when(ms: i64) -> String {
+    let Some(t) = local(ms) else {
+        return String::new();
+    };
+    let now = Local::now();
+    let days = (now.date_naive() - t.date_naive()).num_days();
+    match days {
+        ..=0 => t.format("%H:%M").to_string(),
+        1 => "Yesterday".to_owned(),
+        2..=6 => t.format("%a").to_string(),
+        _ if t.year() == now.year() => t.format("%b %-d").to_string(),
+        _ => t.format("%b %-d, %Y").to_string(),
+    }
+}
+
 /// What a device's trust means, in a few words.
 fn trust_label(trust: KeyTrust) -> &'static str {
     match trust {
@@ -4345,8 +5309,9 @@ fn action_chip(
     label: &'static str,
     leading: Option<gpui::Svg>,
     palette: &Palette,
-) -> Button {
+) -> crate::motion::HoverFade<Button> {
     Button::new(gpui::ElementId::Name(id.into()))
+        .hover_fade(palette.muted, palette.accent)
         .accessibility_label(label)
         .flex()
         .items_center()
@@ -4354,7 +5319,6 @@ fn action_chip(
         .px_3()
         .h(px(34.))
         .rounded_full()
-        .bg(palette.muted)
         .text_sm()
         .text_color(palette.foreground)
         .cursor_pointer()

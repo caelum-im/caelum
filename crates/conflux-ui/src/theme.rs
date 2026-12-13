@@ -15,13 +15,92 @@ pub fn apply(appearance: WindowAppearance, cx: &mut App) {
     } else {
         ThemeAppearance::Light
     };
-    theme.tokens.colors = if dark {
+    let mut colors = if dark {
         ColorTokens::dark()
     } else {
         ColorTokens::light()
     };
+    // Conflux's one accent: the teal where the icon's Matrix green and XMPP
+    // blue meet. It fills the main action, the user's own messages and
+    // unread counts; everything else stays neutral.
+    colors.primary = brand_fill(dark);
+    colors.primary_foreground = gpui::white();
+    colors.ring = brand_text(dark);
+    theme.tokens.colors = colors;
     cx.refresh_windows();
 }
+
+/// The accent as a fill under white text: 4.9:1 on the light theme, and a
+/// deeper teal on the dark one so the user's own bubbles do not glare.
+fn brand_fill(dark: bool) -> Hsla {
+    if dark {
+        hsla(188. / 360., 0.65, 0.28, 1.)
+    } else {
+        hsla(188. / 360., 0.78, 0.31, 1.)
+    }
+}
+
+/// The accent as text or an icon on the background: readable at 4.5:1 or
+/// more on both themes.
+fn brand_text(dark: bool) -> Hsla {
+    if dark {
+        hsla(186. / 360., 0.6, 0.6, 1.)
+    } else {
+        brand_fill(false)
+    }
+}
+
+/// Fonts tried, in order, for characters the UI font lacks. The color emoji
+/// font comes first: otherwise Linux finds monochrome smileys in DejaVu Sans
+/// and other text fonts before it, and the picker mixes outlines with color.
+pub fn font_fallbacks() -> gpui::FontFallbacks {
+    gpui::FontFallbacks::from_fonts(
+        [
+            "Noto Color Emoji",
+            "Apple Color Emoji",
+            "Segoe UI Emoji",
+            "Twemoji",
+            "JoyPixels",
+        ]
+        .map(String::from)
+        .to_vec(),
+    )
+}
+
+/// The type scale: a few sizes with clear steps, so names, message text and
+/// details read apart at a glance.
+pub trait Type: gpui::Styled + Sized {
+    /// Times, counts and other details.
+    fn t_meta(self) -> Self {
+        self.text_size(gpui::px(12.)).line_height(gpui::px(16.))
+    }
+    /// Secondary lines: previews, explanations, labels.
+    fn t_small(self) -> Self {
+        self.text_size(gpui::px(14.)).line_height(gpui::px(20.))
+    }
+    /// Message text.
+    fn t_body(self) -> Self {
+        self.text_size(gpui::px(15.)).line_height(gpui::px(21.))
+    }
+    /// Names in lists.
+    fn t_name(self) -> Self {
+        self.text_size(gpui::px(16.)).line_height(gpui::px(22.))
+    }
+    /// A pane's title.
+    fn t_title(self) -> Self {
+        self.text_size(gpui::px(18.))
+            .line_height(gpui::px(24.))
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+    }
+    /// A dialog's or screen's heading.
+    fn t_heading(self) -> Self {
+        self.text_size(gpui::px(22.))
+            .line_height(gpui::px(28.))
+            .font_weight(gpui::FontWeight::BOLD)
+    }
+}
+
+impl<T: gpui::Styled> Type for T {}
 
 /// Points the theme's fonts at ones the system has, and returns the
 /// sans-serif one.
@@ -122,6 +201,12 @@ pub struct Palette {
     pub border: Hsla,
     pub input: Hsla,
     pub ring: Hsla,
+    /// The accent as text or an icon on the background.
+    pub brand: Hsla,
+    /// A faint wash of the accent, for rows that wait for an answer.
+    pub brand_wash: Hsla,
+    /// Warnings: amber, for what needs attention but is not an error.
+    pub warning: Hsla,
     pub dark: bool,
 }
 
@@ -143,6 +228,19 @@ impl Palette {
             border: c.border,
             input: c.input,
             ring: c.ring,
+            brand: brand_text(theme.appearance == ThemeAppearance::Dark),
+            brand_wash: brand_fill(theme.appearance == ThemeAppearance::Dark).opacity(
+                if theme.appearance == ThemeAppearance::Dark {
+                    0.28
+                } else {
+                    0.08
+                },
+            ),
+            warning: if theme.appearance == ThemeAppearance::Dark {
+                hsla(38. / 360., 0.92, 0.6, 1.)
+            } else {
+                hsla(30. / 360., 0.9, 0.38, 1.)
+            },
             dark: theme.appearance == ThemeAppearance::Dark,
         }
     }
@@ -183,15 +281,10 @@ impl Palette {
         }
     }
 
-    /// The color of the "read" ticks on an own message's bubble, which uses
-    /// the primary color: a light blue on the dark light-theme primary, a
-    /// deeper blue on the light dark-theme one.
+    /// The color of the "read" ticks on an own message's teal bubble: a
+    /// bright mint that stands apart from the white of the other ticks.
     pub fn read_receipt(&self) -> Hsla {
-        if self.dark {
-            hsla(212.0 / 360.0, 0.85, 0.45, 1.0)
-        } else {
-            hsla(200.0 / 360.0, 0.9, 0.72, 1.0)
-        }
+        hsla(160.0 / 360.0, 0.9, 0.72, 1.0)
     }
 
     /// Matrix green and XMPP blue, for the small protocol badges.

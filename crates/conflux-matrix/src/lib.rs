@@ -895,6 +895,9 @@ impl Session {
             } => {
                 self.find_members(conversation, query).await?;
             }
+            BackendCommand::ListMembers(conversation) => {
+                self.list_members(conversation).await?;
+            }
             BackendCommand::ToggleReaction {
                 conversation,
                 message_id,

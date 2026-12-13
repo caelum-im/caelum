@@ -433,6 +433,33 @@ impl Session {
         });
     }
 
+    /// Answers `ListMembers` with the room's occupants, the user first,
+    /// then by nickname.
+    pub(crate) fn list_members(&self, conversation: ConversationId) {
+        let mut members: Vec<Member> = BareJid::new(&conversation.0)
+            .ok()
+            .and_then(|jid| Some((self.rooms.get(&jid)?, jid)))
+            .map(|(room, jid)| {
+                room.occupants
+                    .keys()
+                    .map(|nick| Member {
+                        id: format!("{jid}/{nick}"),
+                        name: nick.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let own = BareJid::new(&conversation.0)
+            .ok()
+            .and_then(|jid| self.rooms.get(&jid))
+            .map(|room| room.nick.clone());
+        members.sort_by_key(|m| (Some(&m.name) != own.as_ref(), m.name.to_lowercase()));
+        self.ctx.events.send(BackendEvent::Members {
+            conversation,
+            members,
+        });
+    }
+
     pub(crate) fn update_room(&self, jid: &BareJid) {
         self.ctx.events.send(BackendEvent::ConversationUpserted(
             self.room_conversation(jid),
