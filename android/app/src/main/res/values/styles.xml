@@ -1,8 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <!-- Background matches the first rendered frame to avoid a flash. -->
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!-- Background matches the first rendered frame to avoid a flash; the
+         colors per mode are in appearance.xml. The app recolors the bars
+         when the mode changes while it runs. -->
     <style name="ConfluxTheme" parent="@android:style/Theme.Material.NoActionBar">
-        <item name="android:windowBackground">@android:color/white</item>
+        <item name="android:windowBackground">@color/background</item>
         <item name="android:windowIsTranslucent">false</item>
+        <item name="android:statusBarColor">@color/background</item>
+        <item name="android:navigationBarColor">@color/background</item>
+        <item name="android:windowLightStatusBar">@bool/light_background</item>
+        <item name="android:windowLightNavigationBar" tools:targetApi="o_mr1">@bool/light_background</item>
     </style>
 </resources>

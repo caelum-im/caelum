@@ -68,6 +68,8 @@ mod android {
             .with_assets(conflux_ui::Assets)
             .run(move |cx: &mut App| {
                 conflux_ui::init(cx);
+                use_night_mode(cx);
+                conflux_ui::observe_theme(color_system_bars, cx);
                 if let Err(e) = conflux_ui::open_main_window(storage, hooks(), true, cx) {
                     log::error!("cannot open window: {e:#}");
                 }
@@ -78,6 +80,59 @@ mod android {
         // launch starts a fresh one.
         log::info!("quit; ending the process");
         std::process::exit(0);
+    }
+
+    /// Starts the theme in the system's light or dark mode.
+    ///
+    /// gpui-mobile's platform always reports dark, and its window reports
+    /// light until the configuration next changes. GPUI takes the window's
+    /// appearance as it opens it, so the window gets the system's night mode
+    /// first. Later switches arrive as configuration changes.
+    fn use_night_mode(cx: &mut App) {
+        use gpui_mobile::android::window::WindowAppearance;
+
+        let dark = jni::query_night_mode_via_jni();
+        log::info!("system appearance: {}", if dark { "dark" } else { "light" });
+        match jni::platform().and_then(|p| p.primary_window()) {
+            Some(window) => window.set_appearance(if dark {
+                WindowAppearance::Dark
+            } else {
+                WindowAppearance::Light
+            }),
+            None => log::warn!("no window to set the appearance of"),
+        }
+        conflux_ui::set_appearance(
+            if dark {
+                gpui::WindowAppearance::Dark
+            } else {
+                gpui::WindowAppearance::Light
+            },
+            cx,
+        );
+    }
+
+    /// Paints the status and navigation bars in the theme's background, with
+    /// icons that contrast with it. Android 15 and later draw the app behind
+    /// transparent bars and ignore the colors.
+    fn color_system_bars(dark: bool, background: gpui::Rgba) {
+        use gpui_mobile::{StatusBarContentStyle, SystemChromeStyle};
+
+        let channel = |c: f32| (c.clamp(0., 1.) * 255.).round() as u32;
+        let color =
+            channel(background.r) << 16 | channel(background.g) << 8 | channel(background.b);
+        let icons = if dark {
+            StatusBarContentStyle::Light
+        } else {
+            StatusBarContentStyle::Dark
+        };
+        gpui_mobile::set_system_chrome_with_navigation_bar_style(
+            &SystemChromeStyle {
+                status_bar_color: Some(color),
+                status_bar_style: icons,
+                navigation_bar_color: Some(color),
+            },
+            icons,
+        );
     }
 
     /// Called by `rocks.conflux.app.ConfluxActivity` on the UI thread whenever

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The dark theme's background (gpui-base's dark palette). -->
+    <color name="background">#0A0A0A</color>
+    <bool name="light_background">false</bool>
+</resources>

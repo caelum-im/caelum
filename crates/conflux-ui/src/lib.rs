@@ -242,6 +242,17 @@ pub fn set_appearance(appearance: gpui::WindowAppearance, cx: &mut App) {
     theme::apply(appearance, cx);
 }
 
+/// Calls `f` with whether the theme is dark and its background color, now
+/// and whenever the theme changes, for system bars drawn around the window.
+pub fn observe_theme(f: impl Fn(bool, gpui::Rgba) + 'static, cx: &mut App) {
+    let report = move |cx: &mut App| {
+        let palette = theme::Palette::get(cx);
+        f(palette.dark, palette.background.into());
+    };
+    report(cx);
+    cx.observe_global::<gpui_base::Theme>(report).detach();
+}
+
 /// Global setup; call once before opening windows.
 pub fn init(cx: &mut App) {
     gpui_base::init(cx);
