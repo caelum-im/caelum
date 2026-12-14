@@ -573,11 +573,10 @@ impl Render for LoginView {
                                         )
                                     })
                                     .child(
-                                        div().t_meta().text_color(palette.muted_foreground).child(
-                                            "The browser is how homeservers with single \
-                                                 sign-on, or that use their own account page, \
-                                                 let you in.",
-                                        ),
+                                        div()
+                                            .t_meta()
+                                            .text_color(palette.muted_foreground)
+                                            .child("Use your browser for single sign-on."),
                                     )
                             }),
                     ),

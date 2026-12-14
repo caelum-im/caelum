@@ -54,6 +54,10 @@ enum Security {
     RoomMenu,
     /// Not a prompt: the conversation switcher.
     Switcher,
+    ContactRequest,
+    AccountMenu,
+    Numbers,
+    EmptySearch,
 }
 
 const SHOTS: &[Shot] = &[
@@ -219,6 +223,60 @@ const SHOTS: &[Shot] = &[
         open: true,
         security: Security::Switcher,
     },
+    Shot {
+        name: "phone-contact-request",
+        width: 320.,
+        height: 640.,
+        dark: false,
+        demo: true,
+        open: false,
+        security: Security::ContactRequest,
+    },
+    Shot {
+        name: "small-phone-emoji-picker",
+        width: 320.,
+        height: 640.,
+        dark: false,
+        demo: true,
+        open: true,
+        security: Security::EmojiPicker,
+    },
+    Shot {
+        name: "account-menu",
+        width: 1100.,
+        height: 700.,
+        dark: true,
+        demo: true,
+        open: true,
+        security: Security::AccountMenu,
+    },
+    Shot {
+        name: "phone-account-menu",
+        width: 320.,
+        height: 540.,
+        dark: false,
+        demo: true,
+        open: false,
+        security: Security::AccountMenu,
+    },
+    Shot {
+        name: "phone-numbers",
+        width: 320.,
+        height: 640.,
+        dark: false,
+        demo: true,
+        open: false,
+        security: Security::Numbers,
+    },
+    Shot {
+        name: "search-empty",
+        width: 390.,
+        height: 800.,
+        dark: true,
+        demo: true,
+        open: true,
+        security: Security::EmptySearch,
+    },
 ];
 
 /// Canned events for a shot's encryption prompt.
@@ -226,10 +284,13 @@ fn security_events(security: Security) -> Vec<BackendEvent> {
     let status = |device, recovery| BackendEvent::Encryption(EncryptionStatus { device, recovery });
     match security {
         Security::None
+        | Security::AccountMenu
+        | Security::ContactRequest
         | Security::Omemo
         | Security::Room
         | Security::EmojiPicker
         | Security::Search
+        | Security::EmptySearch
         | Security::SpaceRooms
         | Security::Switcher => vec![],
         Security::RoomInfo | Security::RoomMenu => conflux_ui::demo::design_details(),
@@ -247,7 +308,7 @@ fn security_events(security: Security) -> Vec<BackendEvent> {
                 BackendEvent::ConversationUpserted(ana),
             ]
         }
-        Security::Emojis | Security::PersonEmojis => {
+        Security::Numbers | Security::Emojis | Security::PersonEmojis => {
             let emoji = |symbol: &str, name: &str| SasEmoji {
                 symbol: symbol.into(),
                 name: name.into(),
@@ -269,15 +330,19 @@ fn security_events(security: Security) -> Vec<BackendEvent> {
                 status(device, recovery),
                 BackendEvent::VerificationWith(with),
                 BackendEvent::Verification(VerificationStage::Compare {
-                    emojis: vec![
-                        emoji("🐶", "Dog"),
-                        emoji("🔑", "Key"),
-                        emoji("🌵", "Cactus"),
-                        emoji("🚀", "Rocket"),
-                        emoji("🎸", "Guitar"),
-                        emoji("☂️", "Umbrella"),
-                        emoji("🍌", "Banana"),
-                    ],
+                    emojis: if security == Security::Numbers {
+                        Vec::new()
+                    } else {
+                        vec![
+                            emoji("🐶", "Dog"),
+                            emoji("🔑", "Key"),
+                            emoji("🌵", "Cactus"),
+                            emoji("🚀", "Rocket"),
+                            emoji("🎸", "Guitar"),
+                            emoji("☂️", "Umbrella"),
+                            emoji("🍌", "Banana"),
+                        ]
+                    },
                     decimals: [1234, 5678, 9012],
                 }),
             ]
@@ -340,7 +405,22 @@ fn main() -> anyhow::Result<()> {
                 view.update(cx, |view, cx| view.demo_verify(cx));
             }
             if shot.security == Security::Omemo {
-                view.update(cx, |view, cx| view.demo_encryption(cx));
+                view.update(cx, |view, cx| {
+                    view.demo_xmpp("juliet@example.net", true, cx)
+                });
+            }
+            if shot.security == Security::ContactRequest {
+                view.update(cx, |view, cx| {
+                    view.demo_xmpp("mercutio@example.net", false, cx)
+                });
+            }
+            if shot.security == Security::AccountMenu {
+                view.update(cx, |view, cx| {
+                    view.demo_account_menu(
+                        gpui::point(px(if shot.open { 334. } else { 30. }), px(30.)),
+                        cx,
+                    )
+                });
             }
             if shot.security == Security::IdentityChanged {
                 let ana = conflux_ui::demo::ana().id;
@@ -348,7 +428,7 @@ fn main() -> anyhow::Result<()> {
             }
             if matches!(
                 shot.security,
-                Security::Room | Security::EmojiPicker | Security::Search
+                Security::Room | Security::EmojiPicker | Security::Search | Security::EmptySearch
             ) {
                 let room = conflux_ui::demo::rust_room();
                 view.update(cx, |view, cx| view.demo_open(room, cx));
@@ -356,9 +436,14 @@ fn main() -> anyhow::Result<()> {
             if shot.security == Security::EmojiPicker {
                 view.update(cx, |view, cx| view.demo_emoji(window, cx));
             }
-            if shot.security == Security::Search {
-                view.update(cx, |view, cx| view.demo_search("text layout", window, cx));
-                let results = conflux_ui::demo::search_results("text layout");
+            if matches!(shot.security, Security::Search | Security::EmptySearch) {
+                let query = if shot.security == Security::Search {
+                    "text layout"
+                } else {
+                    "animations"
+                };
+                view.update(cx, |view, cx| view.demo_search(query, window, cx));
+                let results = conflux_ui::demo::search_results(query);
                 chat.update(cx, |chat, cx| {
                     chat.demo_event(Protocol::Matrix, results, cx)
                 });

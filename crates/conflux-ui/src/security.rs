@@ -466,7 +466,7 @@ impl SecurityPanel {
                 match person {
                     Some(name) => format!(
                         "{name} needs to accept the request in their app. Stay in touch while \
-                         you compare emojis, in person or on a call."
+                         you verify, in person or on a call."
                     ),
                     None => "Open a client that is already signed in, such as Element, and \
                              accept the verification request there."
@@ -525,7 +525,11 @@ impl SecurityPanel {
                 };
                 card(
                     palette,
-                    "Compare emojis",
+                    if emojis.is_empty() {
+                        "Compare numbers"
+                    } else {
+                        "Compare emojis"
+                    },
                     match (person, emojis.is_empty()) {
                         (Some(name), true) => {
                             format!("Check that {name} sees the same numbers.")
@@ -549,6 +553,8 @@ impl SecurityPanel {
                             palette,
                             confirm(false),
                         )
+                        .px_2()
+                        .h(px(44.))
                         .into_any_element(),
                         button(
                             "verify-match",
@@ -557,6 +563,8 @@ impl SecurityPanel {
                             palette,
                             confirm(true),
                         )
+                        .px_2()
+                        .h(px(44.))
                         .into_any_element(),
                     ],
                 )
@@ -565,8 +573,8 @@ impl SecurityPanel {
                 palette,
                 format!("Waiting for {other}"),
                 match person {
-                    Some(name) => format!("{name} needs to confirm that the emojis match too."),
-                    None => "Confirm that the emojis match on the other device too.".to_owned(),
+                    Some(name) => format!("{name} needs to confirm the match too."),
+                    None => "Confirm the match on the other device too.".to_owned(),
                 },
                 None,
                 vec![cancel_button("Cancel").into_any_element()],
@@ -676,6 +684,8 @@ impl SecurityPanel {
                             palette,
                             confirm(false),
                         )
+                        .px_2()
+                        .h(px(44.))
                         .into_any_element(),
                         button(
                             "verify-qr-yes",
@@ -684,6 +694,8 @@ impl SecurityPanel {
                             palette,
                             confirm(true),
                         )
+                        .px_2()
+                        .h(px(44.))
                         .into_any_element(),
                     ],
                 )

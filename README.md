@@ -9,6 +9,7 @@ and Android. Written in Rust with [GPUI](https://www.gpui.rs/),
 | --- | --- |
 | ![Desktop, light](docs/screenshots/desktop-light.png) | ![Phone, chat](docs/screenshots/phone-chat.png) |
 | ![Desktop, dark](docs/screenshots/desktop-dark.png) | ![Phone, conversations](docs/screenshots/phone-list.png) |
+| ![Room details](docs/screenshots/room-info.png) | ![Phone, emoji picker](docs/screenshots/phone-emoji-picker.png) |
 | ![Verifying a device](docs/screenshots/verify-device.png) | ![Comparing emojis](docs/screenshots/phone-emojis.png) |
 | ![OMEMO fingerprints in an XMPP chat](docs/screenshots/omemo.png) | ![A new recovery key](docs/screenshots/recovery-key.png) |
 | ![A verified person's identity changed](docs/screenshots/identity-changed.png) | ![Comparing emojis with another person](docs/screenshots/phone-verify-person.png) |
@@ -21,7 +22,8 @@ and Android. Written in Rust with [GPUI](https://www.gpui.rs/),
 ## Features
 
 - Several accounts at once, from either network, with one conversation list
-  per account.
+  per account. Open the account menu to choose a local avatar color
+  or switch between roomy and compact messages on desktop.
 - Pictures of people, rooms and your own account where they have one, and
   initials where they do not. In Matrix group chats, other people's
   messages show their sender's picture.

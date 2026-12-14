@@ -64,7 +64,8 @@ impl ConfluxApp {
             .flex()
             .flex_col()
             .items_start()
-            .justify_start()
+            .justify_center()
+            .min_h(crate::widgets::target_size(30.))
             .text_left()
             .gap_1()
             .w_full()
@@ -171,7 +172,12 @@ impl ConfluxApp {
                     ),
             )
             .children(answers)
-            .child(div().t_meta().opacity(0.75).child(footer))
+            .child(
+                div()
+                    .t_meta()
+                    .opacity(if message.own { 0.94 } else { 0.75 })
+                    .child(footer),
+            )
             .when(message.own && !poll.ended, |d| {
                 d.child(
                     div().flex().child(
@@ -181,7 +187,7 @@ impl ConfluxApp {
                             None,
                             palette,
                         )
-                        .h(px(28.))
+                        .h(crate::widgets::target_size(28.))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.chat.update(cx, |chat, _| chat.end_poll(id.clone()));
                             cx.stop_propagation();
@@ -283,7 +289,7 @@ impl ConfluxApp {
                             .items_center()
                             .gap_1()
                             .px_2()
-                            .h(px(26.))
+                            .h(crate::widgets::target_size(26.))
                             .rounded_full()
                             .text_xs()
                             .text_color(palette.foreground)

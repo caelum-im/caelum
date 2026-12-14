@@ -24,6 +24,15 @@ pub enum ButtonKind {
     Danger,
 }
 
+/// Preserve desktop density while giving touch controls room for a finger.
+pub fn target_size(desktop: f32) -> gpui::Pixels {
+    px(if cfg!(target_os = "android") {
+        desktop.max(44.)
+    } else {
+        desktop
+    })
+}
+
 /// A filled or ghost button with a text label.
 pub fn button(
     id: impl Into<ElementId>,
@@ -71,7 +80,7 @@ fn button_frame(
         .items_center()
         .justify_center()
         .px_3()
-        .h(px(36.))
+        .h(target_size(36.))
         .rounded(px(8.))
         .text_color(fg)
         .text_sm()
@@ -122,7 +131,7 @@ pub fn icon_button_in(
             .flex_none()
             .items_center()
             .justify_center()
-            .size(px(36.))
+            .size(target_size(36.))
             .rounded(px(8.))
             .text_color(palette.foreground)
             .cursor_pointer()
@@ -272,7 +281,8 @@ pub fn menu(items: Vec<MenuItem>, palette: &Palette) -> gpui::Stateful<gpui::Div
                         .gap_3()
                         .mx_1()
                         .px_3()
-                        .h(px(40.))
+                        .h(px(44.))
+                        .flex_none()
                         .rounded(px(8.))
                         .cursor_pointer()
                         .hover_fade(gpui::transparent_black(), hover)
@@ -565,6 +575,10 @@ pub fn composer_field(
 
 /// A round avatar with initials.
 pub fn avatar(seed: &str, name: &str, size: f32, palette: &Palette) -> impl IntoElement {
+    initials_avatar(name, size, palette.avatar(seed))
+}
+
+pub fn initials_avatar(name: &str, size: f32, fill: Hsla) -> impl IntoElement {
     let initials: String = name
         .trim_start_matches(['@', '#', '!'])
         .chars()
@@ -578,8 +592,8 @@ pub fn avatar(seed: &str, name: &str, size: f32, palette: &Palette) -> impl Into
         .justify_center()
         .size(px(size))
         .rounded_full()
-        .bg(palette.avatar(seed))
-        .text_color(gpui::white())
+        .bg(fill)
+        .text_color(crate::theme::contrasting_ink(fill))
         .when(size >= 40., |d| d.text_base())
         .when(size < 40., |d| d.text_sm())
         .font_weight(FontWeight::SEMIBOLD)

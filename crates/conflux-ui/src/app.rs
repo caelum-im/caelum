@@ -34,8 +34,8 @@ use crate::state::{ChatEvent, ChatState, Connection, Preview};
 use crate::theme::{Palette, Type as _};
 use crate::widgets::{
     ButtonKind, Tone, avatar, avatar_or_image, badge, button, composer_field, empty_state,
-    icon_button, icon_button_in, notice, on_text_click, selectable, text_field, with_status_dot,
-    with_tooltip,
+    icon_button, icon_button_in, notice, on_text_click, selectable, target_size, text_field,
+    with_status_dot, with_tooltip,
 };
 
 gpui::actions!(
@@ -77,13 +77,30 @@ enum MenuKind {
     Room,
 }
 
+fn account_avatar(
+    chat: &ChatState,
+    account: &crate::state::Account,
+    size: f32,
+    palette: &Palette,
+) -> AnyElement {
+    if let Some(color) = chat.account_color(&account.id) {
+        return crate::widgets::initials_avatar(&account.user_id, size, gpui::rgb(color).into())
+            .into_any_element();
+    }
+    avatar_or_image(
+        account.avatar_image(account.avatar.as_deref()),
+        &account.id.0,
+        &account.user_id,
+        size,
+        palette,
+    )
+}
+
 /// Windows narrower than this use the stacked phone layout.
 const WIDE_LAYOUT: f32 = 720.;
 const RAIL_WIDTH: f32 = 64.;
 const SIDEBAR_WIDTH: f32 = 300.;
 const CONVERSATION_ROW: f32 = 68.;
-/// A row that waits for an answer, with its Accept and Decline buttons.
-const REQUEST_ROW: f32 = 112.;
 /// Whether Enter sends in the composer. Phones follow the mobile convention:
 /// Enter starts a new line and the Send button sends.
 const ENTER_SENDS: bool = !cfg!(target_os = "android");
@@ -201,6 +218,9 @@ pub struct ConfluxApp {
     /// The emoji picker's search field, and the rows it shows.
     emoji_input: Entity<InputState>,
     emoji_rows: Rc<Vec<emoji::EmojiRow>>,
+    emoji_columns: usize,
+    decryption_help: Option<String>,
+    compact: bool,
     /// The open menu, and where it was asked for.
     menu: Option<(MenuKind, Point<Pixels>)>,
     /// The menu last open, shown while it fades away.
@@ -643,6 +663,9 @@ impl ConfluxApp {
             emoji: None,
             emoji_input,
             emoji_rows: Rc::new(Vec::new()),
+            emoji_columns: emoji::MAX_COLUMNS,
+            decryption_help: None,
+            compact: false,
             menu: None,
             menu_last: None,
             list_returned: None,
@@ -702,9 +725,9 @@ impl ConfluxApp {
             .update(cx, |chat, cx| chat.demo_previews(&image, cx));
     }
 
-    /// Opens the demo XMPP chat with its encryption panel showing.
+    /// Opens an XMPP demo conversation, optionally showing encryption details.
     #[cfg(feature = "demo")]
-    pub fn demo_encryption(&mut self, cx: &mut Context<Self>) {
+    pub fn demo_xmpp(&mut self, address: &str, encryption: bool, cx: &mut Context<Self>) {
         let account = self
             .chat
             .read(cx)
@@ -715,12 +738,15 @@ impl ConfluxApp {
         if let Some(account) = account {
             self.chat
                 .update(cx, |chat, cx| chat.select_account(account, cx));
-            self.open_conversation(
-                conflux_core::ConversationId("juliet@example.net".into()),
-                cx,
-            );
-            self.show_security = true;
+            self.open_conversation(conflux_core::ConversationId(address.into()), cx);
+            self.show_security = encryption;
         }
+    }
+
+    /// Opens the account menu at the supplied location.
+    #[cfg(feature = "demo")]
+    pub fn demo_account_menu(&mut self, at: gpui::Point<Pixels>, cx: &mut Context<Self>) {
+        self.toggle_menu(MenuKind::Account, at, cx);
     }
 
     /// Shows the emoji picker for the composer.
@@ -806,6 +832,7 @@ impl ConfluxApp {
 
     /// Forgets what belonged to the previous conversation.
     fn clear_conversation_ui(&mut self) {
+        self.decryption_help = None;
         self.selected = None;
         self.confirm_delete = false;
         self.confirm_leave = false;
@@ -1160,6 +1187,19 @@ impl ConfluxApp {
         cx.notify();
     }
 
+    fn toggle_decryption_help(&mut self, id: &str, cx: &mut Context<Self>) {
+        let previous = self.decryption_help.take();
+        if previous.as_deref() != Some(id) {
+            self.decryption_help = Some(id.to_owned());
+        }
+        for key in previous.iter().chain(self.decryption_help.iter()) {
+            if let Some(index) = self.shown.iter().position(|m| &m.id == key) {
+                self.timeline.remeasure_items(index..index + 1);
+            }
+        }
+        cx.notify();
+    }
+
     fn cancel_delete(&mut self, cx: &mut Context<Self>) {
         self.confirm_delete = false;
         if let Some(id) = &self.selected
@@ -1495,13 +1535,7 @@ impl ConfluxApp {
                                 this.shown.clear();
                                 this.timeline.reset(0);
                             }))
-                            .child(avatar_or_image(
-                                account.avatar_image(account.avatar.as_deref()),
-                                &account.id.0,
-                                &account.user_id,
-                                40.,
-                                palette,
-                            )),
+                            .child(account_avatar(chat, account, 40., palette)),
                         label,
                     ))
                     .child(protocol_badge(protocol, 18., palette.muted, palette))
@@ -1591,25 +1625,10 @@ impl ConfluxApp {
             .space_rooms
             .as_ref()
             .map(|listing| self.render_space_rooms(account, listing, palette, cx));
-        let sizes = Rc::new(
-            shown
-                .iter()
-                .map(|id| {
-                    let request = account
-                        .conversations
-                        .get(id)
-                        .is_some_and(|c| c.invite.is_some() || c.contact_request);
-                    size(
-                        px(SIDEBAR_WIDTH),
-                        px(if request {
-                            REQUEST_ROW
-                        } else {
-                            CONVERSATION_ROW
-                        }),
-                    )
-                })
-                .collect::<Vec<_>>(),
-        );
+        let sizes = Rc::new(vec![
+            size(px(SIDEBAR_WIDTH), px(CONVERSATION_ROW));
+            shown.len()
+        ]);
         {
             // Filtering, or switching account or space, lists other rows:
             // that is not a reorder.
@@ -1630,13 +1649,7 @@ impl ConfluxApp {
         let user_id = account.user_id.clone();
         let entity = cx.entity();
         let security = SecurityPanel::banner(&self.security, account, palette, cx);
-        let account_avatar = avatar_or_image(
-            account.avatar_image(account.avatar.as_deref()),
-            &account.id.0,
-            &account.user_id,
-            36.,
-            palette,
-        );
+        let account_avatar = account_avatar(chat, account, 36., palette);
         let field_ring = palette.ring;
         let filter_focused = self
             .list_filter
@@ -2074,83 +2087,41 @@ impl ConfluxApp {
             })
         };
         let when = conversation.last_activity_ms.map(format_when);
-        let answers = request.then(|| {
-            let (decline, accept) = (id.clone(), id.clone());
-            let invite = conversation.invite.is_some();
-            let join = invite && conversation.kind == ConversationKind::Group;
-            div()
-                .flex()
-                .w_full()
-                .gap_2()
-                .pl(px(52.))
-                .child(
-                    button(
-                        gpui::ElementId::Name(format!("row-decline-{id}").into()),
-                        "Decline",
-                        ButtonKind::Outline,
-                        palette,
-                        cx.listener(move |this, _, _, cx| {
-                            let id = decline.clone();
-                            this.chat.update(cx, |chat, _| {
-                                if invite {
-                                    chat.answer_invite_for(id, false)
-                                } else {
-                                    chat.answer_contact_request_for(id, false)
-                                }
-                            });
-                            cx.stop_propagation();
-                        }),
-                    )
-                    .h(px(32.))
-                    .flex_1(),
-                )
-                .child(
-                    button(
-                        gpui::ElementId::Name(format!("row-accept-{id}").into()),
-                        if join { "Join" } else { "Accept" },
-                        ButtonKind::Primary,
-                        palette,
-                        cx.listener(move |this, _, _, cx| {
-                            let id = accept.clone();
-                            this.chat.update(cx, |chat, _| {
-                                if invite {
-                                    chat.answer_invite_for(id, true)
-                                } else {
-                                    chat.answer_contact_request_for(id, true)
-                                }
-                            });
-                            cx.stop_propagation();
-                        }),
-                    )
-                    .h(px(32.))
-                    .flex_1(),
-                )
-        });
+        // Requests open a review banner with the complete identity and consequences.
         Button::new(gpui::ElementId::Name(
             format!("conv-{}", conversation.id).into(),
         ))
-        .accessibility_label(conversation.name.clone())
+        .accessibility_label(if request {
+            format!("Review request from {}. {preview}", conversation.name)
+        } else {
+            conversation.name.clone()
+        })
+        .selected(selected)
         .flex()
         .flex_col()
         .justify_center()
         .gap_2()
-        .h(px(if request {
-            REQUEST_ROW
-        } else {
-            CONVERSATION_ROW
-        }))
+        .h(px(CONVERSATION_ROW))
         .px_3()
         .w_full()
         .cursor_pointer()
+        .border_l(px(3.))
+        .border_color(if selected {
+            palette.brand
+        } else {
+            gpui::transparent_black()
+        })
         .hover_fade(
             if selected {
-                palette.accent
-            } else if request {
                 palette.brand_wash
             } else {
                 gpui::transparent_black()
             },
-            hover,
+            if selected {
+                palette.brand.opacity(0.16)
+            } else {
+                hover
+            },
         )
         .when_some(motion, |d, motion| {
             d.relative().top(motion.offset).opacity(motion.opacity)
@@ -2172,11 +2143,7 @@ impl ConfluxApp {
                     ),
                     40.,
                     conversation.presence.map(|p| palette.presence(p)),
-                    if selected {
-                        palette.accent
-                    } else {
-                        palette.surface
-                    },
+                    palette.surface,
                 ))
                 .child(
                     div()
@@ -2195,7 +2162,7 @@ impl ConfluxApp {
                                         .min_w_0()
                                         .truncate()
                                         .t_name()
-                                        .font_weight(if unread || request {
+                                        .font_weight(if unread || selected {
                                             FontWeight::SEMIBOLD
                                         } else {
                                             FontWeight::NORMAL
@@ -2204,21 +2171,7 @@ impl ConfluxApp {
                                         .child(conversation.name.clone()),
                                 )
                                 .when(request, |d| {
-                                    d.child(
-                                        div()
-                                            .flex_none()
-                                            .px_2()
-                                            .rounded_full()
-                                            .bg(palette.primary)
-                                            .text_color(palette.primary_foreground)
-                                            .t_meta()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(if conversation.invite.is_some() {
-                                                "Invite"
-                                            } else {
-                                                "Request"
-                                            }),
-                                    )
+                                    d.child(icon(Icon::ChevronRight, 16., palette.brand))
                                 })
                                 .when_some(when.filter(|_| !request), |d, when| {
                                     d.child(
@@ -2276,7 +2229,6 @@ impl ConfluxApp {
                         ),
                 ),
         )
-        .children(answers)
         .into_any_element()
     }
 
@@ -2374,8 +2326,8 @@ impl ConfluxApp {
                 Tone::Action,
                 Icon::UserPlus,
                 format!(
-                    "{} wants to add you as a contact and see when you are online.",
-                    conversation.name
+                    "{} wants to add you as a contact. If you accept, they can see when you’re online.",
+                    conversation.id.0
                 ),
                 vec![
                     button(
@@ -4236,30 +4188,46 @@ impl ConfluxApp {
             poll.is_none() && !undecryptable && (!body.is_empty() || message.attachment.is_none());
         // A message that could not be read says why, and what may help.
         let unreadable = undecryptable.then(|| {
-            let why = if own_verified {
-                "Couldn't decrypt this message. The sender's device may not have shared \
-                 its key with this one yet; it often arrives in a moment."
+            let expanded = self.decryption_help.as_ref() == Some(&message.id);
+            let id = message.id.clone();
+            let status = div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(icon(Icon::LockKeyhole, 14., bubble_fg))
+                .child(div().min_w_0().t_small().child("Couldn’t decrypt this message."));
+
+            let status = if own_verified {
+                let label = if expanded { "Hide decryption help" } else { "Show decryption help" };
+                let toggle = Button::new(gpui::ElementId::Name(format!("decrypt-help-{id}").into()))
+                    .accessibility_label(format!("Couldn’t decrypt this message. {label}"))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_h(target_size(36.))
+                    .cursor_pointer()
+                    .rounded(px(6.))
+                    .child(status)
+                    .child(icon(if expanded { Icon::ChevronUp } else { Icon::ChevronDown }, 16., bubble_fg))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_decryption_help(&id, cx);
+                        cx.stop_propagation();
+                    }));
+                with_tooltip(toggle, label).into_any_element()
             } else {
-                "Couldn't decrypt this message. Verify this device to read messages \
-                 sent before it signed in."
+                status.into_any_element()
             };
             div()
                 .flex()
                 .flex_col()
                 .gap_2()
                 .max_w(px(320.))
-                .child(
-                    div()
-                        .flex()
-                        .items_start()
-                        .gap_2()
-                        .child(
-                            div()
-                                .pt(px(2.))
-                                .child(icon(Icon::LockKeyhole, 14., bubble_fg)),
-                        )
-                        .child(div().flex_1().min_w_0().t_small().child(why)),
-                )
+                .child(status)
+                .when(expanded && own_verified, |d| {
+                    d.child(div().t_small().child(
+                        "The key may still arrive. If the message stays locked, ask the sender to send it again."
+                    ))
+                })
                 .when_some(
                     account_id.clone().filter(|_| !own_verified),
                     |d, account| {
@@ -4275,7 +4243,7 @@ impl ConfluxApp {
                                     cx.stop_propagation();
                                 }),
                             )
-                            .h(px(32.)),
+                            .h(target_size(32.)),
                         )
                     },
                 )
@@ -4310,7 +4278,13 @@ impl ConfluxApp {
             .flex()
             .flex_col()
             .w_full()
-            .pt(px(if continued && !new_day { 2. } else { 10. }))
+            .pt(px(if continued && !new_day {
+                2.
+            } else if self.compact {
+                5.
+            } else {
+                10.
+            }))
             .when(new_day, |d| {
                 d.child(
                     div()
@@ -4351,8 +4325,14 @@ impl ConfluxApp {
                             .flex_col()
                             .min_w_0()
                             .max_w(relative(0.8))
-                            .when(!sticker, |d| d.px_3())
-                            .py_2()
+                            .when(!sticker, |d| d.px(px(if self.compact { 9. } else { 12. })))
+                            .py(px(if self.compact {
+                                4.
+                            } else if message.attachment.is_some() {
+                                6.
+                            } else {
+                                8.
+                            }))
                             .rounded(px(14.))
                             .bg(bubble_bg)
                             .text_color(bubble_fg)
@@ -4380,7 +4360,7 @@ impl ConfluxApp {
                                     .gap_1()
                                     .ml_auto()
                                     .t_meta()
-                                    .opacity(0.72)
+                                    .opacity(if own && !sticker { 0.94 } else { 0.72 })
                                     .when(in_clear, |d| {
                                         d.child(
                                             div()
@@ -4588,7 +4568,7 @@ impl ConfluxApp {
                                 None,
                                 palette,
                             )
-                            .h(px(28.))
+                            .h(target_size(28.))
                             .colors(palette.background, hover)
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
@@ -4702,7 +4682,7 @@ impl ConfluxApp {
                 .items_center()
                 .gap_1()
                 .px_2()
-                .h(px(26.))
+                .h(target_size(26.))
                 .rounded_full()
                 .border_1()
                 .border_color(if reaction.own {
@@ -4801,7 +4781,7 @@ impl ConfluxApp {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .size(px(34.))
+                        .size(target_size(34.))
                         .rounded_full()
                         .cursor_pointer()
                         .hover_fade(palette.muted, hover)
@@ -4820,7 +4800,7 @@ impl ConfluxApp {
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(34.))
+                .size(target_size(34.))
                 .rounded_full()
                 .cursor_pointer()
                 .hover_fade(palette.muted, hover)
@@ -4845,7 +4825,7 @@ impl ConfluxApp {
                 .items_center()
                 .gap_1()
                 .px_3()
-                .h(px(34.))
+                .h(target_size(34.))
                 .rounded_full()
                 .text_sm()
                 .text_color(palette.foreground)
@@ -5075,6 +5055,27 @@ impl Render for ConfluxApp {
         let insets = self.hooks.safe_area();
         let width = window.viewport_size().width;
         let narrow = width < Pixels::from(WIDE_LAYOUT);
+        if self.emoji.is_some() {
+            let width = f32::from(width) - insets.left - insets.right;
+            let pane = if narrow {
+                width
+            } else {
+                width
+                    - RAIL_WIDTH
+                    - SIDEBAR_WIDTH
+                    - if self.show_details {
+                        info::INFO_WIDTH
+                    } else {
+                        0.
+                    }
+            };
+            self.fit_emoji(pane, cx);
+        }
+        let compact = !narrow && self.chat.read(cx).compact();
+        if self.compact != compact {
+            self.compact = compact;
+            self.timeline.remeasure();
+        }
         let chat = self.chat.read(cx);
         let has_accounts = chat.signed_in().next().is_some();
         let conversation_open = chat.active_conversation.is_some();
@@ -5317,7 +5318,7 @@ fn action_chip(
         .items_center()
         .gap_1()
         .px_3()
-        .h(px(34.))
+        .h(target_size(34.))
         .rounded_full()
         .text_sm()
         .text_color(palette.foreground)

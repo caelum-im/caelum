@@ -280,6 +280,7 @@ pub struct ChatState {
     link_previews: HashMap<(AccountId, ConversationId, String), LinkPreview>,
     /// Recent emojis and the skin tone, kept on this device.
     emoji_prefs: EmojiPrefs,
+    display: DisplayPrefs,
     _pump: Task<()>,
 }
 
@@ -287,6 +288,13 @@ pub struct ChatState {
 struct EmojiPrefs {
     recent: Vec<String>,
     tone: Option<u8>,
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct DisplayPrefs {
+    compact: bool,
+    account_colors: HashMap<AccountId, u32>,
 }
 
 impl EventEmitter<ChatEvent> for ChatState {}
@@ -325,7 +333,12 @@ impl ChatState {
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
+        let display = std::fs::read(storage.root().join("display.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
         let mut state = Self {
+            display,
             runtime,
             storage,
             events: tx,
@@ -965,6 +978,45 @@ impl ChatState {
         self.active()?.members.get(conversation).map(Vec::as_slice)
     }
 
+    pub(crate) fn compact(&self) -> bool {
+        self.display.compact
+    }
+
+    pub(crate) fn toggle_compact(&mut self, cx: &mut Context<Self>) {
+        self.display.compact = !self.display.compact;
+        self.save_display();
+        cx.notify();
+    }
+
+    pub(crate) fn account_color(&self, id: &AccountId) -> Option<u32> {
+        self.display.account_colors.get(id).copied()
+    }
+
+    pub(crate) fn set_account_color(
+        &mut self,
+        id: AccountId,
+        color: Option<u32>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(color) = color {
+            self.display.account_colors.insert(id, color);
+        } else {
+            self.display.account_colors.remove(&id);
+        }
+        self.save_display();
+        cx.notify();
+    }
+
+    fn save_display(&self) {
+        let path = self.storage.root().join("display.json");
+        if let Err(error) = serde_json::to_vec(&self.display)
+            .map_err(std::io::Error::other)
+            .and_then(|bytes| std::fs::write(&path, bytes))
+        {
+            log::warn!("could not save {}: {error}", path.display());
+        }
+    }
+
     /// The emojis the user picked lately, most recent first.
     pub fn recent_emoji(&self) -> &[String] {
         &self.emoji_prefs.recent
@@ -1340,11 +1392,6 @@ impl ChatState {
         let Some(conversation) = self.active_conversation.clone() else {
             return;
         };
-        self.answer_invite_for(conversation, accept);
-    }
-
-    /// Joins or declines the invitation to `conversation`, from the list.
-    pub fn answer_invite_for(&mut self, conversation: ConversationId, accept: bool) {
         if let Some(account) = self.active() {
             account.send(BackendCommand::AnswerInvite {
                 conversation,
@@ -1419,11 +1466,6 @@ impl ChatState {
         let Some(conversation) = self.active_conversation.clone() else {
             return;
         };
-        self.answer_contact_request_for(conversation, accept);
-    }
-
-    /// Accepts or declines `conversation`'s contact request, from the list.
-    pub fn answer_contact_request_for(&mut self, conversation: ConversationId, accept: bool) {
         if let Some(account) = self.active() {
             account.send(BackendCommand::AnswerContactRequest {
                 conversation,
@@ -1737,6 +1779,9 @@ impl ChatState {
         });
         self.accounts.retain(|a| &a.id != id);
         self.drafts.remove_account(id);
+        if self.display.account_colors.remove(id).is_some() {
+            self.save_display();
+        }
         self.link_previews
             .retain(|(account, _, _), _| account != id);
         if self.active_account.as_ref() == Some(id) {
@@ -2133,6 +2178,30 @@ mod tests {
 
     use conflux_core::{DeviceTrust, EncryptionStatus, RecoveryStatus};
     use gpui::{AppContext as _, TestAppContext};
+
+    #[gpui::test]
+    fn display_preferences_survive_restart_and_forget_removed_accounts(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let open = |cx: &mut TestAppContext| {
+            let storage = Storage::new(dir.path(), false).unwrap();
+            cx.new(|cx| ChatState::new(storage, cx))
+        };
+        let id = AccountId("local".into());
+        open(cx).update(cx, |chat, cx| {
+            assert!(!chat.compact());
+            chat.toggle_compact(cx);
+            chat.set_account_color(id.clone(), Some(0x3963bb), cx);
+        });
+        open(cx).update(cx, |chat, cx| {
+            assert!(chat.compact());
+            assert_eq!(chat.account_color(&id), Some(0x3963bb));
+            chat.remove_account(&id, cx);
+        });
+        open(cx).read_with(cx, |chat, _| {
+            assert!(chat.compact());
+            assert_eq!(chat.account_color(&id), None);
+        });
+    }
 
     fn stage(chat: &ChatState, id: &AccountId) -> Option<VerificationStage> {
         chat.account(id).unwrap().verification.clone()

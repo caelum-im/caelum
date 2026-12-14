@@ -17,13 +17,16 @@ use crate::theme::{Palette, Type as _};
 use crate::widgets::{icon_button_in, with_tooltip};
 
 /// Emojis in a row of the picker.
-const PER_ROW: usize = 8;
+pub(super) const MAX_COLUMNS: usize = 8;
 /// Height of a row of emojis.
-const CELL: f32 = 40.;
+const CELL: f32 = 44.;
 /// Height of a group's heading.
 const HEADING: f32 = 28.;
-/// Width the picker's rows are laid out for.
-const WIDTH: f32 = PER_ROW as f32 * CELL + 16.;
+// Two 8px gutters outside, then 8px of padding and a 1px border per side.
+const GRID_INSET: f32 = 18.;
+fn columns_for(pane: f32) -> usize {
+    (((pane - 16. - GRID_INSET) / CELL) as usize).clamp(1, MAX_COLUMNS)
+}
 /// The hands that show each skin tone, from none to the darkest.
 const TONES: [&str; 6] = ["👋", "👋🏻", "👋🏼", "👋🏽", "👋🏾", "👋🏿"];
 
@@ -105,7 +108,12 @@ fn toned(emoji: &'static emojis::Emoji, tone: Option<u8>) -> &'static str {
 
 /// The rows for what the user typed: those used lately and every group,
 /// or what matches.
-pub(super) fn emoji_rows(query: &str, recent: &[String], tone: Option<u8>) -> Vec<EmojiRow> {
+pub(super) fn emoji_rows(
+    query: &str,
+    recent: &[String],
+    tone: Option<u8>,
+    columns: usize,
+) -> Vec<EmojiRow> {
     let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
     let mut rows = Vec::new();
     if words.is_empty() {
@@ -113,11 +121,11 @@ pub(super) fn emoji_rows(query: &str, recent: &[String], tone: Option<u8>) -> Ve
             .iter()
             .filter_map(|e| emojis::get(e))
             .map(|e| e.as_str())
-            .take(PER_ROW * 2)
+            .take(columns * 2)
             .collect();
         if !recent.is_empty() {
             rows.push(EmojiRow::Heading(Section::Recent));
-            rows.extend(recent.chunks(PER_ROW).map(|c| EmojiRow::Emojis(c.to_vec())));
+            rows.extend(recent.chunks(columns).map(|c| EmojiRow::Emojis(c.to_vec())));
         }
         for group in emojis::Group::iter() {
             let found: Vec<&'static str> = offered()
@@ -128,7 +136,7 @@ pub(super) fn emoji_rows(query: &str, recent: &[String], tone: Option<u8>) -> Ve
                 continue;
             }
             rows.push(EmojiRow::Heading(Section::Group(group)));
-            rows.extend(found.chunks(PER_ROW).map(|c| EmojiRow::Emojis(c.to_vec())));
+            rows.extend(found.chunks(columns).map(|c| EmojiRow::Emojis(c.to_vec())));
         }
         return rows;
     }
@@ -142,7 +150,7 @@ pub(super) fn emoji_rows(query: &str, recent: &[String], tone: Option<u8>) -> Ve
         })
         .map(|e| toned(e, tone))
         .collect();
-    rows.extend(found.chunks(PER_ROW).map(|c| EmojiRow::Emojis(c.to_vec())));
+    rows.extend(found.chunks(columns).map(|c| EmojiRow::Emojis(c.to_vec())));
     rows
 }
 
@@ -171,11 +179,24 @@ impl ConfluxApp {
         cx.notify();
     }
 
+    pub(super) fn fit_emoji(&mut self, pane: f32, cx: &mut Context<Self>) {
+        let columns = columns_for(pane);
+        if columns != self.emoji_columns {
+            self.emoji_columns = columns;
+            self.refresh_emoji(cx);
+        }
+    }
+
     /// Lays the picker's rows out again for what is typed and chosen.
     fn refresh_emoji(&mut self, cx: &mut Context<Self>) {
         let query = self.emoji_input.read(cx).value().to_string();
         let chat = self.chat.read(cx);
-        self.emoji_rows = Rc::new(emoji_rows(&query, chat.recent_emoji(), chat.skin_tone()));
+        self.emoji_rows = Rc::new(emoji_rows(
+            &query,
+            chat.recent_emoji(),
+            chat.skin_tone(),
+            self.emoji_columns,
+        ));
     }
 
     /// The user typed in the picker's search field.
@@ -224,12 +245,13 @@ impl ConfluxApp {
         cx: &Context<Self>,
     ) -> AnyElement {
         use gpui::Focusable as _;
+        let grid_width = self.emoji_columns as f32 * CELL;
         let sizes = Rc::new(
             self.emoji_rows
                 .iter()
                 .map(|row| match row {
-                    EmojiRow::Heading(_) => size(px(WIDTH), px(HEADING)),
-                    EmojiRow::Emojis(_) => size(px(WIDTH), px(CELL)),
+                    EmojiRow::Heading(_) => size(px(grid_width), px(HEADING)),
+                    EmojiRow::Emojis(_) => size(px(grid_width), px(CELL)),
                 })
                 .collect::<Vec<_>>(),
         );
@@ -257,9 +279,18 @@ impl ConfluxApp {
             })
             .collect();
         let tabs = (!sections.is_empty()).then(|| {
+            // Balance two rows on small phones instead of orphaning the last tab.
+            let count = sections.len();
+            let per_row = if grid_width >= 34. * count as f32 {
+                count
+            } else {
+                count.div_ceil(2)
+            };
+            let tab_width = (grid_width / per_row as f32).floor();
             div()
                 .flex()
-                .justify_between()
+                .justify_center()
+                .flex_wrap()
                 .px_2()
                 .pb_1()
                 .border_b_1()
@@ -273,7 +304,8 @@ impl ConfluxApp {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(px(32.))
+                    .w(px(tab_width))
+                    .h(px(40.))
                     .rounded(px(8.))
                     .cursor_pointer()
                     .hover_fade(gpui::transparent_black(), hover)
@@ -298,8 +330,7 @@ impl ConfluxApp {
             .flex()
             .flex_col()
             .w_full()
-            .max_w(px(WIDTH + 8.))
-            .h(px(360.))
+            .h_full()
             .rounded(px(14.))
             .border_1()
             .border_color(palette.border)
@@ -402,7 +433,9 @@ impl ConfluxApp {
             });
         div()
             .absolute()
+            .top_2()
             .bottom_2()
+            .items_end()
             .left_2()
             .right_2()
             .flex()
@@ -410,6 +443,10 @@ impl ConfluxApp {
             .child(
                 div()
                     .relative()
+                    .w(px(grid_width + GRID_INSET))
+                    .max_w_full()
+                    .h(px(388.))
+                    .max_h_full()
                     .top(px(12. * (1. - shown)))
                     .opacity(shown)
                     .child(picker)
@@ -475,26 +512,41 @@ mod tests {
 
     #[test]
     fn every_group_shows_and_names_find_emojis() {
-        let all = emoji_rows("", &[], None);
+        let all = emoji_rows("", &[], None, MAX_COLUMNS);
         let headings = all
             .iter()
             .filter(|r| matches!(r, EmojiRow::Heading(_)))
             .count();
         assert_eq!(headings, emojis::Group::iter().count());
-        let found = emojis_in(emoji_rows("thumbs up", &[], None));
+        let found = emojis_in(emoji_rows("thumbs up", &[], None, MAX_COLUMNS));
         assert!(found.contains(&"👍"), "{found:?}");
-        assert!(emoji_rows("no such emoji at all", &[], None).is_empty());
+        assert!(emoji_rows("no such emoji at all", &[], None, MAX_COLUMNS).is_empty());
+    }
+
+    #[test]
+    fn resizing_keeps_all_emojis_and_every_cell_inside_the_sheet() {
+        let all = emojis_in(emoji_rows("", &[], None, MAX_COLUMNS));
+        for pane in [320., 356., 390., 700.] {
+            let columns = columns_for(pane);
+            assert!(columns as f32 * CELL + GRID_INSET + 16. <= pane);
+            let rows = emoji_rows("", &[], None, columns);
+            assert!(
+                rows.iter()
+                    .all(|row| !matches!(row, EmojiRow::Emojis(cells) if cells.len() > columns))
+            );
+            assert_eq!(emojis_in(rows), all);
+        }
     }
 
     #[test]
     fn recent_emoji_come_first_and_tones_apply() {
-        let rows = emoji_rows("", &["🎉".to_owned()], None);
+        let rows = emoji_rows("", &["🎉".to_owned()], None, MAX_COLUMNS);
         assert!(matches!(
             rows.first(),
             Some(EmojiRow::Heading(Section::Recent))
         ));
         assert!(matches!(rows.get(1), Some(EmojiRow::Emojis(e)) if e == &["🎉"]));
-        let found = emojis_in(emoji_rows("thumbs up", &[], Some(5)));
+        let found = emojis_in(emoji_rows("thumbs up", &[], Some(5), MAX_COLUMNS));
         assert!(found.contains(&"👍🏿"), "{found:?}");
     }
 }

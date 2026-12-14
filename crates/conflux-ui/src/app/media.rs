@@ -580,7 +580,7 @@ impl ConfluxApp {
             .flex_none()
             .items_center()
             .justify_center()
-            .size(px(36.))
+            .size(crate::widgets::target_size(36.))
             .rounded_full()
             .hover_fade(
                 button_bg,

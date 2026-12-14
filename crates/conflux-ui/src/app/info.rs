@@ -55,7 +55,7 @@ impl ConfluxApp {
             }
             (NotifyLevel::Off, _) => "Nothing here notifies you.",
         };
-        let mut choices = div().flex().flex_wrap().gap_2();
+        let mut choices = div().flex().flex_col().gap_1();
         for (level, label) in [
             (NotifyLevel::Default, "Default"),
             (NotifyLevel::All, "All messages"),
@@ -63,7 +63,16 @@ impl ConfluxApp {
             (NotifyLevel::Off, "Off"),
         ] {
             let chosen = conversation.notify == level;
-            let mut chip = action_chip(format!("notify-{label}"), label, None, palette);
+            let mut chip = action_chip(
+                format!("notify-{label}"),
+                label,
+                chosen.then(|| icon(Icon::Check, 16., palette.primary_foreground)),
+                palette,
+            )
+            .selected(chosen)
+            .justify_center()
+            .rounded(px(8.))
+            .h(px(40.));
             if chosen {
                 chip = chip
                     .colors(palette.primary, palette.primary.opacity(0.88))

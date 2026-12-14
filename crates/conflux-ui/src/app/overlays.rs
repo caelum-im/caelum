@@ -4,7 +4,8 @@
 use conflux_core::{AccountId, ConversationId, ConversationKind, Protocol};
 use gpui::{
     AnyElement, Context, Focusable as _, FontWeight, InteractiveElement as _, IntoElement,
-    KeyDownEvent, ParentElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    KeyDownEvent, ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 use gpui_base::Button;
 use gpui_base::input::Input;
@@ -89,13 +90,7 @@ impl ConfluxApp {
                     .child(
                         div()
                             .relative()
-                            .child(avatar_or_image(
-                                other.avatar_image(other.avatar.as_deref()),
-                                &other.id.0,
-                                &other.user_id,
-                                32.,
-                                &palette,
-                            ))
+                            .child(super::account_avatar(chat, other, 32., &palette))
                             .child(protocol_badge(
                                 other.protocol,
                                 14.,
@@ -149,6 +144,83 @@ impl ConfluxApp {
                 }),
             ));
         }
+        items.push(MenuItem::Separator);
+        if !narrow {
+            items.push(MenuItem::action(
+                "menu-density",
+                Icon::LayoutGrid,
+                if chat.compact() {
+                    "Use roomy messages"
+                } else {
+                    "Use compact messages"
+                },
+                self.menu_action(cx, |this, _, cx| {
+                    this.chat.update(cx, |chat, cx| chat.toggle_compact(cx))
+                }),
+            ));
+        }
+        let mut colors = div().flex().items_center().justify_between().px_2().pb_1();
+        for (name, fill) in [
+            ("Default", None),
+            ("Teal", Some(0x117480)),
+            ("Blue", Some(0x3963bb)),
+            ("Violet", Some(0x8250b8)),
+            ("Rose", Some(0xb33b66)),
+            ("Orange", Some(0xac501a)),
+        ] {
+            let selected = chat.account_color(&account.id) == fill;
+            let id = account.id.clone();
+            let choose = self.menu_action(cx, move |this, _, cx| {
+                this.chat
+                    .update(cx, |chat, cx| chat.set_account_color(id.clone(), fill, cx));
+            });
+            let bg = fill
+                .map(|rgb| gpui::rgb(rgb).into())
+                .unwrap_or(palette.muted);
+            let label = format!("{name} account avatar");
+            let swatch = Button::new(gpui::ElementId::Name(format!("avatar-{name}").into()))
+                .accessibility_label(label.clone())
+                .selected(selected)
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .size(px(44.))
+                .cursor_pointer()
+                .on_click(move |_, window, cx| choose(window, cx))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(28.))
+                        .bg(bg)
+                        .rounded_full()
+                        .when(selected || fill.is_none(), |d| {
+                            d.child(icon(
+                                if selected { Icon::Check } else { Icon::X },
+                                16.,
+                                crate::theme::contrasting_ink(bg),
+                            ))
+                        }),
+                );
+            colors = colors.child(crate::widgets::with_tooltip(swatch, label));
+        }
+        items.push(MenuItem::Element(
+            div()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .px_4()
+                        .pt_2()
+                        .t_meta()
+                        .text_color(palette.muted_foreground)
+                        .child("Account avatar on this device"),
+                )
+                .child(colors)
+                .into_any_element(),
+        ));
         items.push(MenuItem::Separator);
         items.push(MenuItem::danger(
             "menu-sign-out",
@@ -300,6 +372,8 @@ impl ConfluxApp {
         }
         let viewport = window.viewport_size();
         let right = (viewport.width - at.x - px(12.)).max(px(8.));
+        let from_left = at.x < px(316.) && at.x < viewport.width * 0.5;
+        let max_width = (viewport.width - px(16.)).min(px(320.));
         // Near the bottom, as from the phone's new-chat button, it opens
         // upward.
         let upward = at.y > viewport.height * 0.6;
@@ -307,7 +381,8 @@ impl ConfluxApp {
         let drift = px(6. * (1. - shown)) * if upward { 1. } else { -1. };
         let placed = div()
             .absolute()
-            .right(right)
+            .when(from_left, |d| d.left(px(8.)))
+            .when(!from_left, |d| d.right(right))
             .when(upward, |d| d.bottom(viewport.height - at.y + px(36.)))
             .when(!upward, |d| d.top(at.y + px(20.)))
             .child(
@@ -315,7 +390,16 @@ impl ConfluxApp {
                     .relative()
                     .top(drift)
                     .opacity(shown)
-                    .child(menu(items, palette))
+                    .child(
+                        menu(items, palette)
+                            .max_w(max_width)
+                            .max_h(if upward {
+                                at.y - px(44.)
+                            } else {
+                                viewport.height - at.y - px(28.)
+                            })
+                            .overflow_y_scroll(),
+                    )
                     .children(crate::motion::inert(closing)),
             );
         Some(

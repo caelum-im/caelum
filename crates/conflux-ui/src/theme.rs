@@ -23,6 +23,19 @@ pub fn apply(appearance: WindowAppearance, cx: &mut App) {
     // Conflux's one accent: the teal where the icon's Matrix green and XMPP
     // blue meet. It fills the main action, the user's own messages and
     // unread counts; everything else stays neutral.
+    if dark {
+        colors.background = gpui::rgb(0x11171b).into();
+        colors.surface = gpui::rgb(0x171f24).into();
+        colors.muted = gpui::rgb(0x232e35).into();
+        colors.accent = gpui::rgb(0x303e47).into();
+        colors.border = gpui::rgb(0x303d45).into();
+        colors.input = gpui::rgb(0x45545e).into();
+        colors.muted_foreground = gpui::rgb(0xb0bdc5).into();
+        colors.destructive = gpui::rgb(0xff8585).into();
+    } else {
+        colors.destructive = gpui::rgb(0xb42330).into();
+    }
+    colors.destructive_foreground = contrasting_ink(colors.destructive);
     colors.primary = brand_fill(dark);
     colors.primary_foreground = gpui::white();
     colors.ring = brand_text(dark);
@@ -30,13 +43,13 @@ pub fn apply(appearance: WindowAppearance, cx: &mut App) {
     cx.refresh_windows();
 }
 
-/// The accent as a fill under white text: 4.9:1 on the light theme, and a
+/// The accent as a fill under white text, with a
 /// deeper teal on the dark one so the user's own bubbles do not glare.
 fn brand_fill(dark: bool) -> Hsla {
     if dark {
         hsla(188. / 360., 0.65, 0.28, 1.)
     } else {
-        hsla(188. / 360., 0.78, 0.31, 1.)
+        hsla(188. / 360., 0.78, 0.285, 1.)
     }
 }
 
@@ -203,11 +216,45 @@ pub struct Palette {
     pub ring: Hsla,
     /// The accent as text or an icon on the background.
     pub brand: Hsla,
-    /// A faint wash of the accent, for rows that wait for an answer.
+    /// A faint wash of the accent, for selection and action notices.
     pub brand_wash: Hsla,
     /// Warnings: amber, for what needs attention but is not an error.
     pub warning: Hsla,
     pub dark: bool,
+}
+
+fn luminance(color: Hsla) -> f32 {
+    fn linear(v: f32) -> f32 {
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    let rgb = color.to_rgb();
+    0.2126 * linear(rgb.r) + 0.7152 * linear(rgb.g) + 0.0722 * linear(rgb.b)
+}
+
+pub fn contrasting_ink(fill: Hsla) -> Hsla {
+    // The crossover of the black and white contrast ratios.
+    if luminance(fill) > 0.179 {
+        gpui::black()
+    } else {
+        gpui::white()
+    }
+}
+
+fn sender_ink(mut color: Hsla, dark: bool) -> Hsla {
+    color.l = if dark { 0.72 } else { 0.4 };
+    // Keep the avatar hue. Green and yellow need more correction than blue.
+    while if dark {
+        luminance(color) < 0.34
+    } else {
+        luminance(color) > 0.15
+    } {
+        color.l += if dark { 0.025 } else { -0.025 };
+    }
+    color
 }
 
 impl Palette {
@@ -265,9 +312,7 @@ impl Palette {
 
     /// A readable text color for a sender name, matching their avatar hue.
     pub fn sender(&self, id: &str) -> Hsla {
-        let mut color = self.avatar(id);
-        color.l = if self.dark { 0.72 } else { 0.4 };
-        color
+        sender_ink(self.avatar(id), self.dark)
     }
 
     /// The dot color for a contact's availability.
@@ -290,8 +335,35 @@ impl Palette {
     /// Matrix green and XMPP blue, for the small protocol badges.
     pub fn protocol(&self, protocol: conflux_core::Protocol) -> Hsla {
         match protocol {
-            conflux_core::Protocol::Matrix => hsla(160.0 / 360.0, 0.7, 0.38, 1.0),
-            conflux_core::Protocol::Xmpp => hsla(212.0 / 360.0, 0.75, 0.5, 1.0),
+            conflux_core::Protocol::Matrix => hsla(160.0 / 360.0, 0.7, 0.26, 1.0),
+            conflux_core::Protocol::Xmpp => hsla(212.0 / 360.0, 0.75, 0.41, 1.0),
+        }
+    }
+}
+
+#[cfg(test)]
+mod contrast_tests {
+    use super::*;
+
+    #[test]
+    fn names_and_initials_remain_legible_across_hues() {
+        for degree in 0..360 {
+            for (dark, saturation, lightness, background) in [
+                (true, 0.45, 0.42, gpui::rgb(0x232e35).into()),
+                (false, 0.55, 0.55, gpui::rgb(0xf5f5f5).into()),
+            ] {
+                let avatar = hsla(degree as f32 / 360., saturation, lightness, 1.);
+                for (ink, fill) in [
+                    (contrasting_ink(avatar), avatar),
+                    (sender_ink(avatar, dark), background),
+                ] {
+                    let (a, b) = (luminance(ink), luminance(fill));
+                    assert!(
+                        (a.max(b) + 0.05) / (a.min(b) + 0.05) >= 4.5,
+                        "{degree} dark={dark}"
+                    );
+                }
+            }
         }
     }
 }

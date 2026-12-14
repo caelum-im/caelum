@@ -45,7 +45,7 @@ impl ConfluxApp {
                 .items_center()
                 .gap_1()
                 .px_2()
-                .h(px(30.))
+                .h(crate::widgets::target_size(30.))
                 .rounded_full()
                 .border_1()
                 .border_color(if on { palette.brand } else { palette.border })

@@ -332,7 +332,7 @@ impl ConfluxApp {
                                         )
                                         .disabled(loading_older || self.search_reload)
                                         .bg(palette.background)
-                                        .h(px(32.)),
+                                        .h(crate::widgets::target_size(32.)),
                                     )
                                 }),
                         )
@@ -360,11 +360,27 @@ impl ConfluxApp {
                         |d| {
                             d.child(div().flex().justify_center().pt_10().child(empty_state(
                                 Icon::SearchX,
-                                "No messages match",
-                                format!(
-                                    "Nothing in {} says “{}”.",
-                                    conversation.name, search.query
-                                ),
+                                if search.note.is_some() {
+                                    "No matches in loaded messages"
+                                } else {
+                                    "No messages match"
+                                },
+                                if search.note.is_some() {
+                                    if at_start {
+                                        format!(
+                                            "No results for “{}” in the available history.",
+                                            search.query
+                                        )
+                                    } else {
+                                        "Choose “Search older messages” to look further back."
+                                            .to_owned()
+                                    }
+                                } else {
+                                    format!(
+                                        "No results for “{}” in {}.",
+                                        search.query, conversation.name
+                                    )
+                                },
                                 Vec::new(),
                                 palette,
                             )))
