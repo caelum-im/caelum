@@ -865,6 +865,49 @@ impl ChatState {
         self.open_ready_conversation(cx);
     }
 
+    /// The user pressed Mark as read on a notification: mark what it was
+    /// about read, leaving the open conversation as it is.
+    pub fn notification_mark_read(
+        &mut self,
+        account: AccountId,
+        conversation: ConversationId,
+        thread: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(handle) = self.account(&account) else {
+            return;
+        };
+        handle.send(BackendCommand::MarkNotificationRead {
+            conversation: conversation.clone(),
+            thread: thread.clone(),
+        });
+        self.dismiss_notification(&account, &conversation, thread, cx);
+    }
+
+    /// The user answered a notification from the notification itself.
+    pub fn notification_reply(
+        &mut self,
+        account: AccountId,
+        conversation: ConversationId,
+        thread: Option<String>,
+        body: String,
+        cx: &mut Context<Self>,
+    ) {
+        let body = body.trim();
+        if body.is_empty() {
+            return;
+        }
+        let Some(handle) = self.account(&account) else {
+            return;
+        };
+        handle.send(BackendCommand::ReplyToNotification {
+            conversation: conversation.clone(),
+            thread: thread.clone(),
+            body: body.to_owned(),
+        });
+        self.dismiss_notification(&account, &conversation, thread, cx);
+    }
+
     /// Chooses what in the open conversation notifies the user.
     pub fn set_notify(&mut self, level: NotifyLevel) {
         self.send_to_open(|conversation| BackendCommand::SetNotify {
@@ -2484,6 +2527,52 @@ mod tests {
             assert_eq!(chat.notified.len(), 1);
             chat.open_thread(root, cx);
             assert!(chat.notified.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn notification_buttons_answer_without_opening_the_chat(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path(), false).unwrap();
+        let chat = cx.new(|cx| ChatState::new(storage, cx));
+        chat.update(cx, |chat, cx| {
+            let (id, commands) =
+                chat.add_offline_account(Protocol::Matrix, "@me:example.org", vec![], cx);
+            let room = ConversationId("!room:example.org".into());
+            let root = "$root".to_owned();
+            let mut message = Notification::new(room.clone(), "Room", None, "hi", false);
+            message.thread = Some(root.clone());
+            chat.notify(id.clone(), message.clone(), cx);
+            while commands.try_recv().is_ok() {}
+
+            chat.notification_mark_read(id.clone(), room.clone(), Some(root.clone()), cx);
+            assert!(chat.notified.is_empty());
+            assert!(chat.active_conversation.is_none());
+            assert!(matches!(
+                commands.try_recv(),
+                Ok(BackendCommand::MarkNotificationRead { conversation, thread })
+                    if conversation == room && thread.as_ref() == Some(&root)
+            ));
+
+            // A blank reply sends nothing; a reply goes to the thread.
+            chat.notify(id.clone(), message, cx);
+            chat.notification_reply(id.clone(), room.clone(), Some(root.clone()), " ".into(), cx);
+            assert!(commands.try_recv().is_err());
+            assert_eq!(chat.notified.len(), 1);
+            chat.notification_reply(
+                id.clone(),
+                room.clone(),
+                Some(root.clone()),
+                " On my way \n".into(),
+                cx,
+            );
+            assert!(chat.notified.is_empty());
+            assert!(chat.active_conversation.is_none());
+            assert!(matches!(
+                commands.try_recv(),
+                Ok(BackendCommand::ReplyToNotification { conversation, thread, body })
+                    if conversation == room && thread == Some(root) && body == "On my way"
+            ));
         });
     }
 

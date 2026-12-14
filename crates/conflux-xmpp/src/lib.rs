@@ -1753,8 +1753,11 @@ impl Session {
                 });
                 self.ctx.events.send(BackendEvent::HistoryExhausted(id));
             }
-            BackendCommand::LoadOlder(id) | BackendCommand::MarkRead(id)
-                if self.is_invitation(&BareJid::new(&id.0)?) => {}
+            BackendCommand::LoadOlder(id)
+            | BackendCommand::MarkRead(id)
+            | BackendCommand::MarkNotificationRead {
+                conversation: id, ..
+            } if self.is_invitation(&BareJid::new(&id.0)?) => {}
             BackendCommand::OpenConversation(id) => {
                 let jid = BareJid::new(&id.0)?;
                 self.open.insert(jid.clone());
@@ -1856,23 +1859,19 @@ impl Session {
                 self.set_own_typing(BareJid::new(&conversation.0)?, typing)
                     .await?
             }
-            BackendCommand::MarkRead(id) => {
-                let jid = BareJid::new(&id.0)?;
-                if let Some(c) = self.roster.get_mut(&jid) {
-                    c.unread = 0;
-                    self.ctx
-                        .events
-                        .send(BackendEvent::ConversationUpserted(c.clone()));
-                }
-                if let Some(id) = self.unmarked.remove(&jid)
-                    && self.shares_presence(&jid)
-                {
-                    // To the bare JID, so every client of the contact sees it.
-                    let marker = XmppMessage::chat(Some(Jid::from(jid)))
-                        .with_payload(Displayed { id: MessageId(id) })
-                        .with_payloads(vec![hint("store")]);
-                    self.send(marker.into()).await?;
-                }
+            BackendCommand::MarkRead(id)
+            | BackendCommand::MarkNotificationRead {
+                conversation: id, ..
+            } => self.mark_read(BareJid::new(&id.0)?).await?,
+            // XMPP has no threads: the reply goes to the conversation.
+            BackendCommand::ReplyToNotification {
+                conversation,
+                thread: _,
+                body,
+            } => {
+                let jid = BareJid::new(&conversation.0)?;
+                self.mark_read(jid.clone()).await?;
+                self.send_text(jid, body, None).await?;
             }
             BackendCommand::AddContact(address) => self.add_contact(&address).await?,
             BackendCommand::CreateRoom {
@@ -2018,6 +2017,27 @@ impl Session {
                 self.client.set_inactive(true);
             }
             BackendCommand::Logout | BackendCommand::Shutdown => unreachable!(),
+        }
+        Ok(())
+    }
+
+    /// Marks the conversation read, here and, through a displayed marker,
+    /// for the contact's clients.
+    async fn mark_read(&mut self, jid: BareJid) -> Result<()> {
+        if let Some(c) = self.roster.get_mut(&jid) {
+            c.unread = 0;
+            self.ctx
+                .events
+                .send(BackendEvent::ConversationUpserted(c.clone()));
+        }
+        if let Some(id) = self.unmarked.remove(&jid)
+            && self.shares_presence(&jid)
+        {
+            // To the bare JID, so every client of the contact sees it.
+            let marker = XmppMessage::chat(Some(Jid::from(jid)))
+                .with_payload(Displayed { id: MessageId(id) })
+                .with_payloads(vec![hint("store")]);
+            self.send(marker.into()).await?;
         }
         Ok(())
     }

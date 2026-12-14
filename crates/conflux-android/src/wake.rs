@@ -2,7 +2,8 @@
 //! for the push, `rocks.conflux.app.ConnectionService` hands it here, and the
 //! pushed account starts without the UI, notifies what the push was about
 //! and stops again a little later. A new push endpoint starts the account
-//! the same way, to tell its server. An account's stores take one user at a
+//! the same way, to tell its server, and so does a notification's Mark as
+//! read or Reply. An account's stores take one user at a
 //! time, so when the activity opens meanwhile, the background run stops
 //! before the UI starts its accounts.
 
@@ -16,6 +17,7 @@ use conflux_core::{
     AccountHandle, AccountId, BackendCommand, BackendEvent, BackendTask, Protocol, PushEndpoint,
     Runtime, StartMode, Storage, account_channels,
 };
+use conflux_ui::NotificationAction;
 
 /// How long accounts run after the latest push: time to restore the session,
 /// catch up and fetch what the push named, waiting for its key if need be.
@@ -121,14 +123,42 @@ pub fn endpoint(files_dir: PathBuf, instance: String, endpoint: Option<PushEndpo
     run_for(files_dir, &instance, BackendCommand::SetPush(endpoint));
 }
 
+/// The user pressed Mark as read or Reply on the notification under `tag`.
+/// When the UI runs, it has the accounts and takes the answer; otherwise
+/// the account starts in the background for it. Runs on a thread of its
+/// own, as [`push`] does.
+pub fn answer(files_dir: PathBuf, tag: String, action: NotificationAction) {
+    let Some((account, conversation, thread)) = conflux_ui::parse_notification_tag(&tag) else {
+        log::warn!("answered a notification with an unknown tag");
+        return;
+    };
+    let command = match action.clone() {
+        NotificationAction::MarkRead => BackendCommand::MarkNotificationRead {
+            conversation,
+            thread,
+        },
+        NotificationAction::Reply(body) if !body.trim().is_empty() => {
+            BackendCommand::ReplyToNotification {
+                conversation,
+                thread,
+                body: body.trim().to_owned(),
+            }
+        }
+        _ => return,
+    };
+    if !run_for(files_dir, &account.0, command) {
+        crate::android::notification_answered(tag, action);
+    }
+}
+
 /// Hands `command` to the account `instance`, started in the background
-/// unless the UI runs.
-fn run_for(files_dir: PathBuf, instance: &str, command: BackendCommand) {
+/// unless the UI runs: then it returns `false`, and the UI has the accounts.
+fn run_for(files_dir: PathBuf, instance: &str, command: BackendCommand) -> bool {
     let mut state = state();
     loop {
         if state.ui {
             log::info!("the app runs, with the accounts");
-            return;
+            return false;
         }
         if state.background.is_some() {
             break;
@@ -147,17 +177,18 @@ fn run_for(files_dir: PathBuf, instance: &str, command: BackendCommand) {
             }
             Err(e) => {
                 log::error!("cannot wake for a push: {e:#}");
-                return;
+                return true;
             }
         }
     }
     let Some(background) = state.background.as_mut() else {
-        return;
+        return true;
     };
     *background.until.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now() + LINGER;
     if let Some(account) = background.account(instance) {
         account.send(command);
     }
+    true
 }
 
 fn start(files_dir: PathBuf) -> anyhow::Result<(Background, JoinHandle<()>)> {

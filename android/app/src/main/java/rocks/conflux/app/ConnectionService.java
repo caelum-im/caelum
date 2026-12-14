@@ -20,11 +20,15 @@ import android.util.Log;
  *
  * <p>A push while the app does not run starts it too, to wake the app in the
  * background: the Rust library then runs the pushed account without the
- * UI, notifies what the push was about and stops the service again.
+ * UI, notifies what the push was about and stops the service again. A
+ * notification's Mark as read and Reply buttons start it the same way, or hand
+ * the answer to the UI when it runs.
  */
 public class ConnectionService extends Service {
     private static final int ID = 2;
     private static final String ACTION_WAKE = "rocks.conflux.app.WAKE";
+    /** A message notification's button was pressed (see {@link Notifications}). */
+    static final String ACTION_ANSWER = "rocks.conflux.app.ANSWER";
     private static final String EXTRA_ACCOUNT = "account";
     private static final String EXTRA_CONTENT = "content";
     /** Must match the library NativeActivity loads (see build.gradle.kts). */
@@ -93,7 +97,15 @@ public class ConnectionService extends Service {
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
-        boolean wake = intent != null && ACTION_WAKE.equals(intent.getAction());
+        String action = intent == null ? null : intent.getAction();
+        boolean wake = ACTION_WAKE.equals(action);
+        // Without the activity, the answer starts the account in the background.
+        boolean answer = ACTION_ANSWER.equals(action);
+        boolean answering = answer && ConfluxActivity.current() == null;
+        int title = wake ? R.string.checking
+                : answering ? R.string.answering : R.string.connected;
+        int detail = wake ? R.string.checking_detail
+                : answering ? R.string.answering_detail : R.string.connected_detail;
         NotificationManager manager = getSystemService(NotificationManager.class);
         Notifications.ensureChannels(this, manager);
         PendingIntent open = PendingIntent.getActivity(this, 0,
@@ -101,8 +113,8 @@ public class ConnectionService extends Service {
                 PendingIntent.FLAG_IMMUTABLE);
         Notification notification = new Notification.Builder(this, Notifications.CONNECTION)
                 .setSmallIcon(R.drawable.ic_notification)
-                .setContentTitle(getString(wake ? R.string.checking : R.string.connected))
-                .setContentText(getString(wake ? R.string.checking_detail : R.string.connected_detail))
+                .setContentTitle(getString(title))
+                .setContentText(getString(detail))
                 .setCategory(Notification.CATEGORY_SERVICE)
                 .setOngoing(true)
                 .setContentIntent(open)
@@ -116,9 +128,28 @@ public class ConnectionService extends Service {
             wakeNative(this, intent.getStringExtra(EXTRA_ACCOUNT),
                     intent.getByteArrayExtra(EXTRA_CONTENT));
         }
+        if (answer) answer(intent);
         // The app starts the service again when it runs again; nothing would
         // connect in a process Android restarted for the service alone.
         return START_NOT_STICKY;
+    }
+
+    /**
+     * Passes a notification's Mark as read or Reply on to the Rust library,
+     * and removes the notification: a reply leaves it waiting otherwise.
+     */
+    private void answer(Intent intent) {
+        String tag = intent.getStringExtra(Notifications.EXTRA_TAG);
+        String kind = intent.getStringExtra(Notifications.EXTRA_ANSWER);
+        String reply = Notifications.replyText(intent);
+        if (tag == null || kind == null) return;
+        if (Notifications.ANSWER_REPLY.equals(kind) && (reply == null || reply.trim().isEmpty())) {
+            return;
+        }
+        if (reply != null) Notifications.replied(this, tag, reply);
+        else Notifications.cancel(this, tag);
+        loadNative(this);
+        nativeAnswer(this, getFilesDir().getAbsolutePath(), tag, kind, reply);
     }
 
     @Override public void onTaskRemoved(Intent rootIntent) {
@@ -131,6 +162,9 @@ public class ConnectionService extends Service {
 
     private static native void nativeWake(
             Context context, String filesDir, String account, byte[] content);
+
+    private static native void nativeAnswer(Context context, String filesDir,
+            String tag, String kind, String reply);
 
     private static native void nativeEndpoint(Context context, String filesDir,
             String account, String endpoint, String p256dh, String auth);

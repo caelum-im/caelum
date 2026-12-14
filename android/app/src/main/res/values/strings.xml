@@ -9,4 +9,9 @@
     <string name="connected_detail">Conflux stays connected to receive messages</string>
     <string name="checking">Checking for messages</string>
     <string name="checking_detail">Conflux was told of a new message</string>
+    <string name="answering">Updating your chat</string>
+    <string name="answering_detail">Conflux is passing on what you did in a notification</string>
+    <string name="action_mark_read">Mark as read</string>
+    <string name="action_reply">Reply</string>
+    <string name="reply_label">Message</string>
 </resources>

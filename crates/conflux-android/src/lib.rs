@@ -22,7 +22,10 @@ mod android {
 
     use ::jni::objects::JValue;
     use conflux_core::{Notification, PushEndpoint, PushKeys, Storage};
-    use conflux_ui::{BackHooks, Insets, Notifier, PlatformHooks, PushHooks};
+    use conflux_ui::{
+        BackHooks, Insets, NotificationAction, NotificationResponse, Notifier, PlatformHooks,
+        PushHooks,
+    };
     use gpui::{App, Application};
     use gpui_mobile::android::jni;
 
@@ -239,11 +242,22 @@ mod android {
         }
     }
 
-    /// Where activated notifications' tags go: a channel to the window, or,
-    /// until it exists, a queue.
+    /// Where what the user does with notifications goes: a channel to the
+    /// window, or, until it exists, a queue.
     enum Opened {
-        Waiting(Vec<String>),
-        Open(async_channel::Sender<String>),
+        Waiting(Vec<NotificationResponse>),
+        Open(async_channel::Sender<NotificationResponse>),
+    }
+
+    /// Hands what the user did with a notification to the window.
+    pub(crate) fn notification_answered(tag: String, action: NotificationAction) {
+        let mut opened = OPENED.lock().unwrap_or_else(|e| e.into_inner());
+        match &mut *opened {
+            Opened::Waiting(queue) => queue.push((tag, action)),
+            Opened::Open(sender) => {
+                sender.try_send((tag, action)).ok();
+            }
+        }
     }
 
     static OPENED: Mutex<Opened> = Mutex::new(Opened::Waiting(Vec::new()));
@@ -264,13 +278,7 @@ mod android {
             Ok(jni::get_string(env, &tag))
         });
         let Ok(tag) = tag else { return };
-        let mut opened = OPENED.lock().unwrap_or_else(|e| e.into_inner());
-        match &mut *opened {
-            Opened::Waiting(queue) => queue.push(tag),
-            Opened::Open(sender) => {
-                sender.try_send(tag).ok();
-            }
-        }
+        notification_answered(tag, NotificationAction::Open);
     }
 
     /// Shows a message notification through
@@ -355,12 +363,12 @@ mod android {
     }
 
     fn hooks() -> PlatformHooks {
-        let (opened_tx, notification_opened) = async_channel::unbounded();
+        let (opened_tx, notification_actions) = async_channel::unbounded();
         {
             let mut opened = OPENED.lock().unwrap_or_else(|e| e.into_inner());
             if let Opened::Waiting(queue) = &mut *opened {
-                for tag in queue.drain(..) {
-                    opened_tx.try_send(tag).ok();
+                for answer in queue.drain(..) {
+                    opened_tx.try_send(answer).ok();
                 }
             }
             *opened = Opened::Open(opened_tx);
@@ -389,7 +397,7 @@ mod android {
                 }
             })),
             notifier: Some(Rc::new(AndroidNotifier)),
-            notification_opened: Some(notification_opened),
+            notification_actions: Some(notification_actions),
             keep_alive: Some(Arc::new(keep_alive)),
             save_download: Some(Arc::new(save_download)),
             push: Some(push_hooks()),
@@ -578,6 +586,54 @@ mod android {
         };
         load_trust_store();
         background(move || crate::wake::push(files_dir.into(), account, content));
+    }
+
+    /// Called by `rocks.conflux.app.ConnectionService` when the user pressed
+    /// Mark as read (`kind` "read") or Reply ("reply", with the text) on a
+    /// message notification, with the service as the context for calls into
+    /// Java. The UI takes it when it runs; otherwise the account starts in
+    /// the background for it, as for a push.
+    #[unsafe(no_mangle)]
+    extern "system" fn Java_rocks_conflux_app_ConnectionService_nativeAnswer<'local>(
+        mut env: ::jni::EnvUnowned<'local>,
+        _class: ::jni::objects::JClass<'local>,
+        context: ::jni::objects::JObject<'local>,
+        files_dir: ::jni::objects::JString<'local>,
+        tag: ::jni::objects::JString<'local>,
+        kind: ::jni::objects::JString<'local>,
+        reply: ::jni::objects::JString<'local>,
+    ) {
+        init_logging();
+        jni::install_panic_hook();
+        let got = env
+            .with_env(|env| -> ::jni::errors::Result<_> {
+                background_context(env, &context);
+                let reply = if reply.is_null() {
+                    None
+                } else {
+                    Some(reply.try_to_string(env)?)
+                };
+                Ok(Some((
+                    files_dir.try_to_string(env)?,
+                    tag.try_to_string(env)?,
+                    kind.try_to_string(env)?,
+                    reply,
+                )))
+            })
+            .resolve::<::jni::errors::LogErrorAndDefault>();
+        let Some((files_dir, tag, kind, reply)) = got else {
+            return;
+        };
+        let action = match (kind.as_str(), reply) {
+            ("read", _) => NotificationAction::MarkRead,
+            ("reply", Some(text)) => NotificationAction::Reply(text),
+            _ => {
+                log::warn!("unknown notification answer {kind}");
+                return;
+            }
+        };
+        load_trust_store();
+        background(move || crate::wake::answer(files_dir.into(), tag, action));
     }
 
     /// Called by `rocks.conflux.app.ConnectionService` for

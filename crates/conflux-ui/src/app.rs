@@ -23,7 +23,6 @@ use gpui::{
 use gpui_base::input::{Input, InputEvent, InputState, TextareaState};
 use gpui_base::{Button, InputBase, v_virtual_list};
 
-use crate::PlatformHooks;
 use crate::icons::{Icon, icon};
 use crate::ime::Field;
 use crate::login::LoginView;
@@ -37,6 +36,7 @@ use crate::widgets::{
     icon_button, icon_button_in, notice, on_text_click, selectable, target_size, text_field,
     with_status_dot, with_tooltip,
 };
+use crate::{NotificationAction, PlatformHooks};
 
 gpui::actions!(
     conflux,
@@ -343,22 +343,34 @@ impl ConfluxApp {
             })
             .detach();
         }
-        // Activating a notification opens its conversation.
-        if let Some(opened) = hooks.notification_opened.clone() {
+        // Activating a notification opens its conversation; its buttons
+        // mark it read or answer it without opening it.
+        if let Some(actions) = hooks.notification_actions.clone() {
             cx.spawn_in(window, async move |this, cx| {
-                while let Ok(tag) = opened.recv().await {
+                while let Ok((tag, action)) = actions.recv().await {
                     let Some((account, conversation, thread)) = crate::parse_notification_tag(&tag)
                     else {
                         continue;
                     };
-                    let alive = this.update_in(cx, |this, window, cx| {
-                        this.leave_timeline(window, cx);
-                        this.clear_conversation_ui();
-                        this.chat.update(cx, |chat, cx| {
-                            chat.notification_opened(account, conversation, thread, cx)
-                        });
-                        this.sync_timeline(cx);
-                        window.activate_window();
+                    let alive = this.update_in(cx, |this, window, cx| match action {
+                        NotificationAction::Open | NotificationAction::Compose => {
+                            this.leave_timeline(window, cx);
+                            this.clear_conversation_ui();
+                            this.chat.update(cx, |chat, cx| {
+                                chat.notification_opened(account, conversation, thread, cx)
+                            });
+                            this.sync_timeline(cx);
+                            window.activate_window();
+                            if action == NotificationAction::Compose {
+                                this.composer.update(cx, |s, cx| s.focus(window, cx));
+                            }
+                        }
+                        NotificationAction::MarkRead => this.chat.update(cx, |chat, cx| {
+                            chat.notification_mark_read(account, conversation, thread, cx)
+                        }),
+                        NotificationAction::Reply(body) => this.chat.update(cx, |chat, cx| {
+                            chat.notification_reply(account, conversation, thread, body, cx)
+                        }),
                     });
                     if alive.is_err() {
                         break;

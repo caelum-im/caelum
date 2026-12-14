@@ -90,6 +90,9 @@ const AVATAR_FETCHES: usize = 6;
 /// Starts the ids of a thread's messages, which the room's timeline numbers
 /// without one: commands about a message find it in the right timeline.
 const THREAD_IDS: &str = "thread-";
+/// Events fetched for a notification's action when nothing of its
+/// conversation or thread is cached: enough to find a message among them.
+const NOTIFIED_PAGE: u16 = 10;
 /// The name this device gets on the server.
 const DEVICE_NAME: &str = "Conflux";
 /// The homepage Conflux registers with OAuth 2.0 servers, which may show it
@@ -1200,6 +1203,40 @@ impl Session {
                     }
                 });
             }
+            BackendCommand::MarkNotificationRead {
+                conversation,
+                thread,
+            } => {
+                let timeline = self
+                    .notified_timeline(&conversation, thread.as_deref())
+                    .await?;
+                tokio::spawn(async move {
+                    if let Err(e) = mark_notified_read(&timeline).await {
+                        log::warn!("mark as read from a notification: {e:#}");
+                    }
+                });
+            }
+            BackendCommand::ReplyToNotification {
+                conversation,
+                thread,
+                body,
+            } => {
+                let timeline = self
+                    .notified_timeline(&conversation, thread.as_deref())
+                    .await?;
+                let events = self.ctx.events.clone();
+                tokio::spawn(async move {
+                    // Read first, so the receipt goes on what was answered
+                    // rather than waiting for the reply's echo.
+                    if let Err(e) = mark_notified_read(&timeline).await {
+                        log::warn!("mark as read from a notification: {e:#}");
+                    }
+                    let content = mention::text_message(body, &[]).with_relation(None);
+                    if let Err(e) = timeline.send(content.into()).await {
+                        events.error(format!("Could not send your reply: {e}"));
+                    }
+                });
+            }
             BackendCommand::Join(target) => {
                 let target = <&RoomOrAliasId>::try_from(target.trim())
                     .map_err(|_| anyhow!("not a room ID or alias: {target}"))?;
@@ -1720,6 +1757,40 @@ impl Session {
         }
     }
 
+    /// The timeline a notification's action works on: the conversation's,
+    /// or that of the thread `thread` starts. It is the open one if there is
+    /// one; otherwise one built for the moment, which neither opens the
+    /// conversation nor sends the UI anything, and is gone once dropped.
+    async fn notified_timeline(
+        &mut self,
+        conversation: &ConversationId,
+        thread: Option<&str>,
+    ) -> Result<Arc<Timeline>> {
+        let open = match thread {
+            None => self.timelines.get(conversation).map(|t| t.timeline.clone()),
+            Some(root) => self
+                .threads
+                .get(conversation)
+                .filter(|t| t.root == root)
+                .map(|t| t.timeline.clone()),
+        };
+        if let Some(open) = open {
+            return Ok(open);
+        }
+        let focus = match thread {
+            None => TimelineFocus::Live {
+                hide_threaded_events: true,
+            },
+            Some(root) => TimelineFocus::Thread {
+                thread_id: OwnedEventId::try_from(root)?,
+            },
+        };
+        let room = self.room(conversation)?;
+        Ok(Arc::new(
+            room.timeline_builder().with_focus(focus).build().await?,
+        ))
+    }
+
     /// A message of the room's timeline or of its open thread, with the
     /// timeline that holds it.
     async fn find_message(
@@ -1968,6 +2039,18 @@ fn send_attachment(
             events.error(format!("Could not send {name}: {e}"));
         }
     });
+}
+
+/// Marks a timeline from [`Session::notified_timeline`] read. One
+/// built for the moment starts with what the event cache holds, which may be
+/// nothing yet: then it fetches the latest messages first, as a receipt
+/// needs one to go on, and a reply in a thread one to answer.
+async fn mark_notified_read(timeline: &Timeline) -> Result<()> {
+    if timeline.latest_event_id().await.is_none() {
+        timeline.paginate_backwards(NOTIFIED_PAGE).await?;
+    }
+    timeline.mark_as_read(ReceiptType::Read).await?;
+    Ok(())
 }
 
 async fn find_event(timeline: &Timeline, message_id: &str) -> Result<EventTimelineItem> {

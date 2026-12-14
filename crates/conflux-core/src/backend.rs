@@ -327,6 +327,21 @@ pub enum BackendCommand {
     LoadOlder(ConversationId),
     /// Mark the conversation read, and its open thread if there is one.
     MarkRead(ConversationId),
+    /// Mark what a notification was about read from the notification
+    /// itself: the conversation, or the thread `thread` starts, whether or
+    /// not it is open.
+    MarkNotificationRead {
+        conversation: ConversationId,
+        thread: Option<String>,
+    },
+    /// Answer a notification from the notification itself: send `body` to
+    /// the conversation, or in the thread `thread` starts, whether or not it
+    /// is open, and mark what it answers read.
+    ReplyToNotification {
+        conversation: ConversationId,
+        thread: Option<String>,
+        body: String,
+    },
     /// Start or paginate the thread list of the open room.
     ListThreads {
         conversation: ConversationId,

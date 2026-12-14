@@ -43,9 +43,9 @@ fn hooks() -> conflux_ui::PlatformHooks {
     };
     #[cfg(target_os = "linux")]
     {
-        let (notifier, opened) = notifications::LinuxNotifier::start();
+        let (notifier, actions) = notifications::LinuxNotifier::start();
         hooks.notifier = Some(notifier);
-        hooks.notification_opened = Some(opened);
+        hooks.notification_actions = Some(actions);
     }
     hooks
 }

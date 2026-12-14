@@ -48,9 +48,31 @@ pub type UrlOpener = Arc<dyn Fn(&str)>;
 /// entry, Windows AppUserModelID and notification source.
 pub const APP_ID: &str = "rocks.conflux.Conflux";
 
+/// What the user did with a message notification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotificationAction {
+    /// Activated it: open its conversation.
+    Open,
+    /// Pressed Reply where the notification takes no text: open its
+    /// conversation to write there.
+    Compose,
+    /// Pressed Mark as read.
+    MarkRead,
+    /// Replied with this text from the notification itself.
+    Reply(String),
+}
+
+/// A notification's tag and what the user did with it.
+pub type NotificationResponse = (String, NotificationAction);
+
+/// The ids of a notification's buttons, where the platform gives them ids.
+pub const MARK_READ_ACTION: &str = "mark-read";
+pub const REPLY_ACTION: &str = "reply";
+
 /// Shows and removes system notifications. Each conversation or thread has at most
-/// one, under its `tag`; activating it sends the tag back through
-/// [`PlatformHooks::notification_opened`].
+/// one, under its `tag`. It offers Mark as read and Reply; what the user does
+/// with it comes back with the tag through
+/// [`PlatformHooks::notification_actions`].
 pub trait Notifier {
     /// Shows `notification`, replacing the one under the same tag.
     fn show(&self, tag: &str, notification: &Notification, cx: &mut App);
@@ -68,7 +90,17 @@ impl Notifier for GpuiNotifier {
             tag: tag.to_owned().into(),
             title: notification.title.clone().into(),
             body: notification.body().into(),
-            actions: Vec::new(),
+            // Toasts through GPUI take no text: Reply opens the chat.
+            actions: vec![
+                gpui::SystemNotificationAction {
+                    id: MARK_READ_ACTION.into(),
+                    label: "Mark as read".into(),
+                },
+                gpui::SystemNotificationAction {
+                    id: REPLY_ACTION.into(),
+                    label: "Reply".into(),
+                },
+            ],
         });
     }
 
@@ -112,8 +144,8 @@ pub struct PlatformHooks {
     pub open_url: Option<UrlOpener>,
     /// Shows system notifications, where GPUI's do not fit the platform.
     pub notifier: Option<Rc<dyn Notifier>>,
-    /// Tags of the notifications the user activated.
-    pub notification_opened: Option<async_channel::Receiver<String>>,
+    /// What the user did with notifications, by their tags.
+    pub notification_actions: Option<async_channel::Receiver<NotificationResponse>>,
     /// Keeps the app connected while it is in the background, with `true`
     /// while any account is signed in (Android's foreground service).
     pub keep_alive: Option<Arc<dyn Fn(bool)>>,
@@ -273,11 +305,16 @@ pub fn open_main_window(
     cx.set_app_identity(APP_ID, "Conflux");
     if hooks.notifier.is_none() {
         hooks.notifier = Some(Rc::new(GpuiNotifier));
-        let (opened_tx, opened) = async_channel::unbounded();
+        let (actions_tx, actions) = async_channel::unbounded();
         cx.on_system_notification_response(move |response, _| {
-            opened_tx.try_send(response.tag.to_string()).ok();
+            let action = match response.action_id.as_deref() {
+                Some(MARK_READ_ACTION) => NotificationAction::MarkRead,
+                Some(REPLY_ACTION) => NotificationAction::Compose,
+                _ => NotificationAction::Open,
+            };
+            actions_tx.try_send((response.tag.to_string(), action)).ok();
         });
-        hooks.notification_opened = Some(opened);
+        hooks.notification_actions = Some(actions);
     }
     let can_scan_qr = hooks.qr_scanner.is_some();
     let chat = cx.new(|cx| ChatState::with_camera(storage, can_scan_qr, cx));
