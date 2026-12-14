@@ -488,7 +488,6 @@ impl ConfluxApp {
                 ChatEvent::SaveFailed(path) => {
                     this.downloads.remove(path);
                     this.media_save_failed(path, cx);
-                    let _ = std::fs::remove_file(path);
                 }
                 ChatEvent::PushKey(account, key) => {
                     if let Some(push) = &this.hooks.push {
@@ -806,6 +805,13 @@ impl ConfluxApp {
     }
 
     fn open_conversation(&mut self, id: conflux_core::ConversationId, cx: &mut Context<Self>) {
+        let chat = self.chat.read(cx);
+        if chat.active_conversation.as_ref() == Some(&id)
+            && chat.thread.is_none()
+            && chat.thread_list.is_none()
+        {
+            return;
+        }
         self.clear_conversation_ui();
         self.shown.clear();
         self.timeline.reset(0);
@@ -1010,6 +1016,7 @@ impl ConfluxApp {
         if target == self.composer_target {
             return;
         }
+        self.cancel_recording(cx);
         self.save_draft(cx);
         self.editing = None;
         self.editing_draft = None;
@@ -1043,6 +1050,9 @@ impl ConfluxApp {
 
     /// Lets the user pick a file and sends it to the open conversation.
     fn attach(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.chat.read(cx).draft_key() else {
+            return;
+        };
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -1064,6 +1074,12 @@ impl ConfluxApp {
                 }
             };
             let _ = this.update(cx, |this, cx| {
+                if this.chat.read(cx).draft_key().as_ref() != Some(&target) {
+                    this.chat.update(cx, |chat, cx| {
+                        chat.set_notice("Chat changed. File not sent.".into(), cx)
+                    });
+                    return;
+                }
                 this.chat.update(cx, |chat, _| chat.send_file(path));
                 this.timeline.scroll_to_end();
             });
@@ -1103,6 +1119,10 @@ impl ConfluxApp {
                 if downloads.is_dir() { downloads } else { home }
             })
             .unwrap_or_default();
+        let Some(target) = self.chat.read(cx).draft_key() else {
+            return;
+        };
+        let event_id = message.event_id.clone();
         let picked = cx.prompt_for_new_path(&directory, Some(&attachment.name));
         let id = message.id.clone();
         if self.selected.as_ref() == Some(&id) {
@@ -1111,7 +1131,21 @@ impl ConfluxApp {
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(path))) = picked.await {
                 let _ = this.update(cx, |this, cx| {
-                    this.chat.update(cx, |chat, _| chat.save_media(id, path));
+                    this.chat.update(cx, |chat, cx| {
+                        if chat.draft_key().as_ref() == Some(&target)
+                            && event_id.as_ref().is_none_or(|event| {
+                                chat.active_timeline().is_some_and(|t| {
+                                    t.messages()
+                                        .iter()
+                                        .any(|m| m.id == id && m.event_id.as_ref() == Some(event))
+                                })
+                            })
+                        {
+                            chat.save_media(id, path);
+                        } else {
+                            chat.set_notice("Chat changed. File not saved.".into(), cx);
+                        }
+                    });
                 });
             }
         })
@@ -1222,11 +1256,11 @@ impl ConfluxApp {
         cx.notify();
     }
 
-    fn delete(&mut self, id: String, cx: &mut Context<Self>) {
+    fn delete(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.chat
             .update(cx, |chat, _| chat.delete_message(id.clone()));
         if self.editing.as_ref() == Some(&id) {
-            self.editing = None;
+            self.cancel_editing(window, cx);
         }
         if self.selected.as_ref() == Some(&id) {
             self.toggle_selected(id, cx);
@@ -1540,6 +1574,9 @@ impl ConfluxApp {
                             })
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.chat.read(cx).active_account.as_ref() == Some(&id) {
+                                    return;
+                                }
                                 this.confirm_sign_out = false;
                                 this.clear_conversation_ui();
                                 this.chat
@@ -4768,7 +4805,9 @@ impl ConfluxApp {
                     )
                     .colors(palette.destructive, destructive_hover)
                     .text_color(palette.destructive_foreground)
-                    .on_click(cx.listener(move |this, _, _, cx| this.delete(id.clone(), cx))),
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.delete(id.clone(), window, cx)),
+                    ),
                 )
                 .child(
                     action_chip(
@@ -5597,5 +5636,419 @@ mod tests {
         assert_eq!(changed_range(&old, &old), (2, 2, 2));
         assert_eq!(changed_range(&[], &[m("a")]), (0, 0, 1));
         assert_eq!(changed_range(&[m("a"), m("a")], &[m("a")]), (1, 2, 1));
+    }
+
+    use conflux_core::{BackendCommand, ConversationId};
+    struct DummyAudio;
+    impl crate::AudioDevice for DummyAudio {
+        fn play(&self, _: &std::path::Path) -> Result<(), String> {
+            Ok(())
+        }
+        fn pause(&self) {}
+        fn resume(&self) {}
+        fn stop(&self) {}
+        fn seek(&self, _: u64) {}
+        fn status(&self) -> Option<crate::PlaybackStatus> {
+            None
+        }
+        fn recording_extension(&self) -> String {
+            "ogg".into()
+        }
+        fn start_recording(&self, _: &std::path::Path) -> Result<(), String> {
+            Ok(())
+        }
+        fn level(&self) -> f32 {
+            0.7
+        }
+        fn finish_recording(&self) -> Result<u64, String> {
+            Ok(2400)
+        }
+        fn cancel_recording(&self) {}
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn chat_fixture(
+        cx: &mut TestAppContext,
+    ) -> (
+        VisualTestContext,
+        Entity<ConfluxApp>,
+        Entity<ChatState>,
+        async_channel::Receiver<BackendCommand>,
+        tempfile::TempDir,
+        AccountId,
+    ) {
+        cx.update(gpui_base::init);
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path(), false).unwrap();
+        let chat = cx.new(|cx| ChatState::new(storage, cx));
+        let mut view = None;
+        let window = cx.add_window(|window, cx| {
+            let app = cx.new(|cx| {
+                ConfluxApp::new(
+                    chat.clone(),
+                    PlatformHooks {
+                        audio: Some(Rc::new(DummyAudio)),
+                        ..Default::default()
+                    },
+                    window,
+                    cx,
+                )
+            });
+            view = Some(app.clone());
+            gpui_base::Root::new(app, window, cx)
+        });
+        let app = view.unwrap();
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let (id, rx) = chat.update(&mut vcx, |chat, cx| {
+            chat.add_offline_account(
+                Protocol::Matrix,
+                "@me:example.org",
+                vec![
+                    BackendEvent::ConversationUpserted(Conversation::new(
+                        "!a:example.org",
+                        "A",
+                        ConversationKind::Group,
+                    )),
+                    BackendEvent::ConversationUpserted(Conversation::new(
+                        "!b:example.org",
+                        "B",
+                        ConversationKind::Group,
+                    )),
+                ],
+                cx,
+            )
+        });
+        app.update(&mut vcx, |app, cx| {
+            app.open_conversation(ConversationId("!a:example.org".into()), cx)
+        });
+        vcx.run_until_parked();
+        while rx.try_recv().is_ok() {}
+        (vcx, app, chat, rx, dir, id)
+    }
+
+    fn photo() -> Message {
+        let mut m = Message::text("42", "@bo:example.org", "", 100);
+        m.attachment = Some(Attachment {
+            kind: AttachmentKind::Image,
+            name: "photo.jpg".into(),
+            mime: Some("image/jpeg".into()),
+            ..Default::default()
+        });
+        m
+    }
+
+    #[gpui::test]
+    fn failed_download_preserves_existing_file(cx: &mut TestAppContext) {
+        let (mut cx, app, chat, rx, dir, id) = chat_fixture(cx);
+        let p = dir.path().join("photo.jpg");
+        std::fs::write(&p, b"original").unwrap();
+        app.update(&mut cx, |app, cx| app.save(&photo(), cx));
+        cx.simulate_new_path_selection(|_| Some(p.clone()));
+        cx.run_until_parked();
+        let mut failed = false;
+        while let Ok(cmd) = rx.try_recv() {
+            if let BackendCommand::SaveMedia { path, .. } = cmd {
+                assert_eq!(path, p);
+                failed = true;
+                chat.update(&mut cx, |chat, cx| {
+                    chat.apply_test_event(
+                        id.clone(),
+                        BackendEvent::SaveFailed {
+                            path,
+                            error: "download failed".into(),
+                        },
+                        cx,
+                    )
+                });
+            }
+        }
+        cx.run_until_parked();
+        assert!(failed);
+        assert_eq!(
+            std::fs::read(&p).ok().as_deref(),
+            Some(b"original".as_slice()),
+            "original file should survive download failure"
+        );
+    }
+
+    #[gpui::test]
+    fn changing_conversation_cancels_pending_file_picker(cx: &mut TestAppContext) {
+        let (mut cx, app, chat, rx, dir, id) = chat_fixture(cx);
+        app.update(&mut cx, |app, cx| app.attach(cx));
+        assert!(cx.did_prompt_for_paths());
+        chat.update(&mut cx, |chat, cx| {
+            chat.notification_opened(id, ConversationId("!b:example.org".into()), None, cx)
+        });
+        cx.run_until_parked();
+        cx.simulate_path_prompt_response(|_| Some(vec![dir.path().join("photo.jpg")]));
+        cx.run_until_parked();
+        assert!(
+            !std::iter::from_fn(|| rx.try_recv().ok())
+                .any(|cmd| matches!(cmd, BackendCommand::SendFile { .. }))
+        );
+    }
+
+    #[gpui::test]
+    fn changing_threads_cancels_pending_save_as(cx: &mut TestAppContext) {
+        let (mut cx, app, _chat, rx, dir, _id) = chat_fixture(cx);
+        app.update_in(&mut cx, |app, window, cx| {
+            app.open_thread("$one".into(), window, cx);
+            app.save(&photo(), cx);
+        });
+        app.update_in(&mut cx, |app, window, cx| {
+            app.open_thread("$two".into(), window, cx);
+        });
+        cx.simulate_new_path_selection(|_| Some(dir.path().join("photo.jpg")));
+        cx.run_until_parked();
+        assert!(
+            !std::iter::from_fn(|| rx.try_recv().ok())
+                .any(|cmd| matches!(cmd, BackendCommand::SaveMedia { .. }))
+        );
+    }
+
+    #[gpui::test]
+    fn leaving_thread_cancels_recording(cx: &mut TestAppContext) {
+        let (mut cx, app, _chat, rx, _dir, _id) = chat_fixture(cx);
+        app.update_in(&mut cx, |app, window, cx| {
+            app.open_thread("$one".into(), window, cx)
+        });
+        app.update(&mut cx, |app, cx| app.start_recording(cx));
+        cx.executor().advance_clock(Duration::from_secs(2));
+        assert!(app.read_with(&cx, |app, _| app.media.recording()));
+        app.update_in(&mut cx, |app, window, cx| app.back(window, cx));
+        cx.executor().advance_clock(Duration::from_secs(1));
+        assert!(!app.read_with(&cx, |app, _| app.media.recording()));
+        assert!(
+            !std::iter::from_fn(|| rx.try_recv().ok())
+                .any(|cmd| matches!(cmd, BackendCommand::SendVoice { .. }))
+        );
+    }
+
+    #[gpui::test]
+    fn reopening_room_restarts_history_pagination(cx: &mut TestAppContext) {
+        let (mut cx, app, chat, rx, _dir, id) = chat_fixture(cx);
+        let room = ConversationId("!a:example.org".into());
+        let page = |start| BackendEvent::TimelineReset {
+            conversation: room.clone(),
+            messages: (start..60)
+                .map(|n| Message::text(n.to_string(), "@bo:example.org", "text", n))
+                .collect(),
+        };
+        chat.update(&mut cx, |chat, cx| {
+            chat.apply_test_event(id.clone(), page(0), cx);
+            chat.apply_test_event(id.clone(), BackendEvent::HistoryExhausted(room.clone()), cx);
+        });
+        app.update(&mut cx, |app, cx| {
+            app.open_conversation(ConversationId("!b:example.org".into()), cx)
+        });
+        while rx.try_recv().is_ok() {}
+        app.update(&mut cx, |app, cx| app.open_conversation(room.clone(), cx));
+        chat.update(&mut cx, |chat, cx| {
+            chat.apply_test_event(id, page(40), cx);
+            chat.load_older(cx);
+            assert_eq!(chat.active_timeline().unwrap().len(), 20);
+        });
+        let mut loaded = false;
+        while let Ok(cmd) = rx.try_recv() {
+            if matches!(cmd, BackendCommand::LoadOlder(ref r) if r == &room) {
+                loaded = true
+            }
+        }
+        assert!(
+            loaded,
+            "reopening room with shorter timeline prevented automatic and manual pagination"
+        );
+    }
+
+    #[gpui::test]
+    fn reselecting_room_preserves_edit(cx: &mut TestAppContext) {
+        let (mut cx, app, _chat, rx, _dir, _id) = chat_fixture(cx);
+        let mut m = Message::text("m1", "@me:example.org", "sent earlier", 1);
+        m.own = true;
+        app.update_in(&mut cx, |app, window, cx| {
+            app.set_composer("saved draft".into(), window, cx);
+            app.start_editing(&m, window, cx);
+            app.set_composer("edited".into(), window, cx);
+        });
+        app.update(&mut cx, |app, cx| {
+            app.open_conversation(ConversationId("!a:example.org".into()), cx)
+        });
+        cx.run_until_parked();
+        app.update_in(&mut cx, |app, window, cx| app.send(window, cx));
+        assert!(std::iter::from_fn(|| rx.try_recv().ok()).any(|cmd| {
+            matches!(cmd, BackendCommand::EditMessage { message_id, body, .. }
+                if message_id == "m1" && body == "edited")
+        }));
+    }
+
+    #[gpui::test]
+    fn logging_out_discards_unsaved_draft(cx: &mut TestAppContext) {
+        let (mut cx, app, chat, _rx, dir, id) = chat_fixture(cx);
+        app.update_in(&mut cx, |app, window, cx| {
+            app.set_composer("unsubmitted".into(), window, cx)
+        });
+        chat.update(&mut cx, |chat, cx| {
+            chat.apply_test_event(id.clone(), BackendEvent::LoggedOut, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let reloaded = crate::drafts::Drafts::load(dir.path().join("drafts.json"));
+        assert_eq!(
+            reloaded.get(&(id, ConversationId("!a:example.org".into()), None)),
+            None
+        );
+    }
+
+    #[gpui::test]
+    fn thread_media_cache_distinguishes_events(cx: &mut TestAppContext) {
+        use std::sync::{Arc, Mutex};
+        let (mut cx, app, chat, rx, _dir, id) = chat_fixture(cx);
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        app.update(&mut cx, |app, _| {
+            let record = opened.clone();
+            app.hooks.open_file = Some(Arc::new(move |p, _| {
+                record.lock().unwrap().push(std::fs::read(p).unwrap());
+                Ok(())
+            }));
+        });
+        for (root, event, bytes) in [("$one", "$photo1", "first"), ("$two", "$photo2", "second")] {
+            let mut m = photo();
+            m.id = "thread-1".into();
+            m.event_id = Some(event.into());
+            app.update_in(&mut cx, |app, window, cx| {
+                app.open_thread(root.into(), window, cx)
+            });
+            chat.update(&mut cx, |chat, cx| {
+                chat.apply_test_event(
+                    id.clone(),
+                    BackendEvent::ThreadReset {
+                        conversation: ConversationId("!a:example.org".into()),
+                        root: root.into(),
+                        messages: vec![m.clone()],
+                    },
+                    cx,
+                )
+            });
+            app.update(&mut cx, |app, cx| app.open_media(&m, cx));
+            while let Ok(cmd) = rx.try_recv() {
+                if let BackendCommand::SaveMedia { path, .. } = cmd {
+                    std::fs::write(&path, bytes).unwrap();
+                    chat.update(&mut cx, |chat, cx| {
+                        chat.apply_test_event(id.clone(), BackendEvent::Saved(path), cx)
+                    });
+                }
+            }
+            cx.run_until_parked();
+            app.update_in(&mut cx, |app, window, cx| app.back(window, cx));
+        }
+        let seen = opened
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|s| String::from_utf8_lossy(s).to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(seen, vec!["first", "second"]);
+    }
+
+    #[gpui::test]
+    fn failed_history_request_can_be_retried(cx: &mut TestAppContext) {
+        let (mut cx, _app, chat, rx, _dir, id) = chat_fixture(cx);
+        let room = ConversationId("!a:example.org".into());
+        chat.update(&mut cx, |chat, cx| {
+            chat.apply_test_event(
+                id.clone(),
+                BackendEvent::TimelineReset {
+                    conversation: room.clone(),
+                    messages: vec![Message::text("42", "@someone:example.org", "Hi", 42)],
+                },
+                cx,
+            );
+            chat.load_older(cx);
+            assert!(chat.active_timeline().unwrap().loading_older);
+            while rx.try_recv().is_ok() {}
+            chat.apply_test_event(
+                id,
+                BackendEvent::HistoryPageFinished {
+                    conversation: room.clone(),
+                    thread: None,
+                    error: Some("Loading history failed: timeout".to_string()),
+                },
+                cx,
+            );
+            chat.load_older(cx);
+        });
+        assert!(
+            matches!(rx.try_recv(), Ok(BackendCommand::LoadOlder(_))),
+            "cannot retry loading history after error"
+        );
+    }
+
+    #[gpui::test]
+    fn history_completion_only_releases_its_own_timeline(cx: &mut TestAppContext) {
+        let (mut cx, _app, chat, rx, _dir, id) = chat_fixture(cx);
+        let room = ConversationId("!a:example.org".into());
+        chat.update(&mut cx, |chat, cx| {
+            chat.open_thread("$current".into(), cx);
+            while rx.try_recv().is_ok() {}
+            for thread in [
+                None,
+                Some("$previous".to_string()),
+                Some("$current".to_string()),
+            ] {
+                let current = thread.as_deref() == Some("$current");
+                chat.apply_test_event(
+                    id.clone(),
+                    BackendEvent::HistoryPageFinished {
+                        conversation: room.clone(),
+                        thread,
+                        error: Some("timeout".into()),
+                    },
+                    cx,
+                );
+                assert_eq!(chat.active_timeline().unwrap().loading_older, !current);
+                chat.load_older(cx);
+                if !current {
+                    assert!(rx.is_empty());
+                }
+            }
+        });
+        assert!(matches!(rx.try_recv(), Ok(BackendCommand::LoadOlderInThread(c)) if c == room));
+    }
+
+    #[gpui::test]
+    fn reselecting_active_account_preserves_conversation(cx: &mut TestAppContext) {
+        let (mut cx, app, chat, _rx, _dir, id) = chat_fixture(cx);
+        let room = ConversationId("!a:example.org".into());
+        chat.update(&mut cx, |chat, cx| {
+            chat.apply_test_event(
+                id.clone(),
+                BackendEvent::TimelineReset {
+                    conversation: room.clone(),
+                    messages: vec![Message::text("42", "@someone:example.org", "Hi", 42)],
+                },
+                cx,
+            );
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(window.viewport_size().width >= px(WIDE_LAYOUT));
+            let _ = window.draw(cx);
+        });
+        assert_eq!(app.read_with(&cx, |app, _| app.shown.len()), 1);
+        cx.simulate_click(gpui::point(px(32.), px(36.)), gpui::Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            chat.read_with(&cx, |chat, _| chat.active_timeline().map(|t| t.len())),
+            Some(1)
+        );
+        assert_eq!(
+            app.read_with(&cx, |app, _| app.shown.len()),
+            1,
+            "reselecting active account hides the timeline"
+        );
     }
 }

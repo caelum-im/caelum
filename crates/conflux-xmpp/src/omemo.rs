@@ -407,8 +407,17 @@ impl Session {
         self.e2e.omemo.as_ref()
     }
 
-    /// Opens the OMEMO state once signed in. Failure leaves encryption off
-    /// for this session and says why.
+    /// Never interpret an unreadable encryption preference as permission
+    /// to send the user's content in plaintext.
+    pub(crate) fn require_encryption_state(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.omemo().is_some(),
+            "Cannot send until OMEMO settings are available."
+        );
+        Ok(())
+    }
+
+    /// Opens the OMEMO state once signed in.
     pub(crate) fn open_omemo(&mut self) {
         if self.e2e.omemo.is_some() {
             return;
@@ -420,7 +429,7 @@ impl Session {
             }
             Err(e) => {
                 self.ctx.events.error(format!(
-                    "OMEMO encryption is unavailable: {e:#}. Messages are sent unencrypted."
+                    "OMEMO encryption is unavailable: {e:#}. Sending is paused."
                 ));
             }
         }

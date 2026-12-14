@@ -6,6 +6,23 @@ use anyhow::{Context as _, Result};
 
 use crate::model::AttachmentKind;
 
+/// Commit a download only after the entire file has been written. A sibling
+/// temporary file also makes saving a local upload over its source safe.
+pub async fn save_attachment(
+    path: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()> + Send + 'static,
+) -> Result<()> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        write(file.as_file_mut())?;
+        file.persist(path)?;
+        anyhow::Ok(())
+    })
+    .await?
+}
+
 /// A file about to be uploaded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalFile {
@@ -74,6 +91,22 @@ pub fn extension_for(mime: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
     use crate::model::format_size;
+
+    #[tokio::test]
+    async fn failed_save_preserves_original() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("download");
+        std::fs::write(&path, b"original").unwrap();
+        let result = save_attachment(&path, |f| {
+            f.write_all(b"partial")?;
+            Err(std::io::Error::other("write failed"))
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    }
 
     #[test]
     fn reads_an_image_file() {

@@ -124,6 +124,7 @@ impl Timelines {
             .conversations
             .get_mut(conversation)
             .and_then(|c| c.records.get_mut(id))
+            && record.message.kind != MessageKind::Redacted
         {
             record.media_url = Some(url);
         }
@@ -211,7 +212,9 @@ impl Conversation {
             let record = self.records.get_mut(&id).expect("indexed record");
             record.stanza_id = record.stanza_id.take().or(parsed.stanza_id);
             record.room_id = record.room_id.take().or(parsed.room_id);
-            record.media_url = record.media_url.take().or(parsed.media_url);
+            if record.message.kind != MessageKind::Redacted {
+                record.media_url = record.media_url.take().or(parsed.media_url);
+            }
             if matches!(
                 record.message.state,
                 MessageState::Sending | MessageState::Failed
@@ -299,6 +302,8 @@ impl Conversation {
                 record.message.kind = MessageKind::Redacted;
                 record.message.body = "Message deleted".to_owned();
                 record.message.edited = false;
+                record.message.attachment = None;
+                record.media_url = None;
                 record.reply = None;
                 record.reactions.clear();
             }
@@ -571,5 +576,35 @@ mod tests {
         assert_eq!(out[0].state, MessageState::Sent);
         assert_eq!(t.reference(&room(), "o1", true).as_deref(), Some("sid-9"));
         assert_eq!(t.correction_reference(&room(), "o1").as_deref(), Some("o1"));
+    }
+
+    #[test]
+    fn retracting_attachment_removes_media() {
+        let mut t = Timelines::default();
+        let mut photo = parsed("m1", FRIEND, "", 1, Action::New);
+        photo.message.attachment = Some(conflux_core::Attachment {
+            kind: conflux_core::AttachmentKind::Image,
+            name: "test.jpg".into(),
+            ..Default::default()
+        });
+        photo.media_url = Some("https://example.org/test.jpg".into());
+        t.apply(photo, ME);
+        let out = t.apply(
+            parsed(
+                "m2",
+                FRIEND,
+                "",
+                2,
+                Action::Retraction {
+                    target: "m1".into(),
+                },
+            ),
+            ME,
+        );
+        assert_eq!(out[0].kind, MessageKind::Redacted);
+        assert_eq!(out[0].attachment, None);
+        assert_eq!(t.media_url(&room(), "m1"), None);
+        t.set_media_url(&room(), "m1", "https://example.org/late.jpg".into());
+        assert_eq!(t.media_url(&room(), "m1"), None);
     }
 }

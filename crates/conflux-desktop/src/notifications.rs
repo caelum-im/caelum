@@ -64,6 +64,7 @@ enum Command {
         tag: String,
         title: String,
         body: String,
+        actionable: bool,
     },
     Dismiss(String),
 }
@@ -104,6 +105,7 @@ impl Notifier for LinuxNotifier {
                 tag: tag.to_owned(),
                 title: notification.title.clone(),
                 body: notification.body(),
+                actionable: notification.actionable,
             })
             .ok();
     }
@@ -173,7 +175,17 @@ async fn serve(
     let mut tags: HashMap<u32, String> = HashMap::new();
     while let Some(event) = events.next().await {
         match event {
-            Event::Command(Command::Show { tag, title, body }) => {
+            Event::Command(Command::Show {
+                tag,
+                title,
+                body,
+                actionable,
+            }) => {
+                let buttons = if actionable {
+                    &buttons[..]
+                } else {
+                    &buttons[..2]
+                };
                 let replaces = ids.get(&tag).copied().unwrap_or(0);
                 let body = if markup { escape(&body) } else { body };
                 let mut hints = HashMap::from([
@@ -181,14 +193,14 @@ async fn serve(
                     ("category", Value::from("im.received")),
                     ("sound-name", Value::from("message-new-instant")),
                 ]);
-                if inline_reply {
+                if actionable && inline_reply {
                     hints.insert(
                         "x-kde-reply-placeholder-text",
                         Value::from(format!("Reply to {title}")),
                     );
                 }
                 match proxy
-                    .notify("Conflux", replaces, "", &title, &body, &buttons, hints, -1)
+                    .notify("Conflux", replaces, "", &title, &body, buttons, hints, -1)
                     .await
                 {
                     Ok(id) => {
@@ -290,7 +302,10 @@ mod tests {
                 replaces_id
             };
             let entry = String::try_from(hints["desktop-entry"].clone()).unwrap();
-            assert!(hints.contains_key("x-kde-reply-placeholder-text"));
+            assert_eq!(
+                hints.contains_key("x-kde-reply-placeholder-text"),
+                actions.iter().any(|a| a == INLINE_REPLY_ACTION)
+            );
             *self.actions.lock().unwrap() = actions;
             self.calls
                 .lock()
@@ -397,12 +412,13 @@ mod tests {
                     futures_util::future::Either::Right(_) => panic!("no answer came through"),
                 }
             };
-            let show = |tag: &str, title: &str, body: &str| {
+            let show = |tag: &str, title: &str, body: &str, actionable: bool| {
                 commands
                     .try_send(Command::Show {
                         tag: tag.into(),
                         title: title.into(),
                         body: body.into(),
+                        actionable,
                     })
                     .unwrap()
             };
@@ -422,9 +438,9 @@ mod tests {
 
             // A conversation's new message replaces its notification, with
             // the body escaped for a server that reads markup.
-            show("a", "Alice", "Hi <3");
-            show("a", "Alice", "Again");
-            show("b", "Bob", "Yo");
+            show("a", "Alice", "Hi <3", true);
+            show("a", "Alice", "Again", true);
+            show("b", "Bob", "Yo", true);
             assert_eq!(
                 calls_until(3).await,
                 [
@@ -483,11 +499,14 @@ mod tests {
             // Reading a conversation closes its notification, once.
             commands.try_send(Command::Dismiss("a".into())).unwrap();
             commands.try_send(Command::Dismiss("a".into())).unwrap();
-            show("c", "Carol", "Hey");
+            show("c", "Carol", "Hey", true);
             assert_eq!(
                 calls_until(5).await[3..],
                 ["close 1".to_owned(), format!("show 3 {entry} Carol: Hey")]
             );
+            show("d", "Invite", "Join us", false);
+            calls_until(6).await;
+            assert_eq!(*actions.lock().unwrap(), ["default", "Open"]);
             assert!(answered.try_recv().is_err());
         });
     }

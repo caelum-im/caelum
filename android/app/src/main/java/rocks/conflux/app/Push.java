@@ -74,6 +74,7 @@ public final class Push {
     public static void unregister(String account) {
         Context context = ConfluxActivity.appContext();
         if (context == null) return;
+        Notifications.dismissAccount(context, account);
         registered.remove(account);
         keys(context).edit().remove(account).apply();
         UnifiedPush.unregister(context, account);

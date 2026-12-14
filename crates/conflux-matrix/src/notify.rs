@@ -99,13 +99,10 @@ pub async fn describe(
             }
             let inviter = member_name(room, &member.sender).await;
             let title = room_name(room).unwrap_or_else(|| inviter.clone());
-            Some(Notification::new(
-                id,
-                title,
-                None,
-                &format!("{inviter} invited you"),
-                mention,
-            ))
+            Some(
+                Notification::new(id, title, None, &format!("{inviter} invited you"), mention)
+                    .open_only(),
+            )
         }
     }
 }

@@ -80,6 +80,10 @@ impl ConfluxApp {
                         let id = id.clone();
                         entity.update(cx, |this, cx| {
                             this.menu = None;
+                            if this.chat.read(cx).active_account.as_ref() == Some(&id) {
+                                cx.notify();
+                                return;
+                            }
                             this.clear_conversation_ui();
                             this.chat.update(cx, |chat, cx| chat.select_account(id, cx));
                             this.shown.clear();

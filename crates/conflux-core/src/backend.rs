@@ -74,6 +74,12 @@ pub enum BackendEvent {
         thumbnail: bool,
         result: Result<std::sync::Arc<Vec<u8>>, String>,
     },
+    /// A Matrix history request finished without reaching the start.
+    HistoryPageFinished {
+        conversation: ConversationId,
+        thread: Option<String>,
+        error: Option<String>,
+    },
     /// No older history exists for this conversation.
     HistoryExhausted(ConversationId),
     /// All pages loaded so far, including updates to existing entries.

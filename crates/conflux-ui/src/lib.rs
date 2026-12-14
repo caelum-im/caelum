@@ -91,16 +91,20 @@ impl Notifier for GpuiNotifier {
             title: notification.title.clone().into(),
             body: notification.body().into(),
             // Toasts through GPUI take no text: Reply opens the chat.
-            actions: vec![
-                gpui::SystemNotificationAction {
-                    id: MARK_READ_ACTION.into(),
-                    label: "Mark as read".into(),
-                },
-                gpui::SystemNotificationAction {
-                    id: REPLY_ACTION.into(),
-                    label: "Reply".into(),
-                },
-            ],
+            actions: if notification.actionable {
+                vec![
+                    gpui::SystemNotificationAction {
+                        id: MARK_READ_ACTION.into(),
+                        label: "Mark as read".into(),
+                    },
+                    gpui::SystemNotificationAction {
+                        id: REPLY_ACTION.into(),
+                        label: "Reply".into(),
+                    },
+                ]
+            } else {
+                Vec::new()
+            },
         });
     }
 

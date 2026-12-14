@@ -179,6 +179,9 @@ struct Session {
     /// Whether the latest attempt already reported its own failure.
     last_attempt_failed: bool,
     roster: BTreeMap<BareJid, Conversation>,
+    /// Which message supplies the preview, independent of its timestamp.
+    latest: HashMap<BareJid, String>,
+    answers: notify::Answers,
     rooms: HashMap<BareJid, Room>,
     open: HashSet<BareJid>,
     history: HashMap<BareJid, History_>,
@@ -288,6 +291,8 @@ impl Session {
             attempts_since_online: 0,
             last_attempt_failed: false,
             roster: BTreeMap::new(),
+            latest: HashMap::new(),
+            answers: Default::default(),
             rooms: HashMap::new(),
             open: HashSet::new(),
             history: HashMap::new(),
@@ -325,6 +330,7 @@ impl Session {
 
     async fn run(mut self) {
         self.load_notify_levels();
+        self.load_answers();
         self.load_rooms();
         self.load_avatars();
         let mut tick = tokio::time::interval(Duration::from_secs(5));
@@ -466,8 +472,10 @@ impl Session {
     fn forget_stream_state(&mut self) {
         for room in self.rooms.values_mut() {
             room.joined = false;
+            room.info_ready = false;
             room.occupants.clear();
         }
+        self.answers.roster_ready = false;
         self.resources.clear();
         let contacts: Vec<BareJid> = self.roster.keys().cloned().collect();
         for jid in contacts {
@@ -617,11 +625,6 @@ impl Session {
             }
             archive_query = Some(query.conversation.clone());
         }
-        match unwrapped.envelope {
-            Envelope::Live => self.on_signals(&unwrapped.message, true).await?,
-            Envelope::CarbonReceived => self.on_signals(&unwrapped.message, false).await?,
-            Envelope::CarbonSent | Envelope::Archive { .. } => {}
-        }
         let live = unwrapped.envelope != Envelope::CarbonSent && archive_query.is_none();
         let sender = self.real_sender(&unwrapped.message, archive_query.is_some());
         let incoming = self
@@ -629,6 +632,13 @@ impl Session {
             .await;
         if incoming == Incoming::KeysOnly {
             return Ok(());
+        }
+        // OMEMO 2 puts the body inside the envelope. Evaluate markable
+        // messages after decryption, once the actual body is available.
+        match unwrapped.envelope {
+            Envelope::Live => self.on_signals(&unwrapped.message, true).await?,
+            Envelope::CarbonReceived => self.on_signals(&unwrapped.message, false).await?,
+            Envelope::CarbonSent | Envelope::Archive { .. } => {}
         }
         let rooms = &self.rooms;
         let roster = &self.roster;
@@ -661,7 +671,9 @@ impl Session {
                 .timelines
                 .get(&parsed.conversation, &parsed.message.id)
                 .is_some();
-            self.touch_conversation(&parsed.conversation, parsed.group, &parsed.message, live);
+            if !seen {
+                self.touch_conversation(&parsed.conversation, parsed.group, &parsed.message, live);
+            }
             if live && !seen {
                 self.notify_message(&parsed.conversation, parsed.group, &parsed.message);
             }
@@ -674,7 +686,17 @@ impl Session {
     fn apply(&mut self, parsed: Parsed) {
         let conversation = parsed.conversation.clone();
         let own_sender = self.own_sender(&conversation);
+        let group = parsed.group;
         let messages = self.timelines.apply(parsed, &own_sender);
+        for message in &messages {
+            let deleted = message.kind == conflux_core::MessageKind::Redacted;
+            if deleted && message.own {
+                self.uploads.remove(&message.id);
+            }
+            if (deleted || message.edited) && self.latest.get(&conversation) == Some(&message.id) {
+                self.touch_conversation(&conversation, group, message, false);
+            }
+        }
         if !messages.is_empty() {
             self.ctx.events.send(BackendEvent::MessagesUpserted {
                 conversation: ConversationId(conversation.to_string()),
@@ -784,6 +806,7 @@ impl Session {
     }
 
     async fn edit_message(&mut self, to: BareJid, id: String, body: String) -> Result<()> {
+        self.require_encryption_state()?;
         let original = self.own_message(&to, &id)?;
         if original.kind == conflux_core::MessageKind::Redacted {
             anyhow::bail!("that message was deleted");
@@ -1041,11 +1064,15 @@ impl Session {
 
     /// Updates the conversation preview, creating it for unknown senders.
     fn touch_conversation(&mut self, jid: &BareJid, group: bool, message: &Message, live: bool) {
+        self.latest.insert(jid.clone(), message.id.clone());
         let open = self.open.contains(jid);
         let conversation = if group {
             let preview = format!("{}: {}", message.sender_name, message.preview());
             if let Some(room) = self.rooms.get_mut(jid) {
                 room.preview = Some((preview, message.timestamp_ms));
+                if live && !message.own && !open {
+                    room.unread = room.unread.saturating_add(1);
+                }
             }
             self.room_conversation(jid)
         } else {
@@ -1080,12 +1107,15 @@ impl Session {
                     self.on_search_iq(kind, Ok(payload)).await?;
                 } else if let Some(kind) = self.muc.iqs.remove(&id) {
                     self.on_muc_iq(kind, Ok(payload)).await?;
+                    self.flush_answers().await;
                 } else if let Some(kind) = self.push.iqs.remove(&id) {
                     self.on_push_iq(kind, Ok(payload)).await?;
                 } else if id == "roster" {
                     if let Some(payload) = payload {
                         self.set_roster(Roster::try_from(payload)?, true);
                     }
+                    self.answers.roster_ready = true;
+                    self.flush_answers().await;
                 } else if id == UPLOAD_ITEMS {
                     self.awaiting_items = false;
                     if let Some(items) = payload.and_then(|p| DiscoItemsResult::try_from(p).ok()) {
@@ -1119,6 +1149,12 @@ impl Session {
                     self.on_search_iq(kind, Err(error)).await?;
                 } else if let Some(kind) = self.muc.iqs.remove(&id) {
                     self.on_muc_iq(kind, Err(error)).await?;
+                } else if id == "roster" {
+                    // An unavailable roster grants no permission to send
+                    // displayed markers. Replies still have a destination.
+                    self.subscriptions.clear();
+                    self.answers.roster_ready = true;
+                    self.flush_answers().await;
                 } else if let Some(kind) = self.push.iqs.remove(&id) {
                     self.on_push_iq(kind, Err(error)).await?;
                 } else if let Some(upload) = self.slots.remove(&id) {
@@ -1378,6 +1414,7 @@ impl Session {
         path: PathBuf,
         voice: Option<(u64, Vec<u16>)>,
     ) -> Result<()> {
+        self.require_encryption_state()?;
         let file = LocalFile::read(&path)?;
         let service = self
             .upload
@@ -1419,9 +1456,7 @@ impl Session {
         if let Some(room) = self.rooms.get(&to) {
             echo.sender_name = room.nick.clone();
         }
-        if !group {
-            self.touch_conversation(&to, false, &echo, false);
-        }
+        self.touch_conversation(&to, group, &echo, false);
         self.apply(Parsed {
             conversation: to.clone(),
             group,
@@ -1524,11 +1559,19 @@ impl Session {
             let saved = async {
                 match source? {
                     MediaSource::Local(from) => {
-                        tokio::fs::copy(from, &path).await?;
+                        conflux_core::media::save_attachment(&path, move |file| {
+                            let mut source = std::fs::File::open(from)?;
+                            std::io::copy(&mut source, file)?;
+                            Ok(())
+                        })
+                        .await?;
                     }
                     MediaSource::Url(url) => {
                         let bytes = media::download(&http, &url, None).await?;
-                        tokio::fs::write(&path, bytes).await?;
+                        conflux_core::media::save_attachment(&path, move |file| {
+                            std::io::Write::write_all(file, &bytes)
+                        })
+                        .await?;
                     }
                 }
                 anyhow::Ok(())
@@ -1761,6 +1804,9 @@ impl Session {
             BackendCommand::OpenConversation(id) => {
                 let jid = BareJid::new(&id.0)?;
                 self.open.insert(jid.clone());
+                if let Some(room) = self.rooms.get_mut(&jid) {
+                    room.unread = 0;
+                }
                 if let Some(c) = self.roster.get_mut(&jid) {
                     c.unread = 0;
                 }
@@ -1859,10 +1905,18 @@ impl Session {
                 self.set_own_typing(BareJid::new(&conversation.0)?, typing)
                     .await?
             }
-            BackendCommand::MarkRead(id)
-            | BackendCommand::MarkNotificationRead {
-                conversation: id, ..
-            } => self.mark_read(BareJid::new(&id.0)?).await?,
+            BackendCommand::MarkRead(id) => {
+                let jid = BareJid::new(&id.0)?;
+                if !self.answers.roster_ready && self.unmarked.contains_key(&jid) {
+                    self.answer_notification(jid, None).await?;
+                } else {
+                    self.mark_read(jid).await?;
+                }
+            }
+            BackendCommand::MarkNotificationRead { conversation, .. } => {
+                self.answer_notification(BareJid::new(&conversation.0)?, None)
+                    .await?;
+            }
             // XMPP has no threads: the reply goes to the conversation.
             BackendCommand::ReplyToNotification {
                 conversation,
@@ -1870,8 +1924,7 @@ impl Session {
                 body,
             } => {
                 let jid = BareJid::new(&conversation.0)?;
-                self.mark_read(jid.clone()).await?;
-                self.send_text(jid, body, None).await?;
+                self.answer_notification(jid, Some(body)).await?;
             }
             BackendCommand::AddContact(address) => self.add_contact(&address).await?,
             BackendCommand::CreateRoom {
@@ -2024,21 +2077,26 @@ impl Session {
     /// Marks the conversation read, here and, through a displayed marker,
     /// for the contact's clients.
     async fn mark_read(&mut self, jid: BareJid) -> Result<()> {
+        if let Some(room) = self.rooms.get_mut(&jid) {
+            room.unread = 0;
+            self.update_room(&jid);
+        }
         if let Some(c) = self.roster.get_mut(&jid) {
             c.unread = 0;
             self.ctx
                 .events
                 .send(BackendEvent::ConversationUpserted(c.clone()));
         }
-        if let Some(id) = self.unmarked.remove(&jid)
+        if let Some(id) = self.unmarked.get(&jid).cloned()
             && self.shares_presence(&jid)
         {
             // To the bare JID, so every client of the contact sees it.
-            let marker = XmppMessage::chat(Some(Jid::from(jid)))
-                .with_payload(Displayed { id: MessageId(id) })
-                .with_payloads(vec![hint("store")]);
+            let marker = XmppMessage::chat(Some(Jid::from(jid.clone())))
+                .with_payloads(vec![Displayed { id: MessageId(id) }.into(), hint("store")]);
             self.send(marker.into()).await?;
         }
+        self.unmarked.remove(&jid);
+        self.forget_answer(&jid);
         Ok(())
     }
 
@@ -2048,6 +2106,7 @@ impl Session {
         body: String,
         reply_to: Option<String>,
     ) -> Result<()> {
+        self.require_encryption_state()?;
         let group = self.rooms.contains_key(&to);
         // A reply names its original and quotes it for clients without
         // XEP-0461, marking the quote as fallback (XEP-0428).
@@ -2106,9 +2165,7 @@ impl Session {
         if group {
             echo.sender_name = self.rooms[&to].nick.clone();
         }
-        if !group {
-            self.touch_conversation(&to, false, &echo, false);
-        }
+        self.touch_conversation(&to, group, &echo, false);
         self.apply(Parsed {
             conversation: to.clone(),
             group,
@@ -2182,9 +2239,7 @@ impl Session {
         } else {
             XmppMessage::chat(Some(Jid::from(to)))
         };
-        let stanza = stanza
-            .with_payload(state)
-            .with_payloads(vec![hint("no-store")]);
+        let stanza = stanza.with_payloads(vec![state.into(), hint("no-store")]);
         self.send(stanza.into()).await
     }
 
@@ -2477,5 +2532,171 @@ mod tests {
             .await
             .expect("session did not end")
             .unwrap();
+    }
+
+    fn test_session() -> (
+        tempfile::TempDir,
+        Session,
+        async_channel::Receiver<(AccountId, BackendEvent)>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path(), false).unwrap();
+        let (tx, rx) = async_channel::unbounded();
+        let account = AccountId::generate(Protocol::Xmpp);
+        storage
+            .save_account(StoredAccount {
+                id: account.clone(),
+                protocol: Protocol::Xmpp,
+                user_id: "alice@example.org".into(),
+                server: "127.0.0.1:1".into(),
+            })
+            .unwrap();
+        storage
+            .set_secret(&account, secret_keys::XMPP_PASSWORD, "dummy")
+            .unwrap();
+        let (_handle, ctx) = account_channels(account, StartMode::Restore, tx, storage);
+        omemo::open(&ctx)
+            .unwrap()
+            .set_encryption("bo@example.org", true)
+            .unwrap();
+        (dir, Session::start(ctx).unwrap(), rx)
+    }
+
+    #[tokio::test]
+    async fn saving_upload_over_source_preserves_contents() {
+        let (dir, mut s, rx) = test_session();
+        let p = dir.path().join("photo.jpg");
+        std::fs::write(&p, b"original").unwrap();
+        s.uploads.insert("m1".into(), p.clone());
+        s.save_media(
+            ConversationId("bo@example.org".into()),
+            "m1".into(),
+            p.clone(),
+        );
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .1
+            {
+                BackendEvent::Saved(_) => break,
+                BackendEvent::SaveFailed { error, .. } => panic!("{error}"),
+                _ => {}
+            }
+        }
+        assert_eq!(std::fs::read(&p).unwrap(), b"original");
+    }
+
+    #[tokio::test]
+    async fn closed_room_counts_unread_messages() {
+        let (_dir, mut s, rx) = test_session();
+        let jid = BareJid::new("room@conference.example.org").unwrap();
+        let mut room = Room::new("alice".into());
+        room.joined = true;
+        s.rooms.insert(jid.clone(), room);
+        s.touch_conversation(
+            &jid,
+            true,
+            &Message::text("m1", "room@conference.example.org/bo", "Hi", 1),
+            true,
+        );
+        let mut unread = None;
+        while let Ok((_, event)) = rx.try_recv() {
+            if let BackendEvent::ConversationUpserted(c) = event {
+                assert!(c.last_message.is_some());
+                unread = Some(c.unread);
+            }
+        }
+        assert_eq!(unread, Some(1));
+        s.mark_read(jid.clone()).await.unwrap();
+        assert_eq!(s.room_conversation(&jid).unread, 0);
+    }
+
+    #[tokio::test]
+    async fn notification_reply_waits_for_encryption() {
+        let (_dir, mut s, rx) = test_session();
+        s.load_notify_levels();
+        s.load_rooms();
+        s.load_avatars();
+        let peer = BareJid::new("bo@example.org").unwrap();
+        let cmd = BackendCommand::ReplyToNotification {
+            conversation: ConversationId(peer.to_string()),
+            thread: None,
+            body: "Hi".into(),
+        };
+        tokio::time::timeout(Duration::from_secs(1), s.handle_command(cmd))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut states = vec![];
+        while let Ok((_, event)) = rx.try_recv() {
+            if let BackendEvent::MessagesUpserted { messages, .. } = event {
+                for m in messages {
+                    if m.body == "Hi" {
+                        states.push(m.encrypted);
+                    }
+                }
+            }
+        }
+        s.open_omemo();
+        assert!(s.encryption_enabled(&peer));
+        assert!(
+            !states.contains(&false),
+            "cold XMPP session queued unencrypted reply before restored OMEMO settings, states {states:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_encryption_state_blocks_sending() {
+        let (_dir, mut session, rx) = test_session();
+        let peer = BareJid::new("bo@example.org").unwrap();
+        let incoming = Message::text("m", peer.as_str(), "Hello", now_ms());
+        session.notify_message(&peer, false, &incoming);
+        session.answers.roster_ready = true;
+        let error = session
+            .answer_notification(peer, Some("reply".into()))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("OMEMO"));
+        assert!(
+            !std::iter::from_fn(|| rx.try_recv().ok())
+                .any(|(_, event)| matches!(event, BackendEvent::MessagesUpserted { .. }))
+        );
+    }
+
+    #[tokio::test]
+    async fn deleting_latest_message_updates_preview() {
+        let (_dir, mut s, _rx) = test_session();
+        let to = BareJid::new("bo@example.org").unwrap();
+        let mut m = Message::text("msg-1", s.own_sender(&to), "old text", 1);
+        m.own = true;
+        s.touch_conversation(&to, false, &m, false);
+        s.apply(Parsed {
+            conversation: to.clone(),
+            group: false,
+            message: m,
+            action: Action::New,
+            stanza_id: Some("msg-1".into()),
+            room_id: None,
+            reply: None,
+            media_url: None,
+        });
+        s.apply_own(
+            &to,
+            Action::Retraction {
+                target: "msg-1".into(),
+            },
+            String::new(),
+        );
+        assert_eq!(
+            s.timelines.get(&to, "msg-1").unwrap().kind,
+            conflux_core::MessageKind::Redacted
+        );
+        assert_ne!(
+            s.roster[&to].last_message.as_deref(),
+            Some("old text"),
+            "sidebar still contains deleted message"
+        );
     }
 }

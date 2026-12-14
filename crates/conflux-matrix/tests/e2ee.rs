@@ -588,6 +588,26 @@ async fn an_account_without_rooms_finishes_syncing() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "creates 201 rooms on CONFLUX_TEST_HOMESERVER"]
+async fn room_list_includes_rooms_beyond_the_first_two_hundred() {
+    let hs = homeserver();
+    let user = unique("rooms");
+    register(&hs, &user).await;
+    let other = OtherDevice::sign_in(&hs, &user).await;
+    for _ in 0..201 {
+        other.client.create_room(Default::default()).await.unwrap();
+    }
+    let conflux = Conflux::sign_in(&hs, &user);
+    conflux
+        .expect("all 201 rooms", |event| match event {
+            BackendEvent::ConversationsReset(list) if list.len() == 201 => Some(()),
+            _ => None,
+        })
+        .await;
+    conflux.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs CONFLUX_TEST_HOMESERVER"]
 async fn a_room_without_messages_reaches_the_start_of_history() {
     let hs = homeserver();
@@ -928,13 +948,23 @@ async fn threads_keep_their_replies_apart() {
     })
     .await;
 
+    room.send(RoomMessageEventContent::text_plain("unseen in the room"))
+        .await
+        .unwrap();
+    expect_timeline(&conflux, "the new room message", &id, |messages| {
+        messages
+            .iter()
+            .any(|m| m.body == "unseen in the room")
+            .then_some(())
+    })
+    .await;
     conflux.handle.send(BackendCommand::MarkRead(id.clone()));
     conflux
-        .expect("thread and room read", |e| match e {
+        .expect("reading the thread leaves the room unread", |e| match e {
             BackendEvent::ConversationsReset(list)
                 if list
                     .iter()
-                    .any(|c| c.id == id && c.unread == 0 && c.thread_unread.is_empty()) =>
+                    .any(|c| c.id == id && c.unread == 1 && c.thread_unread.is_empty()) =>
             {
                 Some(())
             }
@@ -1573,6 +1603,7 @@ async fn notifications_follow_push_rules() {
     let plans = carol_client.create_room(create).await.unwrap();
     let plans_id = ConversationId(plans.room_id().to_string());
     let n = expect_notification(&alice_conflux, "the invitation", &plans_id, None).await;
+    assert!(!n.actionable);
     assert!(n.text.contains("invited you"), "{n:?}");
     alice_conflux.handle.send(BackendCommand::AnswerInvite {
         conversation: plans_id.clone(),

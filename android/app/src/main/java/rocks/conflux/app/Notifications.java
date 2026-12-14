@@ -36,6 +36,14 @@ public final class Notifications {
 
     /** Shows a message notification, replacing the one under the same tag. */
     public static void show(String tag, String title, String body) {
+        show(tag, title, body, true);
+    }
+
+    public static void showRequest(String tag, String title, String body) {
+        show(tag, title, body, false);
+    }
+
+    private static void show(String tag, String title, String body, boolean actionable) {
         Context context = ConfluxActivity.appContext();
         if (context == null) {
             Log.w("conflux", "no context to notify from");
@@ -49,7 +57,7 @@ public final class Notifications {
         // One pending intent per conversation or thread, each with its own tag.
         PendingIntent pending = PendingIntent.getActivity(context, tag.hashCode(), open,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-        Notification notification = new Notification.Builder(context, MESSAGES)
+        Notification.Builder builder = new Notification.Builder(context, MESSAGES)
                 .setSmallIcon(R.drawable.ic_notification)
                 .setContentTitle(title)
                 .setContentText(body)
@@ -57,11 +65,12 @@ public final class Notifications {
                 .setCategory(Notification.CATEGORY_MESSAGE)
                 .setShowWhen(true)
                 .setAutoCancel(true)
-                .setContentIntent(pending)
-                .addAction(markReadAction(context, tag))
-                .addAction(replyAction(context, tag))
-                .build();
-        manager.notify(tag, MESSAGE_ID, notification);
+                .setContentIntent(pending);
+        if (actionable) {
+            builder.addAction(markReadAction(context, tag))
+                    .addAction(replyAction(context, tag));
+        }
+        manager.notify(tag, MESSAGE_ID, builder.build());
     }
 
     private static Notification.Action markReadAction(Context context, String tag) {

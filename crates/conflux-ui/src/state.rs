@@ -385,7 +385,10 @@ impl ChatState {
     /// Keeps the text written in a conversation or thread, or forgets it
     /// when empty.
     pub fn set_draft(&mut self, key: crate::drafts::DraftKey, text: &str) {
-        self.drafts.set(key, text);
+        // A logout can notify the composer after the drafts have been removed.
+        if self.account(&key.0).is_some() {
+            self.drafts.set(key, text);
+        }
     }
 
     /// Where the composer writes now: the open conversation, or its open
@@ -795,12 +798,16 @@ impl ChatState {
     }
 
     pub fn open_conversation(&mut self, conversation: ConversationId, cx: &mut Context<Self>) {
+        self.open_room(conversation, true, cx);
+    }
+
+    fn open_room(&mut self, conversation: ConversationId, show_main: bool, cx: &mut Context<Self>) {
         if self.active_conversation.as_ref() == Some(&conversation) {
             self.close_thread(cx);
             return;
         }
         self.close_conversation(cx);
-        let window_active = self.window_active;
+        let window_active = self.window_active && show_main;
         let Some(account_id) = self.active_account.clone() else {
             return;
         };
@@ -813,7 +820,10 @@ impl ChatState {
         }
         let shown = window_active.then(|| (account_id.clone(), conversation.clone()));
         let timeline = account.timelines.entry(conversation.clone());
-        if account.protocol == Protocol::Matrix && !timeline.at_start && !timeline.loading_older {
+        if account.protocol == Protocol::Matrix {
+            // Closing a Matrix room destroys its SDK timeline. Its replacement
+            // starts with a fresh window, even after we reached the start.
+            timeline.at_start = false;
             // The live timeline starts with only what sync delivered; fetch a
             // page of history so the view is not nearly empty.
             timeline.loading_older = true;
@@ -944,6 +954,9 @@ impl ChatState {
         if self
             .notified
             .remove(&(account.clone(), conversation.clone(), thread.clone()))
+            // Android may still show an alert posted by the background
+            // service before this UI session started.
+            || cfg!(target_os = "android")
         {
             cx.emit(ChatEvent::DismissNotification(
                 account.clone(),
@@ -1468,7 +1481,7 @@ impl ChatState {
         self.open_when_listed = None;
         if self.active_account.as_ref() == Some(&account_id) {
             if self.active_conversation.as_ref() != Some(&conversation) {
-                self.open_conversation(conversation, cx);
+                self.open_room(conversation, thread.is_none(), cx);
             }
             if let Some(root) = thread {
                 self.open_thread(root, cx);
@@ -1760,7 +1773,7 @@ impl ChatState {
     /// An account with no backend running: `events` stand in for its
     /// backend, and the commands for it collect in the returned channel.
     #[cfg(any(test, feature = "demo"))]
-    fn add_offline_account(
+    pub(crate) fn add_offline_account(
         &mut self,
         protocol: Protocol,
         user_id: &str,
@@ -2003,6 +2016,31 @@ impl ChatState {
                     cx.emit(ChatEvent::TimelineChanged(id, conversation));
                 }
             }
+            BackendEvent::HistoryPageFinished {
+                conversation,
+                thread,
+                error,
+            } => {
+                let timeline = match thread {
+                    Some(root) => self
+                        .thread
+                        .as_mut()
+                        .filter(|t| {
+                            is_active
+                                && active_conversation.as_ref() == Some(&conversation)
+                                && t.root == root
+                        })
+                        .map(|t| &mut t.timeline),
+                    None => Some(account.timelines.entry(conversation.clone())),
+                };
+                if let Some(timeline) = timeline {
+                    timeline.loading_older = false;
+                    if let Some(error) = error {
+                        self.error = Some(error);
+                    }
+                    cx.emit(ChatEvent::TimelineChanged(id, conversation));
+                }
+            }
             BackendEvent::ThreadExhausted { conversation, root } => {
                 let open = is_active && active_conversation.as_ref() == Some(&conversation);
                 if let Some(thread) = self.thread.as_mut().filter(|t| open && t.root == root) {
@@ -2211,6 +2249,19 @@ fn invited(account: &Account) -> Vec<ConversationId> {
         .filter(|c| c.invite.is_some())
         .map(|c| c.id.clone())
         .collect()
+}
+
+#[cfg(test)]
+impl ChatState {
+    pub(crate) fn apply_test_event(
+        &mut self,
+        id: AccountId,
+        event: BackendEvent,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply(id, event, cx);
+        cx.notify();
+    }
 }
 
 #[cfg(test)]
@@ -2512,11 +2563,10 @@ mod tests {
             assert!(chat.thread.is_none());
             chat.apply(id.clone(), listed(&room.0), cx);
             assert_eq!(chat.thread_root(), Some(root.clone()));
-            assert!(
-                std::iter::from_fn(|| commands.try_recv().ok()).any(
-                    |cmd| matches!(cmd, BackendCommand::OpenThread { root: r, .. } if r == root)
-                )
-            );
+            assert!(std::iter::from_fn(|| commands.try_recv().ok()).any(|cmd| {
+                assert!(!matches!(cmd, BackendCommand::MarkRead(_)));
+                matches!(cmd, BackendCommand::OpenThread { root: r, .. } if r == root)
+            }));
             let mut reply = Notification::new(room.clone(), "Room", None, "reply", false);
             reply.thread = Some(root.clone());
             chat.notify(id.clone(), reply.clone(), cx);

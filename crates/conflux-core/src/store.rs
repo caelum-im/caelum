@@ -33,8 +33,9 @@ impl Timeline {
     /// Replaces the whole timeline. Backends that hold their own ordered view
     /// (Matrix) send this; order is kept as given.
     pub fn reset(&mut self, messages: Vec<Message>) {
+        // A live update can arrive while pagination is still running.
+        // Matrix reports completion separately, even for empty pages.
         self.messages = messages;
-        self.loading_older = false;
     }
 
     /// Inserts or replaces messages by id and keeps the list sorted by

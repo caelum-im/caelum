@@ -205,6 +205,8 @@ pub struct Notification {
     pub text: String,
     /// It mentions the user.
     pub mention: bool,
+    /// Invitations and contact requests must be reviewed in the app.
+    pub actionable: bool,
 }
 
 impl Notification {
@@ -231,7 +233,13 @@ impl Notification {
             sender,
             text,
             mention,
+            actionable: true,
         }
+    }
+
+    pub fn open_only(mut self) -> Self {
+        self.actionable = false;
+        self
     }
 
     /// The text with its sender in front, for platforms that show one line.

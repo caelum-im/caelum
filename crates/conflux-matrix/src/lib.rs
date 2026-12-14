@@ -78,8 +78,6 @@ use matrix_sdk_ui::timeline::{
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-/// Rooms loaded per page of the room list.
-const ROOM_PAGE_SIZE: usize = 200;
 /// Events requested per "load older" step.
 const BACK_PAGINATION: u16 = 30;
 /// Pages fetched at most for one "load older" that turns up no messages.
@@ -87,8 +85,7 @@ const MAX_EMPTY_PAGES: usize = 10;
 /// Pictures downloaded at once, so that a long room list does not hold up
 /// the downloads a user is waiting for.
 const AVATAR_FETCHES: usize = 6;
-/// Starts the ids of a thread's messages, which the room's timeline numbers
-/// without one: commands about a message find it in the right timeline.
+/// Distinguishes thread items from room items in commands about a message.
 const THREAD_IDS: &str = "thread-";
 /// Events fetched for a notification's action when nothing of its
 /// conversation or thread is cached: enough to find a message among them.
@@ -389,6 +386,8 @@ fn store_passphrase(storage: &Storage, ctx: &BackendContext) -> Result<String> {
 
 struct OpenTimeline {
     timeline: Arc<Timeline>,
+    // Dropping this timeline cancels its outstanding pagination.
+    history: tokio::task::JoinSet<()>,
     task: JoinHandle<()>,
 }
 
@@ -397,6 +396,8 @@ struct OpenThread {
     /// Its first message, by its id in the room's timeline.
     root: String,
     timeline: Arc<Timeline>,
+    // Dropping this timeline cancels its outstanding pagination.
+    history: tokio::task::JoinSet<()>,
     task: JoinHandle<()>,
 }
 
@@ -595,7 +596,9 @@ impl Session {
 
         let room_list_service = self.sync.room_list_service();
         let all_rooms = room_list_service.all_rooms().await?;
-        let (room_stream, controller) = all_rooms.entries_with_dynamic_adapters(ROOM_PAGE_SIZE);
+        // Both the switcher and notification navigation need every room.
+        // The SDK otherwise exposes only the first page of its local list.
+        let (room_stream, controller) = all_rooms.entries_with_dynamic_adapters(usize::MAX);
         // Spaces the user joined show as filters (`Spaces`) rather than as
         // conversations; invitations to them do show, to be answered.
         controller.set_filter(Box::new(new_filter_all(vec![
@@ -840,6 +843,8 @@ impl Session {
             } => self.set_topic(&conversation, &topic).await?,
             BackendCommand::LeaveConversation(id) => {
                 let room = self.room(&id)?;
+                // A rejected leave must keep the current subscriptions alive.
+                room.leave().await.context("leaving the room")?;
                 self.open_invites.remove(&id);
                 self.thread_list = None;
                 self.close_thread(&id);
@@ -847,8 +852,6 @@ impl Session {
                     open.task.abort();
                     self.update_subscriptions().await;
                 }
-                // The room list drops it once left.
-                room.leave().await.context("leaving the room")?;
             }
             BackendCommand::SendText {
                 conversation,
@@ -1099,7 +1102,10 @@ impl Session {
                 tokio::spawn(async move {
                     let saved = async {
                         let bytes = client.media().get_media_content(&request?, true).await?;
-                        tokio::fs::write(&path, bytes).await?;
+                        conflux_core::media::save_attachment(&path, move |file| {
+                            std::io::Write::write_all(file, &bytes)
+                        })
+                        .await?;
                         anyhow::Ok(())
                     };
                     match saved.await {
@@ -1142,27 +1148,32 @@ impl Session {
                 });
             }
             BackendCommand::LoadOlder(id) => {
-                let timeline = self.timeline(&id).await?;
-                let events = self.ctx.events.clone();
-                tokio::spawn(load_older(
-                    timeline,
-                    events,
-                    BackendEvent::HistoryExhausted(id),
-                ));
+                if let Err(error) = self.open(id.clone()).await {
+                    self.ctx.events.send(BackendEvent::HistoryPageFinished {
+                        conversation: id,
+                        thread: None,
+                        error: Some(format!("Opening history failed: {error:#}")),
+                    });
+                } else if let Some(open) = self.timelines.get_mut(&id) {
+                    request_history(
+                        &mut open.history,
+                        open.timeline.clone(),
+                        self.ctx.events.clone(),
+                        id,
+                        None,
+                    );
+                }
             }
             BackendCommand::LoadOlderInThread(id) => {
-                let Some(thread) = self.threads.get(&id) else {
-                    return Ok(());
-                };
-                let exhausted = BackendEvent::ThreadExhausted {
-                    conversation: id,
-                    root: thread.root.clone(),
-                };
-                tokio::spawn(load_older(
-                    thread.timeline.clone(),
-                    self.ctx.events.clone(),
-                    exhausted,
-                ));
+                if let Some(open) = self.threads.get_mut(&id) {
+                    request_history(
+                        &mut open.history,
+                        open.timeline.clone(),
+                        self.ctx.events.clone(),
+                        id,
+                        Some(open.root.clone()),
+                    );
+                }
             }
             BackendCommand::CloseThreadList(id) => {
                 if self
@@ -1188,18 +1199,24 @@ impl Session {
             }
             BackendCommand::OpenThread { conversation, root } => {
                 self.thread_list = None;
-                self.open_thread(conversation, root).await?;
+                if let Err(error) = self.open_thread(conversation.clone(), root.clone()).await {
+                    self.ctx.events.send(BackendEvent::HistoryPageFinished {
+                        conversation,
+                        thread: Some(root),
+                        error: Some(format!("Opening thread failed: {error:#}")),
+                    });
+                }
             }
             BackendCommand::CloseThread(id) => self.close_thread(&id),
             BackendCommand::MarkRead(id) => {
-                let mut timelines = vec![self.timeline(&id).await?];
-                // In a thread, a receipt for the thread.
-                timelines.extend(self.threads.get(&id).map(|t| t.timeline.clone()));
+                // A thread replaces the main timeline in the UI.
+                let timeline = match self.threads.get(&id) {
+                    Some(open) => open.timeline.clone(),
+                    None => self.timeline(&id).await?,
+                };
                 tokio::spawn(async move {
-                    for timeline in timelines {
-                        if let Err(e) = timeline.mark_as_read(ReceiptType::Read).await {
-                            log::warn!("mark as read: {e}");
-                        }
+                    if let Err(e) = timeline.mark_as_read(ReceiptType::Read).await {
+                        log::warn!("mark as read: {e}");
                     }
                 });
             }
@@ -1207,6 +1224,9 @@ impl Session {
                 conversation,
                 thread,
             } => {
+                if self.is_invite(&conversation) {
+                    return Ok(());
+                }
                 let timeline = self
                     .notified_timeline(&conversation, thread.as_deref())
                     .await?;
@@ -1221,6 +1241,9 @@ impl Session {
                 thread,
                 body,
             } => {
+                if self.is_invite(&conversation) {
+                    return Ok(());
+                }
                 let timeline = self
                     .notified_timeline(&conversation, thread.as_deref())
                     .await?;
@@ -1628,12 +1651,17 @@ impl Session {
             .user_id()
             .ok_or_else(|| anyhow!("not signed in"))?
             .to_owned();
-        // Replies in threads show in their thread (`open_thread`).
+        // SDK item numbers restart on each open. Give each timeline its own
+        // namespace so late media results cannot match a different item.
         let timeline = Arc::new(
             room.timeline_builder()
                 .with_focus(TimelineFocus::Live {
                     hide_threaded_events: true,
                 })
+                .with_internal_id_prefix(format!(
+                    "room-{}:",
+                    matrix_sdk::ruma::TransactionId::new()
+                ))
                 .build()
                 .await?,
         );
@@ -1697,8 +1725,14 @@ impl Session {
                 }
             }
         });
-        self.timelines
-            .insert(id.clone(), OpenTimeline { timeline, task });
+        self.timelines.insert(
+            id.clone(),
+            OpenTimeline {
+                timeline,
+                task,
+                history: Default::default(),
+            },
+        );
         self.update_subscriptions().await;
         self.send_details(&self.room(&id)?).await;
         Ok(())
@@ -1831,7 +1865,10 @@ impl Session {
         let timeline = Arc::new(
             room.timeline_builder()
                 .with_focus(TimelineFocus::Thread { thread_id })
-                .with_internal_id_prefix(THREAD_IDS.to_owned())
+                .with_internal_id_prefix(format!(
+                    "{THREAD_IDS}{}:",
+                    matrix_sdk::ruma::TransactionId::new()
+                ))
                 .build()
                 .await?,
         );
@@ -1867,6 +1904,7 @@ impl Session {
             OpenThread {
                 root,
                 timeline,
+                history: Default::default(),
                 task,
             },
         );
@@ -1959,27 +1997,47 @@ fn recovery_error(error: &RecoveryError) -> String {
     }
 }
 
-/// Loads a page of earlier messages, or more while a page brings none,
-/// and sends `exhausted` once the timeline reaches its start.
-async fn load_older(timeline: Arc<Timeline>, events: EventSink, exhausted: BackendEvent) {
-    // A page can hold only state events, such as a new room's setup. Keep
-    // going until a message shows up, or the view stays empty without being
-    // at the start.
-    let before = message_count(&timeline).await;
+/// Only one history request may run for a timeline at a time.
+fn request_history(
+    jobs: &mut tokio::task::JoinSet<()>,
+    timeline: Arc<Timeline>,
+    events: EventSink,
+    conversation: ConversationId,
+    thread: Option<String>,
+) {
+    while jobs.try_join_next().is_some() {}
+    // The UI can request another page as soon as it receives the event,
+    // even before the task that sent it has returned.
+    jobs.abort_all();
+    jobs.spawn(async move {
+        let result = load_older(&timeline).await;
+        let event = match result {
+            Ok(true) => match thread {
+                Some(root) => BackendEvent::ThreadExhausted { conversation, root },
+                None => BackendEvent::HistoryExhausted(conversation),
+            },
+            result => BackendEvent::HistoryPageFinished {
+                conversation,
+                thread,
+                error: result.err().map(|e| format!("Loading history failed: {e}")),
+            },
+        };
+        events.send(event);
+    });
+}
+
+/// Skip pages containing only hidden state events.
+async fn load_older(timeline: &Timeline) -> Result<bool> {
+    let before = message_count(timeline).await;
     for _ in 0..MAX_EMPTY_PAGES {
-        match timeline.paginate_backwards(BACK_PAGINATION).await {
-            Ok(true) => {
-                events.send(exhausted);
-                return;
-            }
-            Ok(false) if message_count(&timeline).await > before => return,
-            Ok(false) => {}
-            Err(e) => {
-                events.error(format!("Loading history failed: {e}"));
-                return;
-            }
+        if timeline.paginate_backwards(BACK_PAGINATION).await? {
+            return Ok(true);
+        }
+        if message_count(timeline).await > before {
+            break;
         }
     }
+    Ok(false)
 }
 
 async fn message_count(timeline: &Timeline) -> usize {

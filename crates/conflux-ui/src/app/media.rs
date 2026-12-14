@@ -61,6 +61,7 @@ struct MediaKey {
     account: AccountId,
     conversation: ConversationId,
     message_id: String,
+    event_id: Option<String>,
 }
 
 struct Playing {
@@ -71,7 +72,7 @@ struct Playing {
 
 struct Recording {
     /// The conversation it is for: leaving it discards the recording.
-    conversation: (AccountId, ConversationId),
+    conversation: crate::drafts::DraftKey,
     path: PathBuf,
     started: Instant,
     /// The microphone's loudness at each tick.
@@ -140,12 +141,13 @@ fn bars(waveform: &[u16], bars: usize) -> Vec<f32> {
 
 impl ConfluxApp {
     /// The open conversation's message `message_id`.
-    fn media_key(&self, message_id: &str, cx: &Context<Self>) -> Option<MediaKey> {
+    fn media_key(&self, message: &Message, cx: &Context<Self>) -> Option<MediaKey> {
         let chat = self.chat.read(cx);
         Some(MediaKey {
             account: chat.active_account.clone()?,
             conversation: chat.active_conversation.clone()?,
-            message_id: message_id.to_owned(),
+            message_id: message.id.clone(),
+            event_id: message.event_id.clone(),
         })
     }
 
@@ -153,7 +155,14 @@ impl ConfluxApp {
     /// extension of its type.
     fn media_path(&self, key: &MediaKey, mime: &str, cx: &Context<Self>) -> PathBuf {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        key.hash(&mut hasher);
+        // Matrix timeline item IDs are reused across threads and reopenings.
+        // Only an event ID can identify a remote Matrix file across sessions.
+        (
+            &key.account,
+            &key.conversation,
+            key.event_id.as_deref().unwrap_or(&key.message_id),
+        )
+            .hash(&mut hasher);
         let extension = conflux_core::media::extension_for(mime).unwrap_or("bin");
         self.chat
             .read(cx)
@@ -168,7 +177,7 @@ impl ConfluxApp {
             self.open_media(message, cx);
             return;
         };
-        let Some(key) = self.media_key(&message.id, cx) else {
+        let Some(key) = self.media_key(message, cx) else {
             return;
         };
         if let Some(playing) = &self.media.playing
@@ -245,18 +254,15 @@ impl ConfluxApp {
     }
 
     /// Jumps to `fraction` of the audio message, if it is the one playing.
-    fn seek(&mut self, message_id: &str, mime: &str, fraction: f32, cx: &mut Context<Self>) {
+    fn seek(&mut self, key: &MediaKey, mime: &str, fraction: f32, cx: &mut Context<Self>) {
         let Some(audio) = self.hooks.audio.clone() else {
-            return;
-        };
-        let Some(key) = self.media_key(message_id, cx) else {
             return;
         };
         let Some(status) = self
             .media
             .playing
             .as_ref()
-            .filter(|p| p.key == key)
+            .filter(|p| &p.key == key)
             .and_then(|p| p.status)
         else {
             return;
@@ -266,7 +272,7 @@ impl ConfluxApp {
         };
         if status.finished {
             // A player lets the file go once it played to the end.
-            let path = self.media_path(&key, mime, cx);
+            let path = self.media_path(key, mime, cx);
             self.start_playback(&path, cx);
         }
         audio.seek((duration as f32 * fraction.clamp(0.0, 1.0)) as u64);
@@ -295,7 +301,7 @@ impl ConfluxApp {
         let Some(mime) = openable_mime(attachment) else {
             return;
         };
-        let Some(key) = self.media_key(&message.id, cx) else {
+        let Some(key) = self.media_key(message, cx) else {
             return;
         };
         let path = self.media_path(&key, &mime, cx);
@@ -387,7 +393,7 @@ impl ConfluxApp {
         let Some(audio) = self.hooks.audio.clone() else {
             return;
         };
-        let Some(conversation) = self.shown_conversation(cx) else {
+        let Some(conversation) = self.chat.read(cx).draft_key() else {
             return;
         };
         audio.stop();
@@ -425,6 +431,15 @@ impl ConfluxApp {
 
     /// Ends the recording and sends it to the open conversation.
     pub(super) fn send_recording(&mut self, cx: &mut Context<Self>) {
+        if self
+            .media
+            .recording
+            .as_ref()
+            .is_some_and(|r| Some(&r.conversation) != self.chat.read(cx).draft_key().as_ref())
+        {
+            self.cancel_recording(cx);
+            return;
+        }
         let (Some(audio), Some(recording)) =
             (self.hooks.audio.clone(), self.media.recording.take())
         else {
@@ -494,7 +509,7 @@ impl ConfluxApp {
             .media
             .recording
             .as_ref()
-            .is_some_and(|r| Some(&r.conversation) != open.as_ref())
+            .is_some_and(|r| Some(&r.conversation) != self.chat.read(cx).draft_key().as_ref())
         {
             self.cancel_recording(cx);
         }
@@ -535,11 +550,12 @@ impl ConfluxApp {
         fg: Hsla,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let key = self.media_key(message, cx);
         let current = self
             .media
             .playing
             .as_ref()
-            .filter(|p| p.key.message_id == message.id);
+            .filter(|p| Some(&p.key) == key.as_ref());
         let status = current.and_then(|p| p.status);
         let loading = current.is_some() && status.is_none();
         let playing = status.is_some_and(|s| s.playing);
@@ -563,7 +579,6 @@ impl ConfluxApp {
             (_, None) => String::new(),
         };
         let sendable = !matches!(message.state, MessageState::Sending);
-        let id = message.id.clone();
         let mime = self.audio_mime(message);
         let tap = message.clone();
         let palette = crate::theme::Palette::get(cx);
@@ -618,7 +633,7 @@ impl ConfluxApp {
         for (i, level) in shown.iter().enumerate() {
             let fraction = i as f32 / BARS as f32;
             let lit = current.is_some() && fraction < played;
-            let id = id.clone();
+            let key = key.clone();
             let mime = mime.clone();
             wave = wave.child(
                 div()
@@ -633,7 +648,9 @@ impl ConfluxApp {
                     .when(current.is_some(), |d| {
                         d.cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.seek(&id, &mime, fraction, cx);
+                                if let Some(key) = &key {
+                                    this.seek(key, &mime, fraction, cx);
+                                }
                                 cx.stop_propagation();
                             }))
                     })

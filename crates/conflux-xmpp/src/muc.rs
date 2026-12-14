@@ -33,6 +33,9 @@ const NS_MUC_ADMIN: &str = "http://jabber.org/protocol/muc#admin";
 pub struct Room {
     pub nick: String,
     pub joined: bool,
+    /// Room discovery has established whether the room is private.
+    pub info_ready: bool,
+    pub unread: u64,
     /// The user asked to join just now: the room opens once joined.
     pub asked: bool,
     /// The room's own name, from its service discovery.
@@ -81,6 +84,8 @@ impl Room {
         Self {
             nick,
             joined: false,
+            info_ready: false,
+            unread: 0,
             asked: false,
             name: None,
             password: None,
@@ -392,6 +397,7 @@ impl Session {
             .unwrap_or_else(|| jid.to_string());
         let mut conversation = Conversation::new(jid.as_str(), name, ConversationKind::Group);
         conversation.encrypted = self.encryption_enabled(jid);
+        conversation.unread = room.map_or(0, |r| r.unread);
         conversation.notify = self.notify_level(jid);
         conversation.avatar = self.avatar_of(jid);
         if let Some((preview, at)) = room.and_then(|r| r.preview.clone()) {
@@ -791,6 +797,7 @@ impl Session {
                 };
                 if !room.joined {
                     room.joined = true;
+                    room.info_ready = false;
                     let asked = std::mem::take(&mut room.asked);
                     let creating = room.creating.as_ref().map(|c| c.private);
                     self.save_rooms();
@@ -929,6 +936,7 @@ impl Session {
                 let has = |feature: &str| info.features.iter().any(|f| f == feature);
                 room.members_only = has("muc_membersonly");
                 room.private = has("muc_nonanonymous") && room.members_only;
+                room.info_ready = true;
                 let name = info
                     .identities
                     .iter()

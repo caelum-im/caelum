@@ -17,7 +17,115 @@ use crate::Session;
 /// arrived while the app was closed, and their chats show them as unread.
 const CATCH_UP_GRACE_MS: i64 = 60_000;
 
+/// An Android action can start a fresh session after the push worker exits.
+/// Keep only routing metadata and the receipt ID, never the message body.
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq)]
+struct Target {
+    marker: Option<String>,
+    group: bool,
+    encrypted: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct Answers {
+    targets: BTreeMap<String, Target>,
+    pub(crate) roster_ready: bool,
+    pending: Vec<(BareJid, Option<String>)>,
+}
+
 impl Session {
+    fn answers_path(&self) -> Option<PathBuf> {
+        self.ctx
+            .storage
+            .account_dir(&self.ctx.account)
+            .ok()
+            .map(|d| d.join("xmpp-notified.json"))
+    }
+
+    pub(crate) fn load_answers(&mut self) {
+        if let Some(bytes) = self
+            .answers_path()
+            .and_then(|path| std::fs::read(path).ok())
+            && let Ok(targets) = serde_json::from_slice(&bytes)
+        {
+            self.answers.targets = targets;
+            for (address, target) in &self.answers.targets {
+                if let Some(marker) = &target.marker
+                    && let Ok(jid) = BareJid::new(address)
+                {
+                    self.unmarked.insert(jid, marker.clone());
+                }
+            }
+        }
+    }
+
+    fn save_answers(&self) {
+        if let Some(path) = self.answers_path() {
+            let partial = path.with_extension("partial");
+            if let Err(e) = serde_json::to_vec(&self.answers.targets)
+                .map_err(std::io::Error::other)
+                .and_then(|bytes| std::fs::write(&partial, bytes))
+                .and_then(|()| std::fs::rename(partial, path))
+            {
+                log::warn!("saving notification targets: {e}");
+            }
+        }
+    }
+
+    pub(crate) fn forget_answer(&mut self, jid: &BareJid) {
+        if self.answers.targets.remove(jid.as_str()).is_some() {
+            self.save_answers();
+        }
+    }
+
+    pub(crate) async fn answer_notification(
+        &mut self,
+        jid: BareJid,
+        reply: Option<String>,
+    ) -> Result<()> {
+        if self.is_invitation(&jid) {
+            anyhow::bail!("Join the room before replying.");
+        }
+        // Stream setup opens OMEMO and requests the roster. A displayed
+        // marker must wait until we know who may see our presence.
+        if !self.answers.roster_ready
+            || (reply.is_some()
+                && self
+                    .rooms
+                    .get(&jid)
+                    .is_some_and(|r| !r.joined || !r.info_ready))
+        {
+            self.answers.pending.push((jid, reply));
+            return Ok(());
+        }
+        if let Some(body) = reply {
+            self.require_encryption_state()?;
+            let target = self
+                .answers
+                .targets
+                .get(jid.as_str())
+                .ok_or_else(|| anyhow::anyhow!("This notification is no longer active."))?;
+            anyhow::ensure!(
+                target.group == self.rooms.contains_key(&jid),
+                "The conversation has changed."
+            );
+            anyhow::ensure!(
+                !target.encrypted || self.encryption_enabled(&jid),
+                "Cannot reply until encryption is available."
+            );
+            self.send_text(jid.clone(), body, None).await?;
+        }
+        self.mark_read(jid).await
+    }
+
+    pub(crate) async fn flush_answers(&mut self) {
+        for (jid, reply) in std::mem::take(&mut self.answers.pending) {
+            if let Err(error) = self.answer_notification(jid, reply).await {
+                self.ctx.events.error(format!("{error:#}"));
+            }
+        }
+    }
+
     fn notify_path(&self) -> Option<PathBuf> {
         self.ctx
             .storage
@@ -92,7 +200,7 @@ impl Session {
 
     /// Notifies about a new message from someone else, if its
     /// conversation's level asks for it.
-    pub(crate) fn notify_message(&self, jid: &BareJid, group: bool, message: &Message) {
+    pub(crate) fn notify_message(&mut self, jid: &BareJid, group: bool, message: &Message) {
         // A push woke the app for messages that waited on the server: in a
         // stream left to it (group chats too), or offline. (Rooms send no
         // history on joining.)
@@ -125,6 +233,15 @@ impl Session {
                 .unwrap_or_else(|| jid.to_string());
             (name, None)
         };
+        let target = Target {
+            marker: self.unmarked.get(jid).cloned(),
+            group,
+            encrypted: self.encryption_enabled(jid) || message.encrypted,
+        };
+        if self.answers.targets.get(jid.as_str()) != Some(&target) {
+            self.answers.targets.insert(jid.to_string(), target);
+            self.save_answers();
+        }
         self.send_notification(Notification::new(
             ConversationId(jid.to_string()),
             title,
@@ -135,23 +252,27 @@ impl Session {
     }
 
     /// Notifies about a new invitation to a room.
-    pub(crate) fn notify_invitation(&self, room: &BareJid, inviter: &BareJid) {
+    pub(crate) fn notify_invitation(&mut self, room: &BareJid, inviter: &BareJid) {
         if self.notify_level(room) == NotifyLevel::Off {
             return;
         }
+        self.forget_answer(room);
         let title = self.room_conversation(room).name;
         let inviter = self
             .roster
             .get(inviter)
             .map(|c| c.name.clone())
             .unwrap_or_else(|| inviter.to_string());
-        self.send_notification(Notification::new(
-            ConversationId(room.to_string()),
-            title,
-            None,
-            &format!("{inviter} invited you to this group chat"),
-            false,
-        ));
+        self.send_notification(
+            Notification::new(
+                ConversationId(room.to_string()),
+                title,
+                None,
+                &format!("{inviter} invited you to this group chat"),
+                false,
+            )
+            .open_only(),
+        );
     }
 
     /// Notifies about someone asking to add the user as a contact.
@@ -164,13 +285,16 @@ impl Session {
             .get(jid)
             .map(|c| c.name.clone())
             .unwrap_or_else(|| jid.to_string());
-        self.send_notification(Notification::new(
-            ConversationId(jid.to_string()),
-            name,
-            None,
-            "Wants to add you as a contact",
-            false,
-        ));
+        self.send_notification(
+            Notification::new(
+                ConversationId(jid.to_string()),
+                name,
+                None,
+                "Wants to add you as a contact",
+                false,
+            )
+            .open_only(),
+        );
     }
 
     fn send_notification(&self, notification: Notification) {

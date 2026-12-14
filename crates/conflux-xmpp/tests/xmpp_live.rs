@@ -979,6 +979,93 @@ async fn omemo_with_python(legacy_only: bool) {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a test XMPP server; see the module docs"]
+async fn notification_reply_on_startup() {
+    let server = server();
+    let alice_jid = server.register("alice").await;
+    let bob_jid = server.register("bob").await;
+    server.befriend(&alice_jid, &bob_jid).await;
+    let alice = Conflux::sign_in(&server, &alice_jid);
+    let bob = Conflux::sign_in(&server, &bob_jid);
+    alice.online().await;
+    bob.online().await;
+    alice.open(&bob_jid);
+    bob.open(&alice_jid);
+    alice
+        .security("Bob's devices", &bob_jid, |s| s.available && s.enabled)
+        .await;
+    bob.security("Alice's devices", &alice_jid, |s| s.available && s.enabled)
+        .await;
+    bob.send(BackendCommand::SetTyping {
+        conversation: conversation(&alice_jid),
+        typing: true,
+    });
+    alice
+        .expect("Bob is typing", |event| match event {
+            BackendEvent::Typing {
+                conversation,
+                users,
+            } if conversation.0 == bob_jid && !users.is_empty() => Some(()),
+            _ => None,
+        })
+        .await;
+    alice.send(BackendCommand::CloseConversation(conversation(&bob_jid)));
+    let sent = bob.say_sent(&alice_jid, "Lunch?").await;
+    let n = alice
+        .notification("Bob's encrypted message", &bob_jid)
+        .await;
+    assert!(n.actionable);
+    assert_eq!(n.text, "Lunch?");
+
+    // A notification action can start a new session before it is online.
+    let (jid, id, dir) = alice.shutdown().await;
+    let alice = Conflux::start(&jid, id, StartMode::Restore, dir);
+    alice.send(BackendCommand::ReplyToNotification {
+        conversation: conversation(&bob_jid),
+        thread: None,
+        body: "Yes!".into(),
+    });
+    alice.online().await;
+    let mut read = false;
+    let mut answered = false;
+    bob.expect("encrypted answer and displayed marker", |event| {
+        match event {
+            BackendEvent::Receipt {
+                message_id,
+                state: MessageState::Read,
+                ..
+            } if *message_id == sent.id => read = true,
+            BackendEvent::MessagesUpserted { messages, .. } => {
+                answered |= messages.iter().any(|m| readable(m, "Yes!"));
+            }
+            _ => {}
+        }
+        (read && answered).then_some(())
+    })
+    .await;
+
+    let next = bob.say_sent(&alice_jid, "Noon?").await;
+    alice.notification("Bob's second message", &bob_jid).await;
+    let (jid, id, dir) = alice.shutdown().await;
+    let alice = Conflux::start(&jid, id, StartMode::Restore, dir);
+    alice.send(BackendCommand::MarkNotificationRead {
+        conversation: conversation(&bob_jid),
+        thread: None,
+    });
+    bob.expect("displayed marker without a reply", |event| match event {
+        BackendEvent::Receipt {
+            message_id,
+            state: MessageState::Read,
+            ..
+        } if *message_id == next.id => Some(()),
+        _ => None,
+    })
+    .await;
+    alice.shutdown().await;
+    bob.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a test XMPP server; see the module docs"]
 async fn notifications() {
     let server = server();
     let alice_jid = server.register("alice").await;
@@ -1030,6 +1117,7 @@ async fn notifications() {
     alice.expect("the room joined", ready(&room)).await;
     server.invite(&room, &[&bob_jid]).await;
     let n = bob.notification("the invitation", &room).await;
+    assert!(!n.actionable);
     assert!(n.text.contains("invited you"), "{n:?}");
     bob.send(BackendCommand::AnswerInvite {
         conversation: conversation(&room),
@@ -1409,6 +1497,8 @@ const VAPID_KEY: &str =
 /// component `push.localhost` in raw XML (XEP-0114): it registers any
 /// endpoint under a node named after it, and reports what is published.
 struct AppServer {
+    // Two components with this same address would get each other's IQs.
+    _exclusive: tokio::sync::MutexGuard<'static, ()>,
     registered: tokio::sync::mpsc::UnboundedReceiver<String>,
     published: tokio::sync::mpsc::UnboundedReceiver<String>,
     task: tokio::task::JoinHandle<()>,
@@ -1420,6 +1510,8 @@ impl AppServer {
     async fn start() -> Self {
         use sha1::Digest as _;
         use tokio::io::AsyncWriteExt as _;
+        static COMPONENT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let exclusive = COMPONENT.lock().await;
         let mut socket = tokio::net::TcpStream::connect("127.0.0.1:5347")
             .await
             .expect("a component port for push.localhost on 127.0.0.1:5347");
@@ -1489,6 +1581,7 @@ impl AppServer {
             }
         });
         Self {
+            _exclusive: exclusive,
             registered,
             published,
             task,

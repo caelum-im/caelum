@@ -286,7 +286,11 @@ mod android {
     pub(crate) fn show_notification(tag: &str, notification: &Notification) {
         let result = call_static(
             "rocks.conflux.app.Notifications",
-            ::jni::jni_str!("show"),
+            if notification.actionable {
+                ::jni::jni_str!("show")
+            } else {
+                ::jni::jni_str!("showRequest")
+            },
             ::jni::jni_sig!("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V"),
             &[tag, &notification.title, &notification.body()],
         );
