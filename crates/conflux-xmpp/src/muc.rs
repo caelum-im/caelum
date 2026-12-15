@@ -36,6 +36,8 @@ pub struct Room {
     /// Room discovery has established whether the room is private.
     pub info_ready: bool,
     pub unread: u64,
+    /// How many of the unread messages say the user's nickname.
+    pub mentions: u64,
     /// The user asked to join just now: the room opens once joined.
     pub asked: bool,
     /// The room's own name, from its service discovery.
@@ -86,6 +88,7 @@ impl Room {
             joined: false,
             info_ready: false,
             unread: 0,
+            mentions: 0,
             asked: false,
             name: None,
             password: None,
@@ -398,6 +401,7 @@ impl Session {
         let mut conversation = Conversation::new(jid.as_str(), name, ConversationKind::Group);
         conversation.encrypted = self.encryption_enabled(jid);
         conversation.unread = room.map_or(0, |r| r.unread);
+        conversation.mentions = room.map_or(0, |r| r.mentions);
         conversation.notify = self.notify_level(jid);
         conversation.avatar = self.avatar_of(jid);
         if let Some((preview, at)) = room.and_then(|r| r.preview.clone()) {

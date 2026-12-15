@@ -198,7 +198,7 @@ impl SecurityPanel {
                 (format!("Recovery setup failed: {reason}").into(), "Retry")
             }
             (Ask::Verify, _) => (
-                "Verify this device to read your encrypted message history.".into(),
+                "Verify this device to read your encrypted history.".into(),
                 "Verify",
             ),
             (Ask::FinishRecovery, _) => (
@@ -212,43 +212,56 @@ impl SecurityPanel {
         };
         let panel = this.clone();
         Some(
+            // The sidebar is narrow: the action goes under the words rather
+            // than squeezing them beside it.
             div()
                 .flex()
-                .items_center()
+                .items_start()
                 .gap_3()
                 .p_3()
                 .rounded(px(10.))
                 .bg(palette.brand_wash)
-                .child(icon(
+                .child(div().pt(px(1.)).child(icon(
                     match ask {
                         Ask::SetUpRecovery => Icon::KeyRound,
                         _ => Icon::ShieldCheck,
                     },
                     18.,
                     palette.brand,
-                ))
+                )))
                 .child(
                     div()
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .gap_2()
                         .flex_1()
                         .min_w_0()
-                        .t_small()
-                        .text_color(palette.foreground)
-                        .child(text),
-                )
-                .when(!action.is_empty(), |d| {
-                    d.child(
-                        button(
-                            "security-banner",
-                            action,
-                            ButtonKind::Primary,
-                            palette,
-                            move |_, window, cx| {
-                                panel.update(cx, |panel, cx| panel.act(ask, &id, window, cx));
-                            },
+                        .child(
+                            div()
+                                .w_full()
+                                .t_small()
+                                .text_color(palette.foreground)
+                                .child(text),
                         )
-                        .flex_none(),
-                    )
-                })
+                        .when(!action.is_empty(), |d| {
+                            d.child(
+                                button(
+                                    "security-banner",
+                                    action,
+                                    ButtonKind::Primary,
+                                    palette,
+                                    move |_, window, cx| {
+                                        panel.update(cx, |panel, cx| {
+                                            panel.act(ask, &id, window, cx)
+                                        });
+                                    },
+                                )
+                                .h(px(32.))
+                                .px_3(),
+                            )
+                        }),
+                )
                 .into_any_element(),
         )
     }

@@ -350,7 +350,7 @@ impl Render for LoginView {
         .into_any_element();
         let link = |id: &'static str, label: &'static str| {
             let hover = palette.accent;
-            gpui_base::Button::new(id)
+            crate::widgets::Button::new(id)
                 .accessibility_label(label)
                 .self_start()
                 .px_1()

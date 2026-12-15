@@ -139,7 +139,35 @@ fn rust_timeline() -> Vec<Message> {
         count: 2,
         own: true,
     }];
-    vec![link, poll, sticker, reply]
+    // Formatting, as Matrix clients send it alongside the plain text.
+    let mut tip = message("r5", "@kofi:example.org", "Kofi", "", 58, false);
+    tip.sender_avatar = Some("mxc://example.org/kofi".into());
+    tip.body =
+        "To see the layout timings, run it with RUST_LOG:\nRUST_LOG=gpui=debug cargo run".into();
+    tip.formatted = Some({
+        use conflux_core::markup::{Block, BlockKind, Rich, Span, Style};
+        let mut line = Block::new(
+            BlockKind::Paragraph,
+            "To see the layout timings, run it with RUST_LOG:",
+        );
+        line.spans = vec![
+            Span {
+                range: 11..25,
+                style: Style::Bold,
+            },
+            Span {
+                range: 39..47,
+                style: Style::Code,
+            },
+        ];
+        Rich {
+            blocks: vec![
+                line,
+                Block::new(BlockKind::Code, "RUST_LOG=gpui=debug cargo run"),
+            ],
+        }
+    });
+    vec![link, poll, sticker, reply, tip]
 }
 
 /// What a backend answers when the demo browses [`space`].
@@ -510,6 +538,7 @@ pub fn populate(chat: &Entity<ChatState>, cx: &mut App) -> ConversationId {
         60,
     );
     rust.avatar = Some("mxc://example.org/rust".into());
+    rust.mentions = 1;
     let picture = Arc::new(sample_image());
     let avatar = |key: &str| BackendEvent::Avatar {
         key: key.into(),
@@ -519,6 +548,7 @@ pub fn populate(chat: &Entity<ChatState>, cx: &mut App) -> ConversationId {
         BackendEvent::LoggedIn {
             user_id: "@me:example.org".into(),
         },
+        BackendEvent::OwnName(Some("Robin".into())),
         BackendEvent::ConversationsReset(vec![
             design,
             ana,
@@ -603,8 +633,13 @@ pub fn populate(chat: &Entity<ChatState>, cx: &mut App) -> ConversationId {
         BackendEvent::Security(juliet_security),
     ];
     chat.update(cx, |chat, cx| {
-        chat.add_demo_account(Protocol::Matrix, "@me:example.org", matrix_events, cx);
+        let matrix = chat.add_demo_account(Protocol::Matrix, "@me:example.org", matrix_events, cx);
         chat.add_demo_account(Protocol::Xmpp, "me@example.net", xmpp_events, cx);
+        // Something written in another room and not sent yet.
+        chat.set_draft(
+            (matrix, ConversationId("!home:example.org".into()), None),
+            "Don't forget the oat milk",
+        );
     });
     room
 }

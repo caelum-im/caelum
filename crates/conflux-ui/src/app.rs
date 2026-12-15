@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
+use crate::widgets::Button;
 use chrono::{Datelike as _, Local, TimeZone as _};
 use conflux_core::{
     AccountId, Attachment, AttachmentKind, ContactStatus, Conversation, ConversationDetails,
@@ -21,7 +22,7 @@ use gpui::{
     div, img, list, prelude::FluentBuilder as _, px, relative, size,
 };
 use gpui_base::input::{Input, InputEvent, InputState, TextareaState};
-use gpui_base::{Button, InputBase, v_virtual_list};
+use gpui_base::{InputBase, v_virtual_list};
 
 use crate::icons::{Icon, icon};
 use crate::ime::Field;
@@ -47,8 +48,11 @@ gpui::actions!(
         NextConversation,
         /// Open the conversation above the open one in the list.
         PreviousConversation,
-        /// Close the topmost panel, picker or dialog.
+        /// Close the topmost panel, picker or dialog; with nothing left to
+        /// close, go back to writing in the composer.
         Dismiss,
+        /// Search the open conversation.
+        SearchConversation,
     ]
 );
 
@@ -63,6 +67,8 @@ pub fn bind_keys(cx: &mut gpui::App) {
         KeyBinding::new("ctrl-tab", NextConversation, context),
         KeyBinding::new("ctrl-shift-tab", PreviousConversation, context),
         KeyBinding::new("escape", Dismiss, context),
+        KeyBinding::new("ctrl-f", SearchConversation, context),
+        KeyBinding::new("cmd-f", SearchConversation, context),
     ]);
 }
 
@@ -106,6 +112,9 @@ const CONVERSATION_ROW: f32 = 68.;
 const ENTER_SENDS: bool = !cfg!(target_os = "android");
 /// Consecutive messages from one sender within this window share a header.
 const GROUP_WINDOW_MS: i64 = 5 * 60 * 1000;
+/// How wide the messages and the composer get: on a wide window, lines
+/// that run across the whole screen are hard to follow.
+const TIMELINE_MAX_WIDTH: f32 = 960.;
 /// After this long without a keystroke the user counts as no longer typing.
 const TYPING_IDLE: Duration = Duration::from_secs(5);
 /// The reactions offered on a selected message.
@@ -254,6 +263,16 @@ pub struct ConfluxApp {
     /// Ids of the messages the list currently shows, to compute splices.
     shown: Vec<Message>,
     timeline: ListState,
+    /// The first message that was unread when the conversation opened,
+    /// which a "New messages" line stands above.
+    unread_marker: Option<String>,
+    /// How many messages were unread when the conversation opened, until
+    /// its messages load and the marker can be placed.
+    unread_pending: Option<u64>,
+    /// The user scrolled up from the newest messages.
+    away_from_end: bool,
+    /// Messages from others that arrived while scrolled up.
+    missed: usize,
     /// The conversation list's last order, so rows can move to new places.
     reorder: std::cell::RefCell<crate::motion::Reorder<conflux_core::ConversationId>>,
     _subscriptions: Vec<Subscription>,
@@ -383,6 +402,7 @@ impl ConfluxApp {
         let timeline = ListState::new(0, ListAlignment::Bottom, px(800.));
         timeline.set_follow_mode(FollowMode::Tail);
         let weak_chat = chat.downgrade();
+        let weak_app = cx.weak_entity();
         timeline.set_scroll_handler(move |event, _window, cx| {
             // Near the top: fetch older history.
             if event.is_scrolled
@@ -391,6 +411,20 @@ impl ConfluxApp {
             {
                 chat.update(cx, |chat, cx| chat.load_older(cx));
             }
+            // The newest message out of sight: offer to jump back to it.
+            // The list is borrowed here, so only the event says where it is.
+            let away = event.is_scrolled && event.visible_range.end < event.count;
+            weak_app
+                .update(cx, |this, cx| {
+                    if this.away_from_end != away {
+                        this.away_from_end = away;
+                        if !away {
+                            this.missed = 0;
+                        }
+                        cx.notify();
+                    }
+                })
+                .ok();
         });
 
         let subscriptions = vec![
@@ -695,6 +729,10 @@ impl ConfluxApp {
             focus: cx.focus_handle(),
             shown: Vec::new(),
             timeline,
+            unread_marker: None,
+            unread_pending: None,
+            away_from_end: false,
+            missed: 0,
             reorder: Default::default(),
             _subscriptions: subscriptions,
         }
@@ -722,9 +760,48 @@ impl ConfluxApp {
             for message in &messages[start..end_new] {
                 self.arrived.insert(message.id.clone(), now);
             }
+            if self.away_from_end {
+                self.missed += messages[start..end_new].iter().filter(|m| !m.own).count();
+            }
         }
         self.shown = messages;
+        self.place_unread_marker();
         cx.notify();
+    }
+
+    /// Puts the "New messages" line above the first of the messages that
+    /// were unread when the conversation opened, once they have loaded.
+    fn place_unread_marker(&mut self) {
+        let Some(unread) = self.unread_pending else {
+            return;
+        };
+        if self.shown.is_empty() {
+            return;
+        }
+        self.unread_pending = None;
+        let mut left = unread;
+        let mut marker = None;
+        for message in self.shown.iter().rev() {
+            if message.own {
+                // Something the user sent is newer: they saw what came
+                // before it.
+                break;
+            }
+            marker = Some(message.id.clone());
+            left -= 1;
+            if left == 0 {
+                break;
+            }
+        }
+        self.unread_marker = marker;
+    }
+
+    /// Scrolls to the newest message and follows new ones again.
+    fn jump_to_end(&mut self) {
+        self.timeline.scroll_to_end();
+        self.timeline.set_follow_mode(FollowMode::Tail);
+        self.away_from_end = false;
+        self.missed = 0;
     }
 
     /// Opens a conversation as if the user clicked it.
@@ -815,6 +892,14 @@ impl ConfluxApp {
         self.clear_conversation_ui();
         self.shown.clear();
         self.timeline.reset(0);
+        let unread = chat
+            .active()
+            .and_then(|a| a.conversations.get(&id))
+            .map_or(0, |c| c.unread);
+        self.unread_marker = None;
+        self.unread_pending = (unread > 0).then_some(unread);
+        self.away_from_end = false;
+        self.missed = 0;
         self.chat
             .update(cx, |chat, cx| chat.open_conversation(id, cx));
         self.sync_timeline(cx);
@@ -979,7 +1064,7 @@ impl ConfluxApp {
         if let Some(key) = self.composer_target.clone() {
             self.chat.update(cx, |chat, _| chat.set_draft(key, ""));
         }
-        self.timeline.scroll_to_end();
+        self.jump_to_end();
     }
 
     /// Puts `text` in the composer, with the cursor after it.
@@ -1081,10 +1166,66 @@ impl ConfluxApp {
                     return;
                 }
                 this.chat.update(cx, |chat, _| chat.send_file(path));
-                this.timeline.scroll_to_end();
+                this.jump_to_end();
             });
         })
         .detach();
+    }
+
+    /// Sends files dropped on the conversation, or pasted into the composer.
+    fn send_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        if paths.is_empty() || self.chat.read(cx).draft_key().is_none() {
+            return;
+        }
+        for path in paths.iter().filter(|p| p.is_file()) {
+            let path = path.clone();
+            self.chat.update(cx, |chat, _| chat.send_file(path));
+        }
+        self.jump_to_end();
+        cx.notify();
+    }
+
+    /// Sends what Paste would put in the composer when it is a file or a
+    /// picture rather than text. Returns whether it did.
+    fn paste_attachment(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.editing.is_some() {
+            return false;
+        }
+        let Some(item) = cx.read_from_clipboard() else {
+            return false;
+        };
+        let mut paths = Vec::new();
+        for entry in item.entries() {
+            match entry {
+                gpui::ClipboardEntry::ExternalPaths(external) => {
+                    paths.extend(external.paths().iter().cloned());
+                }
+                gpui::ClipboardEntry::Image(image) => {
+                    let dir = self.chat.read(cx).media_dir().join("pasted");
+                    let name = format!(
+                        "pasted-{}.{}",
+                        chrono::Local::now().format("%Y%m%d-%H%M%S"),
+                        image.format.extension()
+                    );
+                    let path = dir.join(name);
+                    let written = std::fs::create_dir_all(&dir)
+                        .and_then(|()| std::fs::write(&path, &image.bytes));
+                    match written {
+                        Ok(()) => paths.push(path),
+                        Err(e) => self.chat.update(cx, |chat, cx| {
+                            chat.error = Some(format!("Could not paste the picture: {e}"));
+                            cx.notify();
+                        }),
+                    }
+                }
+                gpui::ClipboardEntry::String(_) => {}
+            }
+        }
+        if paths.is_empty() {
+            return false;
+        }
+        self.send_paths(&paths, cx);
+        true
     }
 
     /// Asks where to save a message's attachment, then saves it there. On
@@ -1696,6 +1837,13 @@ impl ConfluxApp {
         }
         let protocol = account.protocol;
         let user_id = account.user_id.clone();
+        // The name people see leads; the address, which identifies the
+        // account, follows in the line under it.
+        let display_name = account.display_name.clone();
+        let detail = match &display_name {
+            Some(_) => format!("{user_id} · {status}"),
+            None => format!("{} · {status}", protocol.label()),
+        };
         let entity = cx.entity();
         let security = SecurityPanel::banner(&self.security, account, palette, cx);
         let account_avatar = account_avatar(chat, account, 36., palette);
@@ -1732,7 +1880,7 @@ impl ConfluxApp {
                         .flex_1()
                         .min_w_0()
                         .child(
-                            selectable("account-id", user_id.clone())
+                            selectable("account-id", display_name.unwrap_or(user_id.clone()))
                                 .truncate()
                                 .t_name()
                                 .font_weight(FontWeight::SEMIBOLD)
@@ -1760,7 +1908,7 @@ impl ConfluxApp {
                                         } else {
                                             palette.muted_foreground
                                         })
-                                        .child(format!("{} · {status}", protocol.label())),
+                                        .child(detail),
                                 ),
                         ),
                 )
@@ -2136,12 +2284,24 @@ impl ConfluxApp {
             })
         };
         let when = conversation.last_activity_ms.map(format_when);
+        // Words written here and not sent wait in the composer; the list says
+        // so, except for the open conversation, whose composer shows them.
+        let draft = (!selected && !request)
+            .then(|| {
+                chat.draft(&(account.id.clone(), conversation.id.clone(), None))
+                    .map(|d| d.trim().replace('\n', " "))
+            })
+            .flatten()
+            .filter(|d| !d.is_empty());
+        let mentioned = unread && conversation.mentions > 0;
         // Requests open a review banner with the complete identity and consequences.
         Button::new(gpui::ElementId::Name(
             format!("conv-{}", conversation.id).into(),
         ))
         .accessibility_label(if request {
             format!("Review request from {}. {preview}", conversation.name)
+        } else if mentioned {
+            format!("{}, mentioned you", conversation.name)
         } else {
             conversation.name.clone()
         })
@@ -2220,7 +2380,22 @@ impl ConfluxApp {
                                         .child(conversation.name.clone()),
                                 )
                                 .when(request, |d| {
-                                    d.child(icon(Icon::ChevronRight, 16., palette.brand))
+                                    d.child(
+                                        div()
+                                            .flex_none()
+                                            .px_2()
+                                            .py(px(1.))
+                                            .rounded_full()
+                                            .bg(palette.brand_wash)
+                                            .t_meta()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(palette.brand)
+                                            .child(if conversation.invite.is_some() {
+                                                "Invite"
+                                            } else {
+                                                "Request"
+                                            }),
+                                    )
                                 })
                                 .when_some(when.filter(|_| !request), |d, when| {
                                     d.child(
@@ -2244,8 +2419,29 @@ impl ConfluxApp {
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .child(
-                                    div()
+                                .child(match draft {
+                                    Some(draft) => div()
+                                        .flex()
+                                        .gap_1()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .t_small()
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(palette.destructive)
+                                                .child("Draft:"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_color(palette.muted_foreground)
+                                                .child(draft),
+                                        ),
+                                    None => div()
                                         .flex_1()
                                         .min_w_0()
                                         .truncate()
@@ -2256,9 +2452,27 @@ impl ConfluxApp {
                                             palette.muted_foreground
                                         })
                                         .child(preview),
-                                )
+                                })
                                 .when(muted, |d| {
                                     d.child(icon(Icon::BellOff, 14., palette.muted_foreground))
+                                })
+                                // A mention stands out even in a busy room.
+                                .when(mentioned, |d| {
+                                    d.child(
+                                        div()
+                                            .flex()
+                                            .flex_none()
+                                            .items_center()
+                                            .justify_center()
+                                            .size(px(20.))
+                                            .rounded_full()
+                                            .bg(palette.primary)
+                                            .child(icon(
+                                                Icon::AtSign,
+                                                12.,
+                                                palette.primary_foreground,
+                                            )),
+                                    )
                                 })
                                 .when(unread, |d| {
                                     d.child(badge(
@@ -2548,7 +2762,7 @@ impl ConfluxApp {
         can_verify: bool,
         palette: &Palette,
         cx: &mut Context<Self>,
-    ) -> Vec<crate::motion::HoverFade<Button>> {
+    ) -> Vec<crate::motion::HoverFade<gpui_base::Button>> {
         let mut actions = Vec::new();
         if peer.trust == IdentityTrust::Changed {
             let user = peer.user_id.clone();
@@ -2926,29 +3140,62 @@ impl ConfluxApp {
             );
         }
 
-        let toggle = {
+        // Working encryption needs no more than a line; turning it off is
+        // rare and waits in the expanded part. When it is off or cannot work,
+        // the whole story and the way to turn it on lead.
+        let healthy = enabled && security.available;
+        let headline = if healthy {
+            "End-to-end encrypted with OMEMO".to_owned()
+        } else {
+            status
+        };
+        let turn_on = (!enabled && !self.confirm_encryption_off).then(|| {
             button(
                 "encryption-toggle",
-                if enabled { "Turn off…" } else { "Turn on" },
-                if enabled {
-                    ButtonKind::Outline
-                } else {
-                    ButtonKind::Primary
-                },
+                "Turn on",
+                ButtonKind::Primary,
                 palette,
-                cx.listener(move |this, _, _, cx| {
-                    if enabled {
-                        this.confirm_encryption_off = true;
-                        cx.notify();
-                    } else {
-                        this.chat.update(cx, |chat, _| chat.set_encryption(true));
-                    }
+                cx.listener(|this, _, _, cx| {
+                    this.chat.update(cx, |chat, _| chat.set_encryption(true));
                 }),
             )
-            .into_any_element()
-        };
+        });
+        let turn_off = (enabled && !self.confirm_encryption_off).then(|| {
+            button(
+                "encryption-toggle",
+                "Turn off encryption…",
+                ButtonKind::Ghost,
+                palette,
+                cx.listener(|this, _, _, cx| {
+                    this.confirm_encryption_off = true;
+                    this.show_devices = true;
+                    cx.notify();
+                }),
+            )
+            .text_color(palette.destructive)
+            .h(px(32.))
+        });
         let show_devices = self.show_devices;
         let hover = palette.accent;
+        let own_fingerprint = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(
+                div()
+                    .t_meta()
+                    .text_color(muted)
+                    .child(format!("This device · {}", security.own_device)),
+            )
+            .child(
+                selectable(
+                    "own-fingerprint",
+                    group_fingerprint(&security.own_fingerprint),
+                )
+                .font_family(mono)
+                .t_meta()
+                .text_color(palette.foreground),
+            );
 
         div()
             .id("encryption-panel")
@@ -2957,7 +3204,7 @@ impl ConfluxApp {
             .flex_none()
             .gap_3()
             .px_4()
-            .py_3()
+            .py_2()
             .max_h(px(380.))
             .overflow_y_scroll()
             .border_b_1()
@@ -2966,26 +3213,72 @@ impl ConfluxApp {
             .child(
                 div()
                     .flex()
-                    .items_start()
-                    .gap_3()
-                    .child(div().pt(px(2.)).child(icon(
+                    .items_center()
+                    .gap_2()
+                    .child(icon(
                         if enabled { Icon::Lock } else { Icon::LockOpen },
                         18.,
-                        if enabled && security.available {
+                        if healthy {
                             palette.brand
                         } else {
                             palette.warning
                         },
-                    )))
+                    ))
                     .child(
-                        div()
+                        Button::new("devices-toggle")
+                            .hover_fade(gpui::transparent_black(), hover)
+                            .accessibility_label(if show_devices {
+                                "Hide keys and devices"
+                            } else {
+                                "Show keys and devices"
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_start()
+                            .gap_2()
                             .flex_1()
                             .min_w_0()
-                            .t_small()
-                            .text_color(palette.foreground)
-                            .child(status),
+                            .min_h(px(40.))
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_devices = !this.show_devices;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .t_small()
+                                            .text_color(palette.foreground)
+                                            .child(headline),
+                                    )
+                                    .child(div().t_meta().text_color(muted).child(summary)),
+                            )
+                            .when(undecided > 0, |d| {
+                                d.child(badge(
+                                    format!("{undecided} new"),
+                                    palette.warning,
+                                    palette.background,
+                                ))
+                            })
+                            .child(icon(
+                                if show_devices {
+                                    Icon::ChevronUp
+                                } else {
+                                    Icon::ChevronDown
+                                },
+                                16.,
+                                muted,
+                            )),
                     )
-                    .when(!self.confirm_encryption_off, |d| d.child(toggle))
+                    .children(turn_on)
                     .child(icon_button_in(
                         "encryption-close",
                         Icon::X,
@@ -3000,92 +3293,18 @@ impl ConfluxApp {
                         }),
                     )),
             )
-            .when(self.confirm_encryption_off, |d| {
-                d.child(self.render_encryption_confirm(palette, cx))
-            })
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .t_meta()
-                            .text_color(muted)
-                            .child(format!("This device · {}", security.own_device)),
-                    )
-                    .child(
-                        selectable(
-                            "own-fingerprint",
-                            group_fingerprint(&security.own_fingerprint),
-                        )
-                        .font_family(mono)
-                        .t_meta()
-                        .text_color(palette.foreground),
-                    ),
-            )
-            .child(
-                Button::new("devices-toggle")
-                    .hover_fade(
-                        gpui::transparent_black(),
-                        if total > 0 {
-                            hover
-                        } else {
-                            gpui::transparent_black()
-                        },
-                    )
-                    .accessibility_label(if show_devices {
-                        "Hide devices"
-                    } else {
-                        "Show devices"
-                    })
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .h(px(36.))
-                    .px_2()
-                    .mx(px(-8.))
-                    .rounded_md()
-                    .when(total > 0, |d| {
-                        d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
-                            this.show_devices = !this.show_devices;
-                            cx.notify();
-                        }))
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .t_small()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette.foreground)
-                            .child(summary),
-                    )
-                    .when(undecided > 0, |d| {
-                        d.child(badge(
-                            format!("{undecided} new"),
-                            palette.warning,
-                            palette.background,
-                        ))
-                    })
-                    .when(total > 0, |d| {
-                        d.child(icon(
-                            if show_devices {
-                                Icon::ChevronUp
-                            } else {
-                                Icon::ChevronDown
-                            },
-                            16.,
-                            muted,
-                        ))
-                    }),
-            )
             .when(show_devices, |d| {
-                d.child(devices)
+                d.child(own_fingerprint)
+                    .when(total > 0, |d| d.child(devices))
                     .child(div().t_meta().text_color(muted).child(format!(
                         "Compare these fingerprints with the ones {name}'s devices show, then \
                      verify them. Once a device is verified, new ones aren't encrypted for \
                      until you verify them too."
                     )))
+                    .children(turn_off.map(|b| div().flex().child(b)))
+            })
+            .when(self.confirm_encryption_off, |d| {
+                d.child(self.render_encryption_confirm(palette, cx))
             })
     }
 
@@ -3321,13 +3540,18 @@ impl ConfluxApp {
                 })
                 .unwrap_or_default()
         } else {
-            match (conversation.presence, conversation.contact) {
-                (Some(presence), _) => format!("{} · {address}", presence.label()),
-                (None, Some(ContactStatus::Requested)) => {
-                    format!("Contact request sent · {address}")
-                }
-                _ => address.to_owned(),
+            // Someone without a name shows by address already: the line
+            // under it does not repeat it.
+            let address = (address != conversation.name).then_some(address);
+            let parts: Vec<String> = match (conversation.presence, conversation.contact) {
+                (Some(presence), _) => vec![presence.label().to_owned()],
+                (None, Some(ContactStatus::Requested)) => vec!["Contact request sent".to_owned()],
+                _ => Vec::new(),
             }
+            .into_iter()
+            .chain(address.map(str::to_owned))
+            .collect();
+            parts.join(" · ")
         };
         let own_id = account.user_id.clone();
         let protocol = account.protocol;
@@ -3639,6 +3863,8 @@ impl ConfluxApp {
                         .flex()
                         .justify_center()
                         .child(
+                            // Floats over the messages, so it stands apart from
+                            // them rather than mixing with their text.
                             div()
                                 .flex()
                                 .items_center()
@@ -3646,7 +3872,10 @@ impl ConfluxApp {
                                 .px_3()
                                 .py_1()
                                 .rounded_full()
-                                .bg(palette.muted)
+                                .bg(palette.surface)
+                                .border_1()
+                                .border_color(palette.border)
+                                .shadow_md()
                                 .t_meta()
                                 .text_color(palette.muted_foreground)
                                 .child(icon(Icon::Loader, 12., palette.muted_foreground))
@@ -3655,7 +3884,16 @@ impl ConfluxApp {
                 )
             })
             .when(empty && !loading && invited.is_none(), |d| {
-                let (title, text) = if at_start {
+                let request = conversation.contact_request;
+                let (title, text) = if request {
+                    (
+                        "No messages yet".to_owned(),
+                        format!(
+                            "Answer {}'s request above, or say hello first.",
+                            conversation.name
+                        ),
+                    )
+                } else if at_start {
                     (
                         format!("This is the start of {}", conversation.name),
                         if group {
@@ -3678,7 +3916,7 @@ impl ConfluxApp {
                         .items_center()
                         .justify_center()
                         .child(empty_state(
-                            if at_start {
+                            if at_start || request {
                                 Icon::MessageCircle
                             } else {
                                 Icon::Loader
@@ -3688,6 +3926,42 @@ impl ConfluxApp {
                             Vec::new(),
                             palette,
                         )),
+                )
+            })
+            .when(self.away_from_end && !empty, |d| {
+                let missed = self.missed;
+                d.child(
+                    div().absolute().bottom_3().right_4().child(
+                        div()
+                            .relative()
+                            .child(
+                                icon_button_in(
+                                    "jump-to-latest",
+                                    Icon::ArrowDown,
+                                    18.,
+                                    palette.foreground,
+                                    "Jump to the newest message",
+                                    palette,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.jump_to_end();
+                                        cx.notify();
+                                    }),
+                                )
+                                .size(px(40.))
+                                .rounded_full()
+                                .colors(palette.surface, palette.accent)
+                                .border_1()
+                                .border_color(palette.border)
+                                .shadow_md(),
+                            )
+                            .when(missed > 0, |d| {
+                                d.child(div().absolute().top(px(-6.)).right(px(-4.)).child(badge(
+                                    missed.min(99).to_string(),
+                                    palette.primary,
+                                    palette.primary_foreground,
+                                )))
+                            }),
+                    ),
                 )
             })
             .when_some(emoji_shown, |d, shown| {
@@ -3712,19 +3986,23 @@ impl ConfluxApp {
                 .child(self.render_emoji_picker(palette, shown, window, cx))
             });
 
-        let typing_row = typing.map(|typing| self.render_typing(typing, palette, cx));
+        let typing_row = typing.map(|typing| {
+            centered(
+                div()
+                    .w_full()
+                    .max_w(px(TIMELINE_MAX_WIDTH))
+                    .child(self.render_typing(typing, palette, cx)),
+            )
+        });
 
         let composer = invited.is_none().then(|| {
             let editable_last = self.last_editable(cx);
-            div()
+            let column = div()
                 .flex()
                 .flex_col()
                 .gap_2()
-                .p_3()
-                .pb(px(12. + keyboard))
-                .flex_none()
-                .border_t_1()
-                .border_color(palette.border)
+                .w_full()
+                .max_w(px(TIMELINE_MAX_WIDTH))
                 .children(mention_list)
                 .children(reply_bar)
                 .children(edit_bar)
@@ -3753,6 +4031,15 @@ impl ConfluxApp {
                                 .flex()
                                 .flex_1()
                                 .min_w_0()
+                                // A file or picture on the clipboard is sent
+                                // rather than pasted as text.
+                                .capture_action(cx.listener(
+                                    |this, _: &gpui_base::input::Paste, _, cx| {
+                                        if this.paste_attachment(cx) {
+                                            cx.stop_propagation();
+                                        }
+                                    },
+                                ))
                                 // Up in an empty composer edits the last
                                 // message the user sent.
                                 .capture_key_down(cx.listener(
@@ -3830,9 +4117,20 @@ impl ConfluxApp {
                             .disabled(true)
                         })
                         .into_any_element()
-                })
+                });
+            div()
+                .flex()
+                .justify_center()
+                .p_3()
+                .pb(px(12. + keyboard))
+                .flex_none()
+                .border_t_1()
+                .border_color(palette.border)
+                .child(column)
         });
 
+        let accepts_files = invited.is_none();
+        let drop_wash = palette.brand_wash;
         div()
             .flex()
             .flex_col()
@@ -3840,6 +4138,13 @@ impl ConfluxApp {
             .min_w_0()
             .h_full()
             .bg(palette.background)
+            // Files dragged here from the desktop are sent when dropped.
+            .when(accepts_files, |d| {
+                d.drag_over::<gpui::ExternalPaths>(move |style, _, _, _| style.bg(drop_wash))
+                    .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| {
+                        this.send_paths(paths.paths(), cx)
+                    }))
+            })
             .child(header)
             .children(contact_banner)
             .children(identity_banner)
@@ -4164,6 +4469,7 @@ impl ConfluxApp {
             MessageKind::Emote => format!("* {} {}", message.sender_name, message.body),
             _ => message.body.clone(),
         };
+        let rich = self.message_rich(message, cx);
         let mut meta = format_time(message.timestamp_ms);
         if message.edited {
             meta.push_str(" · edited");
@@ -4307,8 +4613,19 @@ impl ConfluxApp {
             );
         // Short text puts its time beside the words, as other chat apps do;
         // anything taller puts it below.
-        let inline_meta =
-            show_body && message.attachment.is_none() && link.is_none() && reply.is_none();
+        let inline_meta = show_body
+            && message.attachment.is_none()
+            && link.is_none()
+            && reply.is_none()
+            && matches!(rich.blocks.as_slice(), [b] if b.kind == conflux_core::markup::BlockKind::Paragraph);
+        let on_link: crate::rich::LinkHandler = {
+            let app = cx.entity().downgrade();
+            Rc::new(move |url: &str, _: &mut Window, cx: &mut gpui::App| {
+                let url = url.to_owned();
+                app.update(cx, |this, cx| this.hooks.open_url(&url, cx))
+                    .ok();
+            })
+        };
         let avatar_slot = indent.then(|| {
             if first {
                 avatar_or_image(
@@ -4344,6 +4661,25 @@ impl ConfluxApp {
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(palette.muted_foreground)
                         .child(format_day(message.timestamp_ms)),
+                )
+            })
+            .when(self.unread_marker.as_ref() == Some(&message.id), |d| {
+                let line = || div().flex_1().h(px(1.)).bg(palette.brand.opacity(0.5));
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .py_2()
+                        .child(line())
+                        .child(
+                            div()
+                                .t_meta()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.brand)
+                                .child("New messages"),
+                        )
+                        .child(line()),
                 )
             })
             .when(first && !own, |d| {
@@ -4425,10 +4761,26 @@ impl ConfluxApp {
                                 // Without `min_w_0` a flex item is at least as wide
                                 // as its longest line, so the text never wraps and
                                 // runs out of the bubble.
-                                let text = selectable("body", body)
+                                let colors = crate::rich::RichColors {
+                                    text: bubble_fg,
+                                    link: if own { bubble_fg } else { palette.brand },
+                                    code: bubble_fg.opacity(if own { 0.16 } else { 0.09 }),
+                                };
+                                // Focus lets Copy reach the selection even when the
+                                // composer has its own (see `selectable`).
+                                let text = div()
+                                    .id("body")
+                                    .when(cfg!(not(target_os = "android")), |d| d.focusable())
                                     .min_w_0()
                                     .t_body()
-                                    .when(italic, |d| d.italic().opacity(0.8))
+                                    .child(crate::rich::render(
+                                        &rich,
+                                        colors,
+                                        gpui_base::Theme::global(cx).tokens.typography.mono.clone(),
+                                        italic,
+                                        on_link.clone(),
+                                    ))
+                                    .when(italic, |d| d.opacity(0.8))
                                     .when(message.kind == MessageKind::Notice, |d| d.opacity(0.85));
                                 if inline_meta {
                                     d.child(
@@ -4458,25 +4810,66 @@ impl ConfluxApp {
                     .children(thread)
                     .children(actions),
             );
+        let row = row.max_w(px(TIMELINE_MAX_WIDTH)).mx_auto();
         let arriving = self.arrived.get(&message.id).is_some_and(|at| {
             cx.background_executor()
                 .now()
                 .saturating_duration_since(*at)
                 < crate::motion::ARRIVE
         });
-        if !arriving {
-            return row.into_any_element();
+        if arriving {
+            // Rises into place; `top` moves it without changing the list's
+            // measured height.
+            use gpui::AnimationExt as _;
+            row.relative()
+                .with_animation(
+                    gpui::ElementId::Name(format!("arrive-{}", message.id).into()),
+                    gpui::Animation::new(crate::motion::ARRIVE).with_easing(gpui::ease_out_quint()),
+                    |d, t| d.opacity(t).top(px(10. * (1. - t))),
+                )
+                .into_any_element()
+        } else {
+            row.into_any_element()
         }
-        // Rises into place; `top` moves it without changing the list's
-        // measured height.
-        use gpui::AnimationExt as _;
-        row.relative()
-            .with_animation(
-                gpui::ElementId::Name(format!("arrive-{}", message.id).into()),
-                gpui::Animation::new(crate::motion::ARRIVE).with_easing(gpui::ease_out_quint()),
-                |d, t| d.opacity(t).top(px(10. * (1. - t))),
-            )
-            .into_any_element()
+    }
+
+    /// A message's text with its formatting: as the protocol sent it, or
+    /// as XMPP marks it up in the text (XEP-0393). Messages that only say
+    /// why there is no text are shown as they are.
+    fn message_rich(&self, message: &Message, cx: &gpui::App) -> conflux_core::markup::Rich {
+        use conflux_core::markup::{Block, BlockKind, Rich};
+        let xmpp = self
+            .chat
+            .read(cx)
+            .active()
+            .is_some_and(|a| a.protocol == Protocol::Xmpp);
+        let mut rich = match message.kind {
+            MessageKind::Text | MessageKind::Notice | MessageKind::Emote => {
+                match &message.formatted {
+                    Some(formatted) => formatted.clone(),
+                    None if xmpp => Rich::styled(&message.body),
+                    None => Rich::plain(&message.body),
+                }
+            }
+            _ => Rich {
+                blocks: vec![Block::new(BlockKind::Paragraph, message.body.clone())],
+            },
+        };
+        if message.kind == MessageKind::Emote {
+            let prefix = format!("* {} ", message.sender_name);
+            match rich.blocks.first_mut() {
+                Some(first) if first.kind == BlockKind::Paragraph => {
+                    first.text.insert_str(0, &prefix);
+                    for span in &mut first.spans {
+                        span.range = span.range.start + prefix.len()..span.range.end + prefix.len();
+                    }
+                }
+                _ => rich
+                    .blocks
+                    .insert(0, Block::new(BlockKind::Paragraph, prefix.trim_end())),
+            }
+        }
+        rich
     }
 
     /// Under a message that starts a thread: how many replies, and the
@@ -5226,6 +5619,17 @@ impl Render for ConfluxApp {
             .on_action(
                 cx.listener(move |this, _: &Dismiss, window, cx| this.dismiss(narrow, window, cx)),
             )
+            .on_action(cx.listener(|this, _: &SearchConversation, window, cx| {
+                let chat = this.chat.read(cx);
+                let open = chat.active_conversation.as_ref().is_some_and(|id| {
+                    chat.active()
+                        .and_then(|a| a.conversations.get(id))
+                        .is_some_and(|c| c.invite.is_none())
+                });
+                if open && chat.thread.is_none() {
+                    this.open_search(window, cx);
+                }
+            }))
             .relative()
             .size_full()
             .flex()
@@ -5270,6 +5674,17 @@ pub fn changed_range(old: &[Message], new: &[Message]) -> (usize, usize, usize) 
 /// On desktop, a conversation chosen from the list fades in over where the
 /// last one was. Keyed by the conversation, so opening its details beside
 /// it does not fade it again.
+/// `content` in the middle of the timeline's width, as wide as
+/// [`TIMELINE_MAX_WIDTH`] at most.
+fn centered(content: impl IntoElement) -> AnyElement {
+    div()
+        .flex()
+        .justify_center()
+        .w_full()
+        .child(content)
+        .into_any_element()
+}
+
 fn switch_fade(id: &conflux_core::ConversationId, pane: gpui::Div) -> AnyElement {
     use gpui::AnimationExt as _;
     pane.with_animation(
@@ -5361,7 +5776,7 @@ fn action_chip(
     label: &'static str,
     leading: Option<gpui::Svg>,
     palette: &Palette,
-) -> crate::motion::HoverFade<Button> {
+) -> crate::motion::HoverFade<gpui_base::Button> {
     Button::new(gpui::ElementId::Name(id.into()))
         .hover_fade(palette.muted, palette.accent)
         .accessibility_label(label)

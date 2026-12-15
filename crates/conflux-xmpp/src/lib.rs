@@ -1072,6 +1072,9 @@ impl Session {
                 room.preview = Some((preview, message.timestamp_ms));
                 if live && !message.own && !open {
                     room.unread = room.unread.saturating_add(1);
+                    if conflux_core::mentions(&message.body, &room.nick) {
+                        room.mentions = room.mentions.saturating_add(1);
+                    }
                 }
             }
             self.room_conversation(jid)
@@ -1806,6 +1809,7 @@ impl Session {
                 self.open.insert(jid.clone());
                 if let Some(room) = self.rooms.get_mut(&jid) {
                     room.unread = 0;
+                    room.mentions = 0;
                 }
                 if let Some(c) = self.roster.get_mut(&jid) {
                     c.unread = 0;
@@ -2079,6 +2083,7 @@ impl Session {
     async fn mark_read(&mut self, jid: BareJid) -> Result<()> {
         if let Some(room) = self.rooms.get_mut(&jid) {
             room.unread = 0;
+            room.mentions = 0;
             self.update_room(&jid);
         }
         if let Some(c) = self.roster.get_mut(&jid) {

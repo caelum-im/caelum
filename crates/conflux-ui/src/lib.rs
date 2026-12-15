@@ -13,6 +13,7 @@ mod keys;
 mod login;
 mod mention;
 mod motion;
+mod rich;
 mod security;
 mod state;
 mod theme;

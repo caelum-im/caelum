@@ -472,7 +472,7 @@ impl ConfluxApp {
         self.chat.update(cx, |chat, _| {
             chat.send_voice(recording.path, duration_ms, waveform)
         });
-        self.timeline.scroll_to_end();
+        self.jump_to_end();
     }
 
     pub(super) fn cancel_recording(&mut self, cx: &mut Context<Self>) {

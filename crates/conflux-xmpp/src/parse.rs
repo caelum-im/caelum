@@ -290,6 +290,7 @@ pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
             thread: None,
             sender_avatar: None,
             poll: None,
+            formatted: None,
         },
     })
 }

@@ -5,6 +5,7 @@
 
 pub mod backend;
 pub mod links;
+pub mod markup;
 pub mod media;
 pub mod model;
 pub mod storage;

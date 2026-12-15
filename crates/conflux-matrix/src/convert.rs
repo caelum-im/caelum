@@ -96,6 +96,7 @@ pub fn conversation(
     };
     let mut c = Conversation::new(room.room_id().to_string(), name, kind);
     c.unread = room.num_unread_messages();
+    c.mentions = room.num_unread_mentions();
     c.last_activity_ms = room.latest_event_timestamp().map(|ts| i64::from(ts.0));
     c.encrypted = room.encryption_state().is_encrypted();
     // A direct chat without a picture of its own shows the other person's.
@@ -189,7 +190,28 @@ pub fn message(item: &TimelineItem, own: &UserId) -> Option<Message> {
             _ => None,
         },
         poll,
+        formatted: formatted(event.content()),
     })
+}
+
+/// A text message's formatting, when it was sent as HTML.
+fn formatted(content: &TimelineItemContent) -> Option<conflux_core::markup::Rich> {
+    use matrix_sdk::ruma::events::room::message::MessageFormat;
+    let TimelineItemContent::MsgLike(msg_like) = content else {
+        return None;
+    };
+    let MsgLikeKind::Message(message) = &msg_like.kind else {
+        return None;
+    };
+    let formatted = match message.msgtype() {
+        MessageType::Text(text) => text.formatted.as_ref(),
+        MessageType::Notice(notice) => notice.formatted.as_ref(),
+        MessageType::Emote(emote) => emote.formatted.as_ref(),
+        _ => None,
+    }?;
+    (formatted.format == MessageFormat::Html)
+        .then(|| crate::html::rich(&formatted.body))
+        .flatten()
 }
 
 /// A poll as it stands, with the user's own votes.

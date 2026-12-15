@@ -125,6 +125,8 @@ pub struct Conversation {
     pub kind: ConversationKind,
     /// Includes unread thread replies.
     pub unread: u64,
+    /// How many of the unread messages mention the user.
+    pub mentions: u64,
     /// The part of unread belonging to each Matrix thread, keyed by root event ID.
     pub thread_unread: std::collections::HashMap<String, u64>,
     pub last_message: Option<String>,
@@ -339,6 +341,7 @@ impl Conversation {
             name: name.into(),
             kind,
             unread: 0,
+            mentions: 0,
             thread_unread: Default::default(),
             last_message: None,
             last_activity_ms: None,
@@ -564,6 +567,10 @@ pub struct Message {
     pub sender_avatar: Option<String>,
     /// The poll this message asks, if it is one.
     pub poll: Option<Poll>,
+    /// The text with its formatting, when the protocol sends it apart from
+    /// `body` (Matrix HTML). Otherwise the UI reads `body` as the protocol
+    /// marks text up.
+    pub formatted: Option<crate::markup::Rich>,
 }
 
 /// A thread in the room’s paginated directory.
@@ -744,6 +751,7 @@ impl Message {
             thread: None,
             sender_avatar: None,
             poll: None,
+            formatted: None,
         }
     }
 }

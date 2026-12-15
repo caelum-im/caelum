@@ -20,6 +20,8 @@ matrix-sdk-ui = { workspace = true, features = ["rustls-aws-lc-rs"] }
 # For `IdentityState`, which matrix-sdk does not re-export.
 matrix-sdk-common = { version = "0.20", default-features = false }
 matrix-sdk-crypto = { version = "0.20", default-features = false }
+# Reads the HTML of formatted messages; matrix-sdk already depends on it.
+ruma-html = "0.10"
 eyeball-im = "0.9.1"
 getrandom = "0.3"
 mime = "0.3"

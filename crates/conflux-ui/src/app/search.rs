@@ -3,21 +3,24 @@
 use std::ops::Range;
 use std::time::Duration;
 
+use crate::widgets::Button;
 use conflux_core::{Conversation, Message};
 use gpui::{
     AnyElement, Context, Focusable as _, FontWeight, HighlightStyle, InteractiveElement as _,
     IntoElement, ParentElement as _, StatefulInteractiveElement as _, Styled as _, StyledText,
     Window, div, prelude::FluentBuilder as _, px,
 };
+use gpui_base::InputBase;
 use gpui_base::input::Input;
-use gpui_base::{Button, InputBase};
 
 use super::{ConfluxApp, format_day, format_time};
 use crate::icons::{Icon, icon};
 use crate::motion::HoverFadeExt as _;
 use crate::state::Search;
 use crate::theme::{Palette, Type as _};
-use crate::widgets::{ButtonKind, button, empty_state, icon_button, icon_button_in};
+use crate::widgets::{
+    ButtonKind, avatar_or_image, button, empty_state, icon_button, icon_button_in,
+};
 
 /// How long after the last keystroke the search runs.
 const SEARCH_PAUSE: Duration = Duration::from_millis(350);
@@ -164,62 +167,103 @@ impl ConfluxApp {
             .is_focused(window);
         let ring = palette.ring;
         let has_query = !self.search_input.read(cx).value().trim().is_empty();
+        let account = self.chat.read(cx).active();
         let results = search
             .messages
             .iter()
             .enumerate()
             .map(|(ix, message)| {
                 let tap = message.clone();
+                let image = account.and_then(|a| a.avatar_image(message.sender_avatar.as_deref()));
                 Button::new(("search-result", ix))
-                    .accessibility_label(format!("{}: {}", message.sender_name, message.body))
+                    .accessibility_label(format!(
+                        "{}: {}. Show in the conversation",
+                        message.sender_name, message.body
+                    ))
                     .w_full()
                     .flex()
-                    .flex_col()
                     .items_start()
-                    .gap_1()
+                    .justify_start()
+                    .gap_3()
                     .p_3()
                     .border_b_1()
                     .border_color(palette.border)
                     .cursor_pointer()
                     .hover_fade(gpui::transparent_black(), hover)
                     .on_click(cx.listener(move |this, _, _, cx| this.show_found(&tap, cx)))
+                    .child(avatar_or_image(
+                        image,
+                        &message.sender_id,
+                        &message.sender_name,
+                        32.,
+                        palette,
+                    ))
                     .child(
                         div()
                             .flex()
-                            .w_full()
-                            .gap_2()
+                            .flex_col()
+                            .gap_1()
+                            .flex_1()
+                            .min_w_0()
                             .child(
                                 div()
-                                    .flex_1()
-                                    .truncate()
-                                    .t_small()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(palette.sender(&message.sender_id))
-                                    .child(message.sender_name.clone()),
+                                    .flex()
+                                    .w_full()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .truncate()
+                                            .t_small()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(palette.sender(&message.sender_id))
+                                            .child(message.sender_name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .t_meta()
+                                            .text_color(palette.muted_foreground)
+                                            .child(format!(
+                                                "{}, {}",
+                                                format_day(message.timestamp_ms),
+                                                format_time(message.timestamp_ms)
+                                            )),
+                                    ),
                             )
                             .child(
-                                div()
-                                    .flex_none()
-                                    .t_meta()
-                                    .text_color(palette.muted_foreground)
-                                    .child(format!(
-                                        "{}, {}",
-                                        format_day(message.timestamp_ms),
-                                        format_time(message.timestamp_ms)
-                                    )),
+                                div().w_full().t_small().line_clamp(3).child(
+                                    StyledText::new(message.body.clone()).with_highlights(
+                                        match_ranges(&message.body, &search.query)
+                                            .into_iter()
+                                            .map(|range| (range, mark)),
+                                    ),
+                                ),
                             ),
                     )
-                    .child(
-                        div().w_full().t_small().line_clamp(3).child(
-                            StyledText::new(message.body.clone()).with_highlights(
-                                match_ranges(&message.body, &search.query)
-                                    .into_iter()
-                                    .map(|range| (range, mark)),
-                            ),
-                        ),
-                    )
+                    // Choosing a result shows it in the conversation.
+                    .child(div().flex_none().self_center().child(icon(
+                        Icon::ChevronRight,
+                        16.,
+                        palette.muted_foreground,
+                    )))
             })
             .collect::<Vec<_>>();
+        let found = search.messages.len();
+        let count = (found > 0 && !search.loading).then(|| {
+            div()
+                .px_3()
+                .pt_3()
+                .pb_1()
+                .t_meta()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette.muted_foreground)
+                .child(match found {
+                    1 => "1 result".to_owned(),
+                    n => format!("{n} results"),
+                })
+        });
+        let fetching_older = loading_older || self.search_reload;
         let searched = !search.query.is_empty() && !search.loading;
         div()
             .size_full()
@@ -337,6 +381,7 @@ impl ConfluxApp {
                                 }),
                         )
                     })
+                    .children(count)
                     .children(results)
                     .when(search.loading, |d| {
                         d.child(
@@ -359,14 +404,22 @@ impl ConfluxApp {
                         searched && search.messages.is_empty() && search.error.is_none(),
                         |d| {
                             d.child(div().flex().justify_center().pt_10().child(empty_state(
-                                Icon::SearchX,
+                                if fetching_older {
+                                    Icon::Loader
+                                } else {
+                                    Icon::SearchX
+                                },
                                 if search.note.is_some() {
                                     "No matches in loaded messages"
                                 } else {
                                     "No messages match"
                                 },
                                 if search.note.is_some() {
-                                    if at_start {
+                                    if fetching_older {
+                                        "Looking further back. Matches show here as older \
+                                         messages load."
+                                            .to_owned()
+                                    } else if at_start {
                                         format!(
                                             "No results for “{}” in the available history.",
                                             search.query

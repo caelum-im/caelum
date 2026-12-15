@@ -1,13 +1,13 @@
 //! What floats over the panes: the menus, and the quick switcher that
 //! finds a conversation by name.
 
+use crate::widgets::Button;
 use conflux_core::{AccountId, ConversationId, ConversationKind, Protocol};
 use gpui::{
     AnyElement, Context, Focusable as _, FontWeight, InteractiveElement as _, IntoElement,
     KeyDownEvent, ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div,
     prelude::FluentBuilder as _, px,
 };
-use gpui_base::Button;
 use gpui_base::input::Input;
 
 use super::{AddBox, ConfluxApp, MenuKind, protocol_badge};
@@ -751,6 +751,9 @@ impl ConfluxApp {
         };
         if narrow || !bare_chat {
             self.system_back(window, cx);
+        } else {
+            // Nothing left to close: back to writing.
+            self.composer.update(cx, |s, cx| s.focus(window, cx));
         }
     }
 }

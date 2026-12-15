@@ -26,8 +26,9 @@ pub(super) const INFO_WIDTH: f32 = 340.;
 const MEMBERS_SHOWN: usize = 30;
 
 impl ConfluxApp {
-    /// The notification levels to choose from, and what the chosen one
-    /// means.
+    /// The notification levels as a list to pick one from, each saying
+    /// what it means, with a dot by the one chosen: a setting, not four
+    /// buttons to press.
     pub(super) fn notify_choices(
         &self,
         conversation: &Conversation,
@@ -36,59 +37,81 @@ impl ConfluxApp {
         cx: &Context<Self>,
     ) -> gpui::Div {
         let group = conversation.kind == ConversationKind::Group;
-        let explanation = match (conversation.notify, protocol) {
-            (NotifyLevel::Default, Protocol::Matrix) => {
-                "Follows your account's notification settings."
+        let default = match protocol {
+            Protocol::Matrix => "Follows your account's notification settings",
+            Protocol::Xmpp if group => {
+                "Every message in private group chats, mentions in public ones"
             }
-            (NotifyLevel::Default, Protocol::Xmpp) if group => {
-                "Every message in private group chats; in public ones, only messages that \
-                 mention you."
-            }
-            (NotifyLevel::Default, Protocol::Xmpp) | (NotifyLevel::All, _) => {
-                "Every new message notifies you."
-            }
-            (NotifyLevel::Mentions, Protocol::Matrix) => {
-                "Only messages that mention you or one of your keywords notify you."
-            }
-            (NotifyLevel::Mentions, Protocol::Xmpp) => {
-                "Only messages that mention your nickname notify you."
-            }
-            (NotifyLevel::Off, _) => "Nothing here notifies you.",
+            Protocol::Xmpp => "Every new message",
         };
-        let mut choices = div().flex().flex_col().gap_1();
-        for (level, label) in [
-            (NotifyLevel::Default, "Default"),
-            (NotifyLevel::All, "All messages"),
-            (NotifyLevel::Mentions, "Mentions"),
-            (NotifyLevel::Off, "Off"),
+        let mentions = match protocol {
+            Protocol::Matrix => "Messages that mention you or one of your keywords",
+            Protocol::Xmpp => "Messages that mention your nickname",
+        };
+        let mut choices = div().flex().flex_col();
+        for (level, label, meaning) in [
+            (NotifyLevel::Default, "Default", default),
+            (NotifyLevel::All, "All messages", "Every new message"),
+            (NotifyLevel::Mentions, "Mentions only", mentions),
+            (NotifyLevel::Off, "Off", "Nothing here notifies you"),
         ] {
             let chosen = conversation.notify == level;
-            let mut chip = action_chip(
-                format!("notify-{label}"),
-                label,
-                chosen.then(|| icon(Icon::Check, 16., palette.primary_foreground)),
-                palette,
-            )
+            let radio = div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(px(18.))
+                .rounded_full()
+                .border_2()
+                .border_color(if chosen { palette.brand } else { palette.input })
+                .when(chosen, |d| {
+                    d.child(div().size(px(8.)).rounded_full().bg(palette.brand))
+                });
+            let row = crate::widgets::Button::new(gpui::ElementId::Name(
+                format!("notify-{label}").into(),
+            ))
+            .accessibility_label(format!("{label}: {meaning}"))
+            .role(gpui::Role::RadioButton)
             .selected(chosen)
-            .justify_center()
+            .flex()
+            .items_center()
+            .justify_start()
+            .gap_3()
+            .w_full()
+            .px_2()
+            .py(px(6.))
             .rounded(px(8.))
-            .h(px(40.));
-            if chosen {
-                chip = chip
-                    .colors(palette.primary, palette.primary.opacity(0.88))
-                    .text_color(palette.primary_foreground);
-            }
-            choices = choices.child(chip.on_click(cx.listener(move |this, _, _, cx| {
+            .cursor_pointer()
+            .hover_fade(gpui::transparent_black(), palette.accent)
+            .child(radio)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .t_small()
+                            .text_color(palette.foreground)
+                            .when(chosen, |d| d.font_weight(FontWeight::SEMIBOLD))
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .t_meta()
+                            .text_color(palette.muted_foreground)
+                            .child(meaning),
+                    ),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
                 this.chat.update(cx, |chat, _| chat.set_notify(level));
                 cx.notify();
-            })));
+            }));
+            choices = choices.child(row);
         }
-        div().flex().flex_col().gap_2().child(choices).child(
-            div()
-                .t_meta()
-                .text_color(palette.muted_foreground)
-                .child(explanation),
-        )
+        choices
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -645,7 +668,7 @@ fn quick_action(
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
     let hover = palette.accent;
-    gpui_base::Button::new(id)
+    crate::widgets::Button::new(id)
         .accessibility_label(label)
         .flex()
         .flex_col()

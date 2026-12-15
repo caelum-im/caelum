@@ -1,13 +1,13 @@
 //! What a message shows beyond its text: a poll to vote in, and what its
 //! link points at.
 
+use crate::widgets::Button;
 use conflux_core::{Message, Poll};
 use gpui::{
     AnyElement, Context, FontWeight, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, StyledImage as _, div, img,
     prelude::FluentBuilder as _, px, relative,
 };
-use gpui_base::Button;
 
 use super::{ConfluxApp, action_chip};
 use crate::icons::{Icon, icon};
@@ -218,14 +218,55 @@ impl ConfluxApp {
                 image,
             } => {
                 let open = url.clone();
+                let has_text = title.is_some() || description.is_some();
+                let text = div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .flex_1()
+                    .min_w_0()
+                    .when_some(site, |d, site| {
+                        d.child(div().text_xs().opacity(0.75).truncate().child(site))
+                    })
+                    .when_some(title, |d, title| {
+                        d.child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .line_clamp(2)
+                                .child(title),
+                        )
+                    })
+                    .when_some(description, |d, description| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .opacity(0.85)
+                                .line_clamp(3)
+                                .child(description),
+                        )
+                    });
+                // With words to read, the picture is a thumbnail beside them,
+                // so a one-line message does not grow a poster; alone, it is
+                // the preview and shows larger.
+                let picture = image.map(|image| {
+                    let picture = img(image)
+                        .flex_none()
+                        .rounded(px(8.))
+                        .object_fit(gpui::ObjectFit::Cover);
+                    if has_text {
+                        picture.size(px(72.))
+                    } else {
+                        picture.w(px(240.)).h(px(126.))
+                    }
+                });
                 Some(
                     div()
                         .id(gpui::ElementId::Name(format!("link-{}", message.id).into()))
                         .flex()
-                        .flex_col()
-                        .gap_1()
+                        .gap_3()
                         .mt_1()
-                        .max_w(px(360.))
+                        .max_w(px(400.))
                         .pl_2()
                         .border_l_2()
                         .border_color(fg.opacity(0.5))
@@ -234,38 +275,8 @@ impl ConfluxApp {
                             this.hooks.open_url(&open, cx);
                             cx.stop_propagation();
                         }))
-                        .when_some(site, |d, site| {
-                            d.child(div().text_xs().opacity(0.75).truncate().child(site))
-                        })
-                        .when_some(title, |d, title| {
-                            d.child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .line_clamp(2)
-                                    .child(title),
-                            )
-                        })
-                        .when_some(description, |d, description| {
-                            d.child(
-                                div()
-                                    .text_xs()
-                                    .opacity(0.85)
-                                    .line_clamp(3)
-                                    .child(description),
-                            )
-                        })
-                        .when_some(image, |d, image| {
-                            d.child(
-                                img(image)
-                                    .mt_1()
-                                    .w_full()
-                                    .max_w(px(320.))
-                                    .h(px(150.))
-                                    .rounded(px(8.))
-                                    .object_fit(gpui::ObjectFit::Cover),
-                            )
-                        })
+                        .when(has_text, |d| d.child(text))
+                        .children(picture)
                         .into_any_element(),
                 )
             }

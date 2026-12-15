@@ -6,6 +6,7 @@
 
 mod convert;
 mod crypto;
+mod html;
 mod identity;
 mod manage;
 mod mention;
@@ -1927,6 +1928,12 @@ impl Session {
                     events.send(BackendEvent::OwnAvatar(url.map(|u| u.to_string())));
                 }
                 Err(e) => log::debug!("own avatar: {e}"),
+            }
+            match client.account().get_display_name().await {
+                Ok(name) => {
+                    events.send(BackendEvent::OwnName(name));
+                }
+                Err(e) => log::debug!("own name: {e}"),
             }
         });
     }

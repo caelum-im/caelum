@@ -1,12 +1,12 @@
 //! Matrix spaces in the sidebar: a row to show one space's rooms at a
 //! time, and a list of a space's rooms to join.
 
+use crate::widgets::Button;
 use conflux_core::{ConversationId, Space};
 use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px,
 };
-use gpui_base::Button;
 
 use super::ConfluxApp;
 use crate::icons::{Icon, icon};

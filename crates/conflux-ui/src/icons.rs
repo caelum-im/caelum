@@ -24,6 +24,7 @@ mod tests {
     #[test]
     fn the_icons_in_use_load() {
         for icon in [
+            Icon::ArrowDown,
             Icon::ArrowLeft,
             Icon::AtSign,
             Icon::Bell,

@@ -297,7 +297,7 @@ impl ConfluxApp {
                 .border_color(palette.border)
                 .children(sections.into_iter().map(|(section, ix)| {
                     let name = section_name(section);
-                    let tab = gpui_base::Button::new(gpui::ElementId::Name(
+                    let tab = crate::widgets::Button::new(gpui::ElementId::Name(
                         format!("emoji-tab-{name}").into(),
                     ))
                     .accessibility_label(name)
@@ -369,7 +369,7 @@ impl ConfluxApp {
                             ),
                     )
                     .child(with_tooltip(
-                        gpui_base::Button::new("skin-tone")
+                        crate::widgets::Button::new("skin-tone")
                             .accessibility_label("Skin tone")
                             .flex()
                             .items_center()
@@ -474,7 +474,7 @@ impl ConfluxApp {
                 .flex()
                 .children(emojis.iter().map(|&emoji| {
                     let name = emojis::get(emoji).map_or(emoji, |e| e.name());
-                    gpui_base::Button::new(gpui::ElementId::Name(
+                    crate::widgets::Button::new(gpui::ElementId::Name(
                         format!("emoji-{ix}-{emoji}").into(),
                     ))
                     .accessibility_label(name.to_owned())

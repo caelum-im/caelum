@@ -167,6 +167,8 @@ pub enum BackendEvent {
     },
     /// The account's own picture, by its key, or none.
     OwnAvatar(Option<String>),
+    /// The name the account shows to others, or none.
+    OwnName(Option<String>),
     /// The spaces the user joined, replacing the earlier list (Matrix).
     Spaces(Vec<crate::model::Space>),
     /// The rooms of a space, as `ListSpaceRooms` asked: all pages loaded so

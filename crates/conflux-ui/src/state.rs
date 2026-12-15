@@ -80,6 +80,8 @@ pub struct Account {
     pub members: HashMap<ConversationId, Vec<Member>>,
     /// The account's own picture, by its key.
     pub avatar: Option<String>,
+    /// The name the account shows to others, when it has one.
+    pub display_name: Option<String>,
     /// Pictures of conversations and people, by key.
     pub avatars: HashMap<String, Avatar>,
     /// The spaces the user joined (Matrix).
@@ -523,6 +525,7 @@ impl ChatState {
             member_matches: None,
             members: HashMap::new(),
             avatar: None,
+            display_name: None,
             avatars: HashMap::new(),
             spaces: Vec::new(),
             handle,
@@ -1807,6 +1810,7 @@ impl ChatState {
             member_matches: None,
             members: HashMap::new(),
             avatar: None,
+            display_name: None,
             avatars: HashMap::new(),
             spaces: Vec::new(),
             handle,
@@ -2126,6 +2130,9 @@ impl ChatState {
             BackendEvent::OwnAvatar(key) => {
                 account.request_avatars(key.as_ref());
                 account.avatar = key;
+            }
+            BackendEvent::OwnName(name) => {
+                account.display_name = name.filter(|n| !n.trim().is_empty());
             }
             BackendEvent::Spaces(spaces) => {
                 account.request_avatars(spaces.iter().filter_map(|s| s.avatar.as_ref()));

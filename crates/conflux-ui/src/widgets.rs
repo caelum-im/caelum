@@ -7,8 +7,45 @@ use gpui::{
     InteractiveElement as _, IntoElement, ParentElement as _, SharedString, Styled as _, Window,
     div, prelude::FluentBuilder as _, px,
 };
+use gpui_base::InputBase;
 use gpui_base::input::{Input, InputState, Textarea, TextareaState};
-use gpui_base::{Button, InputBase};
+
+/// The color of the ring around the control that has keyboard focus, as the
+/// theme last set it.
+static FOCUS_RING: std::sync::RwLock<Option<Hsla>> = std::sync::RwLock::new(None);
+
+/// Sets the focus ring's color for the controls built from now on.
+pub fn set_focus_ring(color: Hsla) {
+    if let Ok(mut ring) = FOCUS_RING.write() {
+        *ring = Some(color);
+    }
+}
+
+/// [`gpui_base::Button`] with a ring that shows when it has focus from the
+/// keyboard (Tab), so the user can see where Enter or Space will act. A
+/// shadow rather than a border, so focus does not move the layout.
+pub struct Button;
+
+impl Button {
+    #[allow(clippy::new_ret_no_self)]
+    pub fn new(id: impl Into<ElementId>) -> gpui_base::Button {
+        use gpui::InteractiveElement as _;
+        let color = FOCUS_RING.read().ok().and_then(|r| *r);
+        let button = gpui_base::Button::new(id);
+        match color {
+            Some(color) => button.focus_visible(move |style| {
+                style.shadow(vec![gpui::BoxShadow {
+                    color,
+                    offset: gpui::point(px(0.), px(0.)),
+                    blur_radius: px(0.),
+                    spread_radius: px(2.),
+                    inset: false,
+                }])
+            }),
+            None => button,
+        }
+    }
+}
 
 use crate::icons::{self, Icon};
 use crate::motion::{HoverFade, HoverFadeExt as _};
@@ -40,7 +77,7 @@ pub fn button(
     kind: ButtonKind,
     palette: &Palette,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> HoverFade<Button> {
+) -> HoverFade<gpui_base::Button> {
     let label = label.into();
     button_frame(id, label.clone(), kind, palette, on_click).child(label)
 }
@@ -52,7 +89,7 @@ fn button_frame(
     kind: ButtonKind,
     palette: &Palette,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> HoverFade<Button> {
+) -> HoverFade<gpui_base::Button> {
     let (bg, fg, hover) = match kind {
         ButtonKind::Primary => (
             palette.primary,
@@ -101,7 +138,7 @@ pub fn icon_button(
     accessibility: &'static str,
     palette: &Palette,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> HoverFade<Button> {
+) -> HoverFade<gpui_base::Button> {
     icon_button_in(
         id,
         icon,
@@ -122,7 +159,7 @@ pub fn icon_button_in(
     accessibility: &'static str,
     palette: &Palette,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> HoverFade<Button> {
+) -> HoverFade<gpui_base::Button> {
     let hover = palette.accent;
     with_tooltip(
         Button::new(id)
@@ -534,7 +571,7 @@ pub fn icon_label_button(
     kind: ButtonKind,
     palette: &Palette,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> HoverFade<Button> {
+) -> HoverFade<gpui_base::Button> {
     let label = label.into();
     let fg = match kind {
         ButtonKind::Primary => palette.primary_foreground,

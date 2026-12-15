@@ -21,6 +21,30 @@ pub fn first_link(text: &str) -> Option<&str> {
         })
 }
 
+/// Where each web link in `text` is, as byte ranges, by the rules of
+/// [`first_link`].
+pub fn all_links(text: &str) -> Vec<std::ops::Range<usize>> {
+    let mut found = Vec::new();
+    let mut word_start = None;
+    let is_break = |c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '“' | '”');
+    for (i, c) in text.char_indices().chain([(text.len(), ' ')]) {
+        match (is_break(c), word_start) {
+            (true, Some(start)) => {
+                word_start = None;
+                let word = &text[start..i];
+                if let Some(link) = first_link(word) {
+                    // `first_link` returns a slice of `word`.
+                    let at = start + (link.as_ptr() as usize - word.as_ptr() as usize);
+                    found.push(at..at + link.len());
+                }
+            }
+            (false, None) => word_start = Some(i),
+            _ => {}
+        }
+    }
+    found
+}
+
 /// `link` without the punctuation after it, keeping a closing bracket that
 /// belongs to it, as in `https://en.wikipedia.org/wiki/Rust_(language)`.
 fn trim_link(mut link: &str) -> &str {
@@ -240,6 +264,13 @@ fn absolute(base: &str, reference: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_links_are_found_where_they_are() {
+        let text = "a https://one.example/x, b “http://two.example” c xhttps://no.example";
+        let found: Vec<&str> = all_links(text).into_iter().map(|r| &text[r]).collect();
+        assert_eq!(found, vec!["https://one.example/x", "http://two.example"]);
+    }
 
     #[test]
     fn links_are_found_without_the_sentence_around_them() {

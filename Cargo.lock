@@ -1631,6 +1631,7 @@ dependencies = [
  "qrcode",
  "reqwest",
  "rqrr",
+ "ruma-html",
  "serde",
  "serde_json",
  "tempfile",

@@ -39,6 +39,7 @@ pub fn apply(appearance: WindowAppearance, cx: &mut App) {
     colors.primary = brand_fill(dark);
     colors.primary_foreground = gpui::white();
     colors.ring = brand_text(dark);
+    crate::widgets::set_focus_ring(colors.ring);
     theme.tokens.colors = colors;
     cx.refresh_windows();
 }
