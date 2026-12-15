@@ -2,7 +2,7 @@
 // example/android/gradle/app/src/main/java/dev/gpui/mobile/GpuiInputActivity.java
 // at commit eb213cfacd95458f2a40a2b1562f4051a69ce7ad.
 // gpui-mobile is licensed GPL-3.0-or-later OR AGPL-3.0-or-later OR Apache-2.0;
-// Conflux uses it under GPL-3.0-or-later.
+// Conflux uses it under AGPL-3.0-or-later.
 //
 // Conflux mirrors the whole focused field in the proxy. Android handles
 // composing spans, suggestions and surrounding-text queries in its EditText.

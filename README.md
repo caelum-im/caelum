@@ -444,9 +444,9 @@ that expects a refusal there.
 
 ## License
 
-Conflux is licensed under the [GNU General Public License v3.0 or later](LICENSE).
+Conflux is licensed under the [GNU Affero General Public License v3.0 or later](LICENSE).
 The vendored `GpuiInputActivity.java` and `GpuiPathPicker.java` come from
-gpui-mobile, which offers GPL-3.0-or-later among its licences. Conflux uses
+gpui-mobile, which offers AGPL-3.0-or-later among its licences. Conflux uses
 them under that licence; the changes to `GpuiInputActivity.java` are listed in
 the header of that file, and `GpuiPathPicker.java` is unchanged.
 Icons are from [Lucide](https://lucide.dev) (ISC licence), embedded through

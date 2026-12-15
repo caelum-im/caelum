@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """
 An OMEMO device run by python-omemo with its oldmemo (legacy OMEMO) or
 twomemo (OMEMO 2) backend, chosen by the first argument, driven over stdin
