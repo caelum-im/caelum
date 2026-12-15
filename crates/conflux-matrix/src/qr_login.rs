@@ -48,9 +48,16 @@ pub async fn sign_in(
     let (server, code) = decode(bytes)?;
     let client = build_client(&server, dir, passphrase).await?;
     let oauth = client.oauth();
+    // Tuwunel refuses a client without redirect URIs and the authorization
+    // code grant, even one that only uses the device code grant.
     let mut metadata = ClientMetadata::new(
         ApplicationType::Native,
-        vec![OAuthGrantType::DeviceCode],
+        vec![
+            OAuthGrantType::AuthorizationCode {
+                redirect_uris: vec!["http://127.0.0.1/".parse()?],
+            },
+            OAuthGrantType::DeviceCode,
+        ],
         Localized::new(CLIENT_URI.parse()?, []),
     );
     metadata.client_name = Some(Localized::new(DEVICE_NAME.to_owned(), []));
@@ -67,7 +74,10 @@ pub async fn sign_in(
                     Err(QRCodeLoginError::NotFound) => bail!("This code expired. Scan a fresh code."),
                     Err(QRCodeLoginError::LoginFailure { .. }) => bail!("The other device declined sign-in. Scan a fresh code to try again."),
                     Err(QRCodeLoginError::SecretImport(_)) => bail!("Couldn’t transfer encryption keys. Try again on a verified device."),
-                    Err(_) => bail!("QR sign-in failed. Check that your server supports QR sign-in and scan a fresh code."),
+                    Err(e) => {
+                        log::warn!("QR sign-in: {e:?}");
+                        bail!("QR sign-in failed. Check that your server supports QR sign-in and scan a fresh code.");
+                    }
                 }
             }
             Some(state) = progress.next() => {
