@@ -8,9 +8,12 @@
 //! retractions, reactions and replies.
 
 mod avatar;
+mod bosh;
 mod connection;
 mod connector;
+mod framing;
 mod hibernate;
+mod hostmeta;
 mod manage;
 mod media;
 mod muc;
@@ -21,6 +24,7 @@ mod preview;
 mod push;
 mod search;
 mod timeline;
+mod websocket;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;

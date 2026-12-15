@@ -20,7 +20,7 @@ use xmpp_parsers::{
     stream_features::StreamFeatures,
 };
 
-use crate::xmlstream::{ReadError, XmppStreamElement};
+use crate::xmlstream::{ReadError, SmFailed, XmppStreamElement};
 use crate::Stanza;
 
 use super::queue::{QueueEntry, TransmitQueue};
@@ -451,10 +451,14 @@ impl NegotiationState {
                         }
                     },
 
-                    Ok(XmppStreamElement::SM(sm::Nonza::Failed(failed))) => match sm_state {
+                    Ok(
+                        XmppStreamElement::SM(sm::Nonza::Failed(sm::Failed { h, .. }))
+                        // Conflux patch: also without `h`.
+                        | XmppStreamElement::SmFailed(SmFailed { h }),
+                    ) => match sm_state {
                         Some(sm_state) => {
                             log::debug!("Received <sm:failed/> in response to resumption request. Discarding SM data and attempting to renegotiate.");
-                            if let Some(h) = failed.h {
+                            if let Some(h) = h {
                                 // This is only an optimization anyway, so
                                 // we can also just ignore this.
                                 let _: Result<_, _> = sm_state.remote_acked(h);

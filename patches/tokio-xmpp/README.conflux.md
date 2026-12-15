@@ -29,6 +29,18 @@ patch" in the source:
   the system's trust store; the crate itself only offers bundled or
   file-based root certificates.
 
+Two more changes let Conflux connect over WebSocket and BOSH, and resume
+streams reliably on any transport:
+
+- `PendingFeaturesRecv::box_stream` boxes the transport of a stream being
+  negotiated, so one connector can return TCP, WebSocket and BOSH
+  streams as one type.
+- `XmppStreamElement::SmFailed` reads XEP-0198 `<failed/>` without `h`.
+  xmpp-parsers 0.23 requires the attribute, but ejabberd leaves it out
+  when it no longer has the session; the parse error broke the stream,
+  and each new connection tried to resume again.
+
 The changes touch `stanzastream/{mod,worker,connected,stream_management}.rs`,
-`client/worker.rs`, `xmlstream/xmpp.rs` and `connect/tls_common.rs`. Drop the patch once upstream
+`stanzastream/negotiation.rs`, `client/worker.rs`, `xmlstream/{mod,xmpp,initiator}.rs`
+and `connect/tls_common.rs`. Drop the patch once upstream
 can do all of this.

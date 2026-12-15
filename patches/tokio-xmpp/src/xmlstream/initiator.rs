@@ -20,6 +20,8 @@ use xmpp_parsers::{
 
 use xso::FromXml;
 
+use crate::connect::AsyncReadAndWrite;
+
 use super::{
     common::{RawXmlStream, ReadXso, ReadXsoError, StreamHeader},
     XmlStream,
@@ -111,6 +113,18 @@ impl<Io> PendingFeaturesRecv<Io> {
     /// Extract the stream header contents as sent by the peer.
     pub fn take_header(&mut self) -> StreamHeader<'static> {
         self.header.take()
+    }
+
+    /// Box the underlying transport stream, so that connectors with
+    /// different transports can return one type (Conflux patch).
+    pub fn box_stream(self) -> PendingFeaturesRecv<Box<dyn AsyncReadAndWrite + Send + 'static>>
+    where
+        Io: AsyncReadAndWrite + Send + 'static,
+    {
+        PendingFeaturesRecv {
+            stream: self.stream.box_stream(),
+            header: self.header,
+        }
     }
 }
 

@@ -6,29 +6,45 @@
 //! a connect error is reported as is, and a new attempt that starts before
 //! the stream went online means the previous one failed after connecting,
 //! in SASL authentication or resource binding.
+//!
+//! Besides TCP (STARTTLS or direct TLS), it connects over WebSocket or
+//! BOSH: to the URL given as the server, or, when every TCP target fails,
+//! to the services the domain's host-meta file announces (XEP-0156).
+
+use std::sync::{Arc, Mutex};
 
 use hickory_resolver::{TokioResolver, proto::rr::RData};
+use reqwest::Url;
 use sasl::common::ChannelBinding;
 use tokio::sync::mpsc;
 use tokio_xmpp::connect::{
-    DirectTlsServerConnector, DnsConfig, ServerConnector, StartTlsServerConnector,
+    AsyncReadAndWrite, DirectTlsServerConnector, DnsConfig, ServerConnector,
+    StartTlsServerConnector,
 };
 use tokio_xmpp::jid::Jid;
 use tokio_xmpp::xmlstream::{PendingFeaturesRecv, Timeouts};
+
+use crate::{bosh, hostmeta, websocket};
 
 /// What a connection attempt reported to the session.
 #[derive(Debug)]
 pub enum Attempt {
     /// An attempt is starting.
     Started,
-    /// DNS, TCP, TLS or the stream header failed.
+    /// DNS, TCP, TLS, HTTP or the stream header failed.
     Failed(String),
 }
 
+/// Every transport's stream, as tokio-xmpp reads and writes it.
+pub type Transport = Box<dyn AsyncReadAndWrite + Send + 'static>;
+
 #[derive(Clone, Debug)]
 pub struct ReportingConnector {
-    override_server: Option<Endpoint>,
+    override_server: Option<Target>,
     attempts: mpsc::UnboundedSender<Attempt>,
+    /// A WebSocket or BOSH service host-meta gave that connected, tried
+    /// first from then on, before TCP that failed for it to be needed.
+    fallback: Arc<Mutex<Option<Target>>>,
 }
 
 impl ReportingConnector {
@@ -36,16 +52,20 @@ impl ReportingConnector {
         let (attempts, rx) = mpsc::unbounded_channel();
         let connector = Self {
             override_server: (!server.is_empty())
-                .then(|| Endpoint::parse(server))
+                .then(|| Target::parse(server))
                 .transpose()?,
             attempts,
+            fallback: Arc::default(),
         };
         Ok((connector, rx))
     }
 }
 
+/// How long one target may take to connect.
+const ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
 impl ServerConnector for ReportingConnector {
-    type Stream = <StartTlsServerConnector as ServerConnector>::Stream;
+    type Stream = Transport;
 
     async fn connect(
         &self,
@@ -61,40 +81,142 @@ impl ServerConnector for ReportingConnector {
         }
         let _ = self.attempts.send(Attempt::Started);
         let result = async {
-            let targets = match &self.override_server {
+            let remembered = self.fallback.lock().unwrap().clone();
+            let mut targets = match &self.override_server {
                 Some(server) => vec![server.clone()],
-                None => discover(jid.domain().as_str()).await?,
-            };
-            let mut last = tokio_xmpp::Error::Disconnected;
-            for target in targets {
-                // The JID domain remains the TLS identity even for SRV targets
-                // and host overrides. Only the socket address changes.
-                let dns = DnsConfig::no_srv(&target.host, target.port);
-                let attempt = async {
-                    if target.direct {
-                        DirectTlsServerConnector(dns)
-                            .connect(jid, ns, timeouts)
-                            .await
-                    } else {
-                        StartTlsServerConnector(dns)
-                            .connect(jid, ns, timeouts)
-                            .await
+                None => {
+                    let mut targets: Vec<_> = remembered.into_iter().collect();
+                    for endpoint in discover(jid.domain().as_str()).await? {
+                        targets.push(Target::Tcp(endpoint));
                     }
+                    targets
+                }
+            };
+            let mut tried = Vec::new();
+            let mut last = tokio_xmpp::Error::Disconnected;
+            let mut looked_up = self.override_server.is_some();
+            loop {
+                let Some(target) = targets.first().cloned() else {
+                    if looked_up {
+                        return Err(last);
+                    }
+                    // Every TCP target failed: perhaps only HTTPS gets
+                    // through here. Look for WebSocket, then BOSH.
+                    looked_up = true;
+                    let domain = idna::domain_to_ascii(jid.domain().as_str())?;
+                    let services = hostmeta::lookup(&domain).await;
+                    targets.extend(services.websocket.into_iter().map(Target::WebSocket));
+                    targets.extend(services.bosh.into_iter().map(Target::Bosh));
+                    targets.retain(|t| !tried.contains(t));
+                    continue;
                 };
-                last = match tokio::time::timeout(std::time::Duration::from_secs(15), attempt).await
-                {
-                    Ok(Ok(stream)) => return Ok(stream),
-                    Ok(Err(error)) => error,
-                    Err(_) => std::io::Error::from(std::io::ErrorKind::TimedOut).into(),
-                };
+                targets.remove(0);
+                if tried.contains(&target) {
+                    continue;
+                }
+                tried.push(target.clone());
+                log::debug!("connecting to {target}");
+                last =
+                    match tokio::time::timeout(ATTEMPT_TIMEOUT, target.connect(jid, ns, timeouts))
+                        .await
+                    {
+                        Ok(Ok(stream)) => {
+                            if self.override_server.is_none() && !matches!(target, Target::Tcp(_)) {
+                                *self.fallback.lock().unwrap() = Some(target);
+                            }
+                            return Ok(stream);
+                        }
+                        Ok(Err(error)) => {
+                            log::debug!("{target}: {error}");
+                            error
+                        }
+                        Err(_) => std::io::Error::from(std::io::ErrorKind::TimedOut).into(),
+                    };
             }
-            Err(last)
         }
         .await;
         if let Err(e) = &result {
             let _ = self.attempts.send(Attempt::Failed(describe(e, jid)));
         }
         result
+    }
+}
+
+/// Where and how to connect.
+#[derive(Clone, Debug, PartialEq)]
+enum Target {
+    /// STARTTLS or direct TLS (RFC 6120, XEP-0368).
+    Tcp(Endpoint),
+    /// XMPP over WebSocket (RFC 7395).
+    WebSocket(Url),
+    /// XMPP over BOSH (XEP-0206).
+    Bosh(Url),
+}
+
+impl std::fmt::Display for Target {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Tcp(e) if e.direct => write!(f, "xmpps://{}:{}", e.host, e.port),
+            Self::Tcp(e) => write!(f, "{}:{}", e.host, e.port),
+            Self::WebSocket(url) | Self::Bosh(url) => write!(f, "{url}"),
+        }
+    }
+}
+
+impl Target {
+    /// What the Server field gives: `host[:port]`, `xmpps://host[:port]`,
+    /// or the URL of a WebSocket (`wss://`) or BOSH (`https://`) service.
+    fn parse(server: &str) -> anyhow::Result<Self> {
+        let server = server.trim();
+        let url = || Url::parse(server).map_err(|e| anyhow::anyhow!("Invalid server URL: {e}"));
+        if server.starts_with("wss://") {
+            Ok(Self::WebSocket(url()?))
+        } else if server.starts_with("https://") {
+            Ok(Self::Bosh(url()?))
+        } else if server.starts_with("ws://") || server.starts_with("http://") {
+            anyhow::bail!("Unencrypted connections are not supported; use wss:// or https://")
+        } else {
+            Endpoint::parse(server).map(Self::Tcp)
+        }
+    }
+
+    async fn connect(
+        &self,
+        jid: &Jid,
+        ns: &'static str,
+        timeouts: Timeouts,
+    ) -> Result<(PendingFeaturesRecv<Transport>, ChannelBinding), tokio_xmpp::Error> {
+        Ok(match self {
+            Self::Tcp(target) => {
+                // The JID domain remains the TLS identity even for SRV
+                // targets and host overrides. Only the socket address
+                // changes.
+                let dns = DnsConfig::no_srv(&target.host, target.port);
+                if target.direct {
+                    let (stream, binding) = DirectTlsServerConnector(dns)
+                        .connect(jid, ns, timeouts)
+                        .await?;
+                    (stream.box_stream(), binding)
+                } else {
+                    let (stream, binding) = StartTlsServerConnector(dns)
+                        .connect(jid, ns, timeouts)
+                        .await?;
+                    (stream.box_stream(), binding)
+                }
+            }
+            // TLS for these often ends at a proxy in front of the XMPP
+            // server, which could not check a channel binding.
+            Self::WebSocket(url) => (
+                websocket::connect(url, jid, ns, timeouts)
+                    .await?
+                    .box_stream(),
+                ChannelBinding::None,
+            ),
+            Self::Bosh(url) => (
+                bosh::connect(url, jid, ns, timeouts).await?.box_stream(),
+                ChannelBinding::None,
+            ),
+        })
     }
 }
 
@@ -220,6 +342,25 @@ fn order(mut services: Vec<Service>, mut draw: impl FnMut() -> u64) -> Vec<Endpo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_urls() {
+        assert!(matches!(
+            Target::parse("wss://example.org/ws").unwrap(),
+            Target::WebSocket(_)
+        ));
+        assert!(matches!(
+            Target::parse("https://example.org/http-bind").unwrap(),
+            Target::Bosh(_)
+        ));
+        assert!(Target::parse("ws://example.org/ws").is_err());
+        assert!(Target::parse("http://example.org/http-bind").is_err());
+        assert!(Target::parse("wss://").is_err());
+        assert!(matches!(
+            Target::parse("example.org").unwrap(),
+            Target::Tcp(_)
+        ));
+    }
 
     #[test]
     fn explicit_transport() {

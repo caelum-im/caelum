@@ -26,8 +26,14 @@ sha1 = "0.10"
 # Only for the `ChannelBinding` type in the `ServerConnector` signature; keep
 # in step with tokio-xmpp's own dependency.
 sasl = { version = "0.5", default-features = false }
-# HTTP for shared files; the same build matrix-sdk already uses.
+# HTTP for shared files and BOSH; the same build matrix-sdk already uses.
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2"] }
+url = "2"
+# BOSH request bodies that tell when they are written (see bosh.rs).
+bytes = "1"
+http-body = "1"
+# XMPP over WebSocket (RFC 7395). Only the handshake: TLS is tokio-xmpp's.
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 
 # No root certificate feature: what connections trust is set through the
 # patched tokio-xmpp, as for reqwest (see set_tls_config).
@@ -39,6 +45,8 @@ tokio-xmpp = { workspace = true, features = ["aws_lc_rs", "starttls", "direct-tl
 rustls-platform-verifier = "0.7"
 
 [dev-dependencies]
+# Parses stream elements as tokio-xmpp does, in tests of its patches.
+xso = "0.4"
 env_logger = "0.11"
 tempfile = "3"
 tokio = { workspace = true, features = ["net", "process", "io-util"] }

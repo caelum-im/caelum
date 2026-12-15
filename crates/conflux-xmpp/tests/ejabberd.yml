@@ -25,8 +25,12 @@ listen:
     module: ejabberd_http
     tls: true
     request_handlers:
+      /.well-known/host-meta: mod_host_meta
+      /.well-known/host-meta.json: mod_host_meta
       /api: mod_http_api
+      /bosh: mod_bosh
       /upload: mod_http_upload
+      /ws: ejabberd_http_ws
   # A push app server (XEP-0357) connects here as a component: the tests'
   # stand-in, or conflux-push itself.
   -
@@ -72,10 +76,14 @@ api_permissions:
       - get_roster
 modules:
   mod_admin_extra: {}
+  mod_bosh: {}
   mod_caps: {}
   mod_carboncopy: {}
   mod_client_state: {}
   mod_disco: {}
+  mod_host_meta:
+    bosh_service_url: "https://@HOST@:5443/bosh"
+    websocket_url: "wss://@HOST@:5443/ws"
   mod_http_api: {}
   mod_http_upload:
     put_url: https://localhost:5443/upload

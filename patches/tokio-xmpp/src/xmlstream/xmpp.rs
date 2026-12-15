@@ -41,6 +41,10 @@ pub enum XmppStreamElement {
     #[xml(transparent)]
     StreamError(ReceivedStreamError),
 
+    /// XEP-0198 `<failed/>`, also without `h` (Conflux patch)
+    #[xml(transparent)]
+    SmFailed(SmFailed),
+
     /// XEP-0198 nonzas
     #[xml(transparent)]
     SM(sm::Nonza),
@@ -52,6 +56,22 @@ pub enum XmppStreamElement {
     /// XEP-0352 `<inactive/>` (Conflux patch)
     #[xml(transparent)]
     CsiInactive(csi::Inactive),
+}
+
+/// XEP-0198 `<failed/>`, whose `h` is optional (Conflux patch).
+/// xmpp-parsers 0.23 requires it, so a server's `<failed/>` without one
+/// broke the stream, and the next connection tried to resume again.
+#[derive(FromXml, AsXml, Debug, PartialEq, Clone)]
+#[xml(
+    namespace = xmpp_parsers::ns::SM,
+    name = "failed",
+    on_unknown_child = Discard,
+    on_unknown_attribute = Discard
+)]
+pub struct SmFailed {
+    /// The last handled stanza, if the server says.
+    #[xml(attribute(default))]
+    pub h: Option<u32>,
 }
 
 #[derive(Debug)]

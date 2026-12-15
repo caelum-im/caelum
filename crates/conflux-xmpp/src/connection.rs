@@ -187,3 +187,26 @@ fn ensure_id(stanza: &mut Stanza) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use tokio_xmpp::xmlstream::{SmFailed, XmppStreamElement};
+
+    /// ejabberd answers a resumption of a session it no longer has with
+    /// `<failed/>` without `h`, which must not break the stream, or each
+    /// new connection tries to resume again (see the patched tokio-xmpp).
+    #[test]
+    fn sm_failed_without_h() {
+        let failed = b"<failed xmlns='urn:xmpp:sm:3'><text xml:lang='en' \
+            xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'>Previous session not found</text>\
+            <item-not-found xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/></failed>";
+        match xso::from_bytes::<XmppStreamElement>(failed) {
+            Ok(XmppStreamElement::SmFailed(SmFailed { h: None })) => {}
+            other => panic!("{other:?}"),
+        }
+        match xso::from_bytes::<XmppStreamElement>(b"<failed xmlns='urn:xmpp:sm:3' h='3'/>") {
+            Ok(XmppStreamElement::SmFailed(SmFailed { h: Some(3) })) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+}

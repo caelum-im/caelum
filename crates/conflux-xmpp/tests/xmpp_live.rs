@@ -15,7 +15,9 @@
 //!   cargo test -p conflux-xmpp --test xmpp_live -- --ignored
 //! ```
 //!
-//! `CONFLUX_TEST_XMPP` is the server's address. The XMPP domain is
+//! `CONFLUX_TEST_XMPP` is the server's address, given as Conflux's
+//! Server field takes it, so `wss://localhost:5443/ws` and
+//! `https://localhost:5443/bosh` run the tests over WebSocket and BOSH. The XMPP domain is
 //! `CONFLUX_TEST_XMPP_DOMAIN` (default `localhost`), and the HTTP API is at
 //! `CONFLUX_TEST_XMPP_API` (default `https://localhost:5443/api`). The push
 //! test connects a stand-in push app server as the component
@@ -1714,8 +1716,11 @@ async fn push_wakes_for_messages_that_wait() {
     bob.say(&alice_jid, "Are you awake?");
     assert_eq!(app_server.published().await, "node-alice");
 
-    // Woken by the push long after, Alice still hears of it.
+    // Woken by the push long after, Alice still hears of it. Over BOSH the
+    // server only sees the session left when it times out, and ejabberd
+    // may push more than once until then.
     tokio::time::sleep(Duration::from_secs(62)).await;
+    while app_server.published.try_recv().is_ok() {}
     let alice = Conflux::start(&jid, id, StartMode::Restore, dir);
     alice.send(BackendCommand::Pushed(b"{\"wake\":true}".to_vec()));
     let n = alice.notification("Bob's waiting message", &bob_jid).await;

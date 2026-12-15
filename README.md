@@ -94,6 +94,10 @@ and Android. Written in Rust with [GPUI](https://www.gpui.rs/),
   - Automatic discovery of STARTTLS and direct TLS (XEP-0368). Leave
     Server blank for discovery, enter `host[:port]` for STARTTLS (default
     5222), or `xmpps://host[:port]` for direct TLS (default 5223).
+  - XMPP over WebSocket (RFC 7395) and over HTTP with BOSH (XEP-0206), for
+    networks that only let HTTPS through: enter the service's `wss://` or
+    `https://` URL as Server. With Server blank, Conflux tries the services
+    the domain announces (XEP-0156) when no TCP connection succeeds.
   - Roster, with each contact's availability. Add contacts with the
     person icon, and accept or decline requests from others in their chat.
     Rename or remove a contact from the details in their chat's header.
@@ -363,10 +367,12 @@ SSL_CERT_FILE=/path/to/test-ca.pem CONFLUX_TEST_XMPP=127.0.0.1:5222 \
   cargo test -p conflux-xmpp --test xmpp_live -- --ignored
 ```
 
-For the same tests over direct TLS, set `CONFLUX_TEST_XMPP=xmpps://127.0.0.1:5223`.
-The server listens on loopback only (5222 for STARTTLS, 5223 for direct TLS, 5443 for its HTTP API
-and uploads, 5347 for the push test's app server, the component
-`push.localhost`).
+For the same tests over direct TLS, set `CONFLUX_TEST_XMPP=xmpps://127.0.0.1:5223`;
+over WebSocket, `wss://localhost:5443/ws`; over BOSH, `https://localhost:5443/bosh`.
+The server listens on loopback only (5222 for STARTTLS, 5223 for direct TLS, 5443 for its HTTP API,
+uploads, WebSocket, BOSH and host-meta, 5347 for the push test's app server, the component
+`push.localhost`). With the server running, `cargo test -p conflux-xmpp --lib -- --ignored`
+also reads its host-meta (XEP-0156).
 
 ### Live Matrix sign-in tests
 

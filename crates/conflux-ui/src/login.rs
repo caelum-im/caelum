@@ -168,7 +168,10 @@ impl LoginView {
         self.show_server = false;
         let (user, server) = match protocol {
             Protocol::Matrix => ("@you:matrix.org", "matrix.org"),
-            Protocol::Xmpp => ("you@example.org", "host[:port] or xmpps://host[:port]"),
+            Protocol::Xmpp => (
+                "you@example.org",
+                "host[:port] or xmpps://, wss://, https:// URL",
+            ),
         };
         self.user
             .update(cx, |s, cx| s.set_placeholder(user, window, cx));
