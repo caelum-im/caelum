@@ -1753,9 +1753,7 @@ impl ConfluxApp {
             let protocol = account.protocol;
             let unread = !selected && account.conversations.items().iter().any(|c| c.unread > 0);
             let label = format!("{} · {}", protocol.label(), account.user_id);
-            // The badges are siblings of the button rather than its children:
-            // GPUI paints an element's border after its children, so the
-            // selection ring would otherwise draw over them.
+            // Keep the unread dot above the button's selection ring.
             rail = rail.child(
                 div()
                     .relative()
@@ -1789,7 +1787,6 @@ impl ConfluxApp {
                             .child(account_avatar(chat, account, 40., palette)),
                         label,
                     ))
-                    .child(protocol_badge(protocol, 18., palette.muted, palette))
                     .when(unread, |d| {
                         d.child(
                             div()
@@ -1925,84 +1922,83 @@ impl ConfluxApp {
             .focus_handle(cx)
             .is_focused(window);
 
-        let header_row =
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .when(narrow, |d| {
-                    d.child(
-                        Button::new("account-switch")
-                            .accessibility_label(format!("Accounts: {user_id}"))
-                            .relative()
-                            .rounded_full()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
-                                this.toggle_menu(MenuKind::Account, event.position(), cx)
-                            }))
-                            .child(account_avatar)
-                            .child(protocol_badge(protocol, 16., palette.surface, palette)),
+        let header_row = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .when(narrow, |d| {
+                d.child(
+                    Button::new("account-switch")
+                        .accessibility_label(format!("Accounts: {user_id}"))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
+                            this.toggle_menu(MenuKind::Account, event.position(), cx)
+                        }))
+                        .child(account_avatar),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        selectable("account-id", display_name.unwrap_or(user_id.clone()))
+                            .truncate()
+                            .t_name()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette.foreground),
                     )
-                })
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_w_0()
-                        .child(
-                            selectable("account-id", display_name.unwrap_or(user_id.clone()))
-                                .truncate()
-                                .t_name()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(palette.foreground),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .min_w_0()
-                                .t_meta()
-                                .child(div().flex_none().size(px(8.)).rounded_full().bg(
-                                    if offline {
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .min_w_0()
+                            .t_meta()
+                            .when(offline, |d| {
+                                d.child(
+                                    div()
+                                        .flex_none()
+                                        .size(px(8.))
+                                        .rounded_full()
+                                        .bg(palette.destructive),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_color(if offline {
                                         palette.destructive
                                     } else {
-                                        palette.protocol(protocol)
-                                    },
-                                ))
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_color(if offline {
-                                            palette.destructive
-                                        } else {
-                                            palette.muted_foreground
-                                        })
-                                        .child(detail),
-                                ),
-                        ),
-                )
-                .when(!narrow, |d| {
-                    d.child(icon_button(
-                        "new-chat",
-                        Icon::SquarePen,
-                        "New conversation",
-                        palette,
-                        cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
-                            this.toggle_menu(MenuKind::NewChat, event.position(), cx)
-                        }),
-                    ))
-                })
-                .child(icon_button(
-                    "account-menu",
-                    Icon::EllipsisVertical,
-                    "Account menu",
+                                        palette.muted_foreground
+                                    })
+                                    .child(detail),
+                            ),
+                    ),
+            )
+            .when(!narrow, |d| {
+                d.child(icon_button(
+                    "new-chat",
+                    Icon::SquarePen,
+                    "New conversation",
                     palette,
                     cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
-                        this.toggle_menu(MenuKind::Account, event.position(), cx)
+                        this.toggle_menu(MenuKind::NewChat, event.position(), cx)
                     }),
-                ));
+                ))
+            })
+            .child(icon_button(
+                "account-menu",
+                Icon::EllipsisVertical,
+                "Account menu",
+                palette,
+                cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
+                    this.toggle_menu(MenuKind::Account, event.position(), cx)
+                }),
+            ));
 
         let filter = ((total > 0 || narrowed) && space_rooms.is_none()).then(|| {
             InputBase::new("list-filter")
@@ -5980,36 +5976,6 @@ fn image_box(size: Option<(u32, u32)>) -> (f32, f32) {
     let (w, h) = (w as f32, h as f32);
     let scale = (IMAGE_MAX.0 / w).min(IMAGE_MAX.1 / h).min(1.);
     ((w * scale).max(48.), (h * scale).max(48.))
-}
-
-/// The corner mark that tells which network an account is on: its
-/// letter, in Matrix green or XMPP blue, ringed in `ring`.
-fn protocol_badge(
-    protocol: Protocol,
-    size: f32,
-    ring: Hsla,
-    palette: &Palette,
-) -> impl IntoElement {
-    div()
-        .absolute()
-        .bottom(px(-2.))
-        .right(px(-2.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .size(px(size))
-        .rounded_full()
-        .border_2()
-        .border_color(ring)
-        .bg(palette.protocol(protocol))
-        .text_color(gpui::white())
-        .text_size(px(size * 0.5))
-        .line_height(px(size * 0.5))
-        .font_weight(FontWeight::BOLD)
-        .child(match protocol {
-            Protocol::Matrix => "M",
-            Protocol::Xmpp => "X",
-        })
 }
 
 /// Whether the sidebar shows a space's rooms to join instead of the list.

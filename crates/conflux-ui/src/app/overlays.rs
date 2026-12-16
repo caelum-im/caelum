@@ -10,7 +10,7 @@ use gpui::{
 };
 use gpui_base::input::Input;
 
-use super::{AddBox, ConfluxApp, MenuKind, protocol_badge};
+use super::{AddBox, ConfluxApp, MenuKind};
 use crate::icons::{Icon, icon};
 use crate::motion::HoverFadeExt as _;
 use crate::theme::{Palette, Type as _};
@@ -91,17 +91,7 @@ impl ConfluxApp {
                             cx.notify();
                         });
                     })
-                    .child(
-                        div()
-                            .relative()
-                            .child(super::account_avatar(chat, other, 32., &palette))
-                            .child(protocol_badge(
-                                other.protocol,
-                                14.,
-                                palette.surface,
-                                &palette,
-                            )),
-                    )
+                    .child(super::account_avatar(chat, other, 32., &palette))
                     .child(
                         div()
                             .flex()

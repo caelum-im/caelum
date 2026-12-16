@@ -343,14 +343,6 @@ impl Palette {
     pub fn read_receipt(&self) -> Hsla {
         hsla(160.0 / 360.0, 0.9, 0.72, 1.0)
     }
-
-    /// Matrix green and XMPP blue, for the small protocol badges.
-    pub fn protocol(&self, protocol: conflux_core::Protocol) -> Hsla {
-        match protocol {
-            conflux_core::Protocol::Matrix => hsla(160.0 / 360.0, 0.7, 0.26, 1.0),
-            conflux_core::Protocol::Xmpp => hsla(212.0 / 360.0, 0.75, 0.41, 1.0),
-        }
-    }
 }
 
 #[cfg(test)]
