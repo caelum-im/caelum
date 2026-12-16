@@ -73,8 +73,8 @@ pub(crate) fn resource(account: &AccountId) -> String {
 /// resume it, the next one must not try with the same count either.
 pub(crate) fn take_saved(storage: &Storage, account: &AccountId) -> Option<SavedSession> {
     let path = session_path(storage, account)?;
-    let bytes = std::fs::read(&path).ok()?;
-    if let Err(e) = std::fs::remove_file(&path) {
+    let bytes = conflux_core::fs::read(&path).ok()?;
+    if let Err(e) = conflux_core::fs::remove_file(&path) {
         log::warn!("forgetting the saved session: {e}");
     }
     serde_json::from_slice(&bytes).ok()
@@ -177,7 +177,7 @@ impl Session {
         };
         if let Err(e) = serde_json::to_vec(saved)
             .map_err(anyhow::Error::from)
-            .and_then(|b| std::fs::write(path, b).map_err(Into::into))
+            .and_then(|b| conflux_core::fs::write(path, b).map_err(Into::into))
         {
             log::error!("saving the session: {e:#}");
         }
@@ -186,7 +186,7 @@ impl Session {
     /// Stopping ends the session: nothing is left to resume.
     pub(crate) fn forget_session(&self) {
         if let Some(path) = session_path(&self.ctx.storage, &self.ctx.account) {
-            let _ = std::fs::remove_file(path);
+            let _ = conflux_core::fs::remove_file(path);
         }
     }
 

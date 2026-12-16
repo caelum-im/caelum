@@ -30,7 +30,7 @@ pub struct Drafts {
 impl Drafts {
     /// The drafts saved at `path`, if any.
     pub fn load(path: PathBuf) -> Self {
-        let entries: Vec<Entry> = std::fs::read(&path)
+        let entries: Vec<Entry> = conflux_core::fs::read(&path)
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
@@ -93,8 +93,8 @@ impl Drafts {
             .and_then(|json| {
                 // Written whole and then moved, so a crash cannot leave half.
                 let partial = self.path.with_extension("json.partial");
-                std::fs::write(&partial, json)?;
-                std::fs::rename(&partial, &self.path)
+                conflux_core::fs::write(&partial, json)?;
+                conflux_core::fs::rename(&partial, &self.path)
             });
         if let Err(e) = saved {
             log::warn!("saving drafts: {e}");

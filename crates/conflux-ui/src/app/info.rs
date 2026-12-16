@@ -3,7 +3,8 @@
 //! panel beside the timeline on wide windows, a screen of its own on phones.
 
 use conflux_core::{
-    Conversation, ConversationDetails, ConversationKind, IdentityTrust, NotifyLevel, Protocol,
+    Conversation, ConversationDetails, ConversationKind, IdentityTrust, Membership, NotifyLevel,
+    Protocol, ReportTarget,
 };
 use gpui::{
     AnyElement, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
@@ -16,9 +17,7 @@ use super::{ConfluxApp, Detail, action_chip};
 use crate::icons::{Icon, icon};
 use crate::motion::HoverFadeExt as _;
 use crate::theme::{Palette, Type as _};
-use crate::widgets::{
-    ButtonKind, avatar, avatar_or_image, button, icon_button, selectable, text_field,
-};
+use crate::widgets::{ButtonKind, avatar_or_image, button, icon_button, selectable, text_field};
 
 /// Width of the panel beside the timeline.
 pub(super) const INFO_WIDTH: f32 = 340.;
@@ -140,6 +139,10 @@ impl ConfluxApp {
             .or_else(|| (!conversation.id.0.starts_with('!')).then(|| conversation.id.0.clone()));
         let topic = details.and_then(|d| d.topic.clone());
         let muted = palette.muted_foreground;
+        let room = details.and_then(|d| d.room.as_ref());
+        let matrix = protocol == Protocol::Matrix;
+        let own_id = account.map(|a| a.user_id.clone()).unwrap_or_default();
+        let ignored = account.map(|a| a.ignored.clone()).unwrap_or_default();
 
         let section = |title: SharedString| {
             div()
@@ -361,17 +364,65 @@ impl ConfluxApp {
                     } else {
                         MEMBERS_SHOWN
                     };
-                    for member in all.iter().take(shown) {
+                    let mut banned_title = false;
+                    for (ix, member) in all.iter().take(shown).enumerate() {
+                        if member.membership == Membership::Banned && !banned_title {
+                            banned_title = true;
+                            list = list.child(
+                                div()
+                                    .pt_2()
+                                    .t_meta()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(muted)
+                                    .child("Banned"),
+                            );
+                        }
                         // An XMPP occupant's address is just the room and nickname.
-                        let detail = (!member.id.ends_with(&format!("/{}", member.name)))
+                        let address = (!member.id.ends_with(&format!("/{}", member.name)))
                             .then(|| member.id.clone());
+                        let state = match member.membership {
+                            Membership::Invited => Some("Invited"),
+                            _ => None,
+                        };
+                        let detail = [address.as_deref(), state]
+                            .into_iter()
+                            .flatten()
+                            .collect::<Vec<_>>()
+                            .join(" · ");
+                        let detail = (!detail.is_empty()).then_some(detail);
+                        let role = member.role();
+                        let open = self.rooms.member.as_ref() == Some(&member.id);
+                        let id = member.id.clone();
                         list = list.child(
                             div()
+                                .id(("info-member", ix))
                                 .flex()
                                 .items_center()
                                 .gap_3()
                                 .py_1()
-                                .child(avatar(&member.id, &member.name, 32., palette))
+                                .px_1()
+                                .rounded(px(8.))
+                                .when(matrix, |d| {
+                                    d.cursor_pointer().hover(|s| s.bg(palette.accent)).on_click(
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.rooms.member =
+                                                if this.rooms.member.as_ref() == Some(&id) {
+                                                    None
+                                                } else {
+                                                    Some(id.clone())
+                                                };
+                                            this.rooms.confirm = None;
+                                            cx.notify();
+                                        }),
+                                    )
+                                })
+                                .child(avatar_or_image(
+                                    account.and_then(|a| a.avatar_image(member.avatar.as_deref())),
+                                    &member.id,
+                                    &member.name,
+                                    32.,
+                                    palette,
+                                ))
                                 .child(
                                     div()
                                         .flex()
@@ -392,8 +443,31 @@ impl ConfluxApp {
                                                 .text_color(muted)
                                                 .child(detail)
                                         })),
-                                ),
+                                )
+                                .children(role.map(|role| {
+                                    div()
+                                        .flex_none()
+                                        .px_2()
+                                        .rounded_full()
+                                        .bg(palette.muted)
+                                        .t_meta()
+                                        .text_color(palette.muted_foreground)
+                                        .child(role)
+                                })),
                         );
+                        if open {
+                            list = list.child(div().pl(px(44.)).pb_2().child(
+                                self.render_member_actions(
+                                    member,
+                                    &own_id,
+                                    room,
+                                    ignored.contains(&member.id),
+                                    palette,
+                                    window,
+                                    cx,
+                                ),
+                            ));
+                        }
                     }
                     if all.len() > MEMBERS_SHOWN && !self.all_members {
                         list = list.child(
@@ -428,6 +502,18 @@ impl ConfluxApp {
                     "Invite",
                     Detail::Invite,
                 ));
+                if matrix {
+                    people = people.children(self.render_user_matches(
+                        &self.invite_input,
+                        "invite-match",
+                        palette,
+                        cx,
+                        |this, member, window, cx| {
+                            let input = this.invite_input.clone();
+                            super::rooms::complete_address(&input, &member.id, window, cx);
+                        },
+                    ));
+                }
             }
             people
         });
@@ -470,9 +556,27 @@ impl ConfluxApp {
             Some(settings)
         });
 
+        // How the user files it, on Matrix.
+        let organize = (matrix && conversation.invite.is_none()).then(|| {
+            section("Organize".into()).child(self.render_organize(
+                conversation,
+                palette,
+                window,
+                cx,
+            ))
+        });
+        let pinned = room
+            .and_then(|r| self.render_pinned(r, palette, cx))
+            .map(|list| section("Pinned messages".into()).child(list));
+        let own_server = own_id.split_once(':').map(|(_, s)| s).unwrap_or_default();
+        let room_settings = room
+            .map(|r| self.render_room_settings(conversation, r, own_server, palette, window, cx))
+            .unwrap_or_default();
+
         // Leaving, or dropping the contact, asks first.
         let can_remove = details.is_some_and(|d| d.can_remove);
-        let danger = (group || can_remove).then(|| {
+        let reportable = matrix && (group || conversation.peer.is_some());
+        let danger = (group || can_remove || reportable).then(|| {
             let confirming = if group {
                 self.confirm_leave
             } else {
@@ -556,37 +660,98 @@ impl ConfluxApp {
                         ),
                 );
             } else {
-                zone = zone.child(
-                    div().flex().child(
+                // Telling the server's administrators about the room or the
+                // person, and not hearing from the person any more.
+                let peer = conversation.peer.as_ref().map(|p| p.user_id.clone());
+                let target = match (group, &peer) {
+                    (true, _) => Some(ReportTarget::Room(conversation.id.clone())),
+                    (false, Some(peer)) => Some(ReportTarget::User(peer.clone())),
+                    (false, None) => None,
+                };
+                if let Some(target) = target.filter(|_| matrix) {
+                    let name = conversation.name.clone();
+                    let mut chips = div().flex().flex_wrap().gap_2().child(
                         action_chip(
-                            "info-danger".into(),
-                            if group {
-                                "Leave this room"
-                            } else {
-                                "Remove contact"
-                            },
-                            Some(icon(
-                                if group {
-                                    Icon::DoorOpen
-                                } else {
-                                    Icon::UserMinus
-                                },
-                                14.,
-                                palette.destructive,
-                            )),
+                            "info-report".into(),
+                            if group { "Report room" } else { "Report" },
+                            Some(icon(Icon::Flag, 14., palette.destructive)),
                             palette,
                         )
                         .text_color(palette.destructive)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if group {
-                                this.confirm_leave = true;
-                            } else {
-                                this.confirm_remove = true;
-                            }
-                            cx.notify();
-                        })),
-                    ),
-                );
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.start_report(target.clone(), name.clone(), window, cx)
+                            },
+                        )),
+                    );
+                    if let Some(peer) = peer.filter(|_| !group) {
+                        let is_ignored = ignored.contains(&peer);
+                        chips = chips.child(
+                            action_chip(
+                                "info-ignore".into(),
+                                if is_ignored {
+                                    "Stop ignoring"
+                                } else {
+                                    "Ignore"
+                                },
+                                Some(icon(
+                                    if is_ignored { Icon::Eye } else { Icon::EyeOff },
+                                    14.,
+                                    palette.destructive,
+                                )),
+                                palette,
+                            )
+                            .text_color(palette.destructive)
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    let user = peer.clone();
+                                    this.chat.update(cx, |chat, _| {
+                                        chat.send_active(conflux_core::BackendCommand::SetIgnored {
+                                            user,
+                                            ignored: !is_ignored,
+                                        })
+                                    });
+                                },
+                            )),
+                        );
+                    }
+                    zone = zone.child(chips);
+                }
+                zone = zone.when(group || can_remove, |zone| {
+                    zone.child(
+                        div().flex().child(
+                            action_chip(
+                                "info-danger".into(),
+                                if group {
+                                    "Leave this room"
+                                } else {
+                                    "Remove contact"
+                                },
+                                Some(icon(
+                                    if group {
+                                        Icon::DoorOpen
+                                    } else {
+                                        Icon::UserMinus
+                                    },
+                                    14.,
+                                    palette.destructive,
+                                )),
+                                palette,
+                            )
+                            .text_color(palette.destructive)
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    if group {
+                                        this.confirm_leave = true;
+                                    } else {
+                                        this.confirm_remove = true;
+                                    }
+                                    cx.notify();
+                                },
+                            )),
+                        ),
+                    )
+                });
             }
             zone
         });
@@ -649,9 +814,12 @@ impl ConfluxApp {
                     .child(identity)
                     .child(quick)
                     .children(encryption)
+                    .children(organize)
                     .child(notifications)
+                    .children(pinned)
                     .children(people)
                     .children(settings)
+                    .children(room_settings)
                     .children(danger)
                     .child(div().h(px(24.))),
             )

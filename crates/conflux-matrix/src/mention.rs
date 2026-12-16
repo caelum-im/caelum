@@ -1,8 +1,9 @@
 //! Mentioning room members: finding them by name, and marking them in a
 //! message so their clients notify them.
 
+use crate::error::SdkResult as _;
 use anyhow::{Context as _, Result};
-use conflux_core::{BackendEvent, ConversationId, Member, best_members};
+use conflux_core::{BackendEvent, ConversationId, Member, Membership, best_members};
 use matrix_sdk::RoomMemberships;
 use matrix_sdk::ruma::events::Mentions;
 use matrix_sdk::ruma::events::room::message::{
@@ -26,13 +27,11 @@ impl Session {
         let members = room
             .members(RoomMemberships::JOIN | RoomMemberships::INVITE)
             .await
+            .into_anyhow()
             .context("listing the room's members")?
             .into_iter()
             .filter(|m| Some(m.user_id()) != own)
-            .map(|m| Member {
-                id: m.user_id().to_string(),
-                name: m.name().to_owned(),
-            })
+            .map(|m| member(&m))
             .collect();
         self.ctx.events.send(BackendEvent::MemberMatches {
             conversation,
@@ -43,30 +42,59 @@ impl Session {
     }
 
     /// Answers `ListMembers` with the room's joined and invited members,
-    /// the user first, then by name.
+    /// the user first, then by name, and then those banned.
     pub(crate) async fn list_members(&self, conversation: ConversationId) -> Result<()> {
         let room = self.room(&conversation)?;
-        let own = self.client.user_id();
-        let mut members: Vec<(bool, String, Member)> = room
-            .members(RoomMemberships::JOIN | RoomMemberships::INVITE)
-            .await
-            .context("listing the room's members")?
-            .into_iter()
-            .map(|m| {
-                let member = Member {
-                    id: m.user_id().to_string(),
-                    name: m.name().to_owned(),
-                };
-                (Some(m.user_id()) != own, member.name.to_lowercase(), member)
-            })
-            .collect();
-        members.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
-        self.ctx.events.send(BackendEvent::Members {
-            conversation,
-            members: members.into_iter().map(|(_, _, m)| m).collect(),
-        });
-        Ok(())
+        send_members(&room, conversation, &self.ctx.events).await
     }
+}
+
+/// A room member as the UI lists them.
+fn member(m: &matrix_sdk::room::RoomMember) -> Member {
+    use matrix_sdk::ruma::events::room::member::MembershipState;
+    Member {
+        id: m.user_id().to_string(),
+        name: m.name().to_owned(),
+        avatar: m.avatar_url().map(|url| url.to_string()),
+        power: crate::manage::power(m.power_level()),
+        membership: match m.membership() {
+            MembershipState::Ban => Membership::Banned,
+            MembershipState::Invite => Membership::Invited,
+            _ => Membership::Joined,
+        },
+    }
+}
+
+/// Sends the room's joined and invited members, the user first, then by
+/// name, and then those banned.
+pub(crate) async fn send_members(
+    room: &matrix_sdk::Room,
+    conversation: ConversationId,
+    events: &conflux_core::EventSink,
+) -> Result<()> {
+    let own = room.own_user_id();
+    let mut members: Vec<(bool, bool, String, Member)> = room
+        .members(RoomMemberships::JOIN | RoomMemberships::INVITE | RoomMemberships::BAN)
+        .await
+        .into_anyhow()
+        .context("listing the room's members")?
+        .into_iter()
+        .map(|m| {
+            let member = member(&m);
+            (
+                member.membership == Membership::Banned,
+                m.user_id() != own,
+                member.name.to_lowercase(),
+                member,
+            )
+        })
+        .collect();
+    members.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+    events.send(BackendEvent::Members {
+        conversation,
+        members: members.into_iter().map(|(_, _, _, m)| m).collect(),
+    });
+    Ok(())
 }
 
 /// A text message from the composer's Markdown. It always says whom it
@@ -147,10 +175,7 @@ mod tests {
     use super::*;
 
     fn member(id: &str, name: &str) -> Member {
-        Member {
-            id: id.into(),
-            name: name.into(),
-        }
+        Member::new(id, name)
     }
 
     fn sent(body: &str, mentions: &[Member]) -> (TextMessageEventContent, Mentions) {

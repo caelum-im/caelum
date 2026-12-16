@@ -1,5 +1,6 @@
 //! Mapping from matrix-sdk types to the Conflux model.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use conflux_core::{
@@ -13,11 +14,15 @@ use matrix_sdk::ruma::events::poll::start::PollKind;
 use matrix_sdk::ruma::events::room::MediaSource;
 use matrix_sdk::ruma::events::room::message::MessageType;
 use matrix_sdk::ruma::media::Method;
-use matrix_sdk::ruma::{OwnedEventId, OwnedMxcUri, OwnedUserId, UInt, UserId};
-use matrix_sdk::{Room, RoomState};
+use matrix_sdk::ruma::{
+    MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedMxcUri, OwnedRoomId, OwnedUserId, RoomId, UInt,
+    UserId,
+};
+use matrix_sdk::{BaseRoom, Room, RoomState};
 use matrix_sdk_ui::timeline::{
-    EmbeddedEvent, EventSendState, EventTimelineItem, MsgLikeKind, Profile, TimelineDetails,
-    TimelineItem, TimelineItemContent,
+    EmbeddedEvent, EventSendState, EventTimelineItem, LatestEventValue, MembershipChange,
+    MsgLikeContent, MsgLikeKind, Profile, RoomExt as _, TimelineDetails, TimelineItem,
+    TimelineItemContent,
 };
 
 /// What an invitation says, read once from the store.
@@ -78,11 +83,13 @@ pub fn identity_trust(identity: &UserIdentity) -> IdentityTrust {
 
 /// A room as a conversation. `invite` says what its invitation says, for a
 /// room the user is invited to; `peer` is the other person of a direct chat
-/// with their trust, when they have an identity.
+/// with their trust, when they have an identity; `preview` is its latest
+/// message, when it has one.
 pub fn conversation(
     room: &Room,
     invite: Option<&InviteInfo>,
     peer: Option<(&UserId, IdentityTrust)>,
+    preview: Option<&Preview>,
 ) -> Conversation {
     let name = room
         .cached_display_name()
@@ -120,7 +127,154 @@ pub fn conversation(
             inviter_address: invite.inviter_address,
         });
     }
+    c.last_message = preview.map(|p| p.line(c.kind));
+    c.favourite = room.is_favourite();
+    c.low_priority = room.is_low_priority();
+    c.marked_unread = room.is_marked_unread();
     c
+}
+
+/// The user's own groups a room is in: its `u.*` tags, by name.
+pub async fn user_tags(room: &Room) -> Vec<String> {
+    use matrix_sdk::ruma::events::tag::TagName;
+    match room.tags().await {
+        Ok(Some(tags)) => {
+            let mut names: Vec<String> = tags
+                .keys()
+                .filter_map(|tag| match tag {
+                    TagName::User(name) => Some(name.as_ref().trim_start_matches("u.").to_owned()),
+                    _ => None,
+                })
+                .filter(|name| !name.trim().is_empty())
+                .collect();
+            names.sort();
+            names
+        }
+        Ok(None) => Vec::new(),
+        Err(e) => {
+            log::debug!("tags of {}: {e}", room.room_id());
+            Vec::new()
+        }
+    }
+}
+
+/// A room's latest message, as the room list shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Preview {
+    /// Who sent it, unless `text` already says.
+    sender: Option<String>,
+    text: String,
+}
+
+impl Preview {
+    /// The line for a conversation of `kind`: group chats name the sender.
+    pub fn line(&self, kind: ConversationKind) -> String {
+        match (&self.sender, kind) {
+            (Some(sender), ConversationKind::Group) => format!("{sender}: {}", self.text),
+            _ => self.text.clone(),
+        }
+    }
+}
+
+/// Each room's latest message. The SDK works out which event that is, for
+/// the rooms it is told to watch; a preview is made again only when that
+/// event changes, as making one reads the sender's profile from the store.
+#[derive(Default)]
+pub struct Previews {
+    rooms: HashMap<OwnedRoomId, (LatestKey, Option<Preview>)>,
+}
+
+/// Which event a preview was made from: a new message, an edit or a
+/// deletion each change it.
+type LatestKey = (Option<OwnedEventId>, Option<MilliSecondsSinceUnixEpoch>);
+
+impl Previews {
+    /// Brings the previews up to date with `rooms`, forgetting other rooms.
+    pub async fn refresh(&mut self, rooms: &[Room]) {
+        let mut rooms_now = HashMap::new();
+        for room in rooms {
+            let latest = BaseRoom::latest_event(room);
+            let key = (latest.event_id(), latest.timestamp());
+            let entry = match self.rooms.remove(room.room_id()) {
+                Some(entry) if entry.0 == key => entry,
+                _ => (key, preview(room).await),
+            };
+            rooms_now.insert(room.room_id().to_owned(), entry);
+        }
+        self.rooms = rooms_now;
+    }
+
+    pub fn get(&self, room: &RoomId) -> Option<&Preview> {
+        self.rooms.get(room)?.1.as_ref()
+    }
+}
+
+/// A room's latest message, as the SDK last worked it out; `None` before it
+/// has, or when the room has nothing to show.
+async fn preview(room: &Room) -> Option<Preview> {
+    match room.latest_event().await {
+        LatestEventValue::Remote {
+            sender,
+            profile,
+            content,
+            ..
+        }
+        | LatestEventValue::Local {
+            sender,
+            profile,
+            content,
+            ..
+        } => summary(sender_name(&sender, &profile), &content),
+        // The room list says so itself.
+        LatestEventValue::RemoteInvite { .. } | LatestEventValue::None => None,
+    }
+}
+
+/// What `name`'s event says, in a line.
+fn summary(name: String, event: &TimelineItemContent) -> Option<Preview> {
+    let by = |text: String| {
+        Some(Preview {
+            sender: Some(name.clone()),
+            text,
+        })
+    };
+    let about = |text: String| Some(Preview { sender: None, text });
+    match event {
+        TimelineItemContent::MsgLike(MsgLikeContent {
+            kind: MsgLikeKind::Poll(poll),
+            ..
+        }) => by(format!("Poll: {}", poll.results().question)),
+        TimelineItemContent::CallInvite | TimelineItemContent::RtcNotification { .. } => {
+            about(format!("{name} started a call"))
+        }
+        // The SDK picks the user's own joining, and others' knocks the user
+        // can answer.
+        TimelineItemContent::MembershipChange(change) => {
+            let member = change
+                .display_name()
+                .unwrap_or_else(|| change.user_id().to_string());
+            match change.change()? {
+                MembershipChange::Joined
+                | MembershipChange::InvitationAccepted
+                | MembershipChange::KnockAccepted => about(format!("{member} joined")),
+                MembershipChange::Invited => about(format!("{name} invited {member}")),
+                MembershipChange::Knocked => about(format!("{member} asked to join")),
+                _ => None,
+            }
+        }
+        TimelineItemContent::MsgLike(MsgLikeContent {
+            kind: MsgLikeKind::LiveLocation(_),
+            ..
+        }) => about(format!("{name} shared their location")),
+        _ => {
+            let (kind, body, _, attachment) = content(event)?;
+            match attachment {
+                Some(a) if body.is_empty() => by(a.summary()),
+                _ if kind == MessageKind::Emote => about(format!("{name} {body}")),
+                _ => by(body),
+            }
+        }
+    }
 }
 
 /// Converts a timeline to messages. An own message counts as read once
@@ -614,6 +768,18 @@ mod tests {
     use matrix_sdk::ruma::events::room::message::{
         EmoteMessageEventContent, NoticeMessageEventContent, TextMessageEventContent,
     };
+
+    #[test]
+    fn group_previews_name_the_sender() {
+        let said = summary("Ann".into(), &TimelineItemContent::CallInvite).unwrap();
+        assert_eq!(said.line(ConversationKind::Group), "Ann started a call");
+        let said = Preview {
+            sender: Some("Ann".into()),
+            text: "hello".into(),
+        };
+        assert_eq!(said.line(ConversationKind::Group), "Ann: hello");
+        assert_eq!(said.line(ConversationKind::Direct), "hello");
+    }
 
     #[test]
     fn text_types_map_to_kinds() {

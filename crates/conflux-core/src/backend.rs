@@ -196,6 +196,44 @@ pub enum BackendEvent {
         url: String,
         result: crate::model::LinkPreviewResult,
     },
+    /// The pinned messages of an open room, in the order pinned, as far as
+    /// they loaded (Matrix).
+    Pinned {
+        conversation: ConversationId,
+        messages: Vec<Message>,
+    },
+    /// Rooms in a server's public directory, as `ListPublicRooms` asked:
+    /// all pages loaded so far.
+    PublicRooms {
+        /// The server whose directory it is; `None` for the account's own.
+        server: Option<String>,
+        query: String,
+        rooms: Vec<crate::model::SpaceChild>,
+        more: bool,
+        error: Option<String>,
+    },
+    /// People in the user directory matching `query`, as `SearchUsers`
+    /// asked.
+    UserMatches {
+        query: String,
+        users: Vec<Member>,
+        error: Option<String>,
+    },
+    /// The account's sessions, this device's first, answering
+    /// `ListDevices`.
+    Devices(Result<Vec<crate::model::Device>, String>),
+    /// Signing out other sessions needs this first; send
+    /// `SignOutDevices` again with the password, or finish in the browser.
+    SignOutNeeds(ResetAuth),
+    /// People whose messages and invitations the user does not see.
+    IgnoredUsers(Vec<String>),
+    /// The availability the user set, once known.
+    OwnPresence(crate::model::OwnPresence),
+    /// Whether read receipts are private (`m.read.private`): others do not
+    /// see how far the user read.
+    PrivateReceipts(bool),
+    /// Something the user asked for was done, worth a short notice.
+    Done(String),
     /// The account logged out; the backend task has ended.
     LoggedOut,
 }
@@ -300,6 +338,7 @@ pub enum BackendCommand {
         path: std::path::PathBuf,
     },
     /// Turn end-to-end encryption of a conversation on or off (XMPP OMEMO).
+    /// A Matrix room can only have it turned on, for good.
     SetEncryption {
         conversation: ConversationId,
         enabled: bool,
@@ -461,6 +500,116 @@ pub enum BackendCommand {
     /// A push for this account arrived with this content while the app ran
     /// in the background: notify what it is about.
     Pushed(Vec<u8>),
+    /// Change the name the account shows to others; answered by `OwnName`.
+    SetDisplayName(String),
+    /// Set the user's availability and status message.
+    SetPresence(crate::model::OwnPresence),
+    /// List the account's sessions; answered by `Devices`.
+    ListDevices,
+    RenameDevice {
+        device: String,
+        name: String,
+    },
+    /// Sign other sessions out; may be answered by `SignOutNeeds`, then
+    /// `Devices`.
+    SignOutDevices {
+        devices: Vec<String>,
+        password: Option<String>,
+    },
+    /// Stop or start seeing someone's messages and invitations.
+    SetIgnored {
+        user: String,
+        ignored: bool,
+    },
+    /// Tell the server's administrators about a message, room or user.
+    Report {
+        target: crate::model::ReportTarget,
+        reason: String,
+    },
+    /// Keep read receipts to the user's own devices, or show them to all.
+    SetPrivateReceipts(bool),
+    /// Mark a conversation unread to come back to it, or clear the mark.
+    SetMarkedUnread {
+        conversation: ConversationId,
+        unread: bool,
+    },
+    /// Put a conversation in a group, or take it out.
+    SetTag {
+        conversation: ConversationId,
+        tag: crate::model::ConversationTag,
+        on: bool,
+    },
+    /// Pin a message in its room, or unpin it (Matrix event ID).
+    SetPinned {
+        conversation: ConversationId,
+        event_id: String,
+        pinned: bool,
+    },
+    /// List the rooms in a server's public directory, or load more of
+    /// them; answered by `PublicRooms`. `Join` joins one.
+    ListPublicRooms {
+        server: Option<String>,
+        query: String,
+        more: bool,
+    },
+    /// Look people up in the user directory; answered by `UserMatches`.
+    SearchUsers(String),
+    /// Remove someone from a room. They may join again.
+    Kick {
+        conversation: ConversationId,
+        user: String,
+        reason: Option<String>,
+    },
+    /// Remove someone from a room and keep them out.
+    Ban {
+        conversation: ConversationId,
+        user: String,
+        reason: Option<String>,
+    },
+    Unban {
+        conversation: ConversationId,
+        user: String,
+    },
+    /// Give someone a power level in a room.
+    SetPowerLevel {
+        conversation: ConversationId,
+        user: String,
+        level: i64,
+    },
+    SetJoinRule {
+        conversation: ConversationId,
+        rule: crate::model::JoinRule,
+    },
+    SetHistoryVisibility {
+        conversation: ConversationId,
+        visibility: crate::model::HistoryVisibility,
+    },
+    /// List a room in the homeserver's public directory, or take it out.
+    SetPublished {
+        conversation: ConversationId,
+        published: bool,
+    },
+    /// Make an address for a room, such as `#room:example.org`. The first
+    /// becomes its main address.
+    AddAlias {
+        conversation: ConversationId,
+        alias: String,
+    },
+    RemoveAlias {
+        conversation: ConversationId,
+        alias: String,
+    },
+    /// Make one of a room's addresses its main one.
+    SetMainAlias {
+        conversation: ConversationId,
+        alias: String,
+    },
+    /// Replace a room with a new one on the server's preferred room
+    /// version; answered by `ConversationReady` for the new room.
+    UpgradeRoom(ConversationId),
+    /// Go to the room that replaced this one, joining it if need be;
+    /// answered by `ConversationReady`.
+    OpenSuccessor(ConversationId),
 }
 
 /// How a backend task should start.
@@ -509,11 +658,14 @@ pub struct BackendContext {
     pub can_scan_qr: bool,
 }
 
-/// Owns the tokio runtime all backends run on.
+/// Owns the tokio runtime all backends run on. In the browser, backends
+/// run on its event loop instead, through [`crate::rt`].
 pub struct Runtime {
+    #[cfg(not(target_family = "wasm"))]
     runtime: tokio::runtime::Runtime,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl Runtime {
     pub fn new() -> std::io::Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -548,8 +700,25 @@ impl Runtime {
     }
 }
 
+#[cfg(target_family = "wasm")]
+impl Runtime {
+    pub fn new() -> std::io::Result<Self> {
+        Ok(Self {})
+    }
+
+    pub fn spawn<F>(&self, future: F) -> BackendTask
+    where
+        F: Future<Output = ()> + 'static,
+    {
+        BackendTask(crate::rt::spawn(future))
+    }
+
+    /// Nothing waits in the browser: its tasks end with the page.
+    pub fn shutdown(self, _timeout: std::time::Duration) {}
+}
+
 /// A task running on the [`Runtime`]. Dropping it leaves the task running.
-pub struct BackendTask(tokio::task::JoinHandle<()>);
+pub struct BackendTask(crate::rt::JoinHandle<()>);
 
 impl BackendTask {
     /// Resolves once the task has ended, by returning or by panicking. Any

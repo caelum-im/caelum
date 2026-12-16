@@ -10,17 +10,20 @@
 //! Besides TCP (STARTTLS or direct TLS), it connects over WebSocket or
 //! BOSH: to the URL given as the server, or, when every TCP target fails,
 //! to the services the domain's host-meta file announces (XEP-0156).
+//!
+//! The browser has no TCP: there it connects only over WebSocket or BOSH,
+//! to the URL given or to those host-meta announces.
 
 use std::sync::{Arc, Mutex};
 
+#[cfg(not(target_family = "wasm"))]
 use hickory_resolver::{TokioResolver, proto::rr::RData};
 use reqwest::Url;
 use sasl::common::ChannelBinding;
 use tokio::sync::mpsc;
-use tokio_xmpp::connect::{
-    AsyncReadAndWrite, DirectTlsServerConnector, DnsConfig, ServerConnector,
-    StartTlsServerConnector,
-};
+use tokio_xmpp::connect::{AsyncReadAndWrite, ServerConnector};
+#[cfg(not(target_family = "wasm"))]
+use tokio_xmpp::connect::{DirectTlsServerConnector, DnsConfig, StartTlsServerConnector};
 use tokio_xmpp::jid::Jid;
 use tokio_xmpp::xmlstream::{PendingFeaturesRecv, Timeouts};
 
@@ -73,6 +76,29 @@ impl ServerConnector for ReportingConnector {
         ns: &'static str,
         timeouts: Timeouts,
     ) -> Result<(PendingFeaturesRecv<Self::Stream>, ChannelBinding), tokio_xmpp::Error> {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.attempt(jid, ns, timeouts).await
+        }
+        // The browser's futures cannot leave its thread, while tokio-xmpp
+        // wants this one `Send`: the attempt runs as a task of its own.
+        #[cfg(target_family = "wasm")]
+        {
+            let (connector, jid) = (self.clone(), jid.clone());
+            conflux_core::rt::spawn(async move { connector.attempt(&jid, ns, timeouts).await })
+                .await
+                .unwrap_or(Err(tokio_xmpp::Error::Disconnected))
+        }
+    }
+}
+
+impl ReportingConnector {
+    async fn attempt(
+        &self,
+        jid: &Jid,
+        ns: &'static str,
+        timeouts: Timeouts,
+    ) -> Result<(PendingFeaturesRecv<Transport>, ChannelBinding), tokio_xmpp::Error> {
         if self.attempts.is_closed() {
             // The session is gone, but tokio-xmpp's reconnect loop only
             // stops after a successful connect. Park it instead of letting
@@ -85,7 +111,9 @@ impl ServerConnector for ReportingConnector {
             let mut targets = match &self.override_server {
                 Some(server) => vec![server.clone()],
                 None => {
+                    #[allow(unused_mut)]
                     let mut targets: Vec<_> = remembered.into_iter().collect();
+                    #[cfg(not(target_family = "wasm"))]
                     for endpoint in discover(jid.domain().as_str()).await? {
                         targets.push(Target::Tcp(endpoint));
                     }
@@ -103,7 +131,12 @@ impl ServerConnector for ReportingConnector {
                     // Every TCP target failed: perhaps only HTTPS gets
                     // through here. Look for WebSocket, then BOSH.
                     looked_up = true;
-                    let domain = idna::domain_to_ascii(jid.domain().as_str())?;
+                    let domain = idna::domain_to_ascii(jid.domain().as_str()).map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "the address's domain is not a valid name",
+                        )
+                    })?;
                     let services = hostmeta::lookup(&domain).await;
                     targets.extend(services.websocket.into_iter().map(Target::WebSocket));
                     targets.extend(services.bosh.into_iter().map(Target::Bosh));
@@ -116,22 +149,24 @@ impl ServerConnector for ReportingConnector {
                 }
                 tried.push(target.clone());
                 log::debug!("connecting to {target}");
-                last =
-                    match tokio::time::timeout(ATTEMPT_TIMEOUT, target.connect(jid, ns, timeouts))
-                        .await
-                    {
-                        Ok(Ok(stream)) => {
-                            if self.override_server.is_none() && !matches!(target, Target::Tcp(_)) {
-                                *self.fallback.lock().unwrap() = Some(target);
-                            }
-                            return Ok(stream);
+                last = match conflux_core::rt::time::timeout(
+                    ATTEMPT_TIMEOUT,
+                    target.connect(jid, ns, timeouts),
+                )
+                .await
+                {
+                    Ok(Ok(stream)) => {
+                        if self.override_server.is_none() && !target.is_tcp() {
+                            *self.fallback.lock().unwrap() = Some(target);
                         }
-                        Ok(Err(error)) => {
-                            log::debug!("{target}: {error}");
-                            error
-                        }
-                        Err(_) => std::io::Error::from(std::io::ErrorKind::TimedOut).into(),
-                    };
+                        return Ok(stream);
+                    }
+                    Ok(Err(error)) => {
+                        log::debug!("{target}: {error}");
+                        error
+                    }
+                    Err(_) => std::io::Error::from(std::io::ErrorKind::TimedOut).into(),
+                };
             }
         }
         .await;
@@ -146,6 +181,7 @@ impl ServerConnector for ReportingConnector {
 #[derive(Clone, Debug, PartialEq)]
 enum Target {
     /// STARTTLS or direct TLS (RFC 6120, XEP-0368).
+    #[cfg(not(target_family = "wasm"))]
     Tcp(Endpoint),
     /// XMPP over WebSocket (RFC 7395).
     WebSocket(Url),
@@ -156,7 +192,9 @@ enum Target {
 impl std::fmt::Display for Target {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            #[cfg(not(target_family = "wasm"))]
             Self::Tcp(e) if e.direct => write!(f, "xmpps://{}:{}", e.host, e.port),
+            #[cfg(not(target_family = "wasm"))]
             Self::Tcp(e) => write!(f, "{}:{}", e.host, e.port),
             Self::WebSocket(url) | Self::Bosh(url) => write!(f, "{url}"),
         }
@@ -176,8 +214,21 @@ impl Target {
         } else if server.starts_with("ws://") || server.starts_with("http://") {
             anyhow::bail!("Unencrypted connections are not supported; use wss:// or https://")
         } else {
-            Endpoint::parse(server).map(Self::Tcp)
+            #[cfg(not(target_family = "wasm"))]
+            return Endpoint::parse(server).map(Self::Tcp);
+            #[cfg(target_family = "wasm")]
+            anyhow::bail!(
+                "In the browser, enter the server's WebSocket (wss://) or BOSH (https://) \
+                 address, or leave Server blank"
+            )
         }
+    }
+
+    fn is_tcp(&self) -> bool {
+        #[cfg(not(target_family = "wasm"))]
+        return matches!(self, Self::Tcp(_));
+        #[cfg(target_family = "wasm")]
+        false
     }
 
     async fn connect(
@@ -187,6 +238,7 @@ impl Target {
         timeouts: Timeouts,
     ) -> Result<(PendingFeaturesRecv<Transport>, ChannelBinding), tokio_xmpp::Error> {
         Ok(match self {
+            #[cfg(not(target_family = "wasm"))]
             Self::Tcp(target) => {
                 // The JID domain remains the TLS identity even for SRV
                 // targets and host overrides. Only the socket address
@@ -220,10 +272,12 @@ impl Target {
     }
 }
 
+#[cfg_attr(target_family = "wasm", allow(unused_variables))]
 fn describe(error: &tokio_xmpp::Error, jid: &Jid) -> String {
     use tokio_xmpp::Error;
     match error {
         // The resolver's errors are only Debug-formatted, and verbosely.
+        #[cfg(not(target_family = "wasm"))]
         Error::DnsNet(_) | Error::DnsProto(_) | Error::Idna => {
             format!("cannot find an XMPP server for {}", jid.domain())
         }
@@ -232,6 +286,7 @@ fn describe(error: &tokio_xmpp::Error, jid: &Jid) -> String {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 #[derive(Clone, Debug, PartialEq)]
 struct Endpoint {
     host: String,
@@ -239,6 +294,7 @@ struct Endpoint {
     direct: bool,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl Endpoint {
     fn parse(server: &str) -> anyhow::Result<Self> {
         let direct = server.starts_with("xmpps://");
@@ -265,12 +321,14 @@ impl Endpoint {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 struct Service {
     priority: u16,
     weight: u16,
     target: Endpoint,
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// XEP-0368 combines the two sets of records before applying RFC 2782.
 /// A service explicitly disabled with a dot must not trigger a port guess.
 async fn discover(domain: &str) -> Result<Vec<Endpoint>, tokio_xmpp::Error> {
@@ -315,6 +373,7 @@ async fn discover(domain: &str) -> Result<Vec<Endpoint>, tokio_xmpp::Error> {
     Ok(order(services, || getrandom::u64().unwrap_or_default()))
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn order(mut services: Vec<Service>, mut draw: impl FnMut() -> u64) -> Vec<Endpoint> {
     services.sort_by_key(|s| (s.priority, s.weight));
     let mut targets = Vec::with_capacity(services.len());

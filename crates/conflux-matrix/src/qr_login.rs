@@ -2,6 +2,7 @@
 use std::{path::Path, pin::pin};
 
 use anyhow::{Result, bail};
+use conflux_core::rt::JoinHandle;
 use conflux_core::{BackendEvent, EventSink, GrantAction, LoginGrant};
 use futures_util::StreamExt as _;
 use matrix_sdk::authentication::oauth::qrcode::{
@@ -15,7 +16,7 @@ use matrix_sdk::{
     },
     ruma::serde::Raw,
 };
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::sync::mpsc;
 
 use crate::{CLIENT_URI, DEVICE_NAME, build_client};
 
@@ -114,7 +115,7 @@ impl Drop for Grant {
 impl Grant {
     pub fn start(client: Client, events: EventSink) -> Self {
         let (replies, mut responses) = mpsc::channel(1);
-        let task = tokio::spawn(async move {
+        let task = conflux_core::rt::spawn(async move {
             let result = grant_login(&client, &events, &mut responses).await;
             let stage = match result {
                 Ok(()) => LoginGrant::Done,

@@ -14,10 +14,10 @@ use std::sync::Arc;
 
 use futures::{ready, SinkExt, StreamExt};
 
-use tokio::{
-    sync::{mpsc, oneshot, watch},
-    time::Instant,
-};
+use tokio::sync::{mpsc, oneshot, watch};
+
+// Conflux patch: timers that also run in the browser.
+use crate::rt::time::Instant;
 
 use xmpp_parsers::{
     csi, iq,
@@ -232,7 +232,7 @@ impl WorkerStream {
                             core::mem::swap(this, &mut new_state);
                             match new_state {
                                 Self::Connected { stream, .. } => {
-                                    tokio::spawn(shutdown_stream_by_remote_choice(
+                                    crate::rt::spawn(shutdown_stream_by_remote_choice(
                                         stream,
                                         REMOTE_SHUTDOWN_TIMEOUT,
                                     ));
@@ -474,7 +474,7 @@ impl StanzaStreamWorker {
             inactive_told: None,
             hibernate,
         };
-        tokio::spawn(async move { worker.run().await });
+        crate::rt::spawn(async move { worker.run().await });
         (f2c_tx, c2f_rx)
     }
 
@@ -516,7 +516,7 @@ impl StanzaStreamWorker {
         } else {
             XmppStreamElement::CsiActive(csi::Active)
         };
-        let sent = tokio::time::timeout(
+        let sent = crate::rt::time::timeout(
             HIBERNATE_TIMEOUT,
             <XmppStream as SinkExt<&XmppStreamElement>>::send(stream, &element),
         )
@@ -647,7 +647,7 @@ impl StanzaStreamWorker {
             )
             .await;
             if let WorkerStream::Connected { stream, .. } = &mut self.stream {
-                let flushed = tokio::time::timeout(
+                let flushed = crate::rt::time::timeout(
                     HIBERNATE_TIMEOUT,
                     <XmppStream as SinkExt<&XmppStreamElement>>::flush(stream),
                 )
@@ -669,7 +669,7 @@ impl StanzaStreamWorker {
 
 async fn shutdown_stream_by_remote_choice(mut stream: XmppStream, timeout: Duration) {
     let deadline = Instant::now() + timeout;
-    match tokio::time::timeout_at(
+    match crate::rt::time::timeout_at(
         deadline,
         <XmppStream as SinkExt<&Stanza>>::close(&mut stream),
     )
@@ -683,7 +683,7 @@ async fn shutdown_stream_by_remote_choice(mut stream: XmppStream, timeout: Durat
             return;
         }
     }
-    let timeout = tokio::time::sleep_until(deadline);
+    let timeout = crate::rt::time::sleep_until(deadline);
     tokio::pin!(timeout);
     loop {
         tokio::select! {

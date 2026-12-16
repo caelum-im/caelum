@@ -25,7 +25,7 @@ impl Session {
                 .await
                 .is_some_and(|status| status.is_complete());
         if keeps_identity {
-            tokio::spawn(async move {
+            conflux_core::rt::spawn(async move {
                 match client.encryption().recovery().reset_key().await {
                     Ok(key) => events.send(BackendEvent::RecoveryKey(key)),
                     Err(e) => {
@@ -42,7 +42,7 @@ impl Session {
                 Ok(Some(handle)) => Arc::new(handle),
                 // The server asked for no authorization.
                 Ok(None) => {
-                    tokio::spawn(set_up_again(client, events));
+                    conflux_core::rt::spawn(set_up_again(client, events));
                     return;
                 }
                 Err(e) => {
@@ -64,7 +64,7 @@ impl Session {
                 let auth = uiaa.as_password_auth_data(user.to_owned().into(), password);
                 match handle.reset(auth).await {
                     Ok(()) => {
-                        tokio::spawn(set_up_again(client, events));
+                        conflux_core::rt::spawn(set_up_again(client, events));
                     }
                     // The server refused the password: the reset can go on
                     // with another.
@@ -85,7 +85,7 @@ impl Session {
                     oauth.approval_url.to_string(),
                 )));
                 // Waits for the approval, for up to two minutes.
-                tokio::spawn(async move {
+                conflux_core::rt::spawn(async move {
                     match handle.reset(oauth.as_auth_data()).await {
                         Ok(()) => set_up_again(client, events).await,
                         Err(e) => {

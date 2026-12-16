@@ -1,7 +1,7 @@
 # Conflux
 
-A chat client for **Matrix** and **XMPP**, in one window, on Linux, Windows
-and Android. Written in Rust with [GPUI](https://www.gpui.rs/),
+A chat client for **Matrix** and **XMPP**, in one window, on Linux, Windows,
+Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
 [gpui-base](https://crates.io/crates/gpui-base) and
 [gpui-mobile](https://github.com/itsbalamurali/gpui-mobile).
 
@@ -76,8 +76,23 @@ and Android. Written in Rust with [GPUI](https://www.gpui.rs/),
     the thread, where everything sent goes into it. The double speech
     bubble in the room header lists its threads. Unread replies count
     toward the room total, and a reply notification opens its thread.
-  - Read receipts, shown as ticks on your messages, and typing
-    notifications.
+  - Read receipts, shown as ticks on your messages, or kept private
+    (`m.read.private`), and typing notifications.
+  - Create an account from the sign-in form, and sign in through a
+    server's legacy single sign-on page.
+  - **Account settings** in the account menu: your name, availability
+    and status message, private read receipts, your sessions (rename or
+    sign out), and the people you ignore.
+  - Organize rooms: favourites, low priority and your own groups, with
+    chips over the list to show only some, and **Mark as unread**.
+  - Pinned messages, over the timeline and in a room's details.
+  - **Browse public rooms** on your server or another one, and find
+    people in the user directory as you type an address.
+  - Room management from a room's details, where your power level
+    allows: addresses, the room directory, who can join and read the
+    history, turning on encryption, upgrading the room, and members'
+    roles, removing and banning. Report messages, rooms and people to
+    your server.
   - End-to-end encrypted rooms through matrix-sdk, with an encrypted SQLite
     store.
   - Device verification with another of your devices by QR code, which
@@ -156,14 +171,17 @@ and Android. Written in Rust with [GPUI](https://www.gpui.rs/),
     on the server, still in its rooms, and the next run resumes it.
 - Sessions persist. Passwords, tokens and store keys go in the OS keyring:
   Secret Service on Linux, Credential Manager on Windows. On Android they are
-  encrypted with a key held in the Android Keystore.
+  encrypted with a key held in the Android Keystore. In the browser they
+  are kept in the site's storage, as other web clients keep theirs (see
+  Known limitations).
 - Audio messages play in their bubble, with a waveform to seek in.
   Voice messages are recorded from the microphone button that takes the
   Send button's place while nothing is typed; on Matrix they go as voice
   messages (MSC3245) with their waveform, on XMPP as an audio file. Tapping
   an image or a video opens it in the system's viewer. Desktop plays and
   records Ogg Opus itself; Android uses its own media player and recorder
-  (Ogg Opus from Android 10, AAC before).
+  (Ogg Opus from Android 10, AAC before). In the browser, audio and videos
+  open in a new tab, and voice messages cannot be recorded.
 - Adaptive layout: three panes on wide windows, a stacked list/chat view on
   phones and narrow windows. Light and dark follow the system.
 
@@ -254,23 +272,70 @@ Conflux asks the platform's verifier (`rustls-platform-verifier`), which
 on Android is not used: it downloads revocation lists during the
 handshake, and those can be megabytes.
 
+### Web
+
+Conflux also runs in the browser, as a static page with a WebAssembly
+module, on GPUI's web platform (WebGPU, or WebGL2 where the browser has no
+WebGPU). Both backends run in the page: Matrix with matrix-sdk's IndexedDB
+stores, XMPP over WebSocket (RFC 7395) or BOSH (XEP-0124/0206).
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version <wasm-bindgen's version in Cargo.lock> --locked
+scripts/build-web.sh            # debug build in target/web
+scripts/build-web.sh --release  # optimised; also runs wasm-opt -O2 if it is installed
+python3 -m http.server -d target/web 8000   # then open http://localhost:8000
+```
+
+The script stops with the version to install when `wasm-bindgen` does not
+match `Cargo.lock`. GPUI's web text renderer draws only the fonts the page
+gives it, so the script downloads Noto Sans and Noto Sans Mono (SIL OFL 1.1)
+into `target/web/fonts` from a pinned commit of the Noto project and checks
+their SHA-256; the browser's own fonts stand in for emoji and other
+characters they lack. The page loads them before Conflux starts.
+
+`target/web` needs nothing but a static web server. Serve it over https:
+browsers show notifications only to secure pages, and Matrix sign-in
+services accept web apps only from https pages. Debug builds use the
+`web-dev` profile, without DWARF, which would make the module gigabytes
+large. `.cargo/config.toml` gives the module an 8 MiB stack: matrix-sdk's
+futures overflow the default 1 MiB in debug builds, which corrupts memory
+rather than failing cleanly.
+
+The servers must answer requests from the page's origin (CORS). Matrix
+homeservers and the Matrix Authentication Service do. An XMPP server needs
+`Access-Control-Allow-Origin` on its BOSH endpoint, its host-meta and its
+HTTP upload service; WebSocket needs none. ejabberd sends it for BOSH and
+host-meta, and for uploads with `custom_headers` under `mod_http_upload`
+(as in `crates/conflux-xmpp/tests/ejabberd.yml`).
+
 ## Running
 
 - Data lives in the platform data directory:
   - Linux: `~/.local/share/conflux`
   - Windows: `%APPDATA%\conflux`
   - Android: app-private storage
+  - Browser: the site's IndexedDB (`conflux-files` for Conflux's own
+    files, matrix-sdk's databases for Matrix). Clearing the site's data
+    signs every account out. Conflux asks the browser to keep it when
+    space runs short; browsers grant that to sites people use, or ask.
 - Set `CONFLUX_DATA_DIR` to use another directory. This is handy for a
   second profile or for testing.
 - Set `RUST_LOG=info` (or `debug`) for logs on desktop. On Android, run
-  `adb logcat -s conflux`.
+  `adb logcat -s conflux`. In the browser, logs go to the developer
+  console.
 - For Matrix, enter a full ID like `@you:matrix.org`, or a username plus a
   homeserver. The homeserver must support Simplified Sliding Sync. On a
   server that signs in through the Matrix Authentication Service, such as
   matrix.org, choose "Sign in with the browser": only the homeserver (or
   your full ID) is needed, and the server's page opens in your browser.
+  In the browser it opens in a new tab ("Sign in on the server's page"),
+  which hands the result back to Conflux's tab when you are done.
 - For XMPP, enter a JID like `you@example.org`. Set the server field only if
-  SRV records are missing, as `host` or `host:port`.
+  SRV records are missing, as `host` or `host:port`. In the browser, which
+  can neither look up SRV records nor open TCP connections, Conflux finds
+  the server's WebSocket or BOSH address in its host-meta (XEP-0156);
+  enter a `wss://` or `https://` URL if the server does not publish one.
 - For push on Android, install a UnifiedPush distributor, such as
   [ntfy](https://ntfy.sh), before or after signing in; Conflux uses the one
   set as default, or asks which one when there are several. Conflux sets a
@@ -303,6 +368,7 @@ crates/
   conflux-ui/       GPUI views and app state; `--features demo` adds sample data
   conflux-desktop/  the `conflux` binary for Linux and Windows
   conflux-android/  the Android cdylib (android_main)
+  conflux-web/      the browser build (wasm32-unknown-unknown) and its index.html
 android/            Gradle project that packages the APK
 docs/               compatibility lists and screenshots
 patches/            crates patched for Conflux; each has a README on why
@@ -310,7 +376,9 @@ patches/            crates patched for Conflux; each has a README on why
 
 Each account's backend runs on a shared tokio runtime and talks to the UI
 over channels: commands go in and events come out. GPUI never blocks on the
-network.
+network. In the browser, where there are no threads, the backends run as
+tasks on the page's event loop; `conflux_core::rt` and `conflux_core::fs`
+give both builds the same tasks, timers and files.
 
 ### Why the GPUI versions are pinned
 
@@ -325,6 +393,8 @@ gpui-mobile, `gpui-pre`, `gpui-pre-platform` and `gpui-pre-wgpu` together.
 ```sh
 cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --target wasm32-unknown-unknown -p conflux-web -p conflux-ui -p conflux-matrix \
+  -p conflux-xmpp -p conflux-core -p conflux-omemo -- -D warnings
 cargo test --workspace
 # Matrix tests against a server need one with open registration, such as a
 # local Synapse with enable_registration_without_verification (and, for the
@@ -447,6 +517,14 @@ that expects a refusal there.
   apps; use the Send button to send.
 - **Android debug builds:** wgpu's debug object labels are switched off
   (see `Cargo.toml`), because they crash the emulator's Vulkan driver.
+- **Web:** notifications come only while the tab is open; there is no
+  push. Passwords, tokens and store keys are kept unencrypted in the
+  site's IndexedDB, where scripts running on the same origin and anyone
+  with the browser profile can read them; serve Conflux from an origin of
+  its own. XMPP works only with servers that offer WebSocket or BOSH. Search
+  in Matrix rooms covers only the messages loaded in the room, as there is
+  no search index. Files to send are read into memory, and saved files go
+  to the browser's downloads.
 
 ## License
 
@@ -458,4 +536,6 @@ the header of that file, and `GpuiPathPicker.java` is unchanged.
 Icons are from [Lucide](https://lucide.dev) (ISC licence), embedded through
 [gpui-icons](https://github.com/karyalabs/gpui-icons) (MIT). The Android app
 bundles [Noto Color Emoji](https://github.com/googlefonts/noto-emoji) (SIL
-Open Font License 1.1).
+Open Font License 1.1). The web build serves
+[Noto Sans and Noto Sans Mono](https://github.com/notofonts) (SIL Open Font
+License 1.1), with their licence, which `scripts/build-web.sh` downloads.

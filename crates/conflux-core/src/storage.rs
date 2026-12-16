@@ -5,10 +5,13 @@
 //! passwords) go to the OS credential store on desktop. On Android they go to
 //! `secrets.sealed`, encrypted by a [`SecretSealer`] whose key the Android
 //! Keystore holds. On desktop when no credential store is reachable, they go
-//! to `secrets.json` in the data directory with owner-only permissions.
+//! to `secrets.json` in the data directory with owner-only permissions. In
+//! the browser, files are those of [`crate::fs`], kept in the page's
+//! storage, and secrets go to `secrets.json` there, as other web clients keep
+//! their tokens.
 
+use crate::fs;
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -20,7 +23,7 @@ use crate::model::{AccountId, Protocol};
 const SERVICE: &str = "rocks.conflux.Conflux";
 /// The credential store service before Conflux took its own domain. A
 /// secret still there moves to [`SERVICE`] when it is first read.
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_family = "wasm")))]
 const OLD_SERVICE: &str = "im.conflux.Conflux";
 const PLAIN_SECRETS: &str = "secrets.json";
 const SEALED_SECRETS: &str = "secrets.sealed";
@@ -60,6 +63,7 @@ impl Storage {
     /// store for secrets where one exists.
     pub fn new(root: impl Into<PathBuf>, use_keyring: bool) -> Result<Self> {
         let root = root.into();
+        fs::set_persistent_root(&root);
         fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
         Ok(Self {
             inner: Arc::new(Inner {
@@ -85,7 +89,7 @@ impl Storage {
                 lock: std::sync::Mutex::new(()),
             }),
         };
-        if storage.inner.root.join(PLAIN_SECRETS).exists() {
+        if fs::exists(storage.inner.root.join(PLAIN_SECRETS)) {
             let _guard = storage.inner.lock.lock().unwrap_or_else(|e| e.into_inner());
             let secrets = storage.load_file_secrets();
             match storage.store_file_secrets(&secrets) {
@@ -98,12 +102,19 @@ impl Storage {
 
     /// The per-user data directory on desktop (`$XDG_DATA_HOME/conflux`,
     /// `%APPDATA%\conflux`).
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_family = "wasm")))]
     pub fn default_root() -> Option<PathBuf> {
         if let Some(dir) = std::env::var_os("CONFLUX_DATA_DIR") {
             return Some(PathBuf::from(dir));
         }
         dirs::data_dir().map(|d| d.join("conflux"))
+    }
+
+    /// The data directory in the browser, whose files persist in the page's
+    /// storage.
+    #[cfg(target_family = "wasm")]
+    pub fn default_root() -> Option<PathBuf> {
+        Some(PathBuf::from("/conflux"))
     }
 
     pub fn root(&self) -> &Path {
@@ -151,7 +162,7 @@ impl Storage {
             self.delete_secret(id, key);
         }
         let dir = self.inner.root.join("accounts").join(&id.0);
-        if dir.exists() {
+        if fs::exists(&dir) {
             fs::remove_dir_all(&dir)?;
         }
         Ok(())
@@ -229,7 +240,7 @@ impl Storage {
         write_file(&tmp, &sealed, true)?;
         fs::rename(&tmp, &path)?;
         let plain = self.inner.root.join(PLAIN_SECRETS);
-        if plain.exists() {
+        if fs::exists(&plain) {
             fs::remove_file(&plain).with_context(|| format!("removing {}", plain.display()))?;
         }
         Ok(())
@@ -265,11 +276,11 @@ fn secret_name(id: &AccountId, key: &str) -> String {
     format!("{}/{key}", id.0)
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_family = "wasm")))]
 fn write_file(path: &Path, bytes: &[u8], private: bool) -> Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
-    let mut options = fs::OpenOptions::new();
+    let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     if private {
         options.mode(0o600);
@@ -280,30 +291,31 @@ fn write_file(path: &Path, bytes: &[u8], private: bool) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(any(not(unix), target_family = "wasm"))]
 fn write_file(path: &Path, bytes: &[u8], _private: bool) -> Result<()> {
-    // %APPDATA% is already per-user on Windows.
+    // %APPDATA% is already per-user on Windows, and the browser's storage
+    // per site.
     fs::write(path, bytes)?;
     Ok(())
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_family = "wasm")))]
 fn keyring_entry(id: &AccountId, key: &str) -> keyring::Result<keyring::Entry> {
     keyring::Entry::new(SERVICE, &secret_name(id, key))
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_family = "wasm")))]
 fn old_keyring_entry(id: &AccountId, key: &str) -> keyring::Result<keyring::Entry> {
     keyring::Entry::new(OLD_SERVICE, &secret_name(id, key))
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_family = "wasm")))]
 fn keyring_set(id: &AccountId, key: &str, value: &str) -> Result<()> {
     keyring_entry(id, key)?.set_password(value)?;
     Ok(())
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_family = "wasm")))]
 fn keyring_get(id: &AccountId, key: &str) -> Option<String> {
     if let Some(value) = keyring_entry(id, key)
         .ok()
@@ -323,7 +335,7 @@ fn keyring_get(id: &AccountId, key: &str) -> Option<String> {
     Some(value)
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_family = "wasm")))]
 fn keyring_delete(id: &AccountId, key: &str) {
     for entry in [keyring_entry(id, key), old_keyring_entry(id, key)]
         .into_iter()
@@ -333,18 +345,18 @@ fn keyring_delete(id: &AccountId, key: &str) {
     }
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_family = "wasm"))]
 fn keyring_set(_: &AccountId, _: &str, _: &str) -> Result<()> {
     let _ = SERVICE;
-    anyhow::bail!("no credential store on Android")
+    anyhow::bail!("no credential store on this platform")
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_family = "wasm"))]
 fn keyring_get(_: &AccountId, _: &str) -> Option<String> {
     None
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_family = "wasm"))]
 fn keyring_delete(_: &AccountId, _: &str) {}
 
 #[cfg(test)]
@@ -401,7 +413,7 @@ mod tests {
         storage
             .set_secret(&AccountId("x".into()), "k", "v")
             .unwrap();
-        let mode = fs::metadata(dir.path().join("secrets.json"))
+        let mode = std::fs::metadata(dir.path().join("secrets.json"))
             .unwrap()
             .permissions()
             .mode();
@@ -439,7 +451,7 @@ mod tests {
     }
 
     fn sealed_file(dir: &Path) -> Vec<u8> {
-        fs::read(dir.join(SEALED_SECRETS)).unwrap()
+        std::fs::read(dir.join(SEALED_SECRETS)).unwrap()
     }
 
     #[test]
@@ -540,7 +552,7 @@ mod tests {
         assert!(storage.secret(&id, secret_keys::MATRIX_SESSION).is_none());
 
         // A new key replaces the unreadable file on the next write.
-        fs::write(dir.path().join(SEALED_SECRETS), b"garbage").unwrap();
+        std::fs::write(dir.path().join(SEALED_SECRETS), b"garbage").unwrap();
         sealer
             .broken
             .store(false, std::sync::atomic::Ordering::Relaxed);

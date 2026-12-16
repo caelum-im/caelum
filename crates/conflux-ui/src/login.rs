@@ -20,6 +20,37 @@ use crate::widgets::{
     ButtonKind, button, icon_button_in, icon_label_button, selectable, text_field, text_field_with,
 };
 
+/// A browser can reach an XMPP server only over WebSocket or BOSH, never
+/// a host and port, and finds them through the server's host-meta.
+#[cfg(not(target_family = "wasm"))]
+const XMPP_HOST_PLACEHOLDER: &str = "host[:port] or xmpps://, wss://, https:// URL";
+#[cfg(target_family = "wasm")]
+const XMPP_HOST_PLACEHOLDER: &str = "wss:// or https:// (BOSH) URL";
+#[cfg(not(target_family = "wasm"))]
+const XMPP_HOST_HINT: &str = "Only needed when your server's DNS doesn't name its host.";
+#[cfg(target_family = "wasm")]
+const XMPP_HOST_HINT: &str = "Only needed when your server doesn't publish its address.";
+
+/// Signing in on the server's own page: elsewhere in the browser, and in
+/// the browser in a new tab, which it may block as a pop-up.
+#[cfg(not(target_family = "wasm"))]
+mod browser_sign_in {
+    pub const BUTTON: &str = "Continue in the browser";
+    pub const HINT: &str = "Use your browser for single sign-on.";
+    pub const WAIT_TITLE: &str = "Continue in your browser";
+    pub const WAIT_TEXT: &str = "Sign in on your homeserver's page, which opened in your \
+                                 browser. Conflux carries on once you are done.";
+}
+#[cfg(target_family = "wasm")]
+mod browser_sign_in {
+    pub const BUTTON: &str = "Sign in on the server's page";
+    pub const HINT: &str = "Opens in a new tab, for single sign-on.";
+    pub const WAIT_TITLE: &str = "Continue in the new tab";
+    pub const WAIT_TEXT: &str = "Sign in on your homeserver's page, in the tab that opened. \
+                                 If the browser blocked it, open it again. Conflux carries \
+                                 on once you are done.";
+}
+
 /// Conflux's mark: a Matrix and an XMPP speech bubble.
 const LOGO: &[u8] = include_bytes!("../assets/logo.svg");
 
@@ -29,6 +60,10 @@ pub struct LoginView {
     user: Entity<InputState>,
     server: Entity<InputState>,
     password: Entity<InputState>,
+    /// A registration token, for servers that ask one to create accounts.
+    token: Entity<InputState>,
+    /// The form creates a Matrix account rather than signing in.
+    register: bool,
     pub pending: bool,
     qr_login: bool,
     /// The sign-in page open in the browser, while the backend waits for it.
@@ -56,10 +91,13 @@ impl LoginView {
         let user = cx.new(|cx| InputState::new(window, cx));
         let server = cx.new(|cx| InputState::new(window, cx));
         let password = cx.new(|cx| InputState::new(window, cx).masked(true));
+        let token =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Only if your server asks"));
 
         hooks.bind_input(&user, crate::ime::Field::Address, window, cx);
         hooks.bind_input(&server, crate::ime::Field::Address, window, cx);
         hooks.bind_input(&password, crate::ime::Field::Secret, window, cx);
+        hooks.bind_input(&token, crate::ime::Field::Secret, window, cx);
 
         let mut subscriptions =
             vec![
@@ -100,7 +138,7 @@ impl LoginView {
                 cx.notify();
             }
         }));
-        for input in [&user, &server, &password] {
+        for input in [&user, &server, &password, &token] {
             subscriptions.push(cx.subscribe_in(
                 input,
                 window,
@@ -120,6 +158,8 @@ impl LoginView {
             user,
             server,
             password,
+            token,
+            register: false,
             pending: false,
             qr_login: false,
             browser_url: None,
@@ -138,9 +178,10 @@ impl LoginView {
 
     /// Clears the form for adding another account.
     pub fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        for input in [&self.user, &self.password] {
+        for input in [&self.user, &self.password, &self.token] {
             input.update(cx, |s, cx| s.set_value("", window, cx));
         }
+        self.register = false;
         self.error = None;
         self.pending = false;
         self.qr_login = false;
@@ -166,12 +207,13 @@ impl LoginView {
     fn set_protocol(&mut self, protocol: Protocol, window: &mut Window, cx: &mut Context<Self>) {
         self.protocol = protocol;
         self.show_server = false;
+        // Conflux creates Matrix accounts only.
+        if protocol != Protocol::Matrix {
+            self.register = false;
+        }
         let (user, server) = match protocol {
             Protocol::Matrix => ("@you:matrix.org", "matrix.org"),
-            Protocol::Xmpp => (
-                "you@example.org",
-                "host[:port] or xmpps://, wss://, https:// URL",
-            ),
+            Protocol::Xmpp => ("you@example.org", XMPP_HOST_PLACEHOLDER),
         };
         self.user
             .update(cx, |s, cx| s.set_placeholder(user, window, cx));
@@ -236,16 +278,29 @@ impl LoginView {
             return;
         }
         if !browser && (user.is_empty() || password.is_empty()) {
-            self.error = Some("Enter your user name and password.".into());
+            self.error = Some(if self.register {
+                "Choose a user name and a password.".into()
+            } else {
+                "Enter your user name and password.".into()
+            });
             cx.notify();
             return;
         }
+        if self.register && !browser && server.is_empty() && !user.contains(':') {
+            self.error = Some("Enter the homeserver to create the account on.".into());
+            self.show_server = true;
+            cx.notify();
+            return;
+        }
+        let token = self.token.read(cx).value().trim().to_string();
         let request = LoginRequest {
             protocol: self.protocol,
             user,
             server,
             password: if browser { String::new() } else { password },
             browser,
+            register: self.register,
+            token: (self.register && !token.is_empty()).then_some(token),
         };
         self.pending = true;
         self.error = None;
@@ -320,12 +375,11 @@ impl Render for LoginView {
                 "Homeserver",
                 (!bare_name).then_some("Only needed when your ID doesn't find it."),
             ),
-            Protocol::Xmpp => (
-                "Connect to host",
-                Some("Only needed when your server's DNS doesn't name its host."),
-            ),
+            Protocol::Xmpp => ("Connect to host", Some(XMPP_HOST_HINT)),
         };
+        let register = self.register;
         let user_label = match protocol {
+            Protocol::Matrix if register => "User name",
             Protocol::Matrix => "User ID",
             Protocol::Xmpp => "Address (JID)",
         };
@@ -413,17 +467,22 @@ impl Render for LoginView {
                                     .flex_col()
                                     .gap_1()
                                     .child(img(self.logo.clone()).w(px(56.)).h(px(48.)).mb_3())
+                                    .child(div().t_heading().text_color(palette.foreground).child(
+                                        if register {
+                                            "Create a Matrix account"
+                                        } else {
+                                            "Sign in to Conflux"
+                                        },
+                                    ))
                                     .child(
-                                        div()
-                                            .t_heading()
-                                            .text_color(palette.foreground)
-                                            .child("Sign in to Conflux"),
-                                    )
-                                    .child(
-                                        div()
-                                            .t_small()
-                                            .text_color(palette.muted_foreground)
-                                            .child("Add a Matrix or XMPP account."),
+                                        div().t_small().text_color(palette.muted_foreground).child(
+                                            if register {
+                                                "Choose a user name and a password on a \
+                                                 homeserver that lets people sign up."
+                                            } else {
+                                                "Add a Matrix or XMPP account."
+                                            },
+                                        ),
                                     ),
                             )
                             .child(
@@ -478,6 +537,16 @@ impl Render for LoginView {
                                 window,
                                 cx,
                             ))
+                            .when(register, |d| {
+                                d.child(text_field(
+                                    "login-token",
+                                    "Registration token",
+                                    &self.token,
+                                    &palette,
+                                    window,
+                                    cx,
+                                ))
+                            })
                             .when(!show_server, |d| {
                                 d.child(
                                     link(
@@ -499,12 +568,15 @@ impl Render for LoginView {
                             })
                             .when_some(self.error.clone(), |d, error| {
                                 d.child(
-                                    selectable("login-error", error)
-                                        .p_3()
-                                        .rounded(px(8.))
-                                        .bg(palette.destructive.opacity(0.12))
-                                        .text_color(palette.destructive)
-                                        .t_small(),
+                                    selectable(
+                                        "login-error",
+                                        crate::errors::readable(&error).into_owned(),
+                                    )
+                                    .p_3()
+                                    .rounded(px(8.))
+                                    .bg(palette.destructive.opacity(0.12))
+                                    .text_color(palette.destructive)
+                                    .t_small(),
                                 )
                             })
                             .child(
@@ -531,10 +603,11 @@ impl Render for LoginView {
                                     .child(
                                         button(
                                             "login-submit",
-                                            if self.pending {
-                                                "Signing in…"
-                                            } else {
-                                                "Sign in"
+                                            match (self.pending, register) {
+                                                (true, true) => "Creating…",
+                                                (true, false) => "Signing in…",
+                                                (false, true) => "Create account",
+                                                (false, false) => "Sign in",
                                             },
                                             ButtonKind::Primary,
                                             &palette,
@@ -553,7 +626,11 @@ impl Render for LoginView {
                                         icon_label_button(
                                             "login-browser",
                                             Icon::Globe,
-                                            "Continue in the browser",
+                                            if register {
+                                                "Create it on the server's page"
+                                            } else {
+                                                browser_sign_in::BUTTON
+                                            },
                                             ButtonKind::Outline,
                                             &palette,
                                             cx.listener(|this, _, _, cx| this.sign_in(true, cx)),
@@ -561,7 +638,7 @@ impl Render for LoginView {
                                         .h(px(40.))
                                         .disabled(self.pending),
                                     )
-                                    .when(self.hooks.qr_scanner.is_some(), |d| {
+                                    .when(self.hooks.qr_scanner.is_some() && !register, |d| {
                                         d.child(
                                             icon_label_button(
                                                 "login-qr",
@@ -576,10 +653,31 @@ impl Render for LoginView {
                                         )
                                     })
                                     .child(
-                                        div()
-                                            .t_meta()
-                                            .text_color(palette.muted_foreground)
-                                            .child("Use your browser for single sign-on."),
+                                        div().t_meta().text_color(palette.muted_foreground).child(
+                                            if register {
+                                                "For servers that make accounts on their own \
+                                                 site, or with single sign-on."
+                                            } else {
+                                                browser_sign_in::HINT
+                                            },
+                                        ),
+                                    )
+                                    .child(
+                                        link(
+                                            "login-register",
+                                            if register {
+                                                "I already have an account"
+                                            } else {
+                                                "Create an account"
+                                            },
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.register = !this.register;
+                                                this.error = None;
+                                                cx.notify();
+                                            }),
+                                        ),
                                     )
                             }),
                     ),
@@ -627,12 +725,14 @@ impl LoginView {
                                     .text_xl()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(palette.foreground)
-                                    .child("Continue in your browser"),
+                                    .child(browser_sign_in::WAIT_TITLE),
                             )
-                            .child(div().text_sm().text_color(palette.foreground).child(
-                                "Sign in on your homeserver's page, which opened in \
-                                         your browser. Conflux carries on once you are done.",
-                            ))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(palette.foreground)
+                                    .child(browser_sign_in::WAIT_TEXT),
+                            )
                             .child(
                                 selectable("login-url", url)
                                     .text_xs()

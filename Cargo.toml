@@ -20,7 +20,7 @@ conflux-audio = { path = "crates/conflux-audio" }
 # UI. These three pins must move together: gpui-mobile and gpui-base 0.10.0
 # both require gpui-pre =0.3.12. See README "Dependency pins".
 gpui = { package = "gpui-pre", version = "=0.3.12", default-features = false }
-gpui_platform = { package = "gpui-pre-platform", version = "=0.3.12" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.12", default-features = false }
 gpui-base = { version = "=0.10.0" }
 gpui-mobile = { git = "https://github.com/itsbalamurali/gpui-mobile", rev = "eb213cfacd95458f2a40a2b1562f4051a69ce7ad" }
 
@@ -35,7 +35,16 @@ futures-util = "0.3"
 log = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
+# What also builds for the browser. Native crates add "rt-multi-thread", "time"
+# and "fs" for their target (see conflux_core::rt for the browser's runtime).
+tokio = { version = "1", features = ["rt", "macros", "sync"] }
+# Browser builds: std::time panics on wasm32-unknown-unknown, so time comes
+# from web-time, which is std::time elsewhere.
+web-time = "1.1"
+wasm-bindgen = "0.2.120"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = "0.3"
 
 [profile.release]
 opt-level = 3
@@ -66,6 +75,12 @@ opt-level = 3
 # Debug builds for devices: no DWARF (it makes the APK gigabytes large), but
 # symbols stay so tombstones and panics show function names.
 [profile.android-dev]
+inherits = "dev"
+debug = false
+
+# Debug builds for the browser: without DWARF the module is a tenth of the
+# size, which wasm-bindgen can process without gigabytes of memory.
+[profile.web-dev]
 inherits = "dev"
 debug = false
 

@@ -4,6 +4,7 @@
 //! the event it names and notifies it. Pushes carry only the event's ID
 //! (`event_id_only`), so no message content passes through the gateway.
 
+use crate::error::SdkResult as _;
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -44,7 +45,7 @@ pub async fn set_pusher(
     endpoint: Option<String>,
 ) -> Result<()> {
     let file = account_dir.join(PUSHKEY_FILE);
-    let previous = std::fs::read_to_string(&file)
+    let previous = conflux_core::fs::read_to_string(&file)
         .ok()
         .filter(|p| !p.is_empty());
     if let Some(endpoint) = &endpoint {
@@ -65,17 +66,19 @@ pub async fn set_pusher(
             .pusher()
             .set(pusher.into(), false)
             .await
+            .into_anyhow()
             .context("setting the pusher")?;
-        std::fs::write(&file, endpoint).context("saving the pusher")?;
+        conflux_core::fs::write(&file, endpoint).context("saving the pusher")?;
     }
     if let Some(previous) = previous.filter(|p| Some(p) != endpoint.as_ref()) {
         client
             .pusher()
             .delete(PusherIds::new(previous, APP_ID.to_owned()))
             .await
+            .into_anyhow()
             .context("removing the earlier pusher")?;
         if endpoint.is_none() {
-            let _ = std::fs::remove_file(&file);
+            let _ = conflux_core::fs::remove_file(&file);
         }
     }
     Ok(())
@@ -181,7 +184,7 @@ pub async fn notify_pushed(
                 log::warn!("pushed event in unknown room {room_id}");
                 return;
             }
-            tokio::time::sleep(FETCH_RETRY).await;
+            conflux_core::rt::time::sleep(FETCH_RETRY).await;
             continue;
         };
         let event = match room.event(&event_id, None).await {
@@ -191,12 +194,12 @@ pub async fn notify_pushed(
                 if last {
                     return;
                 }
-                tokio::time::sleep(FETCH_RETRY).await;
+                conflux_core::rt::time::sleep(FETCH_RETRY).await;
                 continue;
             }
         };
         if encrypted(&event) && !last {
-            tokio::time::sleep(FETCH_RETRY).await;
+            conflux_core::rt::time::sleep(FETCH_RETRY).await;
             continue;
         }
         // Without the push rules at hand, the push itself says it notifies.

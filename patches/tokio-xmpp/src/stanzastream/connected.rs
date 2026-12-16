@@ -84,7 +84,7 @@ pub(super) enum ConnectedState {
 
         /// Deadline until which the error must've been sent and the stream
         /// must've been shut down.
-        deadline: Pin<Box<tokio::time::Sleep>>,
+        deadline: Pin<Box<crate::rt::time::Sleep>>,
     },
 
     Failed {
@@ -104,7 +104,7 @@ pub(super) enum ConnectedState {
         /// Deadline until which graceful shutdown must complete; if the
         /// deadline is exceeded (i.e. the contained Sleep future returns
         /// ready), the streams will be dropped (and thus closed by the OS).
-        deadline: Pin<Box<tokio::time::Sleep>>,
+        deadline: Pin<Box<crate::rt::time::Sleep>>,
     },
 
     /// The remote side closed the stream.
@@ -148,7 +148,7 @@ impl ConnectedState {
         *self = Self::SendStreamError {
             stream_error: Some(stream_error),
             io_error: None,
-            deadline: Box::pin(tokio::time::sleep(LOCAL_SHUTDOWN_TIMEOUT)),
+            deadline: Box::pin(crate::rt::time::sleep(LOCAL_SHUTDOWN_TIMEOUT)),
         };
     }
 
@@ -527,7 +527,7 @@ impl ConnectedState {
                         *self = Self::LocalShutdown {
                             rx_state: RxShutdownState::AwaitingFooter,
                             tx_closed: false,
-                            deadline: Box::pin(tokio::time::sleep(LOCAL_SHUTDOWN_TIMEOUT)),
+                            deadline: Box::pin(crate::rt::time::sleep(LOCAL_SHUTDOWN_TIMEOUT)),
                         };
                         return Poll::Ready(Some(ConnectedEvent::LocalShutdownRequested));
                     }
@@ -694,7 +694,7 @@ impl ConnectedState {
                     *self = Self::LocalShutdown {
                         rx_state: RxShutdownState::AwaitingFooter,
                         tx_closed: false,
-                        deadline: Box::pin(tokio::time::sleep(LOCAL_SHUTDOWN_TIMEOUT)),
+                        deadline: Box::pin(crate::rt::time::sleep(LOCAL_SHUTDOWN_TIMEOUT)),
                     };
                 }
 
@@ -710,7 +710,7 @@ impl ConnectedState {
                     *self = Self::LocalShutdown {
                         rx_state: RxShutdownState::AwaitingFooter,
                         tx_closed: false,
-                        deadline: Box::pin(tokio::time::sleep(LOCAL_SHUTDOWN_TIMEOUT)),
+                        deadline: Box::pin(crate::rt::time::sleep(LOCAL_SHUTDOWN_TIMEOUT)),
                     };
                 }
 
@@ -833,7 +833,7 @@ impl ConnectedState {
         }
 
         *self = Self::SendStreamError {
-            deadline: Box::pin(tokio::time::sleep(LOCAL_SHUTDOWN_TIMEOUT)),
+            deadline: Box::pin(crate::rt::time::sleep(LOCAL_SHUTDOWN_TIMEOUT)),
             stream_error: Some(error),
             io_error: None,
         };

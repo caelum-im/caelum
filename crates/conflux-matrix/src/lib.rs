@@ -4,8 +4,15 @@
 //! the [`SyncService`] (Simplified Sliding Sync, MSC4186), streams the room
 //! list, and keeps one [`Timeline`] per open conversation.
 
+// The SDK's services and timelines are `Send` and `Sync` everywhere but in
+// the browser, where everything runs on one thread; the code that shares
+// them is the same for both.
+#![cfg_attr(target_family = "wasm", allow(clippy::arc_with_non_send_sync))]
+
+mod account;
 mod convert;
 mod crypto;
+mod error;
 mod html;
 mod identity;
 mod manage;
@@ -15,10 +22,14 @@ mod preview;
 mod push;
 mod qr_login;
 mod recovery;
+mod register;
 mod search;
 mod spaces;
 mod threads;
+#[cfg(target_family = "wasm")]
+mod web;
 
+use crate::error::SdkResult as _;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
@@ -26,6 +37,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail};
+use conflux_core::rt::JoinHandle;
 use conflux_core::{
     AttachmentKind, BackendCommand, BackendContext, BackendEvent, Conversation, ConversationId,
     EncryptionStatus, EventSink, IdentityTrust, LocalFile, LoginRequest, NotifyLevel, Protocol,
@@ -62,6 +74,7 @@ use matrix_sdk::ruma::{
     OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, RoomOrAliasId, UInt, UserId,
 };
 use matrix_sdk::utils::UrlOrQuery;
+#[cfg(not(target_family = "wasm"))]
 use matrix_sdk::utils::local_server::{
     LocalServerBuilder, LocalServerIpAddress, LocalServerResponse,
 };
@@ -74,10 +87,10 @@ use matrix_sdk_ui::room_list_service::filters::{
 use matrix_sdk_ui::spaces::SpaceService;
 use matrix_sdk_ui::sync_service::{self, SyncService};
 use matrix_sdk_ui::timeline::{
-    AttachmentConfig, EventTimelineItem, RoomExt as _, Timeline, TimelineFocus, TimelineItem,
+    AttachmentConfig, AttachmentSource, EventTimelineItem, RoomExt as _, Timeline, TimelineFocus,
+    TimelineItem,
 };
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
 
 /// Events requested per "load older" step.
 const BACK_PAGINATION: u16 = 30;
@@ -88,15 +101,18 @@ const MAX_EMPTY_PAGES: usize = 10;
 const AVATAR_FETCHES: usize = 6;
 /// Distinguishes thread items from room items in commands about a message.
 const THREAD_IDS: &str = "thread-";
+/// Distinguishes the items of the pinned messages' timeline.
+const PINNED_IDS: &str = "pinned-";
 /// Events fetched for a notification's action when nothing of its
 /// conversation or thread is cached: enough to find a message among them.
 const NOTIFIED_PAGE: u16 = 10;
 /// The name this device gets on the server.
-const DEVICE_NAME: &str = "Conflux";
+pub(crate) const DEVICE_NAME: &str = "Conflux";
 /// The homepage Conflux registers with OAuth 2.0 servers, which may show it
 /// on their consent page.
 const CLIENT_URI: &str = "https://conflux.rocks/";
 /// The page the browser shows once it hands the sign-in back to Conflux.
+#[cfg(not(target_family = "wasm"))]
 const SIGNED_IN_PAGE: &str = "<!DOCTYPE html><html><head><meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width\"><title>Conflux</title></head>\
 <body style=\"font-family:sans-serif;text-align:center;margin-top:20vh\">\
@@ -159,21 +175,31 @@ async fn connect(ctx: &BackendContext) -> Result<Client> {
     if !matches!(ctx.mode, StartMode::Restore) {
         ctx.events.send(BackendEvent::Status("Signing in…".into()));
         // A failed earlier attempt may have left a store without a session.
+        #[cfg(not(target_family = "wasm"))]
         if store_dir.exists() {
             std::fs::remove_dir_all(&store_dir)?;
         }
+        #[cfg(target_family = "wasm")]
+        web::delete_stores(&store_dir.to_string_lossy()).await?;
     }
     let client = match &ctx.mode {
         StartMode::Login(request) => {
             let client = build_client(&request_server(request)?, &store_dir, &passphrase).await?;
-            if request.browser {
+            // A server with OAuth 2.0 makes accounts on its own page.
+            let oauth_signup = request.register
+                && !request.browser
+                && client.oauth().server_metadata().await.is_ok();
+            if request.browser || oauth_signup {
                 sign_in_with_browser(&client, ctx, request).await?;
+            } else if request.register {
+                register::register(&client, request).await?;
             } else {
                 client
                     .matrix_auth()
                     .login_username(&request.user, &request.password)
                     .initial_device_display_name(DEVICE_NAME)
                     .await
+                    .into_anyhow()
                     .context("login rejected")?;
             }
             client
@@ -198,8 +224,12 @@ async fn connect(ctx: &BackendContext) -> Result<Client> {
             )?;
             let client = build_client(&account.server, &store_dir, &passphrase).await?;
             match session {
-                StoredSession::OAuth(session) => client.restore_session(session).await?,
-                StoredSession::Matrix(session) => client.restore_session(session).await?,
+                StoredSession::OAuth(session) => {
+                    client.restore_session(session).await.into_anyhow()?
+                }
+                StoredSession::Matrix(session) => {
+                    client.restore_session(session).await.into_anyhow()?
+                }
             }
             return Ok(client);
         }
@@ -222,7 +252,9 @@ async fn connect(ctx: &BackendContext) -> Result<Client> {
 /// Signs in on the homeserver's web page (OAuth 2.0, MSC3861): registers
 /// Conflux as a native client whose redirect goes to a server on 127.0.0.1
 /// (RFC 8252), has the UI open the page, and waits for the browser to come
-/// back, or for the user to cancel.
+/// back, or for the user to cancel. In the browser Conflux registers as a
+/// web client instead, whose redirect comes back to its own page in the
+/// window the UI opened (see `web::redirected`).
 async fn sign_in_with_browser(
     client: &Client,
     ctx: &BackendContext,
@@ -231,43 +263,80 @@ async fn sign_in_with_browser(
     let oauth = client.oauth();
     if let Err(e) = oauth.server_metadata().await {
         log::info!("no OAuth 2.0 server: {e}");
+        if register::offers_sso(client).await {
+            return sign_in_with_sso(client, ctx).await;
+        }
         anyhow::bail!(
             "{} does not offer signing in with the browser. Sign in with a password.",
             client.homeserver()
         );
     }
-    let (redirect_uri, redirected) = LocalServerBuilder::new()
-        .ip_address(LocalServerIpAddress::Localhostv4)
-        .response(LocalServerResponse::Html(SIGNED_IN_PAGE.into()))
-        .spawn()
-        .await
-        .context("listening for the browser")?;
-    // Tuwunel requires loopback registration without a port. Keep the
-    // listener's ephemeral port in the authorization request (RFC 8252 §7.3).
-    let mut registered_uri = redirect_uri.clone();
-    registered_uri
-        .set_port(None)
-        .map_err(|_| anyhow!("invalid loopback redirect URI"))?;
-    let mut metadata = ClientMetadata::new(
-        ApplicationType::Native,
-        vec![OAuthGrantType::AuthorizationCode {
-            redirect_uris: vec![registered_uri],
-        }],
-        Localized::new(CLIENT_URI.parse()?, []),
-    );
+    #[cfg(not(target_family = "wasm"))]
+    let (redirect_uri, metadata, redirected) = {
+        let (redirect_uri, redirected) = LocalServerBuilder::new()
+            .ip_address(LocalServerIpAddress::Localhostv4)
+            .response(LocalServerResponse::Html(SIGNED_IN_PAGE.into()))
+            .spawn()
+            .await
+            .context("listening for the browser")?;
+        // Tuwunel requires loopback registration without a port. Keep the
+        // listener's ephemeral port in the authorization request (RFC 8252 §7.3).
+        let mut registered_uri = redirect_uri.clone();
+        registered_uri
+            .set_port(None)
+            .map_err(|_| anyhow!("invalid loopback redirect URI"))?;
+        let metadata = ClientMetadata::new(
+            ApplicationType::Native,
+            vec![OAuthGrantType::AuthorizationCode {
+                redirect_uris: vec![registered_uri],
+            }],
+            Localized::new(CLIENT_URI.parse()?, []),
+        );
+        let redirected = async move { redirected.await.map(|query| query.0) };
+        (redirect_uri, metadata, redirected)
+    };
+    #[cfg(target_family = "wasm")]
+    let (redirect_uri, metadata, redirected) = {
+        let redirect_uri = web::redirect_uri()?;
+        let metadata = ClientMetadata::new(
+            ApplicationType::Web,
+            vec![OAuthGrantType::AuthorizationCode {
+                redirect_uris: vec![redirect_uri.clone()],
+            }],
+            Localized::new(web::client_uri()?, []),
+        );
+        (redirect_uri, metadata, web::redirected())
+    };
+    let mut metadata = metadata;
     metadata.client_name = Some(Localized::new("Conflux".to_owned(), []));
     let mut login = oauth.login(redirect_uri, None, Some(Raw::new(&metadata)?.into()), None);
     if let Ok(user_id) = <&UserId>::try_from(request.user.trim()) {
         login = login.user_id_hint(user_id);
     }
-    let auth = login
-        .build()
-        .await
-        .context("registering with the sign-in service")?;
+    if request.register {
+        use matrix_sdk::ruma::api::client::discovery::get_authorization_server_metadata::v1::Prompt;
+        login = login.prompt(vec![Prompt::Create]);
+    }
+    let auth = match login.build().await.into_anyhow() {
+        Ok(auth) => auth,
+        // Sign-in services take web apps only from secure pages (MAS's
+        // default policy), and say so only as an invalid address.
+        #[cfg(target_family = "wasm")]
+        Err(e) if !web::secure_page() && format!("{e:#}").contains("invalid_redirect_uri") => {
+            bail!(
+                "This server's sign-in service accepts web apps only on pages served over \
+                 https. Open Conflux over https to sign in this way."
+            )
+        }
+        Err(e) => return Err(e.context("registering with the sign-in service")),
+    };
     ctx.events
         .send(BackendEvent::ContinueInBrowser(auth.url.to_string()));
-    ctx.events
-        .send(BackendEvent::Status("Continue in your browser…".into()));
+    #[cfg(not(target_family = "wasm"))]
+    let waiting = "Continue in your browser…";
+    #[cfg(target_family = "wasm")]
+    let waiting = "Continue in the new tab…";
+    ctx.events.send(BackendEvent::Status(waiting.into()));
     let query = tokio::select! {
         query = redirected => query,
         () = cancelled(ctx) => None,
@@ -284,7 +353,7 @@ async fn sign_in_with_browser(
     while let Err(e) = oauth.server_metadata().await {
         log::info!("waiting for the server before finishing the sign-in: {e}");
         tokio::select! {
-            () = tokio::time::sleep(delay) => {}
+            () = conflux_core::rt::time::sleep(delay) => {}
             () = cancelled(ctx) => {
                 oauth.abort_login(&auth.state).await;
                 anyhow::bail!("Sign-in cancelled.");
@@ -293,8 +362,9 @@ async fn sign_in_with_browser(
         delay = (delay * 2).min(Duration::from_secs(5));
     }
     oauth
-        .finish_login(UrlOrQuery::Query(query.0))
+        .finish_login(UrlOrQuery::Query(query))
         .await
+        .into_anyhow()
         .context("finishing the sign-in")?;
     if let Some(device) = client.device_id()
         && let Err(e) = client.rename_device(device, DEVICE_NAME).await
@@ -304,8 +374,53 @@ async fn sign_in_with_browser(
     Ok(())
 }
 
+/// Signs in through the server's older single sign-on page, which sends
+/// the browser back to Conflux as the OAuth 2.0 sign-in does.
+async fn sign_in_with_sso(client: &Client, ctx: &BackendContext) -> Result<()> {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let (redirect_uri, redirected) = LocalServerBuilder::new()
+            .ip_address(LocalServerIpAddress::Localhostv4)
+            .response(LocalServerResponse::Html(SIGNED_IN_PAGE.into()))
+            .spawn()
+            .await
+            .context("listening for the browser")?;
+        let redirected = async move { redirected.await.map(|query| query.0) };
+        register::sign_in_with_sso(client, ctx, redirect_uri.as_str(), redirected).await?;
+    }
+    #[cfg(target_family = "wasm")]
+    register::sign_in_with_sso(
+        client,
+        ctx,
+        web::redirect_uri()?.as_str(),
+        web::redirected(),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Boxes a stream for the task that reads it. In the browser, matrix-sdk's
+/// streams are not `Send`, and need not be.
+#[cfg(not(target_family = "wasm"))]
+fn box_stream<'a, S>(stream: S) -> futures_util::stream::BoxStream<'a, S::Item>
+where
+    S: futures_util::Stream + Send + 'a,
+{
+    futures_util::StreamExt::boxed(stream)
+}
+
+/// Boxes a stream for the task that reads it. In the browser, matrix-sdk's
+/// streams are not `Send`, and need not be.
+#[cfg(target_family = "wasm")]
+fn box_stream<'a, S>(stream: S) -> futures_util::stream::LocalBoxStream<'a, S::Item>
+where
+    S: futures_util::Stream + 'a,
+{
+    futures_util::StreamExt::boxed_local(stream)
+}
+
 /// Resolves once the UI asks the backend to stop or goes away.
-async fn cancelled(ctx: &BackendContext) {
+pub(crate) async fn cancelled(ctx: &BackendContext) {
     loop {
         match ctx.commands.recv().await {
             Ok(BackendCommand::Shutdown | BackendCommand::Logout) | Err(_) => return,
@@ -326,11 +441,15 @@ fn request_server(request: &LoginRequest) -> Result<String> {
     Ok(user_id.server_name().to_string())
 }
 
+/// A client for `server` whose stores are at `store_dir`: SQLite databases
+/// in that folder, or in the browser IndexedDB databases named after it.
 async fn build_client(server: &str, store_dir: &Path, passphrase: &str) -> Result<Client> {
+    #[allow(unused_mut)]
     let mut builder = Client::builder();
     // Where the platform gives the authorities to trust (Android) rather
     // than a verifier to ask, only those; otherwise reqwest asks the
     // platform's verifier.
+    #[cfg(not(target_family = "wasm"))]
     if let Some(trusted) = conflux_core::tls::trusted_certificates() {
         builder = builder
             .disable_built_in_root_certificates()
@@ -341,8 +460,8 @@ async fn build_client(server: &str, store_dir: &Path, passphrase: &str) -> Resul
                     .collect(),
             );
     }
-    builder
-        .server_name_or_homeserver_url(server)
+    #[cfg(not(target_family = "wasm"))]
+    let builder = builder
         .sqlite_store(store_dir, Some(passphrase))
         // Message search, in an index of the messages this device loaded,
         // encrypted like the stores.
@@ -351,7 +470,11 @@ async fn build_client(server: &str, store_dir: &Path, passphrase: &str) -> Resul
                 store_dir.join("search"),
                 passphrase.to_owned(),
             ),
-        )
+        );
+    #[cfg(target_family = "wasm")]
+    let builder = builder.indexeddb_store(&store_dir.to_string_lossy(), Some(passphrase));
+    builder
+        .server_name_or_homeserver_url(server)
         .handle_refresh_tokens()
         // Thread summaries, and timelines of one thread.
         .with_threading_support(ThreadingSupport::Enabled {
@@ -366,6 +489,7 @@ async fn build_client(server: &str, store_dir: &Path, passphrase: &str) -> Resul
         })
         .build()
         .await
+        .into_anyhow()
         .with_context(|| format!("cannot reach homeserver {server}"))
 }
 
@@ -388,8 +512,17 @@ fn store_passphrase(storage: &Storage, ctx: &BackendContext) -> Result<String> {
 struct OpenTimeline {
     timeline: Arc<Timeline>,
     // Dropping this timeline cancels its outstanding pagination.
-    history: tokio::task::JoinSet<()>,
+    history: conflux_core::rt::JoinSet<()>,
     task: JoinHandle<()>,
+    /// Streams the room's pinned messages.
+    pinned: JoinHandle<()>,
+}
+
+impl OpenTimeline {
+    fn abort(&self) {
+        self.task.abort();
+        self.pinned.abort();
+    }
 }
 
 /// The thread open in a room.
@@ -398,7 +531,7 @@ struct OpenThread {
     root: String,
     timeline: Arc<Timeline>,
     // Dropping this timeline cancels its outstanding pagination.
-    history: tokio::task::JoinSet<()>,
+    history: conflux_core::rt::JoinSet<()>,
     task: JoinHandle<()>,
 }
 
@@ -437,7 +570,33 @@ struct Session {
     space_listing: Option<spaces::Listing>,
     /// Limits how many pictures download at once.
     avatar_fetches: Arc<tokio::sync::Semaphore>,
+    /// Settings of the account kept on this device.
+    settings: account::Settings,
+    /// Whether rooms are in the server's directory, once asked.
+    published: std::sync::Mutex<HashMap<OwnedRoomId, bool>>,
+    /// The room version the server makes new rooms with, once asked
+    /// (`Some(None)` when the server did not say).
+    default_room_version: std::sync::Mutex<Option<Option<String>>>,
+    /// The room directory the user browses.
+    directory: Option<manage::Directory>,
+    /// Availability of people, as fetched.
+    presence_found: (
+        mpsc::UnboundedSender<PresenceFound>,
+        mpsc::UnboundedReceiver<PresenceFound>,
+    ),
+    /// Rooms whose tags changed.
+    tags_changed: mpsc::UnboundedReceiver<OwnedRoomId>,
+    tags_handler: EventHandlerHandle,
 }
+
+/// A person's availability, or `None` where the server does not share it.
+pub(crate) type PresenceFound = (
+    OwnedUserId,
+    Option<(conflux_core::Presence, Option<String>)>,
+);
+
+/// How often the availability of direct chat peers is fetched again.
+const PRESENCE_POLL: Duration = Duration::from_secs(180);
 
 impl Session {
     async fn new(client: Client, ctx: BackendContext) -> Result<Self> {
@@ -447,6 +606,7 @@ impl Session {
             .with_offline_mode()
             .build()
             .await
+            .into_anyhow()
             .context("starting sync")?;
         let (incoming_tx, incoming) = mpsc::unbounded_channel();
         let to_device_tx = incoming_tx.clone();
@@ -548,6 +708,17 @@ impl Session {
             .await;
         let notify_settings = client.notification_settings().await;
         let spaces = Arc::new(SpaceService::new(client.clone()).await);
+        let settings = account::Settings::load(&ctx.storage.account_dir(&ctx.account)?);
+        // The SDK reads only a room's favourite and low priority tags
+        // without being asked; the user's own groups are read when the tags
+        // change.
+        let (tags_tx, tags_changed) = mpsc::unbounded_channel();
+        let tags_handler = client.add_event_handler(
+            move |_: matrix_sdk::ruma::events::tag::TagEvent, room: Room| {
+                let _ = tags_tx.send(room.room_id().to_owned());
+                async {}
+            },
+        );
         Ok(Self {
             client,
             ctx,
@@ -567,6 +738,13 @@ impl Session {
             spaces,
             space_listing: None,
             avatar_fetches: Arc::new(tokio::sync::Semaphore::new(AVATAR_FETCHES)),
+            settings,
+            published: Default::default(),
+            default_room_version: Default::default(),
+            directory: None,
+            presence_found: mpsc::unbounded_channel(),
+            tags_changed,
+            tags_handler,
         })
     }
 
@@ -582,6 +760,11 @@ impl Session {
             events.send(BackendEvent::CanGrantLogin);
         }
         events.send(BackendEvent::Status("Syncing…".into()));
+        events.send(BackendEvent::PrivateReceipts(
+            self.settings.private_receipts,
+        ));
+        account::follow_ignored(&self.client, events.clone());
+        self.send_own_presence();
 
         let mut updates = self.client.subscribe_to_all_room_updates();
         let mut unread = threads::Unread::restore(&self.client).await;
@@ -596,7 +779,7 @@ impl Session {
         events.send(BackendEvent::Encryption(self.encryption));
 
         let room_list_service = self.sync.room_list_service();
-        let all_rooms = room_list_service.all_rooms().await?;
+        let all_rooms = room_list_service.all_rooms().await.into_anyhow()?;
         // Both the switcher and notification navigation need every room.
         // The SDK otherwise exposes only the first page of its local list.
         let (room_stream, controller) = all_rooms.entries_with_dynamic_adapters(usize::MAX);
@@ -628,13 +811,25 @@ impl Session {
         // The trust of direct chat peers; `None` for those without an
         // identity. Read once, then kept current by the identity stream.
         let mut peers: HashMap<OwnedUserId, Option<IdentityTrust>> = HashMap::new();
-        let mut identity_updates = pin!(encryption.user_identities_stream().await?);
+        let mut identity_updates = pin!(encryption.user_identities_stream().await.into_anyhow()?);
 
         // Each room's notification level, from the push rules; read again
         // when they change, here or in another client.
         let mut levels: HashMap<OwnedRoomId, NotifyLevel> = HashMap::new();
         let mut rule_changes = self.notify_settings.subscribe_to_changes();
         let mut rules_open = true;
+        // Each room's latest message. The SDK works one out only for the
+        // rooms it is told to watch, and updates the room list when it does.
+        let mut previews = convert::Previews::default();
+        let mut watched: HashSet<OwnedRoomId> = HashSet::new();
+        // The user's own groups of each room, read for rooms not seen yet
+        // and when a room's tags change.
+        let mut tags: HashMap<OwnedRoomId, Vec<String>> = HashMap::new();
+        // The availability of direct chat peers, fetched now and then.
+        let mut presence: HashMap<OwnedUserId, (conflux_core::Presence, Option<String>)> =
+            HashMap::new();
+        let mut presence_poll = conflux_core::rt::time::interval(PRESENCE_POLL);
+        let mut asked_presence: HashSet<OwnedUserId> = HashSet::new();
         loop {
             tokio::select! {
                 update = updates.recv() => {
@@ -654,7 +849,7 @@ impl Session {
                 }
                 Some(change) = unread.changes.next(), if !unread.changes.is_empty() => {
                     if unread.apply(&self.client, change).await {
-                        events.send(BackendEvent::ConversationsReset(conversations(&rooms, &invites, &peers, &levels, &unread)));
+                        events.send(BackendEvent::ConversationsReset(conversations(&rooms, &invites, &peers, &levels, &unread, &previews, &tags, &presence)));
                     }
                 }
                 diffs = room_stream.next() => {
@@ -681,7 +876,33 @@ impl Session {
                         .filter(|id| !levels.contains_key(id))
                         .collect();
                     levels.extend(notify::levels(&self.notify_settings, &unknown).await);
-                    if !events.send(BackendEvent::ConversationsReset(conversations(&rooms, &invites, &peers, &levels, &unread))) {
+                    if let Some(latest) = self.client.latest_events().await {
+                        for room in rooms.iter() {
+                            if watched.insert(room.room_id().to_owned())
+                                && let Err(e) = latest.listen_to_room(room.room_id()).await
+                            {
+                                log::warn!("latest event of {}: {e}", room.room_id());
+                            }
+                        }
+                    }
+                    let listed: Vec<Room> = rooms.iter().map(|room| (**room).clone()).collect();
+                    previews.refresh(&listed).await;
+                    for room in &listed {
+                        if !tags.contains_key(room.room_id()) {
+                            tags.insert(room.room_id().to_owned(), convert::user_tags(room).await);
+                        }
+                    }
+                    // New direct chat peers have their availability asked at
+                    // once; the others at the next poll.
+                    let new_peers: Vec<OwnedUserId> = rooms
+                        .iter()
+                        .filter_map(|room| convert::direct_peer(room))
+                        .filter(|user| asked_presence.insert(user.clone()))
+                        .collect();
+                    if !new_peers.is_empty() {
+                        account::poll_presence(self.client.clone(), new_peers, self.presence_found.0.clone());
+                    }
+                    if !events.send(BackendEvent::ConversationsReset(conversations(&rooms, &invites, &peers, &levels, &unread, &previews, &tags, &presence))) {
                         break;
                     }
                     // A name, topic or power level of an open room may have
@@ -700,7 +921,7 @@ impl Session {
                     }
                     let listed: Vec<OwnedRoomId> = rooms.iter().map(|r| r.room_id().to_owned()).collect();
                     levels = notify::levels(&self.notify_settings, &listed).await;
-                    events.send(BackendEvent::ConversationsReset(conversations(&rooms, &invites, &peers, &levels, &unread)));
+                    events.send(BackendEvent::ConversationsReset(conversations(&rooms, &invites, &peers, &levels, &unread, &previews, &tags, &presence)));
                 }
                 Some(updates) = identity_updates.next() => {
                     let mut listed = false;
@@ -711,7 +932,7 @@ impl Session {
                         }
                     }
                     if listed {
-                        events.send(BackendEvent::ConversationsReset(conversations(&rooms, &invites, &peers, &levels, &unread)));
+                        events.send(BackendEvent::ConversationsReset(conversations(&rooms, &invites, &peers, &levels, &unread, &previews, &tags, &presence)));
                     }
                 }
                 state = loading.next(), if !loaded => {
@@ -733,7 +954,7 @@ impl Session {
                         }
                         Some(sync_service::State::Error(e)) => {
                             events.send(BackendEvent::Disconnected(e.to_string()));
-                            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                            conflux_core::rt::time::sleep(std::time::Duration::from_secs(5)).await;
                             self.sync.start().await;
                         }
                         Some(sync_service::State::Offline) => {
@@ -766,6 +987,27 @@ impl Session {
                     events.send(BackendEvent::Encryption(self.encryption));
                 }
                 Some(request) = self.incoming.recv() => self.follow(request).await,
+                Some(room_id) = self.tags_changed.recv() => {
+                    if let Some(room) = self.client.get_room(&room_id) {
+                        tags.insert(room_id, convert::user_tags(&room).await);
+                        events.send(BackendEvent::ConversationsReset(conversations(&rooms, &invites, &peers, &levels, &unread, &previews, &tags, &presence)));
+                    }
+                }
+                Some((user, found)) = self.presence_found.1.recv() => {
+                    let changed = match found {
+                        Some(found) => presence.insert(user, found.clone()) != Some(found),
+                        None => presence.remove(&user).is_some(),
+                    };
+                    if changed {
+                        events.send(BackendEvent::ConversationsReset(conversations(&rooms, &invites, &peers, &levels, &unread, &previews, &tags, &presence)));
+                    }
+                }
+                _ = presence_poll.tick() => {
+                    let users: Vec<OwnedUserId> = asked_presence.iter().cloned().collect();
+                    if !users.is_empty() {
+                        account::poll_presence(self.client.clone(), users, self.presence_found.0.clone());
+                    }
+                }
                 Some(diffs) = filter_updates.next() => {
                     for diff in diffs {
                         diff.apply(&mut space_filters);
@@ -817,7 +1059,7 @@ impl Session {
                 self.thread_list = None;
                 self.close_thread(&id);
                 if let Some(open) = self.timelines.remove(&id) {
-                    open.task.abort();
+                    open.abort();
                     self.update_subscriptions().await;
                 }
             }
@@ -845,12 +1087,15 @@ impl Session {
             BackendCommand::LeaveConversation(id) => {
                 let room = self.room(&id)?;
                 // A rejected leave must keep the current subscriptions alive.
-                room.leave().await.context("leaving the room")?;
+                room.leave()
+                    .await
+                    .into_anyhow()
+                    .context("leaving the room")?;
                 self.open_invites.remove(&id);
                 self.thread_list = None;
                 self.close_thread(&id);
                 if let Some(open) = self.timelines.remove(&id) {
-                    open.task.abort();
+                    open.abort();
                     self.update_subscriptions().await;
                 }
             }
@@ -865,14 +1110,20 @@ impl Session {
                 let content = mention::text_message(body, &mentions);
                 match reply_to {
                     None => {
-                        timeline.send(content.with_relation(None).into()).await?;
+                        timeline
+                            .send(content.with_relation(None).into())
+                            .await
+                            .into_anyhow()?;
                     }
                     Some(id) => {
                         let original = find_event(&timeline, &id).await?;
                         let event_id = original.event_id().ok_or_else(|| {
                             anyhow!("that message is still sending; reply once it is sent")
                         })?;
-                        timeline.send_reply(content, event_id.to_owned()).await?;
+                        timeline
+                            .send_reply(content, event_id.to_owned())
+                            .await
+                            .into_anyhow()?;
                     }
                 }
             }
@@ -887,7 +1138,7 @@ impl Session {
                 };
                 let own = self.client.user_id().context("no user id")?.to_owned();
                 // Fetching may wait for the sync; commands go on meanwhile.
-                tokio::spawn(push::notify_pushed(
+                conflux_core::rt::spawn(push::notify_pushed(
                     self.client.clone(),
                     room,
                     event,
@@ -911,7 +1162,10 @@ impl Session {
                 key,
             } => {
                 let (timeline, event) = self.find_message(&conversation, &message_id).await?;
-                timeline.toggle_reaction(&event.identifier(), &key).await?;
+                timeline
+                    .toggle_reaction(&event.identifier(), &key)
+                    .await
+                    .into_anyhow()?;
             }
             BackendCommand::SendFile {
                 conversation,
@@ -971,7 +1225,7 @@ impl Session {
                     .await;
                 let client = self.client.clone();
                 let events = self.ctx.events.clone();
-                tokio::spawn(async move {
+                conflux_core::rt::spawn(async move {
                     let result = match request {
                         Ok(request) => client
                             .media()
@@ -993,7 +1247,7 @@ impl Session {
                 let client = self.client.clone();
                 let events = self.ctx.events.clone();
                 let fetches = self.avatar_fetches.clone();
-                tokio::spawn(async move {
+                conflux_core::rt::spawn(async move {
                     let _permit = fetches.acquire().await;
                     let result = match convert::avatar_request(&key) {
                         Some(request) => client
@@ -1018,7 +1272,7 @@ impl Session {
                     .ok_or_else(|| anyhow!("that poll is still sending"))?
                     .to_owned();
                 let content = UnstablePollResponseEventContent::new(answers, poll);
-                timeline.send(content.into()).await?;
+                timeline.send(content.into()).await.into_anyhow()?;
             }
             BackendCommand::EndPoll {
                 conversation,
@@ -1030,7 +1284,7 @@ impl Session {
                     .ok_or_else(|| anyhow!("that poll is still sending"))?
                     .to_owned();
                 let content = UnstablePollEndEventContent::new("The poll has ended.", poll);
-                timeline.send(content.into()).await?;
+                timeline.send(content.into()).await.into_anyhow()?;
             }
             BackendCommand::ListSpaceRooms { space, more } => match &self.space_listing {
                 Some(listing) if more && listing.space == space => listing.more(),
@@ -1049,7 +1303,7 @@ impl Session {
                 let room = self.room(&conversation)?;
                 let own = self.client.user_id().context("no user id")?.to_owned();
                 let events = self.ctx.events.clone();
-                tokio::spawn(async move {
+                conflux_core::rt::spawn(async move {
                     let (messages, error) = match search::search(&room, &query, &own).await {
                         Ok(messages) => (messages, None),
                         Err(e) => (Vec::new(), Some(format!("{e:#}"))),
@@ -1083,7 +1337,7 @@ impl Session {
                 }
                 let client = self.client.clone();
                 let events = self.ctx.events.clone();
-                tokio::spawn(async move {
+                conflux_core::rt::spawn(async move {
                     let result = preview::fetch(&client, &url).await;
                     events.send(BackendEvent::LinkPreview {
                         conversation,
@@ -1100,9 +1354,13 @@ impl Session {
                 let request = self.media_request(&conversation, &message_id, false).await;
                 let client = self.client.clone();
                 let events = self.ctx.events.clone();
-                tokio::spawn(async move {
+                conflux_core::rt::spawn(async move {
                     let saved = async {
-                        let bytes = client.media().get_media_content(&request?, true).await?;
+                        let bytes = client
+                            .media()
+                            .get_media_content(&request?, true)
+                            .await
+                            .into_anyhow()?;
                         conflux_core::media::save_attachment(&path, move |file| {
                             std::io::Write::write_all(file, &bytes)
                         })
@@ -1128,21 +1386,25 @@ impl Session {
                     RoomMessageEventContentWithoutRelation::new(MessageType::text_markdown(body));
                 timeline
                     .edit(&event.identifier(), EditedContent::RoomMessage(content))
-                    .await?;
+                    .await
+                    .into_anyhow()?;
             }
             BackendCommand::DeleteMessage {
                 conversation,
                 message_id,
             } => {
                 let (timeline, event) = self.find_message(&conversation, &message_id).await?;
-                timeline.redact(&event.identifier(), None).await?;
+                timeline
+                    .redact(&event.identifier(), None)
+                    .await
+                    .into_anyhow()?;
             }
             BackendCommand::SetTyping {
                 conversation,
                 typing,
             } => {
                 let room = self.room(&conversation)?;
-                tokio::spawn(async move {
+                conflux_core::rt::spawn(async move {
                     if let Err(e) = room.typing_notice(typing).await {
                         log::debug!("typing notice: {e}");
                     }
@@ -1215,9 +1477,18 @@ impl Session {
                     Some(open) => open.timeline.clone(),
                     None => self.timeline(&id).await?,
                 };
-                tokio::spawn(async move {
-                    if let Err(e) = timeline.mark_as_read(ReceiptType::Read).await {
+                let receipt = self.receipt_type();
+                let room = self.room(&id).ok();
+                conflux_core::rt::spawn(async move {
+                    if let Err(e) = timeline.mark_as_read(receipt).await {
                         log::warn!("mark as read: {e}");
+                    }
+                    // With nothing new to send a receipt for, the mark the
+                    // user put on the room still goes.
+                    if let Some(room) = room.filter(|r| r.is_marked_unread())
+                        && let Err(e) = room.set_unread_flag(false).await
+                    {
+                        log::warn!("clearing the unread mark: {e}");
                     }
                 });
             }
@@ -1231,8 +1502,9 @@ impl Session {
                 let timeline = self
                     .notified_timeline(&conversation, thread.as_deref())
                     .await?;
-                tokio::spawn(async move {
-                    if let Err(e) = mark_notified_read(&timeline).await {
+                let receipt = self.receipt_type();
+                conflux_core::rt::spawn(async move {
+                    if let Err(e) = mark_notified_read(&timeline, receipt).await {
                         log::warn!("mark as read from a notification: {e:#}");
                     }
                 });
@@ -1249,10 +1521,11 @@ impl Session {
                     .notified_timeline(&conversation, thread.as_deref())
                     .await?;
                 let events = self.ctx.events.clone();
-                tokio::spawn(async move {
+                let receipt = self.receipt_type();
+                conflux_core::rt::spawn(async move {
                     // Read first, so the receipt goes on what was answered
                     // rather than waiting for the reply's echo.
-                    if let Err(e) = mark_notified_read(&timeline).await {
+                    if let Err(e) = mark_notified_read(&timeline, receipt).await {
                         log::warn!("mark as read from a notification: {e:#}");
                     }
                     let content = mention::text_message(body, &[]).with_relation(None);
@@ -1266,12 +1539,17 @@ impl Session {
                     .map_err(|_| anyhow!("not a room ID or alias: {target}"))?;
                 // A room listed in a space joins through the servers the
                 // space named for it.
-                let via = self
+                let mut via = self
                     .space_listing
                     .as_ref()
                     .map(|listing| listing.via(target.as_str()))
                     .unwrap_or_default();
-                let room = self.client.join_room_by_id_or_alias(target, &via).await?;
+                via.extend(self.directory_via(target.as_str()));
+                let room = self
+                    .client
+                    .join_room_by_id_or_alias(target, &via)
+                    .await
+                    .into_anyhow()?;
                 self.ctx
                     .events
                     .send(BackendEvent::ConversationReady(ConversationId(
@@ -1281,7 +1559,7 @@ impl Session {
             BackendCommand::Recover(key) => {
                 let client = self.client.clone();
                 let events = self.ctx.events.clone();
-                tokio::spawn(async move {
+                conflux_core::rt::spawn(async move {
                     match client.encryption().recovery().recover(key.trim()).await {
                         Ok(()) => events.send(BackendEvent::RecoveryUnlocked),
                         Err(e) => {
@@ -1294,7 +1572,7 @@ impl Session {
             BackendCommand::EnableRecovery => {
                 let client = self.client.clone();
                 let events = self.ctx.events.clone();
-                tokio::spawn(async move {
+                conflux_core::rt::spawn(async move {
                     match client.encryption().recovery().enable().await {
                         Ok(key) => events.send(BackendEvent::RecoveryKey(key)),
                         Err(e) => {
@@ -1315,7 +1593,8 @@ impl Session {
                 })?;
                 let request = identity
                     .request_verification_with_methods(crypto::methods(self.ctx.can_scan_qr))
-                    .await?;
+                    .await
+                    .into_anyhow()?;
                 self.follow(request).await;
             }
             BackendCommand::VerifyUser(user) => {
@@ -1325,13 +1604,15 @@ impl Session {
                     .client
                     .encryption()
                     .request_user_identity(user)
-                    .await?
+                    .await
+                    .into_anyhow()?
                     .ok_or_else(|| anyhow!("{user} has not set up encryption keys to verify"))?;
                 // Sent into the direct chat with them, which the SDK creates
                 // if there is none.
                 let request = identity
                     .request_verification_with_methods(crypto::methods(self.ctx.can_scan_qr))
-                    .await?;
+                    .await
+                    .into_anyhow()?;
                 self.follow(request).await;
             }
             BackendCommand::WithdrawVerification(user) => {
@@ -1359,7 +1640,8 @@ impl Session {
                 if let Some(flow) = &self.verification {
                     flow.request
                         .accept_with_methods(crypto::methods(self.ctx.can_scan_qr))
-                        .await?;
+                        .await
+                        .into_anyhow()?;
                 }
             }
             BackendCommand::GrantLogin(action) => match action {
@@ -1405,7 +1687,7 @@ impl Session {
                         ),
                         e => bail!("That code cannot be used: {e}"),
                     },
-                    Err(e) => return Err(e.into()),
+                    Err(e) => return Err(e).into_anyhow(),
                 }
             }
             BackendCommand::ConfirmVerification(matches) => {
@@ -1421,17 +1703,17 @@ impl Session {
                     .ok_or_else(|| anyhow!("no verification in progress"))?;
                 if let Some(sas) = verification.clone().sas() {
                     if matches {
-                        sas.confirm().await?;
+                        sas.confirm().await.into_anyhow()?;
                     } else {
-                        sas.mismatch().await?;
+                        sas.mismatch().await.into_anyhow()?;
                     }
                 } else if let Some(qr) = verification.qr() {
                     // The other device scanned the code: confirm only if it
                     // shows the scan worked.
                     if matches {
-                        qr.confirm().await?;
+                        qr.confirm().await.into_anyhow()?;
                     } else {
-                        qr.cancel().await?;
+                        qr.cancel().await.into_anyhow()?;
                     }
                 }
             }
@@ -1445,13 +1727,152 @@ impl Session {
                 let room = self.room(&conversation)?;
                 notify::set_level(&self.notify_settings, room.room_id(), level).await?;
             }
-            // Matrix rooms encrypt as their settings say, and device trust
-            // goes through verification instead. Matrix has no contact list.
-            BackendCommand::SetEncryption { .. }
-            | BackendCommand::SetKeyTrust { .. }
+            // Managing rooms and the account, apart so that `handle`'s
+            // future stays small enough for a worker thread's stack.
+            command @ (BackendCommand::AddAlias { .. }
+            | BackendCommand::Ban { .. }
+            | BackendCommand::Kick { .. }
+            | BackendCommand::ListDevices
+            | BackendCommand::ListPublicRooms { .. }
+            | BackendCommand::OpenSuccessor(_)
+            | BackendCommand::RemoveAlias { .. }
+            | BackendCommand::RenameDevice { .. }
+            | BackendCommand::Report { .. }
+            | BackendCommand::SearchUsers(_)
+            | BackendCommand::SetDisplayName(_)
+            | BackendCommand::SetEncryption { .. }
+            | BackendCommand::SetHistoryVisibility { .. }
+            | BackendCommand::SetIgnored { .. }
+            | BackendCommand::SetJoinRule { .. }
+            | BackendCommand::SetMainAlias { .. }
+            | BackendCommand::SetMarkedUnread { .. }
+            | BackendCommand::SetPinned { .. }
+            | BackendCommand::SetPowerLevel { .. }
+            | BackendCommand::SetPresence(_)
+            | BackendCommand::SetPrivateReceipts(_)
+            | BackendCommand::SetPublished { .. }
+            | BackendCommand::SetTag { .. }
+            | BackendCommand::SignOutDevices { .. }
+            | BackendCommand::Unban { .. }
+            | BackendCommand::UpgradeRoom(_)) => Box::pin(self.manage(command)).await?,
+            // Device trust goes through verification instead. Matrix has
+            // no contact list.
+            BackendCommand::SetKeyTrust { .. }
             | BackendCommand::AnswerContactRequest { .. }
             | BackendCommand::RemoveContact(_) => {}
             BackendCommand::Logout | BackendCommand::Shutdown => unreachable!(),
+        }
+        Ok(())
+    }
+
+    /// The commands that manage rooms and the account.
+    async fn manage(&mut self, command: BackendCommand) -> Result<()> {
+        match command {
+            // Encryption in a Matrix room cannot be turned off.
+            BackendCommand::SetEncryption {
+                conversation,
+                enabled,
+            } => {
+                if enabled {
+                    self.enable_encryption(&conversation).await?;
+                }
+            }
+            BackendCommand::SetDisplayName(name) => self.set_display_name(&name).await?,
+            BackendCommand::SetPresence(own) => self.set_presence(own).await?,
+            BackendCommand::ListDevices => self.list_devices(),
+            BackendCommand::RenameDevice { device, name } => {
+                self.rename_device(&device, &name).await?
+            }
+            BackendCommand::SignOutDevices { devices, password } => {
+                self.sign_out_devices(devices, password).await?
+            }
+            BackendCommand::SetIgnored { user, ignored } => {
+                self.set_ignored(&user, ignored).await?
+            }
+            BackendCommand::Report { target, reason } => self.report(target, reason).await?,
+            BackendCommand::SetPrivateReceipts(private) => self.set_private_receipts(private)?,
+            BackendCommand::SetMarkedUnread {
+                conversation,
+                unread,
+            } => {
+                self.room(&conversation)?
+                    .set_unread_flag(unread)
+                    .await
+                    .into_anyhow()
+                    .context("marking the room")?;
+            }
+            BackendCommand::SetTag {
+                conversation,
+                tag,
+                on,
+            } => self.set_tag(&conversation, tag, on).await?,
+            BackendCommand::SetPinned {
+                conversation,
+                event_id,
+                pinned,
+            } => self.set_pinned(&conversation, &event_id, pinned).await?,
+            BackendCommand::ListPublicRooms {
+                server,
+                query,
+                more,
+            } => self.list_public_rooms(server, query, more).await?,
+            BackendCommand::SearchUsers(query) => self.search_users(query),
+            BackendCommand::Kick {
+                conversation,
+                user,
+                reason,
+            } => {
+                self.moderate(&conversation, &user, manage::Moderation::Kick(reason))
+                    .await?
+            }
+            BackendCommand::Ban {
+                conversation,
+                user,
+                reason,
+            } => {
+                self.moderate(&conversation, &user, manage::Moderation::Ban(reason))
+                    .await?
+            }
+            BackendCommand::Unban { conversation, user } => {
+                self.moderate(&conversation, &user, manage::Moderation::Unban)
+                    .await?
+            }
+            BackendCommand::SetPowerLevel {
+                conversation,
+                user,
+                level,
+            } => self.set_power_level(&conversation, &user, level).await?,
+            BackendCommand::SetJoinRule { conversation, rule } => {
+                self.set_join_rule(&conversation, rule).await?
+            }
+            BackendCommand::SetHistoryVisibility {
+                conversation,
+                visibility,
+            } => {
+                self.set_history_visibility(&conversation, visibility)
+                    .await?
+            }
+            BackendCommand::SetPublished {
+                conversation,
+                published,
+            } => self.set_published(&conversation, published).await?,
+            BackendCommand::AddAlias {
+                conversation,
+                alias,
+            } => self.add_alias(&conversation, &alias).await?,
+            BackendCommand::RemoveAlias {
+                conversation,
+                alias,
+            } => self.remove_alias(&conversation, &alias).await?,
+            BackendCommand::SetMainAlias {
+                conversation,
+                alias,
+            } => self.set_main_alias(&conversation, &alias).await?,
+            BackendCommand::UpgradeRoom(conversation) => self.upgrade_room(&conversation).await?,
+            BackendCommand::OpenSuccessor(conversation) => {
+                self.open_successor(&conversation).await?
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -1469,7 +1890,7 @@ impl Session {
             old.task.abort();
             if !old.request.is_done() && !old.request.is_cancelled() {
                 let old = old.request;
-                tokio::spawn(async move {
+                conflux_core::rt::spawn(async move {
                     let _ = old.cancel().await;
                 });
             }
@@ -1484,7 +1905,7 @@ impl Session {
             VerificationPeer::User(name) => name.clone(),
         };
         self.ctx.events.send(BackendEvent::VerificationWith(peer));
-        let task = tokio::spawn(crypto::drive(
+        let task = conflux_core::rt::spawn(crypto::drive(
             request.clone(),
             self.ctx.events.clone(),
             other,
@@ -1590,10 +2011,13 @@ impl Session {
         let room = self.room(&id)?;
         if !accept {
             self.open_invites.remove(&id);
-            room.leave().await.context("declining the invitation")?;
+            room.leave()
+                .await
+                .into_anyhow()
+                .context("declining the invitation")?;
             return Ok(());
         }
-        room.join().await.context("joining")?;
+        room.join().await.into_anyhow().context("joining")?;
         if self.open_invites.remove(&id) {
             self.open(id.clone()).await?;
         }
@@ -1615,6 +2039,7 @@ impl Session {
                 .client
                 .create_dm(user)
                 .await
+                .into_anyhow()
                 .with_context(|| format!("starting a chat with {user}"))?,
         };
         self.ctx
@@ -1664,22 +2089,23 @@ impl Session {
                     matrix_sdk::ruma::TransactionId::new()
                 ))
                 .build()
-                .await?,
+                .await
+                .into_anyhow()?,
         );
         let (items, mut stream) = timeline.subscribe().await;
         let (_typing_guard, mut typing) = room.subscribe_to_typing_notifications();
         // Members whose identity changed, for a warning in the chat.
         let mut identities = match room.subscribe_to_identity_status_changes().await {
-            Ok(stream) => stream.boxed(),
+            Ok(stream) => box_stream(stream),
             Err(e) => {
                 log::warn!("watching identities in {id}: {e}");
-                futures_util::stream::pending().boxed()
+                box_stream(futures_util::stream::pending())
             }
         };
         let events = self.ctx.events.clone();
         let conversation = id.clone();
         let fetcher = timeline.clone();
-        let task = tokio::spawn(async move {
+        let task = conflux_core::rt::spawn(async move {
             // Dropping the guard (when the task ends) stops typing updates.
             let _typing_guard = _typing_guard;
             let mut items: Vector<Arc<TimelineItem>> = items;
@@ -1726,17 +2152,81 @@ impl Session {
                 }
             }
         });
+        let pinned = self.follow_pinned(&id).await;
         self.timelines.insert(
             id.clone(),
             OpenTimeline {
                 timeline,
                 task,
+                pinned,
                 history: Default::default(),
             },
         );
         self.update_subscriptions().await;
-        self.send_details(&self.room(&id)?).await;
+        let room = self.room(&id)?;
+        self.learn_published(&room).await;
+        self.send_details(&room).await;
+        // A direct chat shows how available the other person is now.
+        if let Some(user) = room
+            .direct_targets()
+            .into_iter()
+            .find_map(|target| target.into_user_id())
+            .filter(|_| room.direct_targets_length() == 1)
+        {
+            account::poll_presence(
+                self.client.clone(),
+                vec![user],
+                self.presence_found.0.clone(),
+            );
+        }
         Ok(())
+    }
+
+    /// Streams a room's pinned messages to the UI while it is open.
+    async fn follow_pinned(&self, id: &ConversationId) -> JoinHandle<()> {
+        let events = self.ctx.events.clone();
+        let conversation = id.clone();
+        let own = self.client.user_id().map(ToOwned::to_owned);
+        let room = self.room(id).ok();
+        conflux_core::rt::spawn(async move {
+            let (Some(room), Some(own)) = (room, own) else {
+                return;
+            };
+            let timeline = match room
+                .timeline_builder()
+                .with_focus(TimelineFocus::PinnedEvents)
+                .with_internal_id_prefix(format!(
+                    "{PINNED_IDS}{}:",
+                    matrix_sdk::ruma::TransactionId::new()
+                ))
+                .build()
+                .await
+            {
+                Ok(timeline) => timeline,
+                Err(e) => {
+                    log::debug!("pinned messages of {conversation}: {e}");
+                    return;
+                }
+            };
+            let (items, mut stream) = timeline.subscribe().await;
+            let mut items: Vector<Arc<TimelineItem>> = items;
+            let send = |items: &Vector<Arc<TimelineItem>>| {
+                let items: Vec<Arc<TimelineItem>> = items.iter().cloned().collect();
+                events.send(BackendEvent::Pinned {
+                    conversation: conversation.clone(),
+                    messages: convert::messages(&items, &own),
+                })
+            };
+            send(&items);
+            while let Some(diffs) = stream.next().await {
+                for diff in diffs {
+                    diff.apply(&mut items);
+                }
+                if !send(&items) {
+                    break;
+                }
+            }
+        })
     }
 
     async fn logout(mut self) {
@@ -1745,13 +2235,24 @@ impl Session {
         for handler in &self.incoming_handlers {
             self.client.remove_event_handler(handler.clone());
         }
+        self.client.remove_event_handler(self.tags_handler.clone());
         self.close_timelines();
         self.sync.stop().await;
         if let Err(e) = self.client.logout().await {
             log::warn!("server logout failed, removing local data anyway: {e}");
         }
+        #[cfg(target_family = "wasm")]
+        let stores = self.ctx.storage.account_dir(&self.ctx.account);
         if let Err(e) = self.ctx.storage.remove_account(&self.ctx.account) {
             log::error!("removing account data: {e:#}");
+        }
+        // The browser deletes the databases once the client lets go of them.
+        #[cfg(target_family = "wasm")]
+        if let Err(e) = match stores {
+            Ok(dir) => web::delete_stores(&dir.join("matrix").to_string_lossy()).await,
+            Err(e) => Err(e),
+        } {
+            log::error!("removing the account's stores: {e:#}");
         }
         self.ctx.events.send(BackendEvent::LoggedOut);
     }
@@ -1764,13 +2265,14 @@ impl Session {
         for handler in &self.incoming_handlers {
             self.client.remove_event_handler(handler.clone());
         }
+        self.client.remove_event_handler(self.tags_handler.clone());
         self.close_timelines();
         self.sync.stop().await;
     }
 
     fn close_timelines(&mut self) {
         for (_, open) in self.timelines.drain() {
-            open.task.abort();
+            open.abort();
         }
         for (_, thread) in self.threads.drain() {
             thread.task.abort();
@@ -1822,7 +2324,11 @@ impl Session {
         };
         let room = self.room(conversation)?;
         Ok(Arc::new(
-            room.timeline_builder().with_focus(focus).build().await?,
+            room.timeline_builder()
+                .with_focus(focus)
+                .build()
+                .await
+                .into_anyhow()?,
         ))
     }
 
@@ -1871,13 +2377,14 @@ impl Session {
                     matrix_sdk::ruma::TransactionId::new()
                 ))
                 .build()
-                .await?,
+                .await
+                .into_anyhow()?,
         );
         let (items, mut stream) = timeline.subscribe().await;
         let events = self.ctx.events.clone();
         let fetcher = timeline.clone();
         let (id, first) = (conversation.clone(), root.clone());
-        let task = tokio::spawn(async move {
+        let task = conflux_core::rt::spawn(async move {
             let mut items: Vector<Arc<TimelineItem>> = items;
             let mut fetched = HashSet::new();
             let send = |items: &Vector<Arc<TimelineItem>>| {
@@ -1922,7 +2429,7 @@ impl Session {
     fn send_own_avatar(&self) {
         let client = self.client.clone();
         let events = self.ctx.events.clone();
-        tokio::spawn(async move {
+        conflux_core::rt::spawn(async move {
             match client.account().get_avatar_url().await {
                 Ok(url) => {
                     events.send(BackendEvent::OwnAvatar(url.map(|u| u.to_string())));
@@ -1966,25 +2473,37 @@ async fn wake_encryption_sync(client: &Client) {
 }
 
 /// The room list as conversations.
+#[allow(clippy::too_many_arguments)]
 fn conversations(
     rooms: &Vector<matrix_sdk_ui::room_list_service::RoomListItem>,
     invites: &HashMap<OwnedRoomId, convert::InviteInfo>,
     peers: &HashMap<OwnedUserId, Option<IdentityTrust>>,
     levels: &HashMap<OwnedRoomId, NotifyLevel>,
     unread: &threads::Unread,
+    previews: &convert::Previews,
+    tags: &HashMap<OwnedRoomId, Vec<String>>,
+    presence: &HashMap<OwnedUserId, (conflux_core::Presence, Option<String>)>,
 ) -> Vec<Conversation> {
     rooms
         .iter()
         .map(|room| {
-            let peer = convert::direct_peer(room)
-                .and_then(|user| Some((user.clone(), (*peers.get(&user)?)?)));
+            let direct = convert::direct_peer(room);
+            let peer = direct
+                .as_ref()
+                .and_then(|user| Some((user.clone(), (*peers.get(user)?)?)));
             let mut conversation = convert::conversation(
                 room,
                 invites.get(room.room_id()),
                 peer.as_ref().map(|(user, trust)| (user.as_ref(), *trust)),
+                previews.get(room.room_id()),
             );
             unread.include(room.room_id(), &mut conversation);
             conversation.notify = levels.get(room.room_id()).copied().unwrap_or_default();
+            conversation.tags = tags.get(room.room_id()).cloned().unwrap_or_default();
+            if let Some((available, status)) = direct.and_then(|user| presence.get(&user)) {
+                conversation.presence = Some(*available);
+                conversation.status = status.clone();
+            }
             conversation
         })
         .collect()
@@ -2006,7 +2525,7 @@ fn recovery_error(error: &RecoveryError) -> String {
 
 /// Only one history request may run for a timeline at a time.
 fn request_history(
-    jobs: &mut tokio::task::JoinSet<()>,
+    jobs: &mut conflux_core::rt::JoinSet<()>,
     timeline: Arc<Timeline>,
     events: EventSink,
     conversation: ConversationId,
@@ -2037,7 +2556,11 @@ fn request_history(
 async fn load_older(timeline: &Timeline) -> Result<bool> {
     let before = message_count(timeline).await;
     for _ in 0..MAX_EMPTY_PAGES {
-        if timeline.paginate_backwards(BACK_PAGINATION).await? {
+        if timeline
+            .paginate_backwards(BACK_PAGINATION)
+            .await
+            .into_anyhow()?
+        {
             return Ok(true);
         }
         if message_count(timeline).await > before {
@@ -2096,9 +2619,24 @@ fn send_attachment(
 ) {
     let events = events.clone();
     // Uploading can take a while.
-    tokio::spawn(async move {
+    conflux_core::rt::spawn(async move {
+        // Read here rather than by the SDK, which knows only `std::fs`: in
+        // the browser the file is in Conflux's own store.
+        let read = path.clone();
+        let bytes =
+            match conflux_core::rt::spawn_blocking(move || conflux_core::fs::read(read)).await {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    events.error(format!("Could not send {name}: {e}"));
+                    return;
+                }
+            };
+        let filename = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| name.clone());
         let send = timeline
-            .send_attachment(path, mime, config)
+            .send_attachment(AttachmentSource::Data { bytes, filename }, mime, config)
             .use_send_queue();
         if let Err(e) = send.await {
             events.error(format!("Could not send {name}: {e}"));
@@ -2110,11 +2648,14 @@ fn send_attachment(
 /// built for the moment starts with what the event cache holds, which may be
 /// nothing yet: then it fetches the latest messages first, as a receipt
 /// needs one to go on, and a reply in a thread one to answer.
-async fn mark_notified_read(timeline: &Timeline) -> Result<()> {
+async fn mark_notified_read(timeline: &Timeline, receipt: ReceiptType) -> Result<()> {
     if timeline.latest_event_id().await.is_none() {
-        timeline.paginate_backwards(NOTIFIED_PAGE).await?;
+        timeline
+            .paginate_backwards(NOTIFIED_PAGE)
+            .await
+            .into_anyhow()?;
     }
-    timeline.mark_as_read(ReceiptType::Read).await?;
+    timeline.mark_as_read(receipt).await.into_anyhow()?;
     Ok(())
 }
 
@@ -2139,7 +2680,7 @@ fn fetch_replies(
     for event_id in convert::missing_replies(&items) {
         if fetched.insert(event_id.clone()) {
             let timeline = timeline.clone();
-            tokio::spawn(async move {
+            conflux_core::rt::spawn(async move {
                 if let Err(e) = timeline.fetch_details_for_event(&event_id).await {
                     log::debug!("loading the original of reply {event_id}: {e}");
                 }
@@ -2209,6 +2750,8 @@ mod tests {
             server: server.into(),
             password: String::new(),
             browser: false,
+            register: false,
+            token: None,
         }
     }
 

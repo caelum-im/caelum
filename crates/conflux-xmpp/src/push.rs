@@ -114,7 +114,7 @@ impl Session {
         }
         self.push.saved = self
             .push_path()
-            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|p| conflux_core::fs::read(p).ok())
             .and_then(|b| serde_json::from_slice(&b).ok());
     }
 
@@ -123,8 +123,8 @@ impl Session {
             let written = match &saved {
                 Some(saved) => serde_json::to_vec(saved)
                     .map_err(anyhow::Error::from)
-                    .and_then(|b| std::fs::write(&path, b).map_err(Into::into)),
-                None => match std::fs::remove_file(&path) {
+                    .and_then(|b| conflux_core::fs::write(&path, b).map_err(Into::into)),
+                None => match conflux_core::fs::remove_file(&path) {
                     Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
                     _ => Ok(()),
                 },

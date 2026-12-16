@@ -29,7 +29,9 @@ mod websocket;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use web_time::Instant;
 
 use anyhow::{Context as _, Result, anyhow};
 use conflux_core::{
@@ -337,7 +339,7 @@ impl Session {
         self.load_answers();
         self.load_rooms();
         self.load_avatars();
-        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        let mut tick = conflux_core::rt::time::interval(Duration::from_secs(5));
         loop {
             tokio::select! {
                 _ = tick.tick() => {
@@ -1286,7 +1288,7 @@ impl Session {
         };
         let http = self.http.clone();
         let done = self.internal_tx.clone();
-        tokio::spawn(async move {
+        conflux_core::rt::spawn(async move {
             let headers: Vec<(&'static str, String)> = slot
                 .put
                 .headers
@@ -1294,7 +1296,9 @@ impl Session {
                 .map(|h| (h.name.as_str(), h.value.clone()))
                 .collect();
             let result = async {
-                let body = tokio::fs::read(&upload.file.path).await?;
+                let path = upload.file.path.clone();
+                let body =
+                    conflux_core::rt::spawn_blocking(move || conflux_core::fs::read(path)).await?;
                 if upload.encrypt {
                     let (body, fragment) = conflux_omemo::payload::seal_file(&body);
                     media::upload(&http, &slot.put.url, &headers, body, ENCRYPTED_MIME).await?;
@@ -1541,9 +1545,13 @@ impl Session {
         }
         let http = self.http.clone();
         let events = self.ctx.events.clone();
-        tokio::spawn(async move {
+        conflux_core::rt::spawn(async move {
             let result = match source {
-                MediaSource::Local(path) => tokio::fs::read(path).await.map_err(Into::into),
+                MediaSource::Local(path) => {
+                    conflux_core::rt::spawn_blocking(move || conflux_core::fs::read(path))
+                        .await
+                        .map_err(Into::into)
+                }
                 MediaSource::Url(url) => {
                     media::download(&http, &url, thumbnail.then_some(PREVIEW_LIMIT)).await
                 }
@@ -1562,12 +1570,12 @@ impl Session {
         let source = self.media_source(&conversation, &message_id);
         let http = self.http.clone();
         let events = self.ctx.events.clone();
-        tokio::spawn(async move {
+        conflux_core::rt::spawn(async move {
             let saved = async {
                 match source? {
                     MediaSource::Local(from) => {
                         conflux_core::media::save_attachment(&path, move |file| {
-                            let mut source = std::fs::File::open(from)?;
+                            let mut source = conflux_core::fs::open(from)?;
                             std::io::copy(&mut source, file)?;
                             Ok(())
                         })
@@ -2059,7 +2067,7 @@ impl Session {
                 }
                 let http = self.http.clone();
                 let events = self.ctx.events.clone();
-                tokio::spawn(async move {
+                conflux_core::rt::spawn(async move {
                     let result = preview::fetch(&http, &url).await;
                     events.send(BackendEvent::LinkPreview {
                         conversation,
@@ -2072,6 +2080,33 @@ impl Session {
             BackendCommand::VotePoll { .. }
             | BackendCommand::EndPoll { .. }
             | BackendCommand::ListSpaceRooms { .. } => {}
+            // Matrix account and room management, which the UI offers only
+            // for Matrix accounts.
+            BackendCommand::SetDisplayName(_)
+            | BackendCommand::SetPresence(_)
+            | BackendCommand::ListDevices
+            | BackendCommand::RenameDevice { .. }
+            | BackendCommand::SignOutDevices { .. }
+            | BackendCommand::SetIgnored { .. }
+            | BackendCommand::Report { .. }
+            | BackendCommand::SetPrivateReceipts(_)
+            | BackendCommand::SetMarkedUnread { .. }
+            | BackendCommand::SetTag { .. }
+            | BackendCommand::SetPinned { .. }
+            | BackendCommand::ListPublicRooms { .. }
+            | BackendCommand::SearchUsers(_)
+            | BackendCommand::Kick { .. }
+            | BackendCommand::Ban { .. }
+            | BackendCommand::Unban { .. }
+            | BackendCommand::SetPowerLevel { .. }
+            | BackendCommand::SetJoinRule { .. }
+            | BackendCommand::SetHistoryVisibility { .. }
+            | BackendCommand::SetPublished { .. }
+            | BackendCommand::AddAlias { .. }
+            | BackendCommand::RemoveAlias { .. }
+            | BackendCommand::SetMainAlias { .. }
+            | BackendCommand::UpgradeRoom(_)
+            | BackendCommand::OpenSuccessor(_) => {}
             BackendCommand::Pushed(_) => {
                 self.push.woken = true;
                 // Run for a push: what is not urgent may wait.
@@ -2200,7 +2235,9 @@ impl Session {
                 .await;
         }
 
-        let sent = tokio::time::timeout(SEND_TIMEOUT, self.client.send_stanza(stanza.into())).await;
+        let sent =
+            conflux_core::rt::time::timeout(SEND_TIMEOUT, self.client.send_stanza(stanza.into()))
+                .await;
         let state = match sent {
             Ok(Ok(_)) => {
                 self.pending.insert(id.clone(), to.clone());
@@ -2340,7 +2377,7 @@ impl Session {
     }
 
     async fn send(&mut self, stanza: Stanza) -> Result<()> {
-        tokio::time::timeout(SEND_TIMEOUT, self.client.send_stanza(stanza))
+        conflux_core::rt::time::timeout(SEND_TIMEOUT, self.client.send_stanza(stanza))
             .await
             .map_err(|_| anyhow!("timed out sending to server"))??;
         Ok(())
@@ -2366,9 +2403,14 @@ fn connect(
     Ok((client, attempts))
 }
 
+/// Sets what XMPP connections trust. The browser makes its own connections, and checks them itself.
+#[cfg(target_family = "wasm")]
+fn set_tls_config() {}
+
 /// Sets what XMPP connections trust, as reqwest does for HTTP: the
 /// certificate authorities the platform gives, where it gives them
 /// (Android), or else the platform's verifier. Once per process.
+#[cfg(not(target_family = "wasm"))]
 fn set_tls_config() {
     use tokio_xmpp::rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer};
     static SET: std::sync::Once = std::sync::Once::new();
@@ -2520,6 +2562,8 @@ mod tests {
             server: format!("127.0.0.1:{port}"),
             password: "secret".into(),
             browser: false,
+            register: false,
+            token: None,
         });
         let (_handle, ctx) =
             account_channels(AccountId::generate(Protocol::Xmpp), mode, tx, storage);

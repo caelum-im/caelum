@@ -17,10 +17,10 @@ use futures::{ready, Sink, SinkExt, Stream, StreamExt};
 
 use bytes::{Buf, BytesMut};
 
-use tokio::{
-    io::{AsyncBufRead, AsyncWrite},
-    time::Instant,
-};
+use tokio::io::{AsyncBufRead, AsyncWrite};
+
+// Conflux patch: timers that also run in the browser.
+use crate::rt::time::Instant;
 
 use xso::{
     exports::rxml::{
@@ -122,13 +122,13 @@ struct TimeoutState {
     // RawXmlStream, we really can't: box_stream for example needs it,
     // but also all the typestate around the initial stream setup needs
     // to be able to move the stream around.
-    deadline: Pin<Box<tokio::time::Sleep>>,
+    deadline: Pin<Box<crate::rt::time::Sleep>>,
 }
 
 impl TimeoutState {
     fn new(timeouts: Timeouts) -> Self {
         Self {
-            deadline: Box::pin(tokio::time::sleep(timeouts.data_to_soft())),
+            deadline: Box::pin(crate::rt::time::sleep(timeouts.data_to_soft())),
             level: TimeoutLevel::Soft,
             timeouts,
         }

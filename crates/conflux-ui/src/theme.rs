@@ -153,7 +153,18 @@ fn ui_font_family(cx: &App) -> Option<SharedString> {
         .map(SharedString::from)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+/// The browser has only the fonts the page loads (see conflux-web), and
+/// none for GPUI's system font.
+#[cfg(target_family = "wasm")]
+fn ui_font_family(cx: &App) -> Option<SharedString> {
+    let installed = cx.text_system().all_font_names();
+    ["Noto Sans"]
+        .into_iter()
+        .find(|family| installed.iter().any(|name| name == family))
+        .map(SharedString::from)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "freebsd", target_family = "wasm")))]
 fn ui_font_family(_: &App) -> Option<SharedString> {
     None
 }

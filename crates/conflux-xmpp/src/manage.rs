@@ -469,6 +469,7 @@ impl Session {
                 can_set_topic: room.joined && room.moderator,
                 can_invite: room.joined && (!room.members_only || room.is_admin()),
                 can_remove: false,
+                room: None,
             }
         } else if self.subscriptions.contains_key(jid) {
             ConversationDetails {
@@ -478,6 +479,7 @@ impl Session {
                 can_set_topic: false,
                 can_invite: false,
                 can_remove: true,
+                room: None,
             }
         } else {
             ConversationDetails {
@@ -487,6 +489,7 @@ impl Session {
                 can_set_topic: false,
                 can_invite: false,
                 can_remove: false,
+                room: None,
             }
         };
         self.ctx.events.send(BackendEvent::Details(details));

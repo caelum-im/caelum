@@ -40,7 +40,17 @@ streams reliably on any transport:
   when it no longer has the session; the parse error broke the stream,
   and each new connection tried to resume again.
 
+One more lets the crate run in the browser (`wasm32-unknown-unknown`),
+where Conflux connects over WebSocket or BOSH:
+
+- `rt.rs` gives the crate its tasks and timers: tokio's on native
+  platforms, and in the browser `wasm-bindgen-futures` tasks and
+  `wasmtimer` timers, as tokio has neither there. The stream code calls
+  `crate::rt` instead of `tokio::spawn` and `tokio::time`. tokio's `net`,
+  `time` and `rt-multi-thread` features, and the TCP and DNS connectors in
+  `connect/dns.rs`, are left out of browser builds.
+
 The changes touch `stanzastream/{mod,worker,connected,stream_management}.rs`,
-`stanzastream/negotiation.rs`, `client/worker.rs`, `xmlstream/{mod,xmpp,initiator}.rs`
-and `connect/tls_common.rs`. Drop the patch once upstream
+`stanzastream/negotiation.rs`, `client/{mod,worker}.rs`, `xmlstream/{mod,xmpp,initiator,common}.rs`,
+`connect/{tls_common,dns}.rs`, `lib.rs`, the new `rt.rs` and `Cargo.toml`. Drop the patch once upstream
 can do all of this.

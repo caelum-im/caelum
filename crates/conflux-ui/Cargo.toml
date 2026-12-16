@@ -23,6 +23,11 @@ emojis = "0.9"
 imagesize = "0.14"
 serde.workspace = true
 serde_json.workspace = true
+web-time.workspace = true
+
+# Local time in the browser comes from JavaScript's Date.
+[target.'cfg(target_family = "wasm")'.dependencies]
+chrono = { version = "0.4", default-features = false, features = ["wasmbind"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 # Finds the desktop's sans-serif font (see theme::ui_font_family).

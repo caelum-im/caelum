@@ -208,6 +208,8 @@ impl Conflux {
             server: server.address.clone(),
             password: PASSWORD.into(),
             browser: false,
+            register: false,
+            token: None,
         });
         Self::start(jid, id, mode, dir)
     }

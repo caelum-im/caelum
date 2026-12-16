@@ -241,10 +241,7 @@ pub fn search_results(query: &str) -> BackendEvent {
 /// in it, as the backend reports them when its details open.
 pub fn design_details() -> Vec<BackendEvent> {
     let conversation = ConversationId("!design:example.org".into());
-    let member = |id: &str, name: &str| conflux_core::Member {
-        id: id.into(),
-        name: name.into(),
-    };
+    let member = |id: &str, name: &str| conflux_core::Member::new(id, name);
     vec![
         BackendEvent::Details(conflux_core::ConversationDetails {
             conversation: conversation.clone(),

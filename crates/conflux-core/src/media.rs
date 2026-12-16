@@ -10,17 +10,26 @@ use crate::model::AttachmentKind;
 /// temporary file also makes saving a local upload over its source safe.
 pub async fn save_attachment(
     path: &Path,
-    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()> + Send + 'static,
+    write: impl FnOnce(&mut dyn std::io::Write) -> std::io::Result<()> + crate::rt::MaybeSend + 'static,
 ) -> Result<()> {
     let path = path.to_owned();
-    tokio::task::spawn_blocking(move || {
-        let dir = path.parent().unwrap_or_else(|| Path::new("."));
-        let mut file = tempfile::NamedTempFile::new_in(dir)?;
-        write(file.as_file_mut())?;
-        file.persist(path)?;
+    crate::rt::spawn_blocking(move || {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let dir = path.parent().unwrap_or_else(|| Path::new("."));
+            let mut file = tempfile::NamedTempFile::new_in(dir)?;
+            write(file.as_file_mut())?;
+            file.persist(path)?;
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let mut bytes = Vec::new();
+            write(&mut bytes)?;
+            crate::fs::write_atomic(&path, &bytes)?;
+        }
         anyhow::Ok(())
     })
-    .await?
+    .await
 }
 
 /// A file about to be uploaded.
@@ -38,9 +47,8 @@ pub struct LocalFile {
 
 impl LocalFile {
     pub fn read(path: &Path) -> Result<Self> {
-        let size = std::fs::metadata(path)
-            .with_context(|| format!("cannot read {}", path.display()))?
-            .len();
+        let size =
+            crate::fs::len(path).with_context(|| format!("cannot read {}", path.display()))?;
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -51,7 +59,7 @@ impl LocalFile {
             .to_owned();
         let kind = AttachmentKind::from_mime(&mime);
         let dimensions = (kind == AttachmentKind::Image)
-            .then(|| imagesize::size(path).ok())
+            .then(|| image_size(path))
             .flatten()
             .and_then(|s| Some((u32::try_from(s.width).ok()?, u32::try_from(s.height).ok()?)));
         Ok(Self {
@@ -62,6 +70,18 @@ impl LocalFile {
             kind,
             dimensions,
         })
+    }
+}
+
+/// An image's size from its header.
+fn image_size(path: &Path) -> Option<imagesize::ImageSize> {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        imagesize::size(path).ok()
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        imagesize::blob_size(&crate::fs::read(path).ok()?).ok()
     }
 }
 
@@ -94,7 +114,6 @@ mod tests {
 
     #[tokio::test]
     async fn failed_save_preserves_original() {
-        use std::io::Write;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("download");
         std::fs::write(&path, b"original").unwrap();

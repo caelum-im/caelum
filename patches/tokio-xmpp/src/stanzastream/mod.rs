@@ -165,7 +165,7 @@ impl StanzaStream {
                 let jid = jid.clone();
                 let server = server.clone();
                 let password = password.clone();
-                tokio::spawn(async move {
+                crate::rt::spawn(async move {
                     const MAX_DELAY: Duration = Duration::new(30, 0);
                     let mut delay = Duration::new(1, 0);
                     loop {
@@ -196,7 +196,7 @@ impl StanzaStream {
                                 // We don't care whether that works, though, we
                                 // just want to release the resources after a
                                 // defined amount of time.
-                                let _: Result<_, _> = tokio::time::timeout(
+                                let _: Result<_, _> = crate::rt::time::timeout(
                                     LOCAL_SHUTDOWN_TIMEOUT,
                                     <XmppStream as SinkExt<&Stanza>>::close(&mut conn.stream),
                                 )
@@ -206,7 +206,7 @@ impl StanzaStream {
                             Err(e) => {
                                 // TODO: auth errors should probably be fatal??
                                 log::error!("Failed to connect: {}. Retrying in {:?}.", e, delay);
-                                tokio::time::sleep(delay).await;
+                                crate::rt::time::sleep(delay).await;
                                 delay *= 2;
                                 if delay > MAX_DELAY {
                                     delay = MAX_DELAY;

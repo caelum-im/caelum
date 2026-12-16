@@ -2,6 +2,7 @@
 //! show one at a time, and the rooms a space lists, joined or not.
 use std::sync::Arc;
 
+use conflux_core::rt::JoinHandle;
 use conflux_core::{BackendEvent, ConversationId, EventSink, Space, SpaceChild};
 use futures_util::StreamExt as _;
 use matrix_sdk::RoomState;
@@ -9,7 +10,7 @@ use matrix_sdk::ruma::room::RoomType;
 use matrix_sdk::ruma::{OwnedRoomId, OwnedServerName};
 use matrix_sdk_ui::spaces::room_list::SpaceRoomListPaginationState;
 use matrix_sdk_ui::spaces::{SpaceFilter, SpaceRoom, SpaceService};
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::sync::mpsc;
 
 /// The spaces to filter the room list by.
 pub fn spaces(filters: &[SpaceFilter]) -> Vec<Space> {
@@ -38,6 +39,7 @@ fn child(room: &SpaceRoom) -> SpaceChild {
         members: room.num_joined_members,
         joined: room.state == Some(RoomState::Joined),
         space: room.room_type == Some(RoomType::Space),
+        alias: room.canonical_alias.as_ref().map(|a| a.to_string()),
     }
 }
 
@@ -71,7 +73,7 @@ impl Listing {
         let via: Via = Arc::default();
         let known = Arc::clone(&via);
         let id = space.clone();
-        let task = tokio::spawn(async move {
+        let task = conflux_core::rt::spawn(async move {
             let (_, mut updates) = list.subscribe_to_room_updates().await;
             loop {
                 let error = tokio::select! {

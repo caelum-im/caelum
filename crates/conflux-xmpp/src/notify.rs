@@ -45,7 +45,7 @@ impl Session {
     pub(crate) fn load_answers(&mut self) {
         if let Some(bytes) = self
             .answers_path()
-            .and_then(|path| std::fs::read(path).ok())
+            .and_then(|path| conflux_core::fs::read(path).ok())
             && let Ok(targets) = serde_json::from_slice(&bytes)
         {
             self.answers.targets = targets;
@@ -64,8 +64,8 @@ impl Session {
             let partial = path.with_extension("partial");
             if let Err(e) = serde_json::to_vec(&self.answers.targets)
                 .map_err(std::io::Error::other)
-                .and_then(|bytes| std::fs::write(&partial, bytes))
-                .and_then(|()| std::fs::rename(partial, path))
+                .and_then(|bytes| conflux_core::fs::write(&partial, bytes))
+                .and_then(|()| conflux_core::fs::rename(partial, path))
             {
                 log::warn!("saving notification targets: {e}");
             }
@@ -137,7 +137,7 @@ impl Session {
     pub(crate) fn load_notify_levels(&mut self) {
         let saved: BTreeMap<String, NotifyLevel> = self
             .notify_path()
-            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|p| conflux_core::fs::read(p).ok())
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
         self.notify_levels = saved
@@ -155,7 +155,7 @@ impl Session {
         if let Some(path) = self.notify_path()
             && let Err(e) = serde_json::to_vec(&saved)
                 .map_err(anyhow::Error::from)
-                .and_then(|b| std::fs::write(path, b).map_err(Into::into))
+                .and_then(|b| conflux_core::fs::write(path, b).map_err(Into::into))
         {
             log::error!("saving notification settings: {e:#}");
         }

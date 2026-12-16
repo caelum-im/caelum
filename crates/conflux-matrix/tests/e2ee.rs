@@ -1,6 +1,6 @@
 //! Recovery, device verification, history, reactions, replies, threads,
-//! typing, read receipts, invitations, direct chats and notifications
-//! against a real homeserver.
+//! typing, read receipts, invitations, direct chats, room list previews and
+//! notifications against a real homeserver.
 //!
 //! These tests need a homeserver with open registration, so they are ignored
 //! by default. Run them against one with
@@ -218,6 +218,8 @@ impl Conflux {
             server: hs.into(),
             password: PASSWORD.into(),
             browser: false,
+            register: false,
+            token: None,
         });
         let (handle, mut ctx) =
             account_channels(AccountId::generate(Protocol::Matrix), mode, tx, storage);
@@ -1122,6 +1124,78 @@ async fn edit_and_delete_own_messages() {
     })
     .await
     .expect("the message was never redacted on the server");
+}
+
+/// Waits until the room list shows `id` with the time of its latest event
+/// and a line about it naming `who` and ending with `ending`. People go by
+/// display name, or by user ID on servers that set none.
+async fn expect_preview(conflux: &Conflux, id: &ConversationId, who: &str, ending: &str) {
+    conflux
+        .expect(
+            &format!("a preview naming {who}, ending {ending:?}"),
+            |e| match e {
+                BackendEvent::ConversationsReset(list) => list
+                    .iter()
+                    .find(|c| &c.id == id)
+                    .filter(|c| c.last_activity_ms.is_some())
+                    .and_then(|c| c.last_message.as_deref())
+                    .filter(|m| m.contains(who) && m.ends_with(ending))
+                    .map(|_| ()),
+                _ => None,
+            },
+        )
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs CONFLUX_TEST_HOMESERVER"]
+async fn the_room_list_shows_each_rooms_latest_message() {
+    let hs = homeserver();
+    let me = unique("me");
+    let friend = unique("friend");
+    register(&hs, &me).await;
+    register(&hs, &friend).await;
+    let other = OtherDevice::sign_in(&hs, &friend).await;
+    let my_id = format!("@{me}:{}", other.client.user_id().unwrap().server_name());
+    let mut create = create_room::v3::Request::new();
+    create.invite = vec![my_id.as_str().try_into().unwrap()];
+    let room = other.client.create_room(create).await.unwrap();
+    let id = ConversationId(room.room_id().to_string());
+
+    let conflux = Conflux::sign_in(&hs, &me);
+    conflux.handle.send(BackendCommand::Join(id.0.clone()));
+    expect_preview(&conflux, &id, &me, " joined").await;
+
+    // A group room names who wrote it.
+    room.send(RoomMessageEventContent::text_plain("hello there"))
+        .await
+        .unwrap();
+    expect_preview(&conflux, &id, &friend, ": hello there").await;
+
+    conflux
+        .handle
+        .send(BackendCommand::OpenConversation(id.clone()));
+    conflux.handle.send(BackendCommand::SendText {
+        conversation: id.clone(),
+        body: "hi back".into(),
+        reply_to: None,
+        mentions: Vec::new(),
+        thread: None,
+    });
+    let mine = expect_timeline(&conflux, "the message, sent", &id, |messages| {
+        let m = messages.iter().find(|m| m.body == "hi back")?;
+        (m.state == MessageState::Sent).then(|| m.id.clone())
+    })
+    .await;
+    expect_preview(&conflux, &id, &me, ": hi back").await;
+
+    conflux.handle.send(BackendCommand::EditMessage {
+        conversation: id.clone(),
+        message_id: mine,
+        body: "hi back, edited".into(),
+    });
+    expect_preview(&conflux, &id, &me, ": hi back, edited").await;
+    conflux.stop().await;
 }
 
 /// Waits until a message in the room's recent history matches.
@@ -2755,5 +2829,775 @@ async fn pushes_name_what_notified_while_away() {
     alice_conflux.handle.send(BackendCommand::SetPush(None));
     assert_eq!(expect_pusher(&alice_other, None).await, None);
     alice_conflux.stop().await;
+    bob_conflux.stop().await;
+}
+
+impl Conflux {
+    /// Creates `user`'s account on `hs` from Conflux's sign-in form.
+    fn register_new(hs: &str, user: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path(), false).unwrap();
+        let (tx, events) = async_channel::unbounded();
+        let mode = StartMode::Login(LoginRequest {
+            protocol: Protocol::Matrix,
+            user: user.into(),
+            server: hs.into(),
+            password: PASSWORD.into(),
+            browser: false,
+            register: true,
+            token: None,
+        });
+        let (handle, ctx) =
+            account_channels(AccountId::generate(Protocol::Matrix), mode, tx, storage);
+        let task = tokio::spawn(conflux_matrix::run(ctx));
+        Self {
+            events,
+            handle,
+            task,
+            _dir: dir,
+        }
+    }
+
+    async fn ready(&self, what: &str) -> ConversationId {
+        self.expect(what, |e| match e {
+            BackendEvent::ConversationReady(id) => Some(id.clone()),
+            _ => None,
+        })
+        .await
+    }
+
+    async fn members(
+        &self,
+        what: &str,
+        room: &ConversationId,
+        want: impl Fn(&[conflux_core::Member]) -> bool,
+    ) {
+        self.expect(what, |e| match e {
+            BackendEvent::Members {
+                conversation,
+                members,
+            } if conversation == room && want(members) => Some(()),
+            _ => None,
+        })
+        .await
+    }
+
+    async fn done(&self, what: &str) {
+        self.expect(what, |e| match e {
+            BackendEvent::Done(_) => Some(()),
+            _ => None,
+        })
+        .await
+    }
+}
+
+fn room_settings(
+    want: impl Fn(&conflux_core::RoomSettings) -> bool,
+) -> impl Fn(&conflux_core::ConversationDetails) -> bool {
+    move |d| d.room.as_ref().is_some_and(&want)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs CONFLUX_TEST_HOMESERVER"]
+async fn registering_creates_the_account_and_signs_in() {
+    let hs = homeserver();
+    let user = unique("newcomer");
+    let conflux = Conflux::register_new(&hs, &user);
+    let id = conflux
+        .expect("signed in", |e| match e {
+            BackendEvent::LoggedIn { user_id } => Some(user_id.clone()),
+            _ => None,
+        })
+        .await;
+    assert!(id.starts_with(&format!("@{user}:")), "{id}");
+    conflux.stop().await;
+
+    // The name is someone's now.
+    let again = Conflux::register_new(&hs, &user);
+    let reason = again
+        .expect("the refusal", |e| match e {
+            BackendEvent::LoginFailed(reason) => Some(reason.clone()),
+            _ => None,
+        })
+        .await;
+    assert!(reason.contains("taken"), "{reason}");
+    // The account signs in like any other.
+    Conflux::sign_in(&hs, &user)
+        .expect("signed in with the password", |e| match e {
+            BackendEvent::LoggedIn { .. } => Some(()),
+            _ => None,
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs CONFLUX_TEST_HOMESERVER"]
+async fn rooms_are_filed_marked_unread_and_pinned() {
+    use conflux_core::ConversationTag;
+    let hs = homeserver();
+    let alice = unique("alice");
+    register(&hs, &alice).await;
+    let conflux = Conflux::sign_in(&hs, &alice);
+    conflux.handle.send(BackendCommand::CreateRoom {
+        name: "Notes".into(),
+        private: false,
+        invite: Vec::new(),
+    });
+    let room = conflux.ready("the new room").await;
+    expect_listed(&conflux, "the room", &room, Some(&|c| !c.favourite)).await;
+
+    let tag = |tag, on| BackendCommand::SetTag {
+        conversation: room.clone(),
+        tag,
+        on,
+    };
+    conflux.handle.send(tag(ConversationTag::Favourite, true));
+    expect_listed(&conflux, "a favourite", &room, Some(&|c| c.favourite)).await;
+    conflux
+        .handle
+        .send(tag(ConversationTag::User("Work".into()), true));
+    expect_listed(
+        &conflux,
+        "in Work",
+        &room,
+        Some(&|c| c.tags == ["Work"] && c.favourite),
+    )
+    .await;
+    // Low priority and favourite exclude each other.
+    conflux.handle.send(tag(ConversationTag::LowPriority, true));
+    expect_listed(
+        &conflux,
+        "low priority",
+        &room,
+        Some(&|c| c.low_priority && !c.favourite),
+    )
+    .await;
+    conflux
+        .handle
+        .send(tag(ConversationTag::User("Work".into()), false));
+    expect_listed(&conflux, "out of Work", &room, Some(&|c| c.tags.is_empty())).await;
+
+    conflux.handle.send(BackendCommand::SetMarkedUnread {
+        conversation: room.clone(),
+        unread: true,
+    });
+    expect_listed(&conflux, "marked unread", &room, Some(&|c| c.marked_unread)).await;
+    // Reading it clears the mark.
+    conflux
+        .handle
+        .send(BackendCommand::OpenConversation(room.clone()));
+    conflux.handle.send(BackendCommand::MarkRead(room.clone()));
+    expect_listed(&conflux, "read again", &room, Some(&|c| !c.marked_unread)).await;
+
+    conflux.handle.send(BackendCommand::SendText {
+        conversation: room.clone(),
+        body: "pin me".into(),
+        reply_to: None,
+        mentions: Vec::new(),
+        thread: None,
+    });
+    let event_id = expect_timeline(&conflux, "the sent message", &room, |messages| {
+        messages
+            .iter()
+            .find(|m| m.body == "pin me")
+            .and_then(|m| m.event_id.clone())
+    })
+    .await;
+    expect_details(
+        &conflux,
+        "the right to pin",
+        &room,
+        room_settings(|r| r.can_pin && r.pinned.is_empty()),
+    )
+    .await;
+    conflux.handle.send(BackendCommand::SetPinned {
+        conversation: room.clone(),
+        event_id: event_id.clone(),
+        pinned: true,
+    });
+    expect_details(
+        &conflux,
+        "pinned",
+        &room,
+        room_settings(|r| r.pinned == [event_id.clone()]),
+    )
+    .await;
+    conflux
+        .expect("the pinned message", |e| match e {
+            BackendEvent::Pinned {
+                conversation,
+                messages,
+            } if *conversation == room && messages.iter().any(|m| m.body == "pin me") => Some(()),
+            _ => None,
+        })
+        .await;
+    conflux.handle.send(BackendCommand::SetPinned {
+        conversation: room.clone(),
+        event_id,
+        pinned: false,
+    });
+    expect_details(
+        &conflux,
+        "unpinned",
+        &room,
+        room_settings(|r| r.pinned.is_empty()),
+    )
+    .await;
+    conflux.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs CONFLUX_TEST_HOMESERVER"]
+async fn moderators_manage_members_addresses_and_access() {
+    use conflux_core::{HistoryVisibility, JoinRule, Membership, ReportTarget};
+    let hs = homeserver();
+    let alice = unique("alice");
+    let bob = unique("bob");
+    for user in [&alice, &bob] {
+        register(&hs, user).await;
+    }
+    let server = hs_name(&hs).await;
+    let bob_id = format!("@{bob}:{server}");
+    let alice_id = format!("@{alice}:{server}");
+    let alice_conflux = Conflux::sign_in(&hs, &alice);
+    let bob_conflux = Conflux::sign_in(&hs, &bob);
+
+    alice_conflux.handle.send(BackendCommand::CreateRoom {
+        name: "Town square".into(),
+        private: false,
+        invite: Vec::new(),
+    });
+    let room = alice_conflux.ready("the new room").await;
+    alice_conflux
+        .handle
+        .send(BackendCommand::OpenConversation(room.clone()));
+    expect_details(
+        &alice_conflux,
+        "the owner's settings",
+        &room,
+        room_settings(|r| {
+            r.join_rule == JoinRule::Public
+                && r.can_change_aliases
+                && r.can_change_join_rule
+                && !r.encrypted
+                && r.can_encrypt
+                && r.can_kick(0)
+                && r.can_ban(0)
+        }),
+    )
+    .await;
+
+    // Addresses: the first is the main one.
+    let name = unique("town");
+    let main = format!("#{name}:{server}");
+    alice_conflux.handle.send(BackendCommand::AddAlias {
+        conversation: room.clone(),
+        alias: name.clone(),
+    });
+    expect_details(
+        &alice_conflux,
+        "the main address",
+        &room,
+        room_settings(|r| r.main_alias.as_deref() == Some(main.as_str())),
+    )
+    .await;
+    let second = format!("#{name}-2:{server}");
+    alice_conflux.handle.send(BackendCommand::AddAlias {
+        conversation: room.clone(),
+        alias: second.clone(),
+    });
+    expect_details(
+        &alice_conflux,
+        "another address",
+        &room,
+        room_settings(|r| r.alt_aliases == [second.clone()]),
+    )
+    .await;
+    alice_conflux.handle.send(BackendCommand::SetMainAlias {
+        conversation: room.clone(),
+        alias: second.clone(),
+    });
+    expect_details(
+        &alice_conflux,
+        "the other address made main",
+        &room,
+        room_settings(|r| {
+            r.main_alias.as_deref() == Some(second.as_str()) && r.alt_aliases == [main.clone()]
+        }),
+    )
+    .await;
+    alice_conflux.handle.send(BackendCommand::RemoveAlias {
+        conversation: room.clone(),
+        alias: main.clone(),
+    });
+    expect_details(
+        &alice_conflux,
+        "the first address removed",
+        &room,
+        room_settings(|r| r.alt_aliases.is_empty()),
+    )
+    .await;
+
+    // Listed in the directory, Bob finds it there and joins.
+    alice_conflux.handle.send(BackendCommand::SetPublished {
+        conversation: room.clone(),
+        published: true,
+    });
+    expect_details(
+        &alice_conflux,
+        "listed",
+        &room,
+        room_settings(|r| r.published == Some(true)),
+    )
+    .await;
+    bob_conflux.handle.send(BackendCommand::ListPublicRooms {
+        server: None,
+        query: name.clone(),
+        more: false,
+    });
+    let found = bob_conflux
+        .expect("the room in the directory", |e| match e {
+            BackendEvent::PublicRooms {
+                rooms, error: None, ..
+            } => rooms.iter().find(|r| r.id == room).cloned(),
+            BackendEvent::PublicRooms { error: Some(e), .. } => panic!("directory: {e}"),
+            _ => None,
+        })
+        .await;
+    assert_eq!(found.name, "Town square");
+    assert_eq!(found.alias.as_deref(), Some(second.as_str()));
+    bob_conflux
+        .handle
+        .send(BackendCommand::Join(found.alias.clone().unwrap()));
+    assert_eq!(bob_conflux.ready("joined").await, room);
+
+    // Bob is found in the user directory, now that they share a room.
+    alice_conflux
+        .handle
+        .send(BackendCommand::SearchUsers(bob.clone()));
+    alice_conflux
+        .expect("Bob in the user directory", |e| match e {
+            BackendEvent::UserMatches { users, .. } if users.iter().any(|u| u.id == bob_id) => {
+                Some(())
+            }
+            _ => None,
+        })
+        .await;
+
+    // Roles.
+    alice_conflux.handle.send(BackendCommand::SetPowerLevel {
+        conversation: room.clone(),
+        user: bob_id.clone(),
+        level: 50,
+    });
+    alice_conflux
+        .members("Bob a moderator", &room, |m| {
+            m.iter()
+                .any(|m| m.id == bob_id && m.power == 50 && m.role() == Some("Moderator"))
+        })
+        .await;
+    alice_conflux.handle.send(BackendCommand::SetPowerLevel {
+        conversation: room.clone(),
+        user: bob_id.clone(),
+        level: 0,
+    });
+    alice_conflux
+        .members("Bob a member again", &room, |m| {
+            m.iter().any(|m| m.id == bob_id && m.power == 0)
+        })
+        .await;
+
+    // Removing, banning and unbanning.
+    alice_conflux.handle.send(BackendCommand::Kick {
+        conversation: room.clone(),
+        user: bob_id.clone(),
+        reason: Some("Testing".into()),
+    });
+    alice_conflux
+        .members("Bob removed", &room, |m| !m.iter().any(|m| m.id == bob_id))
+        .await;
+    bob_conflux
+        .handle
+        .send(BackendCommand::Join(room.0.clone()));
+    bob_conflux.ready("joined again").await;
+    alice_conflux.handle.send(BackendCommand::Ban {
+        conversation: room.clone(),
+        user: bob_id.clone(),
+        reason: None,
+    });
+    alice_conflux
+        .members("Bob banned", &room, |m| {
+            m.iter()
+                .any(|m| m.id == bob_id && m.membership == Membership::Banned)
+        })
+        .await;
+    alice_conflux.handle.send(BackendCommand::Unban {
+        conversation: room.clone(),
+        user: bob_id.clone(),
+    });
+    alice_conflux
+        .members("Bob unbanned", &room, |m| !m.iter().any(|m| m.id == bob_id))
+        .await;
+    bob_conflux
+        .handle
+        .send(BackendCommand::Join(room.0.clone()));
+    bob_conflux.ready("joined after the ban").await;
+
+    // Who may join and read.
+    alice_conflux.handle.send(BackendCommand::SetJoinRule {
+        conversation: room.clone(),
+        rule: JoinRule::Knock,
+    });
+    expect_details(
+        &alice_conflux,
+        "knocking",
+        &room,
+        room_settings(|r| r.join_rule == JoinRule::Knock),
+    )
+    .await;
+    alice_conflux
+        .handle
+        .send(BackendCommand::SetHistoryVisibility {
+            conversation: room.clone(),
+            visibility: HistoryVisibility::Joined,
+        });
+    expect_details(
+        &alice_conflux,
+        "history for members since they joined",
+        &room,
+        room_settings(|r| r.history == HistoryVisibility::Joined),
+    )
+    .await;
+    alice_conflux.handle.send(BackendCommand::SetEncryption {
+        conversation: room.clone(),
+        enabled: true,
+    });
+    expect_details(
+        &alice_conflux,
+        "encrypted",
+        &room,
+        room_settings(|r| r.encrypted && !r.can_encrypt),
+    )
+    .await;
+    alice_conflux.handle.send(BackendCommand::SetPublished {
+        conversation: room.clone(),
+        published: false,
+    });
+    expect_details(
+        &alice_conflux,
+        "unlisted",
+        &room,
+        room_settings(|r| r.published == Some(false)),
+    )
+    .await;
+
+    // Bob, a member without rights, may change none of it.
+    bob_conflux
+        .handle
+        .send(BackendCommand::OpenConversation(room.clone()));
+    expect_details(
+        &bob_conflux,
+        "a member's settings",
+        &room,
+        room_settings(|r| {
+            !r.can_change_aliases && !r.can_change_join_rule && !r.can_kick(0) && !r.can_pin
+        }),
+    )
+    .await;
+
+    // Reports.
+    bob_conflux.handle.send(BackendCommand::Report {
+        target: ReportTarget::Room(room.clone()),
+        reason: "Testing room reports".into(),
+    });
+    bob_conflux.done("the room reported").await;
+    bob_conflux.handle.send(BackendCommand::Report {
+        target: ReportTarget::User(alice_id.clone()),
+        reason: "Testing user reports".into(),
+    });
+    bob_conflux.done("the user reported").await;
+    alice_conflux.handle.send(BackendCommand::SendText {
+        conversation: room.clone(),
+        body: "report me".into(),
+        reply_to: None,
+        mentions: Vec::new(),
+        thread: None,
+    });
+    let event_id = expect_timeline(&bob_conflux, "Alice's message", &room, |messages| {
+        messages
+            .iter()
+            .find(|m| m.body == "report me")
+            .and_then(|m| m.event_id.clone())
+    })
+    .await;
+    bob_conflux.handle.send(BackendCommand::Report {
+        target: ReportTarget::Message {
+            conversation: room.clone(),
+            event_id,
+        },
+        reason: String::new(),
+    });
+    bob_conflux.done("the message reported").await;
+
+    alice_conflux.stop().await;
+    bob_conflux.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs CONFLUX_TEST_HOMESERVER"]
+async fn upgrading_a_room_points_its_members_to_the_new_one() {
+    let hs = homeserver();
+    let alice = unique("alice");
+    let bob = unique("bob");
+    for user in [&alice, &bob] {
+        register(&hs, user).await;
+    }
+    let server = hs_name(&hs).await;
+    let bob_id = format!("@{bob}:{server}");
+    // A room on an old version, made by another of Alice's clients.
+    let other = OtherDevice::sign_in(&hs, &alice).await.client;
+    let mut create = create_room::v3::Request::new();
+    create.name = Some("Old hall".into());
+    create.room_version = Some("9".try_into().unwrap());
+    create.invite = vec![bob_id.as_str().try_into().unwrap()];
+    let old = ConversationId(
+        other
+            .create_room(create)
+            .await
+            .unwrap()
+            .room_id()
+            .to_string(),
+    );
+
+    let alice_conflux = Conflux::sign_in(&hs, &alice);
+    let bob_conflux = Conflux::sign_in(&hs, &bob);
+    expect_listed(&alice_conflux, "the old room", &old, Some(&|_| true)).await;
+    expect_listed(
+        &bob_conflux,
+        "the invitation",
+        &old,
+        Some(&|c| c.invite.is_some()),
+    )
+    .await;
+    bob_conflux.handle.send(BackendCommand::AnswerInvite {
+        conversation: old.clone(),
+        accept: true,
+    });
+    bob_conflux.ready("joined").await;
+
+    alice_conflux
+        .handle
+        .send(BackendCommand::OpenConversation(old.clone()));
+    expect_details(
+        &alice_conflux,
+        "an upgradable room",
+        &old,
+        room_settings(|r| r.version == "9" && r.can_upgrade && r.successor.is_none()),
+    )
+    .await;
+    alice_conflux
+        .handle
+        .send(BackendCommand::UpgradeRoom(old.clone()));
+    let new = alice_conflux.ready("the new room").await;
+    assert_ne!(new, old);
+
+    // Bob is told, and follows.
+    bob_conflux
+        .handle
+        .send(BackendCommand::OpenConversation(old.clone()));
+    expect_details(
+        &bob_conflux,
+        "the successor",
+        &old,
+        room_settings(|r| r.successor.as_ref().is_some_and(|(id, _)| *id == new)),
+    )
+    .await;
+    bob_conflux
+        .handle
+        .send(BackendCommand::OpenSuccessor(old.clone()));
+    assert_eq!(bob_conflux.ready("in the new room").await, new);
+    bob_conflux
+        .handle
+        .send(BackendCommand::OpenConversation(new.clone()));
+    expect_details(
+        &bob_conflux,
+        "the predecessor",
+        &new,
+        room_settings(|r| r.predecessor.as_ref() == Some(&old)),
+    )
+    .await;
+    alice_conflux.stop().await;
+    bob_conflux.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs CONFLUX_TEST_HOMESERVER"]
+async fn account_settings_sessions_presence_and_ignoring() {
+    use conflux_core::{OwnPresence, Presence};
+    let hs = homeserver();
+    let alice = unique("alice");
+    let bob = unique("bob");
+    for user in [&alice, &bob] {
+        register(&hs, user).await;
+    }
+    let server = hs_name(&hs).await;
+    let bob_id = format!("@{bob}:{server}");
+    let other = OtherDevice::sign_in(&hs, &alice).await.client;
+    let other_device = other.device_id().unwrap().to_string();
+    let conflux = Conflux::sign_in(&hs, &alice);
+    conflux
+        .expect("signed in", |e| match e {
+            BackendEvent::LoggedIn { .. } => Some(()),
+            _ => None,
+        })
+        .await;
+
+    // Sessions: listed, renamed, signed out with the password.
+    conflux.handle.send(BackendCommand::ListDevices);
+    conflux
+        .expect("both sessions", |e| match e {
+            BackendEvent::Devices(Ok(devices)) => {
+                assert_eq!(devices.len(), 2, "{devices:?}");
+                assert!(devices[0].current, "this one comes first");
+                assert!(devices.iter().any(|d| d.id == other_device && !d.current));
+                Some(())
+            }
+            BackendEvent::Devices(Err(e)) => panic!("{e}"),
+            _ => None,
+        })
+        .await;
+    conflux.handle.send(BackendCommand::RenameDevice {
+        device: other_device.clone(),
+        name: "Old phone".into(),
+    });
+    conflux
+        .expect("renamed", |e| match e {
+            BackendEvent::Devices(Ok(devices)) => devices
+                .iter()
+                .any(|d| d.id == other_device && d.name.as_deref() == Some("Old phone"))
+                .then_some(()),
+            _ => None,
+        })
+        .await;
+    let sign_out = |password: Option<&str>| BackendCommand::SignOutDevices {
+        devices: vec![other_device.clone()],
+        password: password.map(str::to_owned),
+    };
+    conflux.handle.send(sign_out(None));
+    conflux
+        .expect("the password asked", |e| match e {
+            BackendEvent::SignOutNeeds(ResetAuth::Password { retry: false }) => Some(()),
+            _ => None,
+        })
+        .await;
+    conflux.handle.send(sign_out(Some("not the password")));
+    conflux
+        .expect("the password asked again", |e| match e {
+            BackendEvent::SignOutNeeds(ResetAuth::Password { retry: true }) => Some(()),
+            _ => None,
+        })
+        .await;
+    conflux.handle.send(sign_out(Some(PASSWORD)));
+    conflux
+        .expect("signed out", |e| match e {
+            BackendEvent::Devices(Ok(devices)) => {
+                (devices.len() == 1 && devices[0].current).then_some(())
+            }
+            _ => None,
+        })
+        .await;
+
+    // Profile and availability.
+    conflux
+        .handle
+        .send(BackendCommand::SetDisplayName("Alice Tester".into()));
+    conflux
+        .expect("the new name", |e| match e {
+            BackendEvent::OwnName(Some(name)) if name == "Alice Tester" => Some(()),
+            _ => None,
+        })
+        .await;
+    conflux
+        .handle
+        .send(BackendCommand::SetPrivateReceipts(true));
+    conflux
+        .expect("private receipts", |e| match e {
+            BackendEvent::PrivateReceipts(true) => Some(()),
+            _ => None,
+        })
+        .await;
+
+    // Bob sets a status; Alice sees it, and how available he is, in their
+    // direct chat. Synapse keeps a user's presence only while one of their
+    // clients uses classic /sync, which sliding sync is not: Bob's other
+    // client, syncing that way, keeps him online, and the most available
+    // of a person's devices is what others see.
+    let bob_conflux = Conflux::sign_in(&hs, &bob);
+    let _bob_other = OtherDevice::sign_in(&hs, &bob).await;
+    let away = OwnPresence {
+        presence: Presence::Away,
+        status: Some("At lunch".into()),
+    };
+    bob_conflux
+        .handle
+        .send(BackendCommand::SetPresence(away.clone()));
+    bob_conflux
+        .expect("away", |e| match e {
+            BackendEvent::OwnPresence(p) if *p == away => Some(()),
+            _ => None,
+        })
+        .await;
+    conflux
+        .handle
+        .send(BackendCommand::AddContact(bob_id.clone()));
+    let chat = conflux.ready("the direct chat").await;
+    // Synapse shows someone's presence to those who share a room with
+    // them, which an invitation is not.
+    expect_listed(
+        &bob_conflux,
+        "Alice's invitation",
+        &chat,
+        Some(&|c| c.invite.is_some()),
+    )
+    .await;
+    bob_conflux.handle.send(BackendCommand::AnswerInvite {
+        conversation: chat.clone(),
+        accept: true,
+    });
+    bob_conflux.ready("the chat with Alice").await;
+    // Opening the chat asks again.
+    conflux
+        .handle
+        .send(BackendCommand::OpenConversation(chat.clone()));
+    expect_listed(
+        &conflux,
+        "Bob's status",
+        &chat,
+        Some(&|c| c.presence == Some(Presence::Online) && c.status.as_deref() == Some("At lunch")),
+    )
+    .await;
+
+    // Ignoring.
+    conflux.handle.send(BackendCommand::SetIgnored {
+        user: bob_id.clone(),
+        ignored: true,
+    });
+    conflux
+        .expect("Bob ignored", |e| match e {
+            BackendEvent::IgnoredUsers(users) if *users == [bob_id.clone()] => Some(()),
+            _ => None,
+        })
+        .await;
+    conflux.handle.send(BackendCommand::SetIgnored {
+        user: bob_id.clone(),
+        ignored: false,
+    });
+    conflux
+        .expect("Bob no longer ignored", |e| match e {
+            BackendEvent::IgnoredUsers(users) if users.is_empty() => Some(()),
+            _ => None,
+        })
+        .await;
+    conflux.stop().await;
     bob_conflux.stop().await;
 }

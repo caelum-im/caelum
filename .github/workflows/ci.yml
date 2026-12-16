@@ -36,6 +36,23 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
 
+  web:
+    name: Web (clippy)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      # Clippy lints only the packages named, so each of Conflux's crates in
+      # the browser build is.
+      - run: >
+          cargo clippy --target wasm32-unknown-unknown --locked
+          -p conflux-web -p conflux-ui -p conflux-matrix -p conflux-xmpp -p conflux-core -p conflux-omemo
+          -- -D warnings
+
   windows:
     name: Windows (build)
     runs-on: windows-latest

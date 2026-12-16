@@ -7,6 +7,7 @@
 
 mod app;
 mod drafts;
+mod errors;
 mod icons;
 pub mod ime;
 mod keys;
@@ -15,6 +16,7 @@ mod mention;
 mod motion;
 mod rich;
 mod security;
+mod settings;
 mod state;
 mod theme;
 mod widgets;
@@ -168,7 +170,15 @@ pub struct PlatformHooks {
     pub open_file: Option<FileOpener>,
     /// Scans Matrix sign-in and device verification codes with the camera (Android).
     pub qr_scanner: Option<QrScanner>,
+    /// Lets the user pick a file to send, where GPUI's `prompt_for_paths`
+    /// cannot (the browser).
+    pub pick_file: Option<FilePicker>,
 }
+
+/// See [`PlatformHooks::pick_file`]. The receiver gets the picked file,
+/// copied where [`conflux_core::fs`] reads it, or an error for the user. It
+/// closes without either when the user picks nothing.
+pub type FilePicker = Arc<dyn Fn() -> async_channel::Receiver<Result<std::path::PathBuf, String>>>;
 
 #[derive(Clone)]
 pub struct BackHooks {

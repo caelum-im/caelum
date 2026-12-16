@@ -68,6 +68,8 @@ impl Conflux {
             server: server.into(),
             password: String::new(),
             browser: true,
+            register: false,
+            token: None,
         });
         Self::start(dir, AccountId::generate(Protocol::Matrix), mode)
     }

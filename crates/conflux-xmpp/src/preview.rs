@@ -25,7 +25,7 @@ async fn load(http: &reqwest::Client, url: &str) -> anyhow::Result<Option<LinkPr
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         anyhow::bail!("not a web address");
     }
-    let mut response = http
+    let response = http
         .get(url)
         .header(reqwest::header::ACCEPT, "text/html")
         .timeout(TIMEOUT)
@@ -41,15 +41,17 @@ async fn load(http: &reqwest::Client, url: &str) -> anyhow::Result<Option<LinkPr
         return Ok(None);
     }
     // The head is enough, and pages can be large.
+    let page_url = response.url().clone();
     let mut page = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
+    let mut body = crate::media::Chunks::new(response);
+    while let Some(chunk) = body.next().await? {
         page.extend_from_slice(&chunk);
         if page.len() >= HEAD_LIMIT {
             break;
         }
     }
     let page = String::from_utf8_lossy(&page);
-    let info = links::page_info(response.url().as_str(), &page);
+    let info = links::page_info(page_url.as_str(), &page);
     if info.is_empty() {
         return Ok(None);
     }
@@ -67,7 +69,7 @@ async fn load(http: &reqwest::Client, url: &str) -> anyhow::Result<Option<LinkPr
 }
 
 async fn image_bytes(http: &reqwest::Client, url: &str) -> anyhow::Result<Vec<u8>> {
-    let mut response = http
+    let response = http
         .get(url)
         .timeout(TIMEOUT)
         .send()
@@ -77,7 +79,8 @@ async fn image_bytes(http: &reqwest::Client, url: &str) -> anyhow::Result<Vec<u8
         anyhow::bail!("the picture is too large");
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
+    let mut body = crate::media::Chunks::new(response);
+    while let Some(chunk) = body.next().await? {
         bytes.extend_from_slice(&chunk);
         if bytes.len() as u64 > IMAGE_LIMIT {
             anyhow::bail!("the picture is too large");

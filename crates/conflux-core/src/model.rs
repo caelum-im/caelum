@@ -81,8 +81,8 @@ pub struct AccountId(pub String);
 impl AccountId {
     /// Creates a new unique id from the protocol and the current time.
     pub fn generate(protocol: Protocol) -> Self {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let nanos = web_time::SystemTime::now()
+            .duration_since(web_time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or_default();
         let prefix = match protocol {
@@ -101,7 +101,7 @@ impl fmt::Display for AccountId {
 
 /// Protocol-level identifier of a conversation: a Matrix room id or an XMPP
 /// bare JID (contact or MUC room).
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ConversationId(pub String);
 
 impl fmt::Display for ConversationId {
@@ -151,6 +151,19 @@ pub struct Conversation {
     /// Its picture, by the key `FetchAvatar` loads it with: the room's or
     /// the contact's.
     pub avatar: Option<String>,
+    /// The user marked it a favourite (Matrix `m.favourite` tag): listed
+    /// first.
+    pub favourite: bool,
+    /// The user marked it low priority (Matrix `m.lowpriority` tag):
+    /// listed last.
+    pub low_priority: bool,
+    /// The user's own groups it is in (Matrix `u.*` tags), by name.
+    pub tags: Vec<String>,
+    /// The user marked it unread to come back to it, whatever its unread
+    /// count says (Matrix `m.marked_unread`).
+    pub marked_unread: bool,
+    /// What the contact says about their availability, with `presence`.
+    pub status: Option<String>,
 }
 
 /// What in a conversation notifies the user. Matrix keeps it in the
@@ -316,13 +329,55 @@ pub enum IdentityTrust {
     Changed,
 }
 
-/// A member of a group conversation, as offered for mentioning.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A member of a group conversation, as offered for mentioning, or a
+/// person found in the user directory.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Member {
     /// Matrix user ID, or the occupant's address in an XMPP room.
     pub id: String,
     /// The name written for them: display name, or room nickname.
     pub name: String,
+    /// Their picture, as for [`Conversation::avatar`], when known.
+    pub avatar: Option<String>,
+    /// Their power level in the room (Matrix): 100 for administrators, 50
+    /// for moderators by default.
+    pub power: i64,
+    pub membership: Membership,
+}
+
+impl Member {
+    pub fn new(id: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            ..Default::default()
+        }
+    }
+
+    /// What their power level makes them, as people call it.
+    pub fn role(&self) -> Option<&'static str> {
+        match self.power {
+            OWNER_POWER => Some("Owner"),
+            p if p >= 100 => Some("Admin"),
+            p if p >= 50 => Some("Moderator"),
+            p if p > 0 => Some("Custom role"),
+            _ => None,
+        }
+    }
+}
+
+/// The power of a room's creators from Matrix room version 12 on, above
+/// any power level.
+pub const OWNER_POWER: i64 = i64::MAX;
+
+/// Where someone stands in a room.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Membership {
+    #[default]
+    Joined,
+    Invited,
+    /// Banned: cannot join again until unbanned.
+    Banned,
 }
 
 /// An invitation to a conversation.
@@ -353,8 +408,28 @@ impl Conversation {
             peer: None,
             notify: NotifyLevel::Default,
             avatar: None,
+            favourite: false,
+            low_priority: false,
+            tags: Vec::new(),
+            marked_unread: false,
+            status: None,
         }
     }
+
+    /// Whether the list shows it as having something to read: unread
+    /// messages, or marked unread by the user.
+    pub fn looks_unread(&self) -> bool {
+        self.unread > 0 || self.marked_unread
+    }
+}
+
+/// A way the user groups a conversation (Matrix room tags).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ConversationTag {
+    Favourite,
+    LowPriority,
+    /// One of the user's own groups, by name.
+    User(String),
 }
 
 /// Whether `text` holds every word of `query`, ignoring case: how message
@@ -379,8 +454,9 @@ pub struct Space {
     pub rooms: Vec<ConversationId>,
 }
 
-/// A room listed in a space, joined or not.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A room listed in a space or in a server's room directory, joined or
+/// not.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SpaceChild {
     pub id: ConversationId,
     pub name: String,
@@ -391,6 +467,8 @@ pub struct SpaceChild {
     pub joined: bool,
     /// It is a space itself.
     pub space: bool,
+    /// Its main address, such as `#room:example.org`, when it has one.
+    pub alias: Option<String>,
 }
 
 /// What a link points at, as a message shows it under its text.
@@ -786,15 +864,20 @@ pub struct LoginRequest {
     /// XMPP: optional host override; empty means SRV lookup on the JID domain.
     pub server: String,
     pub password: String,
-    /// Matrix: sign in on the homeserver's web page (OAuth 2.0, MSC3861)
-    /// instead of with the password.
+    /// Matrix: sign in on the homeserver's web page (OAuth 2.0, MSC3861,
+    /// or the older single sign-on) instead of with the password.
     pub browser: bool,
+    /// Matrix: create the account rather than sign in to it.
+    pub register: bool,
+    /// Matrix: the registration token a server that asks for one gave the
+    /// user.
+    pub token: Option<String>,
 }
 
 /// Returns the current time in milliseconds since the Unix epoch.
 pub fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or_default()
 }
@@ -859,7 +942,7 @@ pub struct DeviceKey {
 
 /// What the user can see and change about a conversation beyond its list
 /// entry, for its details panel. Sent while the conversation is open.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ConversationDetails {
     pub conversation: ConversationId,
     /// A room's topic (Matrix) or subject (XMPP).
@@ -871,6 +954,154 @@ pub struct ConversationDetails {
     pub can_invite: bool,
     /// A contact the user may remove from the roster (XMPP).
     pub can_remove: bool,
+    /// The settings of a Matrix room.
+    pub room: Option<RoomSettings>,
+}
+
+/// A Matrix room's settings and the user's rights in it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RoomSettings {
+    /// The address the room goes by (`m.room.canonical_alias`).
+    pub main_alias: Option<String>,
+    /// Its other published addresses.
+    pub alt_aliases: Vec<String>,
+    pub can_change_aliases: bool,
+    /// Listed in the homeserver's public room directory; `None` until known.
+    pub published: Option<bool>,
+    /// The user may list it in the directory or take it out.
+    pub can_publish: bool,
+    pub join_rule: JoinRule,
+    pub can_change_join_rule: bool,
+    pub history: HistoryVisibility,
+    pub can_change_history: bool,
+    pub encrypted: bool,
+    /// The user may turn on encryption, which cannot be turned off.
+    pub can_encrypt: bool,
+    /// Its room version.
+    pub version: String,
+    /// The user may replace it with an upgraded room.
+    pub can_upgrade: bool,
+    /// The room that replaced this one, with the reason given.
+    pub successor: Option<(ConversationId, Option<String>)>,
+    /// The room this one replaced.
+    pub predecessor: Option<ConversationId>,
+    /// Pinned messages, by event ID, in the order pinned.
+    pub pinned: Vec<String>,
+    pub can_pin: bool,
+    /// The user's own power level.
+    pub own_power: i64,
+    /// The power levels needed to remove someone, to ban them, and to
+    /// change power levels.
+    pub kick_power: i64,
+    pub ban_power: i64,
+    pub change_power: i64,
+}
+
+impl RoomSettings {
+    /// Whether the user may remove a member with `power`: rights to kick,
+    /// and more power than them.
+    pub fn can_kick(&self, power: i64) -> bool {
+        self.own_power >= self.kick_power && power < self.own_power
+    }
+
+    pub fn can_ban(&self, power: i64) -> bool {
+        self.own_power >= self.ban_power && power < self.own_power
+    }
+
+    /// Whether the user may change the power of someone with `power`: no
+    /// one above or level with them, but the user themself.
+    pub fn can_change_power_of(&self, power: i64, own: bool) -> bool {
+        self.own_power >= self.change_power && (own || power < self.own_power)
+    }
+}
+
+/// Who may join a room.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum JoinRule {
+    /// Only people invited.
+    #[default]
+    Invite,
+    /// Anyone who knows its address.
+    Public,
+    /// Anyone may ask to join; members let them in.
+    Knock,
+    /// Members of certain spaces, or people invited.
+    Restricted,
+    /// A rule Conflux does not know.
+    Other,
+}
+
+impl JoinRule {
+    pub fn label(self) -> &'static str {
+        match self {
+            JoinRule::Invite => "Only people invited",
+            JoinRule::Public => "Anyone",
+            JoinRule::Knock => "Anyone can ask to join",
+            JoinRule::Restricted => "Members of its spaces",
+            JoinRule::Other => "Custom",
+        }
+    }
+}
+
+/// Who may read a room's messages from before they joined.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HistoryVisibility {
+    /// Anyone, members or not.
+    WorldReadable,
+    /// Members, all of its history.
+    #[default]
+    Shared,
+    /// Members, from when they were invited.
+    Invited,
+    /// Members, from when they joined.
+    Joined,
+}
+
+impl HistoryVisibility {
+    pub fn label(self) -> &'static str {
+        match self {
+            HistoryVisibility::WorldReadable => "Anyone, even people who did not join",
+            HistoryVisibility::Shared => "Members, since the room was made",
+            HistoryVisibility::Invited => "Members, since they were invited",
+            HistoryVisibility::Joined => "Members, since they joined",
+        }
+    }
+}
+
+/// One of the account's sessions: a device signed in to it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Device {
+    pub id: String,
+    /// The name it shows to the user (and, on Matrix, to others).
+    pub name: Option<String>,
+    /// When it was last active, in milliseconds since the Unix epoch.
+    pub last_seen_ms: Option<i64>,
+    /// The address it was last active from.
+    pub last_seen_ip: Option<String>,
+    /// It is this device.
+    pub current: bool,
+    /// The account's identity vouches for it: `None` when unknown.
+    pub verified: Option<bool>,
+}
+
+/// What to report to the homeserver's administrators.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReportTarget {
+    Message {
+        conversation: ConversationId,
+        /// The Matrix event ID.
+        event_id: String,
+    },
+    Room(ConversationId),
+    /// A user, by address.
+    User(String),
+}
+
+/// The user's own availability as they set it (Matrix presence).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnPresence {
+    pub presence: Presence,
+    pub status: Option<String>,
 }
 
 /// End-to-end encryption of one conversation, for the security panel.
@@ -993,10 +1224,7 @@ mod tests {
 
     #[test]
     fn members_matching_the_start_of_their_name_come_first() {
-        let member = |id: &str, name: &str| Member {
-            id: id.into(),
-            name: name.into(),
-        };
+        let member = |id: &str, name: &str| Member::new(id, name);
         let members = vec![
             member("@zed:example.org", "Zed Annex"),
             member("@bob:example.org", "Bob"),

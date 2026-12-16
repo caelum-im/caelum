@@ -88,6 +88,11 @@ modules:
   mod_http_upload:
     put_url: https://localhost:5443/upload
     max_size: 104857600
+    # Conflux in a browser uploads from another origin.
+    custom_headers:
+      "Access-Control-Allow-Origin": "*"
+      "Access-Control-Allow-Methods": "GET, HEAD, PUT, OPTIONS"
+      "Access-Control-Allow-Headers": "Content-Type"
   mod_mam:
     assume_mam_usage: true
     default: always

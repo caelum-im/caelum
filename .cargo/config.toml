@@ -1,0 +1,5 @@
+# The browser build: wasm's default 1 MiB stack is too small for matrix-sdk's
+# futures, above all in debug builds, and overflowing it corrupts memory
+# rather than failing cleanly.
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "link-arg=-zstack-size=8388608"]

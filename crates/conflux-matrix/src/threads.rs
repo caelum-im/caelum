@@ -2,6 +2,7 @@
 //! separately for each thread, even when no timeline is open.
 use std::collections::{HashMap, HashSet};
 
+use conflux_core::rt::JoinHandle;
 use conflux_core::{BackendEvent, Conversation, ConversationId, EventSink};
 use futures_util::{
     StreamExt as _,
@@ -12,7 +13,7 @@ use matrix_sdk::{
     ruma::{OwnedEventId, OwnedRoomId, RoomId},
 };
 use matrix_sdk_ui::timeline::thread_list_service::{ThreadListPaginationState, ThreadListService};
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::sync::mpsc;
 
 use crate::convert;
 
@@ -33,7 +34,7 @@ impl List {
         let conversation = ConversationId(room.room_id().to_string());
         let id = conversation.clone();
         let (pages, mut requests) = mpsc::channel(1);
-        let task = tokio::spawn(async move {
+        let task = conflux_core::rt::spawn(async move {
             let service = ThreadListService::new(room);
             let (_, mut updates) = service.subscribe_to_items_updates();
             loop {

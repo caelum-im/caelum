@@ -9,10 +9,10 @@ use async_channel::Sender;
 use conflux_core::{
     AccountHandle, AccountId, AttachmentKind, BackendCommand, BackendEvent, BackendTask,
     Conversation, ConversationDetails, ConversationId, ConversationList, ConversationSecurity,
-    EncryptionStatus, IdentityChange, KeyTrust, LinkPreviewResult, LoginRequest, Member, Message,
-    MessageKind, MessageState, Notification, NotifyLevel, Protocol, PushEndpoint, ResetAuth,
-    Runtime, Space, SpaceChild, StartMode, Storage, Timeline, Timelines, VerificationPeer,
-    VerificationStage, account_channels,
+    Device, EncryptionStatus, IdentityChange, KeyTrust, LinkPreviewResult, LoginRequest, Member,
+    Message, MessageKind, MessageState, Notification, NotifyLevel, OwnPresence, Protocol,
+    PushEndpoint, ResetAuth, Runtime, Space, SpaceChild, StartMode, Storage, Timeline, Timelines,
+    VerificationPeer, VerificationStage, account_channels,
 };
 use gpui::{Context, EventEmitter, ImageFormat, Task};
 
@@ -86,6 +86,21 @@ pub struct Account {
     pub avatars: HashMap<String, Avatar>,
     /// The spaces the user joined (Matrix).
     pub spaces: Vec<Space>,
+    /// The account's sessions, once listed, or why they could not be.
+    pub devices: Option<Result<Vec<Device>, String>>,
+    /// Signing other sessions out waits for this.
+    pub sign_out_needs: Option<ResetAuth>,
+    /// The people whose messages the user does not see (Matrix).
+    pub ignored: Vec<String>,
+    /// The availability the user set, once known (Matrix).
+    pub presence: Option<OwnPresence>,
+    /// Read receipts go only to the user's own devices (Matrix).
+    pub private_receipts: bool,
+    /// The pinned messages of open rooms (Matrix).
+    pub pinned: HashMap<ConversationId, Vec<Message>>,
+    /// The last people found in the user directory: for what, who, and any
+    /// error.
+    pub user_matches: Option<(String, Vec<Member>, Option<String>)>,
     handle: AccountHandle,
     /// The backend task; `None` for demo accounts, or once shutdown took it.
     task: Option<BackendTask>,
@@ -131,6 +146,30 @@ pub struct SpaceRooms {
     pub loading: bool,
     pub more: bool,
     pub error: Option<String>,
+}
+
+/// A server's public room directory, as the user browses it.
+pub struct Directory {
+    /// Whose directory: `None` for the account's own server.
+    pub server: Option<String>,
+    pub query: String,
+    pub rooms: Vec<SpaceChild>,
+    pub loading: bool,
+    pub more: bool,
+    pub error: Option<String>,
+}
+
+/// Which conversations the list shows, beyond a space.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ListFilter {
+    #[default]
+    All,
+    Favourites,
+    /// Those with unread messages, or marked unread.
+    Unread,
+    /// One of the user's own groups.
+    Tag(String),
+    LowPriority,
 }
 
 /// A search of the open conversation.
@@ -278,6 +317,10 @@ pub struct ChatState {
     pub space_rooms: Option<SpaceRooms>,
     /// The search of the open conversation, while it shows.
     pub search: Option<Search>,
+    /// The public room directory, while the user browses it.
+    pub directory: Option<Directory>,
+    /// Which conversations the list shows.
+    pub list_filter: ListFilter,
     /// What links show, by account, conversation and link.
     link_previews: HashMap<(AccountId, ConversationId, String), LinkPreview>,
     /// Recent emojis and the skin tone, kept on this device.
@@ -331,11 +374,11 @@ impl ChatState {
             }
         });
         let drafts = crate::drafts::Drafts::load(storage.root().join("drafts.json"));
-        let emoji_prefs = std::fs::read(storage.root().join("emoji.json"))
+        let emoji_prefs = conflux_core::fs::read(storage.root().join("emoji.json"))
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
-        let display = std::fs::read(storage.root().join("display.json"))
+        let display = conflux_core::fs::read(storage.root().join("display.json"))
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
@@ -361,6 +404,8 @@ impl ChatState {
             space: None,
             space_rooms: None,
             search: None,
+            directory: None,
+            list_filter: ListFilter::All,
             link_previews: HashMap::new(),
             emoji_prefs,
             _pump: pump,
@@ -375,7 +420,7 @@ impl ChatState {
         }
         state.active_account = state.accounts.first().map(|a| a.id.clone());
         // Files left from saves the app did not finish.
-        let _ = std::fs::remove_dir_all(state.staging_dir());
+        let _ = conflux_core::fs::remove_dir_all(state.staging_dir());
         state
     }
 
@@ -420,7 +465,7 @@ impl ChatState {
     /// A new file to record a voice message into, with this extension.
     pub fn recording_path(&self, extension: &str) -> std::io::Result<PathBuf> {
         let dir = self.recordings_dir();
-        std::fs::create_dir_all(&dir)?;
+        conflux_core::fs::create_dir_all(&dir)?;
         // No spaces: XMPP servers put the name in the upload's URL.
         let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
         Ok(dir.join(format!("voice-message-{stamp}.{extension}")))
@@ -430,9 +475,9 @@ impl ChatState {
     /// user's downloads.
     pub fn staging_path(&self) -> std::io::Result<PathBuf> {
         let dir = self.staging_dir();
-        std::fs::create_dir_all(&dir)?;
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        conflux_core::fs::create_dir_all(&dir)?;
+        let stamp = web_time::SystemTime::now()
+            .duration_since(web_time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
         Ok(dir.join(stamp.to_string()))
@@ -528,6 +573,13 @@ impl ChatState {
             display_name: None,
             avatars: HashMap::new(),
             spaces: Vec::new(),
+            devices: None,
+            sign_out_needs: None,
+            ignored: Vec::new(),
+            presence: None,
+            private_receipts: false,
+            pinned: HashMap::new(),
+            user_matches: None,
             handle,
             task: Some(task),
         });
@@ -658,6 +710,8 @@ impl ChatState {
             self.active_account = Some(id);
             self.space = None;
             self.space_rooms = None;
+            self.directory = None;
+            self.list_filter = ListFilter::All;
             cx.notify();
         }
     }
@@ -670,15 +724,58 @@ impl ChatState {
             .space
             .as_ref()
             .and_then(|id| account?.spaces.iter().find(|s| &s.id == id));
-        let in_space = move |c: &&Conversation| space.is_none_or(|s| s.rooms.contains(&c.id));
+        let filter = self.list_filter.clone();
+        let shown = move |c: &&Conversation| {
+            space.is_none_or(|s| s.rooms.contains(&c.id))
+                && match &filter {
+                    ListFilter::All => true,
+                    ListFilter::Favourites => c.favourite,
+                    ListFilter::Unread => c.looks_unread() || c.invite.is_some(),
+                    ListFilter::Tag(tag) => c.tags.contains(tag),
+                    ListFilter::LowPriority => c.low_priority,
+                }
+        };
         let items = account.map_or(&[][..], |a| a.conversations.items());
-        // Invitations and contact requests wait for an answer at the top.
-        let request = |c: &&Conversation| c.invite.is_some() || c.contact_request;
-        items
-            .iter()
-            .filter(in_space)
-            .filter(request)
-            .chain(items.iter().filter(in_space).filter(move |c| !request(c)))
+        // Invitations and contact requests wait for an answer at the top,
+        // then favourites; low priority ones come last.
+        let rank = |c: &Conversation| {
+            if c.invite.is_some() || c.contact_request {
+                0
+            } else if c.favourite {
+                1
+            } else if c.low_priority {
+                3
+            } else {
+                2
+            }
+        };
+        let mut listed: Vec<&Conversation> = items.iter().filter(shown).collect();
+        // Stable: each rank keeps the list's own order.
+        listed.sort_by_key(|c| rank(c));
+        listed.into_iter()
+    }
+
+    /// Shows only the conversations `filter` picks.
+    pub fn set_list_filter(&mut self, filter: ListFilter, cx: &mut Context<Self>) {
+        self.list_filter = filter;
+        cx.notify();
+    }
+
+    /// The user's own groups, from all the active account's conversations.
+    pub fn tags(&self) -> Vec<String> {
+        let mut tags: Vec<String> = self
+            .active()
+            .map(|a| {
+                a.conversations
+                    .items()
+                    .iter()
+                    .flat_map(|c| c.tags.iter().cloned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        tags.sort();
+        tags.dedup();
+        tags
     }
 
     /// Shows only the conversations of `space`, or all with `None`.
@@ -834,6 +931,14 @@ impl ChatState {
         }
         if window_active && let Some(mut c) = account.conversations.get(&conversation).cloned() {
             c.unread = c.thread_unread.values().sum();
+            // Reading it answers the mark the user put on it.
+            if c.marked_unread {
+                c.marked_unread = false;
+                account.send(BackendCommand::SetMarkedUnread {
+                    conversation: conversation.clone(),
+                    unread: false,
+                });
+            }
             account.conversations.upsert(c);
         }
         // Unless the window has focus, the conversation is marked read
@@ -1070,7 +1175,7 @@ impl ChatState {
         let path = self.storage.root().join("display.json");
         if let Err(error) = serde_json::to_vec(&self.display)
             .map_err(std::io::Error::other)
-            .and_then(|bytes| std::fs::write(&path, bytes))
+            .and_then(|bytes| conflux_core::fs::write(&path, bytes))
         {
             log::warn!("could not save {}: {error}", path.display());
         }
@@ -1107,7 +1212,7 @@ impl ChatState {
         let path = self.storage.root().join("emoji.json");
         match serde_json::to_vec(&self.emoji_prefs) {
             Ok(bytes) => {
-                if let Err(e) = std::fs::write(&path, bytes) {
+                if let Err(e) = conflux_core::fs::write(&path, bytes) {
                     log::warn!("could not save {}: {e}", path.display());
                 }
             }
@@ -1320,6 +1425,126 @@ impl ChatState {
 
     pub fn remove_contact(&mut self) {
         self.send_to_open(BackendCommand::RemoveContact);
+    }
+
+    /// The open room's pinned messages, as far as they loaded.
+    pub fn open_pinned(&self) -> &[Message] {
+        self.active()
+            .zip(self.active_conversation.as_ref())
+            .and_then(|(account, id)| account.pinned.get(id))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Sends a command to the active account.
+    pub fn send_active(&self, command: BackendCommand) {
+        if let Some(account) = self.active() {
+            account.send(command);
+        }
+    }
+
+    /// Sends a command about the open conversation to its account.
+    pub fn send_open(&self, command: impl FnOnce(ConversationId) -> BackendCommand) {
+        self.send_to_open(command);
+    }
+
+    /// Lists the sessions of an account, afresh.
+    pub fn list_devices(&mut self, account: &AccountId, cx: &mut Context<Self>) {
+        if let Some(account) = self.account_mut(account) {
+            account.devices = None;
+            account.sign_out_needs = None;
+            account.send(BackendCommand::ListDevices);
+        }
+        cx.notify();
+    }
+
+    /// Forgets that signing sessions out waits for the password or the
+    /// browser.
+    pub fn cancel_sign_out(&mut self, account: &AccountId, cx: &mut Context<Self>) {
+        if let Some(account) = self.account_mut(account) {
+            account.sign_out_needs = None;
+        }
+        cx.notify();
+    }
+
+    /// Looks people up in the active account's user directory.
+    pub fn search_users(&mut self, query: String) {
+        let query = query.trim().to_owned();
+        let Some(account) = self.active_account.clone() else {
+            return;
+        };
+        let Some(account) = self.account_mut(&account) else {
+            return;
+        };
+        if account.protocol != Protocol::Matrix {
+            return;
+        }
+        if query.chars().count() < 2 {
+            account.user_matches = None;
+            return;
+        }
+        if account
+            .user_matches
+            .as_ref()
+            .is_some_and(|(asked, _, _)| asked == &query)
+        {
+            return;
+        }
+        account.send(BackendCommand::SearchUsers(query));
+    }
+
+    /// The people the user directory found for `query`.
+    pub fn user_matches(&self, query: &str) -> &[Member] {
+        match self.active().and_then(|a| a.user_matches.as_ref()) {
+            Some((asked, users, _)) if asked == query.trim() => users,
+            _ => &[],
+        }
+    }
+
+    /// Opens the public room directory of the account's server, or of
+    /// `server`, searching for `query`.
+    pub fn browse_directory(
+        &mut self,
+        server: Option<String>,
+        query: String,
+        cx: &mut Context<Self>,
+    ) {
+        let server = server
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let query = query.trim().to_owned();
+        self.send_active(BackendCommand::ListPublicRooms {
+            server: server.clone(),
+            query: query.clone(),
+            more: false,
+        });
+        self.directory = Some(Directory {
+            server,
+            query,
+            rooms: Vec::new(),
+            loading: true,
+            more: false,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    pub fn more_directory(&mut self, cx: &mut Context<Self>) {
+        let Some(directory) = self.directory.as_mut() else {
+            return;
+        };
+        directory.loading = true;
+        let command = BackendCommand::ListPublicRooms {
+            server: directory.server.clone(),
+            query: directory.query.clone(),
+            more: true,
+        };
+        self.send_active(command);
+        cx.notify();
+    }
+
+    pub fn close_directory(&mut self, cx: &mut Context<Self>) {
+        self.directory = None;
+        cx.notify();
     }
 
     pub fn open_security(&self) -> Option<&ConversationSecurity> {
@@ -1813,6 +2038,13 @@ impl ChatState {
             display_name: None,
             avatars: HashMap::new(),
             spaces: Vec::new(),
+            devices: None,
+            sign_out_needs: None,
+            ignored: Vec::new(),
+            presence: None,
+            private_receipts: false,
+            pinned: HashMap::new(),
+            user_matches: None,
             handle,
             task: None,
         });
@@ -2117,6 +2349,7 @@ impl ChatState {
                 conversation,
                 members,
             } => {
+                account.request_avatars(members.iter().filter_map(|m| m.avatar.as_ref()));
                 account.members.insert(conversation, members);
             }
             BackendEvent::LoggedOut => self.remove_account(&id, cx),
@@ -2208,6 +2441,48 @@ impl ChatState {
             }
             BackendEvent::Notify(notification) => self.notify(id, notification, cx),
             BackendEvent::PushKey(key) => cx.emit(ChatEvent::PushKey(id, key)),
+            BackendEvent::Pinned {
+                conversation,
+                messages,
+            } => {
+                account.pinned.insert(conversation, messages);
+            }
+            BackendEvent::PublicRooms {
+                server,
+                query,
+                rooms,
+                more,
+                error,
+            } => {
+                account.request_avatars(rooms.iter().filter_map(|r| r.avatar.as_ref()));
+                if let Some(directory) = self
+                    .directory
+                    .as_mut()
+                    .filter(|d| is_active && d.server == server && d.query == query)
+                {
+                    directory.rooms = rooms;
+                    directory.more = more;
+                    directory.error = error;
+                    directory.loading = false;
+                }
+            }
+            BackendEvent::UserMatches {
+                query,
+                users,
+                error,
+            } => {
+                account.request_avatars(users.iter().filter_map(|u| u.avatar.as_ref()));
+                account.user_matches = Some((query, users, error));
+            }
+            BackendEvent::Devices(devices) => {
+                account.devices = Some(devices);
+                account.sign_out_needs = None;
+            }
+            BackendEvent::SignOutNeeds(auth) => account.sign_out_needs = Some(auth),
+            BackendEvent::IgnoredUsers(users) => account.ignored = users,
+            BackendEvent::OwnPresence(presence) => account.presence = Some(presence),
+            BackendEvent::PrivateReceipts(private) => account.private_receipts = private,
+            BackendEvent::Done(text) => self.set_notice(text, cx),
         }
     }
 }
@@ -2794,6 +3069,7 @@ mod tests {
                 can_set_topic: true,
                 can_invite: true,
                 can_remove: false,
+                room: None,
             };
             chat.apply(id.clone(), BackendEvent::Details(details.clone()), cx);
             assert_eq!(chat.open_details(), None);
@@ -2876,10 +3152,7 @@ mod tests {
                 Ok(BackendCommand::FindMembers { conversation, query })
                     if conversation == room && query == "an"
             ));
-            let ann = Member {
-                id: "@ann:example.org".into(),
-                name: "Ann".into(),
-            };
+            let ann = Member::new("@ann:example.org", "Ann");
             let found = |conversation: &str, query: &str| BackendEvent::MemberMatches {
                 conversation: ConversationId(conversation.into()),
                 query: query.into(),
@@ -3021,6 +3294,7 @@ mod tests {
                 members: 3,
                 joined: false,
                 space: false,
+                alias: None,
             };
             chat.apply(
                 id.clone(),
@@ -3139,6 +3413,165 @@ mod tests {
                 Ok(BackendCommand::FetchLinkPreview { url: u, asked: true, .. }) if u == url
             ));
             assert!(matches!(chat.link_preview(url), Some(LinkPreview::Loading)));
+        });
+    }
+
+    fn room(id: &str, change: impl FnOnce(&mut Conversation)) -> BackendEvent {
+        let mut conversation = Conversation::new(id, id, conflux_core::ConversationKind::Group);
+        change(&mut conversation);
+        BackendEvent::ConversationUpserted(conversation)
+    }
+
+    #[gpui::test]
+    fn the_list_puts_favourites_first_and_low_priority_last_and_filters(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path(), false).unwrap();
+        let chat = cx.new(|cx| ChatState::new(storage, cx));
+        chat.update(cx, |chat, cx| {
+            chat.add_offline_account(
+                Protocol::Matrix,
+                "@me:example.org",
+                vec![
+                    room("!low:x", |c| c.low_priority = true),
+                    room("!plain:x", |_| {}),
+                    room("!fav:x", |c| {
+                        c.favourite = true;
+                        c.tags = vec!["Work".into()];
+                    }),
+                    room("!unread:x", |c| c.marked_unread = true),
+                ],
+                cx,
+            );
+            let ids = |chat: &ChatState| -> Vec<String> {
+                chat.listed().map(|c| c.id.0.clone()).collect()
+            };
+            let all = ids(chat);
+            assert_eq!(all.first().map(String::as_str), Some("!fav:x"));
+            assert_eq!(all.last().map(String::as_str), Some("!low:x"));
+            assert_eq!(all.len(), 4);
+            chat.set_list_filter(ListFilter::Unread, cx);
+            assert_eq!(ids(chat), ["!unread:x"]);
+            chat.set_list_filter(ListFilter::Favourites, cx);
+            assert_eq!(ids(chat), ["!fav:x"]);
+            chat.set_list_filter(ListFilter::Tag("Work".into()), cx);
+            assert_eq!(ids(chat), ["!fav:x"]);
+            chat.set_list_filter(ListFilter::LowPriority, cx);
+            assert_eq!(ids(chat), ["!low:x"]);
+            assert_eq!(chat.tags(), ["Work"]);
+        });
+    }
+
+    #[gpui::test]
+    fn opening_a_conversation_marked_unread_clears_the_mark(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path(), false).unwrap();
+        let chat = cx.new(|cx| ChatState::new(storage, cx));
+        chat.update(cx, |chat, cx| {
+            let id = ConversationId("!r:x".into());
+            let (account, commands) = chat.add_offline_account(
+                Protocol::Matrix,
+                "@me:example.org",
+                vec![room(&id.0, |c| c.marked_unread = true)],
+                cx,
+            );
+            chat.open_conversation(id.clone(), cx);
+            let sent: Vec<BackendCommand> = std::iter::from_fn(|| commands.try_recv().ok()).collect();
+            assert!(sent.iter().any(|c| matches!(
+                c,
+                BackendCommand::SetMarkedUnread { conversation, unread: false } if *conversation == id
+            )));
+            let listed = chat.account(&account).unwrap().conversations.get(&id).unwrap();
+            assert!(!listed.marked_unread);
+        });
+    }
+
+    #[gpui::test]
+    fn pins_directory_and_people_found_land_where_the_ui_reads_them(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path(), false).unwrap();
+        let chat = cx.new(|cx| ChatState::new(storage, cx));
+        chat.update(cx, |chat, cx| {
+            let id = ConversationId("!r:x".into());
+            let (account, commands) = chat.add_offline_account(
+                Protocol::Matrix,
+                "@me:example.org",
+                vec![room(&id.0, |_| {})],
+                cx,
+            );
+            chat.open_conversation(id.clone(), cx);
+            let mut pinned = Message::text("$p", "@a:x", "Pinned text", 0);
+            pinned.event_id = Some("$p".into());
+            chat.apply(
+                account.clone(),
+                BackendEvent::Pinned {
+                    conversation: id.clone(),
+                    messages: vec![pinned],
+                },
+                cx,
+            );
+            assert_eq!(chat.open_pinned().len(), 1);
+
+            while commands.try_recv().is_ok() {}
+            chat.browse_directory(Some(" ".into()), "garden ".into(), cx);
+            assert!(matches!(
+                commands.try_recv(),
+                Ok(BackendCommand::ListPublicRooms { server: None, query, more: false })
+                    if query == "garden"
+            ));
+            let found = SpaceChild {
+                id: ConversationId("!g:x".into()),
+                name: "Garden".into(),
+                members: 4,
+                alias: Some("#garden:x".into()),
+                ..Default::default()
+            };
+            chat.apply(
+                account.clone(),
+                BackendEvent::PublicRooms {
+                    server: None,
+                    query: "garden".into(),
+                    rooms: vec![found.clone()],
+                    more: true,
+                    error: None,
+                },
+                cx,
+            );
+            let directory = chat.directory.as_ref().unwrap();
+            assert_eq!(directory.rooms, [found]);
+            assert!(directory.more && !directory.loading);
+            // An answer to another search is not this one's.
+            chat.apply(
+                account.clone(),
+                BackendEvent::PublicRooms {
+                    server: None,
+                    query: "other".into(),
+                    rooms: Vec::new(),
+                    more: false,
+                    error: None,
+                },
+                cx,
+            );
+            assert_eq!(chat.directory.as_ref().unwrap().rooms.len(), 1);
+
+            chat.search_users("a".into());
+            assert!(commands.try_recv().is_err(), "one letter is too little");
+            chat.search_users("ali".into());
+            assert!(
+                matches!(commands.try_recv(), Ok(BackendCommand::SearchUsers(q)) if q == "ali")
+            );
+            chat.apply(
+                account.clone(),
+                BackendEvent::UserMatches {
+                    query: "ali".into(),
+                    users: vec![Member::new("@alice:x", "Alice")],
+                    error: None,
+                },
+                cx,
+            );
+            assert_eq!(chat.user_matches("ali").len(), 1);
+            assert!(chat.user_matches("alic").is_empty());
+            chat.search_users("ali".into());
+            assert!(commands.try_recv().is_err(), "asked already");
         });
     }
 }

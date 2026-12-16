@@ -148,6 +148,24 @@ impl ConfluxApp {
                 }),
             ));
         }
+        if protocol == Protocol::Matrix {
+            let panel = self.settings.clone();
+            let id = account.id.clone();
+            items.push(MenuItem::action(
+                "menu-settings",
+                Icon::Settings,
+                "Account settings",
+                self.menu_action(cx, move |_, window, cx| {
+                    panel.update(cx, |panel, cx| panel.open(&id, window, cx));
+                }),
+            ));
+            items.push(MenuItem::action(
+                "menu-directory",
+                Icon::BookOpen,
+                "Browse public rooms",
+                self.menu_action(cx, |this, window, cx| this.open_directory(window, cx)),
+            ));
+        }
         items.push(MenuItem::Separator);
         if !narrow {
             items.push(MenuItem::action(
@@ -316,6 +334,45 @@ impl ConfluxApp {
                 this.show_security = false;
             }),
         ));
+        if account.protocol == Protocol::Matrix && conversation.invite.is_none() {
+            let favourite = conversation.favourite;
+            items.push(MenuItem::action(
+                "menu-favourite",
+                if favourite { Icon::StarOff } else { Icon::Star },
+                if favourite {
+                    "Remove from favourites"
+                } else {
+                    "Add to favourites"
+                },
+                self.menu_action(cx, move |this, _, cx| {
+                    this.chat.update(cx, |chat, _| {
+                        chat.send_open(|conversation| conflux_core::BackendCommand::SetTag {
+                            conversation,
+                            tag: conflux_core::ConversationTag::Favourite,
+                            on: !favourite,
+                        })
+                    })
+                }),
+            ));
+            // Marking it unread is for later: the conversation closes, so
+            // reading it does not clear the mark at once.
+            items.push(MenuItem::action(
+                "menu-unread",
+                Icon::CircleDot,
+                "Mark as unread",
+                self.menu_action(cx, |this, window, cx| {
+                    this.chat.update(cx, |chat, _| {
+                        chat.send_open(|conversation| {
+                            conflux_core::BackendCommand::SetMarkedUnread {
+                                conversation,
+                                unread: true,
+                            }
+                        })
+                    });
+                    this.back(window, cx);
+                }),
+            ));
+        }
         let encrypted_panel = account.security.contains_key(&conversation.id);
         if encrypted_panel || conversation.peer.is_some() {
             items.push(MenuItem::action(

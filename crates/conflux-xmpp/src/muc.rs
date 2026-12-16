@@ -429,10 +429,7 @@ impl Session {
                 room.occupants
                     .keys()
                     .filter(|nick| **nick != room.nick)
-                    .map(|nick| Member {
-                        id: format!("{jid}/{nick}"),
-                        name: nick.clone(),
-                    })
+                    .map(|nick| Member::new(format!("{jid}/{nick}"), nick.clone()))
                     .collect()
             })
             .unwrap_or_default();
@@ -452,10 +449,7 @@ impl Session {
             .map(|(room, jid)| {
                 room.occupants
                     .keys()
-                    .map(|nick| Member {
-                        id: format!("{jid}/{nick}"),
-                        name: nick.clone(),
-                    })
+                    .map(|nick| Member::new(format!("{jid}/{nick}"), nick.clone()))
                     .collect()
             })
             .unwrap_or_default();
@@ -1153,7 +1147,7 @@ impl Session {
     pub(crate) fn load_rooms(&mut self) {
         let saved: Vec<SavedRoom> = self
             .rooms_path()
-            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|p| conflux_core::fs::read(p).ok())
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
         for saved in saved {
@@ -1182,7 +1176,7 @@ impl Session {
         if let Some(path) = self.rooms_path()
             && let Err(e) = serde_json::to_vec(&rooms)
                 .map_err(anyhow::Error::from)
-                .and_then(|b| std::fs::write(path, b).map_err(Into::into))
+                .and_then(|b| conflux_core::fs::write(path, b).map_err(Into::into))
         {
             log::error!("saving rooms: {e:#}");
         }

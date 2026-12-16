@@ -1583,7 +1583,12 @@ dependencies = [
  "anyhow",
  "async-channel",
  "dirs 6.0.0",
+ "futures-util",
+ "getrandom 0.2.17",
+ "getrandom 0.3.4",
+ "getrandom 0.4.4",
  "imagesize",
+ "js-sys",
  "keyring",
  "log",
  "mime_guess",
@@ -1591,6 +1596,12 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "uuid",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "wasmtimer",
+ "web-sys",
+ "web-time",
 ]
 
 [[package]]
@@ -1622,6 +1633,7 @@ dependencies = [
  "eyeball-im",
  "futures-util",
  "getrandom 0.3.4",
+ "js-sys",
  "log",
  "matrix-sdk",
  "matrix-sdk-common",
@@ -1636,6 +1648,10 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "web-time",
 ]
 
 [[package]]
@@ -1646,6 +1662,7 @@ dependencies = [
  "aes-gcm",
  "base64 0.22.1",
  "cbc 0.2.1",
+ "conflux-core",
  "curve25519-dalek",
  "getrandom 0.3.4",
  "hkdf 0.13.0",
@@ -1657,6 +1674,7 @@ dependencies = [
  "sha2 0.11.3",
  "tempfile",
  "thiserror 2.0.21",
+ "web-time",
  "x25519-dalek",
  "zeroize",
 ]
@@ -1683,6 +1701,25 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "web-time",
+]
+
+[[package]]
+name = "conflux-web"
+version = "0.1.0"
+dependencies = [
+ "async-channel",
+ "conflux-core",
+ "conflux-ui",
+ "console_error_panic_hook",
+ "futures-util",
+ "gpui-pre",
+ "gpui-pre-platform",
+ "js-sys",
+ "log",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]
@@ -1701,6 +1738,7 @@ dependencies = [
  "hickory-resolver",
  "http-body",
  "idna",
+ "js-sys",
  "log",
  "reqwest",
  "rustls-platform-verifier",
@@ -1713,6 +1751,10 @@ dependencies = [
  "tokio-tungstenite",
  "tokio-xmpp",
  "url",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "web-time",
  "xso",
 ]
 
@@ -3879,7 +3921,6 @@ dependencies = [
  "futures",
  "parking_lot",
  "rand 0.9.5",
- "wasm_thread",
  "web-time",
 ]
 
@@ -3942,7 +3983,6 @@ dependencies = [
  "uuid",
  "wasm-bindgen",
  "wasm-bindgen-futures",
- "wasm_thread",
  "web-sys",
  "web-time",
 ]
@@ -4870,10 +4910,12 @@ checksum = "9d5393684dfd5427b4d4082e58d89fcbf1d7ed781ccb099fa4abd2274a77c2ec"
 dependencies = [
  "jiff-core",
  "jiff-static",
+ "js-sys",
  "log",
  "portable-atomic",
  "portable-atomic-util",
  "serde_core",
+ "wasm-bindgen",
  "windows-link 0.2.1",
 ]
 
@@ -5717,6 +5759,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.4",
  "gloo-utils",
+ "growable-bloom-filter",
  "hkdf 0.13.0",
  "js-sys",
  "matrix-sdk-base",
@@ -10166,6 +10209,8 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-stream",
+ "wasm-bindgen-futures",
+ "wasmtimer",
  "xmpp-parsers",
  "xso",
 ]
@@ -10923,15 +10968,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "wasm_thread"
-version = "0.3.3"
+name = "wasmtimer"
+version = "0.4.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b7516db7f32decdadb1c3b8deb1b7d78b9df7606c5cc2f6241737c2ab3a0258e"
+checksum = "c62b7f338e4397a45d054c15a2b36a93d57cccdda7be11a7d7b045d47b5e70ce"
 dependencies = [
  "futures",
  "js-sys",
+ "parking_lot",
+ "pin-project-lite",
+ "slab",
  "wasm-bindgen",
- "web-sys",
 ]
 
 [[package]]

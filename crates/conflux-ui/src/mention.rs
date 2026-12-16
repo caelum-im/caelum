@@ -62,10 +62,7 @@ mod tests {
 
     #[test]
     fn only_names_left_in_the_text_stay_mentioned() {
-        let member = |id: &str, name: &str| Member {
-            id: id.into(),
-            name: name.into(),
-        };
+        let member = |id: &str, name: &str| Member::new(id, name);
         let ann = member("@ann:example.org", "Ann");
         let bob = member("@bob:example.org", "Bob");
         let kept = still_mentioned("Ann, see this", &[ann.clone(), bob, ann.clone()]);

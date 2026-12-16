@@ -30,13 +30,13 @@ pub async fn search(room: &Room, query: &str, own: &UserId) -> anyhow::Result<Ve
     if query.is_empty() {
         return Ok(Vec::new());
     }
-    let page = room.search(&query, LIMIT, None).await?;
     let cache = match room.client().event_cache() {
         Some(cache) => cache.room(room.room_id()).await.ok(),
         None => None,
     };
-    let mut messages = Vec::with_capacity(page.events.len());
-    for (_, event_id) in page.events {
+    let found = matching(room, cache.as_ref().map(|(cache, _)| cache), &query).await?;
+    let mut messages = Vec::with_capacity(found.len());
+    for event_id in found {
         // Only what this device holds: the index has nothing else.
         let found = match &cache {
             Some((cache, _)) => cache
@@ -77,6 +77,47 @@ pub async fn search(room: &Room, query: &str, own: &UserId) -> anyhow::Result<Ve
         messages.push(message);
     }
     Ok(messages)
+}
+
+/// The events the index finds for `query`, best first.
+#[cfg(not(target_family = "wasm"))]
+async fn matching(
+    room: &Room,
+    _cache: Option<&matrix_sdk::event_cache::RoomEventCache>,
+    query: &str,
+) -> anyhow::Result<Vec<matrix_sdk::ruma::OwnedEventId>> {
+    let page = room.search(query, LIMIT, None).await?;
+    Ok(page.events.into_iter().map(|(_, id)| id).collect())
+}
+
+/// The messages in memory whose text holds every word of `query`, newest
+/// first. The browser has no search index: its loaded messages are
+/// searched as they are.
+#[cfg(target_family = "wasm")]
+async fn matching(
+    _room: &Room,
+    cache: Option<&matrix_sdk::event_cache::RoomEventCache>,
+    query: &str,
+) -> anyhow::Result<Vec<matrix_sdk::ruma::OwnedEventId>> {
+    use crate::error::SdkResult as _;
+    let Some(cache) = cache else {
+        return Ok(Vec::new());
+    };
+    let words: Vec<&str> = query.split(' ').collect();
+    let events = cache.events().await.into_anyhow()?;
+    Ok(events
+        .iter()
+        .rev()
+        .filter_map(|event| {
+            let original = original(event.raw())?;
+            let body = original.content.msgtype.body().to_lowercase();
+            words
+                .iter()
+                .all(|word| body.contains(word))
+                .then_some(original.event_id)
+        })
+        .take(LIMIT)
+        .collect())
 }
 
 fn original(

@@ -140,7 +140,7 @@ pub async fn drive(request: VerificationRequest, events: EventSink, other: Strin
             }
         }
         let next = match wait {
-            Some(grace) => match tokio::time::timeout(grace, changes.next()).await {
+            Some(grace) => match conflux_core::rt::time::timeout(grace, changes.next()).await {
                 Ok(next) => next,
                 Err(_) => {
                     start_sas(&request).await;

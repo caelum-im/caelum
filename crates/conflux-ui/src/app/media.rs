@@ -9,7 +9,9 @@
 use std::collections::HashMap;
 use std::hash::{Hash as _, Hasher as _};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use web_time::Instant;
 
 use conflux_core::{
     AccountId, Attachment, ConversationId, Message, MessageState, WAVEFORM_MAX, format_duration,
@@ -97,20 +99,18 @@ pub(super) fn openable_mime(attachment: &Attachment) -> Option<String> {
 
 /// Deletes media and recordings older than [`KEPT`].
 pub(super) fn prune(dirs: &[PathBuf]) {
-    let now = std::time::SystemTime::now();
+    let now = web_time::SystemTime::now();
     for dir in dirs {
-        let Ok(entries) = std::fs::read_dir(dir) else {
+        let Ok(entries) = conflux_core::fs::read_dir(dir) else {
             continue;
         };
-        for entry in entries.flatten() {
+        for entry in entries {
             let old = entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .ok()
+                .modified
                 .and_then(|modified| now.duration_since(modified).ok())
                 .is_some_and(|age| age > KEPT);
             if old {
-                let _ = std::fs::remove_file(entry.path());
+                let _ = conflux_core::fs::remove_file(&entry.path);
             }
         }
     }
@@ -213,7 +213,7 @@ impl ConfluxApp {
             key: key.clone(),
             status: None,
         });
-        if path.is_file() {
+        if conflux_core::fs::is_file(&path) {
             self.start_playback(&path, cx);
         } else {
             self.fetch(&key, path, Then::Play(key.clone()), cx);
@@ -305,7 +305,7 @@ impl ConfluxApp {
             return;
         };
         let path = self.media_path(&key, &mime, cx);
-        if path.is_file() {
+        if conflux_core::fs::is_file(&path) {
             self.open_path(&path, &mime, cx);
         } else {
             self.chat.update(cx, |chat, cx| {
@@ -340,7 +340,7 @@ impl ConfluxApp {
             return;
         }
         if let Some(dir) = path.parent()
-            && let Err(e) = std::fs::create_dir_all(dir)
+            && let Err(e) = conflux_core::fs::create_dir_all(dir)
         {
             self.chat.update(cx, |chat, cx| {
                 chat.error = Some(format!("Could not download it: {e}"));
@@ -359,7 +359,7 @@ impl ConfluxApp {
         let Some((path, then)) = self.media.fetching.remove(partial) else {
             return false;
         };
-        if let Err(e) = std::fs::rename(partial, &path) {
+        if let Err(e) = conflux_core::fs::rename(partial, &path) {
             self.chat.update(cx, |chat, cx| {
                 chat.error = Some(format!("Could not download it: {e}"));
                 cx.notify();
@@ -449,7 +449,7 @@ impl ConfluxApp {
         let duration_ms = match audio.finish_recording() {
             Ok(ms) => ms,
             Err(e) => {
-                let _ = std::fs::remove_file(&recording.path);
+                let _ = conflux_core::fs::remove_file(&recording.path);
                 self.chat.update(cx, |chat, cx| {
                     chat.error = Some(format!("Could not record: {e}"));
                     cx.notify();
@@ -458,7 +458,7 @@ impl ConfluxApp {
             }
         };
         if duration_ms < SHORTEST_MS {
-            let _ = std::fs::remove_file(&recording.path);
+            let _ = conflux_core::fs::remove_file(&recording.path);
             self.chat.update(cx, |chat, cx| {
                 chat.set_notice("Too short to send".to_owned(), cx)
             });

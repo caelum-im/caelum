@@ -187,12 +187,26 @@ version = "2.0"
 [dependencies.tokio]
 version = "1"
 features = [
-    "net",
     "rt",
-    "rt-multi-thread",
     "macros",
     "io-util",
+    "sync",
 ]
+
+# Conflux patch: no sockets or tokio timers in the browser (see src/rt.rs).
+[target.'cfg(not(target_family = "wasm"))'.dependencies.tokio]
+version = "1"
+features = [
+    "net",
+    "rt-multi-thread",
+    "time",
+]
+
+[target.'cfg(target_family = "wasm")'.dependencies.wasmtimer]
+version = "0.4"
+
+[target.'cfg(target_family = "wasm")'.dependencies.wasm-bindgen-futures]
+version = "0.4"
 
 [dependencies.tokio-native-tls]
 version = "0.3"

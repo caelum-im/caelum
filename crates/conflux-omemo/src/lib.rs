@@ -904,14 +904,18 @@ pub fn cache_key(encrypted: &Encrypted) -> Option<String> {
 }
 
 fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or_default()
 }
 
 fn read_sealed(files: &Files, name: &str) -> Result<Option<Vec<u8>>, Error> {
-    match std::fs::read(files.dir.join(name)) {
+    #[cfg(target_family = "wasm")]
+    use conflux_core::fs::read;
+    #[cfg(not(target_family = "wasm"))]
+    use std::fs::read;
+    match read(files.dir.join(name)) {
         Ok(data) => payload::open_store(&files.key, &data).map(Some),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(Error::Storage(e.to_string())),
@@ -919,6 +923,15 @@ fn read_sealed(files: &Files, name: &str) -> Result<Option<Vec<u8>>, Error> {
 }
 
 /// Writes a file through a temporary one, so a crash leaves the old one.
+#[cfg(target_family = "wasm")]
+fn write_sealed(files: &Files, name: &str, plaintext: &[u8]) -> Result<(), Error> {
+    let data = payload::seal_store(&files.key, plaintext);
+    conflux_core::fs::write_atomic(&files.dir.join(name), &data)
+        .map_err(|e| Error::Storage(e.to_string()))
+}
+
+/// Writes a file through a temporary one, so a crash leaves the old one.
+#[cfg(not(target_family = "wasm"))]
 fn write_sealed(files: &Files, name: &str, plaintext: &[u8]) -> Result<(), Error> {
     let io = |e: std::io::Error| Error::Storage(e.to_string());
     std::fs::create_dir_all(&files.dir).map_err(io)?;

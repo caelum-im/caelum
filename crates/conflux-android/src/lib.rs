@@ -408,6 +408,8 @@ mod android {
             audio: Some(Rc::new(crate::audio::AndroidAudio)),
             open_file: Some(Arc::new(crate::audio::open_file)),
             qr_scanner: Some(crate::qr::scanner()),
+            // GPUI's prompt opens gpui-mobile's picker.
+            pick_file: None,
         }
     }
 

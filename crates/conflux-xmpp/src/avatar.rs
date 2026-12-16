@@ -138,7 +138,7 @@ impl Session {
     pub(crate) fn load_avatars(&mut self) {
         let saved: Vec<Saved> = self
             .avatars_path()
-            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|p| conflux_core::fs::read(p).ok())
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
         for saved in saved {
@@ -168,7 +168,7 @@ impl Session {
         if let Some(path) = self.avatars_path()
             && let Err(e) = serde_json::to_vec(&saved)
                 .map_err(anyhow::Error::from)
-                .and_then(|b| std::fs::write(path, b).map_err(Into::into))
+                .and_then(|b| conflux_core::fs::write(path, b).map_err(Into::into))
         {
             log::error!("saving avatars: {e:#}");
         }
@@ -287,7 +287,7 @@ impl Session {
             return Ok(());
         }
         if let Some(path) = self.avatar_file(&hash)
-            && let Ok(bytes) = std::fs::read(&path)
+            && let Ok(bytes) = conflux_core::fs::read(&path)
         {
             self.ctx.events.send(BackendEvent::Avatar {
                 key: hash,
@@ -382,9 +382,9 @@ impl Session {
         if let Some(path) = self.avatar_file(&hash) {
             let saved = path
                 .parent()
-                .map(std::fs::create_dir_all)
+                .map(conflux_core::fs::create_dir_all)
                 .transpose()
-                .and_then(|_| std::fs::write(&path, &bytes));
+                .and_then(|_| conflux_core::fs::write(&path, &bytes));
             if let Err(e) = saved {
                 log::warn!("caching a picture: {e}");
             }

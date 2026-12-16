@@ -9,17 +9,19 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
+#[cfg(not(target_family = "wasm"))]
 use std::pin::Pin;
+#[cfg(not(target_family = "wasm"))]
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
 
+use conflux_core::rt::time::Instant;
 use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
 use reqwest::Url;
 use tokio::sync::oneshot;
-use tokio::time::Instant;
 use tokio_xmpp::jid::Jid;
 use tokio_xmpp::xmlstream::{PendingFeaturesRecv, StreamHeader, Timeouts, initiate_stream};
 
@@ -51,7 +53,7 @@ pub async fn connect(
 ) -> Result<PendingFeaturesRecv<FramedIo>, tokio_xmpp::Error> {
     let (io, link) = FramedIo::new(ns);
     // The session starts when tokio-xmpp writes the stream header.
-    tokio::spawn(run(crate::media::client(), url.clone(), link));
+    conflux_core::rt::spawn(run(crate::media::client(), url.clone(), link));
     let bare = jid.to_bare();
     Ok(initiate_stream(
         io,
@@ -391,7 +393,7 @@ impl Session {
                     log::trace!("BOSH {} written", self.sid);
                     written = None;
                 }
-                _ = tokio::time::sleep_until(wake.unwrap_or(now)), if wake.is_some() => {},
+                _ = conflux_core::rt::time::sleep_until(wake.unwrap_or(now)), if wake.is_some() => {},
                 else => return,
             }
         }
@@ -400,11 +402,13 @@ impl Session {
 
 /// A request body that tells, by dropping `handed`, when the connection
 /// takes it to write after the headers.
+#[cfg(not(target_family = "wasm"))]
 struct SignallingBody {
     data: Option<Bytes>,
     handed: Option<oneshot::Sender<()>>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl http_body::Body for SignallingBody {
     type Data = Bytes;
     type Error = std::convert::Infallible;
@@ -445,17 +449,24 @@ async fn post(
     let mut handed = Some(handed);
     let mut retries = 0;
     let text = loop {
-        let result = http
+        let request = http
             .post(url.clone())
             .header(reqwest::header::CONTENT_TYPE, "text/xml; charset=utf-8")
-            .timeout(timeout)
+            .timeout(timeout);
+        #[cfg(not(target_family = "wasm"))]
+        let request = request
             .header(reqwest::header::CONTENT_LENGTH, body.len())
             .body(reqwest::Body::wrap(SignallingBody {
                 data: Some(body.clone()),
                 handed: handed.take(),
-            }))
-            .send()
-            .await;
+            }));
+        // fetch takes the whole body with the request.
+        #[cfg(target_family = "wasm")]
+        let request = {
+            handed.take();
+            request.body(body.clone())
+        };
+        let result = request.send().await;
         let result = match result {
             Ok(response) if !response.status().is_success() => {
                 return Err(io::Error::other(format!(
@@ -478,7 +489,7 @@ async fn post(
                 // closed. Sent again at once, the request still reaches
                 // the server before the next one (see SPACING).
                 if retries > 1 {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    conflux_core::rt::time::sleep(Duration::from_secs(1)).await;
                 }
             }
             Err(e) => return Err(io::Error::other(e)),

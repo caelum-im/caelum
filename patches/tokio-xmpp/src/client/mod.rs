@@ -14,7 +14,7 @@ use crate::Stanza;
 use std::io;
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, Mutex};
-use tokio::task::JoinHandle;
+use crate::rt::JoinHandle;
 use xmpp_parsers::{
     jid::{FullJid, Jid},
     stream_features::StreamFeatures,
@@ -272,7 +272,7 @@ impl Client {
         let (worker, shutdown_tx, stanza_rx) =
             worker::ClientWorker::new(stream_rx, iq_response_tracker.clone(), 16);
 
-        let worker = tokio::task::spawn(async move { worker.run().await });
+        let worker = crate::rt::spawn(async move { worker.run().await });
 
         Self {
             stream_tx,

@@ -1,4 +1,6 @@
-use core::{fmt, net::SocketAddr};
+use core::fmt;
+#[cfg(not(target_family = "wasm"))]
+use core::net::SocketAddr;
 #[cfg(feature = "dns")]
 use futures::{future::select_ok, FutureExt};
 #[cfg(feature = "dns")]
@@ -7,8 +9,11 @@ use hickory_resolver::{
 };
 #[cfg(feature = "dns")]
 use log::debug;
+// Conflux patch: the browser has no TCP; streams there come from elsewhere.
+#[cfg(not(target_family = "wasm"))]
 use tokio::net::TcpStream;
 
+#[cfg(not(target_family = "wasm"))]
 use crate::Error;
 
 /// XMPP server connection configuration
@@ -125,6 +130,7 @@ impl DnsConfig {
     }
 
     /// Try resolve the DnsConfig to a TcpStream
+    #[cfg(not(target_family = "wasm"))]
     pub async fn resolve(&self) -> Result<TcpStream, Error> {
         match self {
             #[cfg(feature = "dns")]
@@ -148,7 +154,7 @@ impl DnsConfig {
         }
     }
 
-    #[cfg(feature = "dns")]
+    #[cfg(all(feature = "dns", not(target_family = "wasm")))]
     async fn resolve_srv(
         host: &str,
         srv: &str,
@@ -192,7 +198,7 @@ impl DnsConfig {
         }
     }
 
-    #[cfg(feature = "dns")]
+    #[cfg(all(feature = "dns", not(target_family = "wasm")))]
     async fn resolve_no_srv(
         host: &str,
         port: u16,

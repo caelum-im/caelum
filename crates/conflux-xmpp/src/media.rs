@@ -6,6 +6,7 @@
 use anyhow::{Result, anyhow, bail};
 
 /// The HTTP client for one account.
+#[cfg(not(target_family = "wasm"))]
 pub fn client() -> reqwest::Client {
     let builder = reqwest::Client::builder()
         .user_agent("Conflux")
@@ -21,6 +22,46 @@ pub fn client() -> reqwest::Client {
         None => builder,
     };
     builder.build().unwrap_or_default()
+}
+
+/// The HTTP client for one account: the browser's fetch, which picks the
+/// user agent and checks certificates itself.
+#[cfg(target_family = "wasm")]
+pub fn client() -> reqwest::Client {
+    reqwest::Client::new()
+}
+
+/// A response's body, a piece at a time, so that reading a large one can
+/// stop early.
+pub struct Chunks {
+    #[cfg(not(target_family = "wasm"))]
+    response: reqwest::Response,
+    #[cfg(target_family = "wasm")]
+    stream: std::pin::Pin<Box<dyn futures_util::Stream<Item = reqwest::Result<bytes::Bytes>>>>,
+}
+
+impl Chunks {
+    pub fn new(response: reqwest::Response) -> Self {
+        Self {
+            #[cfg(not(target_family = "wasm"))]
+            response,
+            #[cfg(target_family = "wasm")]
+            stream: Box::pin(response.bytes_stream()),
+        }
+    }
+
+    /// The next piece, or `None` at the end.
+    pub async fn next(&mut self) -> reqwest::Result<Option<bytes::Bytes>> {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.response.chunk().await
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            use futures_util::StreamExt as _;
+            self.stream.next().await.transpose()
+        }
+    }
 }
 
 /// Downloads a shared file, decrypting an `aesgcm://` one. With a
@@ -50,13 +91,14 @@ async fn fetch(client: &reqwest::Client, url: &str, limit: Option<u64>) -> Resul
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         bail!("not a web address: {url}");
     }
-    let mut response = client.get(url).send().await?.error_for_status()?;
+    let response = client.get(url).send().await?.error_for_status()?;
     let too_big = |size: u64| limit.is_some_and(|limit| size > limit);
     if response.content_length().is_some_and(too_big) {
         bail!("the file is too large to preview");
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
+    let mut body = Chunks::new(response);
+    while let Some(chunk) = body.next().await? {
         bytes.extend_from_slice(&chunk);
         if too_big(bytes.len() as u64) {
             bail!("the file is too large to preview");
