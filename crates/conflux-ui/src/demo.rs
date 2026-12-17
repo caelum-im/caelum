@@ -174,6 +174,7 @@ fn rust_timeline() -> Vec<Message> {
 pub fn space_rooms() -> BackendEvent {
     let room = |id: &str, name: &str, topic: Option<&str>, members, joined, space| SpaceChild {
         id: ConversationId(id.into()),
+        alias: None,
         name: name.into(),
         topic: topic.map(Into::into),
         avatar: None,
@@ -250,6 +251,7 @@ pub fn design_details() -> Vec<BackendEvent> {
             can_set_topic: true,
             can_invite: true,
             can_remove: false,
+            room: None,
         }),
         BackendEvent::Members {
             conversation,

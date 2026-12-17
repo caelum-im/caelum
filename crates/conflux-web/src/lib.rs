@@ -22,13 +22,15 @@ use wasm_bindgen::prelude::*;
 /// `scripts/build-web.sh`). GPUI's web platform draws text only in fonts it
 /// was given; the browser's own fonts stand in for missing characters, such
 /// as emoji.
-const FONTS: [&str; 8] = [
+const FONTS: [&str; 9] = [
+    "Inter-Regular.ttf",
+    "Inter-Italic.ttf",
+    "Inter-Medium.ttf",
+    "Inter-SemiBold.ttf",
+    "Inter-Bold.ttf",
+    "Inter-BoldItalic.ttf",
+    // GPUI's default font fallback list includes Noto Sans.
     "NotoSans-Regular.ttf",
-    "NotoSans-Italic.ttf",
-    "NotoSans-Medium.ttf",
-    "NotoSans-SemiBold.ttf",
-    "NotoSans-Bold.ttf",
-    "NotoSans-BoldItalic.ttf",
     "NotoSansMono-Regular.ttf",
     "NotoSansMono-Bold.ttf",
 ];

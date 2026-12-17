@@ -30,7 +30,7 @@ web-time.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["wasmbind"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
-# Finds the desktop's sans-serif font (see theme::ui_font_family).
+# Finds the desktop's monospace font (see theme::mono_font_family).
 fontconfig = "0.10"
 
 [features]

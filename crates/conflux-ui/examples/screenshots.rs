@@ -370,7 +370,7 @@ fn main() -> anyhow::Result<()> {
             .is_none_or(|only| only.split(',').any(|n| n.trim() == name))
     };
     for shot in SHOTS.iter().filter(|shot| wanted(shot.name)) {
-        let text_system = Arc::new(gpui_wgpu::CosmicTextSystem::new("Noto Sans"));
+        let text_system = Arc::new(gpui_wgpu::CosmicTextSystem::new("Inter"));
         let mut cx =
             HeadlessAppContext::with_platform(text_system, Arc::new(conflux_ui::Assets), || {
                 gpui_platform::current_headless_renderer()

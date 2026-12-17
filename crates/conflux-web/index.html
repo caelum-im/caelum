@@ -6,11 +6,16 @@
 <meta name="color-scheme" content="light dark">
 <title>Conflux</title>
 <style>
+  @font-face {
+    font-family: Inter;
+    src: url("fonts/Inter-Regular.ttf") format("truetype");
+    font-display: swap;
+  }
   html, body { margin: 0; height: 100%; overflow: hidden; background: #fafafa; }
   @media (prefers-color-scheme: dark) { html, body { background: #18181b; color: #e4e4e7; } }
   #status {
     position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
-    font: 16px system-ui, sans-serif; text-align: center; padding: 1em;
+    font: 16px Inter, system-ui, sans-serif; text-align: center; padding: 1em;
   }
 </style>
 </head>

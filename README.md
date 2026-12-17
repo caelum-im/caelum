@@ -288,11 +288,11 @@ python3 -m http.server -d target/web 8000   # then open http://localhost:8000
 ```
 
 The script stops with the version to install when `wasm-bindgen` does not
-match `Cargo.lock`. GPUI's web text renderer draws only the fonts the page
-gives it, so the script downloads Noto Sans and Noto Sans Mono (SIL OFL 1.1)
-into `target/web/fonts` from a pinned commit of the Noto project and checks
-their SHA-256; the browser's own fonts stand in for emoji and other
-characters they lack. The page loads them before Conflux starts.
+match `Cargo.lock`. It copies the bundled Inter fonts into `target/web/fonts`
+and downloads Noto Sans Regular for fallback and Noto Sans Mono for code
+from a pinned commit of the Noto project. It checks the downloads against
+their SHA-256 hashes. The page loads these fonts before Conflux starts.
+The browser supplies emoji and other missing characters.
 
 `target/web` needs nothing but a static web server. Serve it over https:
 browsers show notifications only to secure pages, and Matrix sign-in
@@ -534,7 +534,10 @@ gpui-mobile, which offers AGPL-3.0-or-later among its licences. Conflux uses
 them under that licence; the changes to `GpuiInputActivity.java` are listed in
 the header of that file, and `GpuiPathPicker.java` is unchanged.
 Icons are from [Lucide](https://lucide.dev) (ISC licence), embedded through
-[gpui-icons](https://github.com/karyalabs/gpui-icons) (MIT). The Android app
+[gpui-icons](https://github.com/karyalabs/gpui-icons) (MIT).
+All builds bundle [Inter 4.1](https://github.com/rsms/inter/releases/tag/v4.1)
+([SIL Open Font License 1.1](crates/conflux-ui/assets/inter/LICENSE.txt))
+for the interface. The Android app
 bundles [Noto Color Emoji](https://github.com/googlefonts/noto-emoji) (SIL
 Open Font License 1.1). The web build serves
 [Noto Sans and Noto Sans Mono](https://github.com/notofonts) (SIL Open Font

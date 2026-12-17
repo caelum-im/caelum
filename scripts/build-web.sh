@@ -43,22 +43,20 @@ if [[ "$profile" == release ]] && command -v wasm-opt >/dev/null; then
 fi
 cp crates/conflux-web/index.html "$out/"
 
-# GPUI's web platform draws text only in fonts the page gives it: Noto Sans
-# (SIL OFL 1.1), from a pinned commit of the Noto project, kept in
-# target/web-fonts between builds and checked against these hashes.
+# Serve the same Inter faces as the native builds.
+mkdir -p "$out/fonts"
+cp crates/conflux-ui/assets/inter/*.ttf "$out/fonts/"
+cp crates/conflux-ui/assets/inter/LICENSE.txt "$out/fonts/Inter-OFL.txt"
+
+# GPUI's fallback and monospace fonts (SIL OFL 1.1), pinned and cached.
 noto=https://raw.githubusercontent.com/notofonts/notofonts.github.io/0e03236297f1d4827976821753e93efc2bce365a/fonts
 fonts=(
     "NotoSans/hinted/ttf/NotoSans-Regular.ttf 478c558ea716033cd60c03438f628dfa75694dcf6b5f6d505a2f05fd2b4f3823"
-    "NotoSans/hinted/ttf/NotoSans-Italic.ttf 467e3f89eeca4108bb8710a2b9e0cf2281ac56d5b0609211a83776d0505eecb5"
-    "NotoSans/hinted/ttf/NotoSans-Medium.ttf 635d93d1131d791f2576de90b3bb0f7cdf61929906e8420a61b5f7f8e76420bb"
-    "NotoSans/hinted/ttf/NotoSans-SemiBold.ttf a4e91fd530ac2b4ef5367240144ff37d7d65d66cf76f2e9a2187b93c676f92d0"
-    "NotoSans/hinted/ttf/NotoSans-Bold.ttf 1df075a380fc7cb898acf64c1f7b3b4dd780de3caa860178bf929de35817a913"
-    "NotoSans/hinted/ttf/NotoSans-BoldItalic.ttf 1b602a9d6353be42c91df097a4857b69fa2696f26703d7a33b54a15d87c2622c"
     "NotoSansMono/hinted/ttf/NotoSansMono-Regular.ttf 65b5e2b2c4a1fba9ae8be1f026cb35b03dcb8886d9b2a4147054fde12f7e767d"
     "NotoSansMono/hinted/ttf/NotoSansMono-Bold.ttf a21ea0ba6ea49fda7b34ca39a504b487f1130885d36e1a4f9f4255b3ba6994bc"
 )
 cache=target/web-fonts
-mkdir -p "$cache" "$out/fonts"
+mkdir -p "$cache"
 for entry in "${fonts[@]}"; do
     read -r path sha256 <<<"$entry"
     file="$cache/$(basename "$path")"

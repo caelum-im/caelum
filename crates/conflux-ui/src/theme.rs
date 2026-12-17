@@ -116,57 +116,39 @@ pub trait Type: gpui::Styled + Sized {
 
 impl<T: gpui::Styled> Type for T {}
 
-/// Points the theme's fonts at ones the system has, and returns the
-/// sans-serif one.
-///
-/// GPUI renders its ".SystemUIFont" name as IBM Plex Sans on Linux, which Zed
-/// ships with but most desktops lack. When it is missing, use the desktop's
-/// fontconfig `sans-serif` font instead. Other platforms resolve the name
-/// themselves.
-///
-/// GPUI panics when it finds neither a font nor any of its fallbacks, so the
-/// monospace font, DejaVu Sans Mono by default outside macOS and Windows,
-/// must exist too: Android has Droid Sans Mono instead.
-pub fn apply_ui_font(cx: &mut App) -> SharedString {
-    if let Some(family) = ui_font_family(cx) {
-        log::info!("UI font: {family}");
-        Theme::global_mut(cx).tokens.typography.sans = family;
+/// The web page loads these same files alongside the WebAssembly module.
+#[cfg(not(target_family = "wasm"))]
+const INTER: &[&[u8]] = &[
+    include_bytes!("../assets/inter/Inter-Regular.ttf"),
+    include_bytes!("../assets/inter/Inter-Medium.ttf"),
+    include_bytes!("../assets/inter/Inter-SemiBold.ttf"),
+    include_bytes!("../assets/inter/Inter-Bold.ttf"),
+    include_bytes!("../assets/inter/Inter-Italic.ttf"),
+    include_bytes!("../assets/inter/Inter-BoldItalic.ttf"),
+];
+
+/// Keep the licence with the embedded fonts in native builds.
+#[cfg(not(target_family = "wasm"))]
+#[used]
+static INTER_LICENSE: &str = include_str!("../assets/inter/LICENSE.txt");
+
+/// Register the UI faces before opening any windows or choosing a fallback
+/// for systems without a monospace font.
+pub fn apply_ui_font(cx: &mut App) {
+    #[cfg(not(target_family = "wasm"))]
+    if let Err(error) = cx.text_system().add_fonts(
+        INTER
+            .iter()
+            .map(|&bytes| std::borrow::Cow::Borrowed(bytes))
+            .collect(),
+    ) {
+        log::error!("cannot load bundled Inter fonts: {error:#}");
     }
+    Theme::global_mut(cx).tokens.typography.sans = "Inter".into();
     if let Some(family) = mono_font_family(cx) {
         log::info!("Monospace font: {family}");
         Theme::global_mut(cx).tokens.typography.mono = family;
     }
-    Theme::global(cx).tokens.typography.sans
-}
-
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
-fn ui_font_family(cx: &App) -> Option<SharedString> {
-    let installed = cx.text_system().all_font_names();
-    let has = |family: &str| installed.iter().any(|name| name == family);
-    if has("IBM Plex Sans") {
-        return None;
-    }
-    desktop_font("sans-serif")
-        .into_iter()
-        .chain(["Noto Sans", "Cantarell", "DejaVu Sans", "Liberation Sans"].map(String::from))
-        .find(|family| has(family))
-        .map(SharedString::from)
-}
-
-/// The browser has only the fonts the page loads (see conflux-web), and
-/// none for GPUI's system font.
-#[cfg(target_family = "wasm")]
-fn ui_font_family(cx: &App) -> Option<SharedString> {
-    let installed = cx.text_system().all_font_names();
-    ["Noto Sans"]
-        .into_iter()
-        .find(|family| installed.iter().any(|name| name == family))
-        .map(SharedString::from)
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "freebsd", target_family = "wasm")))]
-fn ui_font_family(_: &App) -> Option<SharedString> {
-    None
 }
 
 /// A monospace font the system has, when the theme's is missing; the
@@ -346,8 +328,41 @@ impl Palette {
 }
 
 #[cfg(test)]
-mod contrast_tests {
+mod tests {
     use super::*;
+
+    #[test]
+    fn inter_faces_resolve_without_system_fonts() -> anyhow::Result<()> {
+        use gpui::{FontStyle, FontWeight, HeadlessAppContext, PlatformTextSystem as _};
+        use std::sync::Arc;
+
+        let fonts = Arc::new(gpui_wgpu::CosmicTextSystem::new_without_system_fonts(
+            "IBM Plex Sans",
+        ));
+        let mut app =
+            HeadlessAppContext::with_platform(fonts.clone(), Arc::new(crate::Assets), || Ok(None));
+        let family = app.update(|cx| {
+            crate::init(cx);
+            Theme::global(cx).tokens.typography.sans
+        });
+        assert_eq!(family.as_str(), "Inter");
+        for (weight, style) in [
+            (FontWeight::NORMAL, FontStyle::Normal),
+            (FontWeight::MEDIUM, FontStyle::Normal),
+            (FontWeight::SEMIBOLD, FontStyle::Normal),
+            (FontWeight::BOLD, FontStyle::Normal),
+            (FontWeight::NORMAL, FontStyle::Italic),
+            (FontWeight::BOLD, FontStyle::Italic),
+        ] {
+            let id = fonts.font_id(&gpui::Font {
+                weight,
+                style,
+                ..gpui::font(family.clone())
+            })?;
+            assert_eq!(fonts.font_weight_and_style(id)?, (weight, style));
+        }
+        Ok(())
+    }
 
     #[test]
     fn names_and_initials_remain_legible_across_hues() {
