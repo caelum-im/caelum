@@ -21,16 +21,14 @@ import dev.gpui.mobile.GpuiInputActivity;
 
 /**
  * The Conflux activity: gpui-mobile's input activity plus soft-keyboard
- * height reporting and opening web pages. gpui-mobile reports
- * the keyboard height on iOS only, so this listens for IME insets and hands
- * the height, above the navigation bar and in density-independent pixels, to
- * the Rust side. Notifications open it with their tag, which goes to Rust.
+ * height reporting and opening web pages. Reports the bottom safe area
+ * and the keyboard height above it separately, in density-independent pixels.
+ * Notifications open it with their tag, which goes to Rust.
  */
 public class ConfluxActivity extends GpuiInputActivity {
     private static WeakReference<ConfluxActivity> current = new WeakReference<>(null);
     private static volatile Context appContext;
 
-    private float lastKeyboard = -1f;
     private boolean canGoBack;
     private OnBackInvokedCallback backCallback;
 
@@ -119,26 +117,31 @@ public class ConfluxActivity extends GpuiInputActivity {
         notificationOpened(getIntent());
         View decor = getWindow().getDecorView();
         decor.setOnApplyWindowInsetsListener((view, insets) -> {
-            reportKeyboard(insets);
+            reportBottomInsets(insets);
             return view.onApplyWindowInsets(insets);
         });
     }
 
-    private void reportKeyboard(WindowInsets insets) {
-        int keyboardPx;
+    @Override public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        // The IME can disappear while another window has focus.
+        if (hasFocus) getWindow().getDecorView().requestApplyInsets();
+    }
+
+    private void reportBottomInsets(WindowInsets insets) {
+        int safe;
+        int ime;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            int ime = insets.getInsets(WindowInsets.Type.ime()).bottom;
-            int bars = insets.getInsets(WindowInsets.Type.systemBars()).bottom;
-            keyboardPx = Math.max(0, ime - bars);
+            safe = insets.getInsets(WindowInsets.Type.systemBars()
+                    | WindowInsets.Type.displayCutout()).bottom;
+            ime = insets.getInsets(WindowInsets.Type.ime()).bottom;
         } else {
-            keyboardPx = Math.max(0,
-                    insets.getSystemWindowInsetBottom() - insets.getStableInsetBottom());
+            // Older Android combines the bars and IME in the system window inset.
+            ime = insets.getSystemWindowInsetBottom();
+            safe = Math.min(ime, insets.getStableInsetBottom());
         }
-        float keyboard = keyboardPx / getResources().getDisplayMetrics().density;
-        if (keyboard != lastKeyboard) {
-            lastKeyboard = keyboard;
-            nativeKeyboardHeight(keyboard);
-        }
+        float density = getResources().getDisplayMetrics().density;
+        nativeBottomInsets(safe / density, Math.max(0, ime - safe) / density);
     }
 
     @Override protected void onNewIntent(Intent intent) {
@@ -156,7 +159,7 @@ public class ConfluxActivity extends GpuiInputActivity {
         }
     }
 
-    private static native void nativeKeyboardHeight(float height);
+    private static native void nativeBottomInsets(float safe, float keyboard);
 
     private static native void nativeNotificationOpened(String tag);
 }

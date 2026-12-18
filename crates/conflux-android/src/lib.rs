@@ -190,16 +190,20 @@ mod android {
         );
     }
 
-    /// Called by `rocks.conflux.app.ConfluxActivity` on the UI thread whenever
-    /// the soft keyboard's height (in logical pixels) changes. gpui-mobile
-    /// stores it and forces a redraw.
+    // On focus gain gpui-mobile snapshots getSystemWindowInsetBottom(),
+    // which can include the IME even after it later closes. Use Android's
+    // separate bar and IME insets so only the keyboard hook adds IME padding.
+    static SAFE_BOTTOM: Mutex<Option<f32>> = Mutex::new(None);
+
     #[unsafe(no_mangle)]
-    extern "system" fn Java_rocks_conflux_app_ConfluxActivity_nativeKeyboardHeight(
+    extern "system" fn Java_rocks_conflux_app_ConfluxActivity_nativeBottomInsets(
         _env: *mut std::ffi::c_void,
         _class: *mut std::ffi::c_void,
-        height: f32,
+        safe: f32,
+        keyboard: f32,
     ) {
-        gpui_mobile::set_keyboard_height(height.max(0.));
+        *SAFE_BOTTOM.lock().unwrap_or_else(|e| e.into_inner()) = Some(safe);
+        gpui_mobile::set_keyboard_height(keyboard);
     }
 
     static BACK: Mutex<Option<async_channel::Sender<()>>> = Mutex::new(None);
@@ -385,7 +389,10 @@ mod android {
                         let i = w.safe_area_insets_logical();
                         Insets {
                             top: i.top,
-                            bottom: i.bottom,
+                            bottom: SAFE_BOTTOM
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .unwrap_or(i.bottom),
                             left: i.left,
                             right: i.right,
                         }
