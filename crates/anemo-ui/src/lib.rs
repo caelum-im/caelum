@@ -314,8 +314,7 @@ pub fn init(cx: &mut App) {
 /// window's class. Wayland has none: compositors find the icon through the
 /// desktop entry named after the app id (`scripts/install-linux.sh`).
 fn window_icon() -> Option<Arc<image::RgbaImage>> {
-    const PNG: &[u8] =
-        include_bytes!("../../anemo-desktop/linux/icons/im.anemo.Anemo-128.png");
+    const PNG: &[u8] = include_bytes!("../../anemo-desktop/linux/icons/im.anemo.Anemo-128.png");
     image::load_from_memory_with_format(PNG, image::ImageFormat::Png)
         .inspect_err(|e| log::warn!("cannot decode the window icon: {e}"))
         .ok()

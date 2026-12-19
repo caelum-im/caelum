@@ -7,8 +7,8 @@ use std::rc::Rc;
 
 use anemo_core::{Conversation, ConversationId, ConversationKind, NotifyLevel, Protocol, Space};
 use gpui::{
-    AnyElement, Context, Focusable as _, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    Pixels, StatefulInteractiveElement as _, Styled as _, Window, div,
+    AnyElement, Context, Focusable as _, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, Pixels, StatefulInteractiveElement as _, Styled as _, Window, div,
     prelude::FluentBuilder as _, px, size,
 };
 use gpui_base::input::Input;
@@ -145,7 +145,9 @@ impl AnemoApp {
                 }
         };
         let top = chat.space.as_ref().and_then(|id| top_space(account, id));
-        let inner = top.map(|top| inner_spaces(account, top)).unwrap_or_default();
+        let inner = top
+            .map(|top| inner_spaces(account, top))
+            .unwrap_or_default();
         let in_view: Option<HashSet<ConversationId>> = top.map(|top| space_rooms(account, top));
         // The conversation list keeps its order: most recent first.
         let items: Vec<&Conversation> = account
@@ -158,9 +160,9 @@ impl AnemoApp {
         let request = |c: &&&Conversation| c.invite.is_some() || c.contact_request;
         let mut rows = Vec::new();
         let push = |rows: &mut Vec<SidebarRow>,
-                        label: &str,
-                        add: Option<SectionAdd>,
-                        list: Vec<&&Conversation>| {
+                    label: &str,
+                    add: Option<SectionAdd>,
+                    list: Vec<&&Conversation>| {
             if list.is_empty() && add.is_none() {
                 return;
             }
@@ -170,7 +172,12 @@ impl AnemoApp {
                     .map(|c| SidebarRow::Conversation(c.id.clone())),
             );
         };
-        push(&mut rows, "Requests", None, items.iter().filter(request).collect());
+        push(
+            &mut rows,
+            "Requests",
+            None,
+            items.iter().filter(request).collect(),
+        );
         let settled = || items.iter().filter(|c| !request(c));
         push(
             &mut rows,
@@ -271,10 +278,8 @@ impl AnemoApp {
         let top = chat.space.as_ref().and_then(|id| top_space(account, id));
         let tops: Vec<&Space> = account.spaces.iter().filter(|s| s.level == 0).collect();
         // Home's activity is what no space holds.
-        let in_spaces: HashSet<ConversationId> = tops
-            .iter()
-            .flat_map(|s| space_rooms(account, s))
-            .collect();
+        let in_spaces: HashSet<ConversationId> =
+            tops.iter().flat_map(|s| space_rooms(account, s)).collect();
         let mut home = Activity::default();
         for c in account.conversations.items() {
             if !in_spaces.contains(&c.id) {
@@ -319,7 +324,9 @@ impl AnemoApp {
             let face = match image {
                 Some(image) => image
                     .cover(TILE, TILE)
-                    .id(gpui::ElementId::Name(format!("space-face-{}", space.id).into()))
+                    .id(gpui::ElementId::Name(
+                        format!("space-face-{}", space.id).into(),
+                    ))
                     .rounded(px(10.))
                     .into_any_element(),
                 None => div()
@@ -718,9 +725,14 @@ impl AnemoApp {
             .p_3()
             .rounded(px(8.))
             .bg(palette.danger_subtle)
-            .child(div().t_small().text_color(palette.foreground).child(format!(
-                "Sign out of {user_id}? This device forgets the account and its messages."
-            )))
+            .child(
+                div()
+                    .t_small()
+                    .text_color(palette.foreground)
+                    .child(format!(
+                        "Sign out of {user_id}? This device forgets the account and its messages."
+                    )),
+            )
             .child(
                 div()
                     .flex()
@@ -792,7 +804,9 @@ impl AnemoApp {
                             palette,
                         )
                         .colors(palette.muted, palette.fill_selected)
-                        .on_click(cx.listener(|this, _, window, cx| this.open_directory(window, cx))),
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.open_directory(window, cx)),
+                        ),
                     )
                     .into_any_element(),
             ),
@@ -862,7 +876,9 @@ impl AnemoApp {
         let chat = self.chat.read(cx);
         let (status, dot) = match &account.connection {
             Connection::Connecting => ("Connecting…".to_owned(), palette.warning),
-            Connection::Online if account.status.is_empty() => ("Online".to_owned(), palette.success),
+            Connection::Online if account.status.is_empty() => {
+                ("Online".to_owned(), palette.success)
+            }
             Connection::Online => (account.status.clone(), palette.success),
             Connection::Offline(reason) => (format!("Offline: {reason}"), palette.destructive),
         };
@@ -896,7 +912,11 @@ impl AnemoApp {
                     .accessibility_label(format!(
                         "{name}, {}. Account menu{}",
                         account.protocol.label(),
-                        if accounts > 1 { " and other accounts" } else { "" }
+                        if accounts > 1 {
+                            " and other accounts"
+                        } else {
+                            ""
+                        }
                     ))
                     .flex()
                     .items_center()
@@ -1015,15 +1035,17 @@ impl AnemoApp {
                         palette.muted_foreground,
                         label,
                         palette,
-                        cx.listener(move |this, event: &gpui::ClickEvent, window, cx| match add {
-                            SectionAdd::Person => {
-                                this.add_box = None;
-                                this.toggle_add_box(AddBox::Contact, window, cx)
-                            }
-                            SectionAdd::Room => {
-                                this.toggle_menu(MenuKind::NewChat, event.position(), cx)
-                            }
-                        }),
+                        cx.listener(
+                            move |this, event: &gpui::ClickEvent, window, cx| match add {
+                                SectionAdd::Person => {
+                                    this.add_box = None;
+                                    this.toggle_add_box(AddBox::Contact, window, cx)
+                                }
+                                SectionAdd::Room => {
+                                    this.toggle_menu(MenuKind::NewChat, event.position(), cx)
+                                }
+                            },
+                        ),
                     )
                     .size(px(20.))
                     .rounded(px(4.)),
@@ -1192,39 +1214,37 @@ impl AnemoApp {
         )
         .on_click(cx.listener(move |this, _, _, cx| this.open_conversation(id.clone(), cx)))
         .child(lead);
-        let row = if person {
-            let second = match draft {
-                Some(draft) => div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .min_w_0()
-                    .child(icon(Icon::Pencil, 11., palette.faint))
-                    .child(div().min_w_0().truncate().child(draft)),
-                None => div().min_w_0().truncate().child(preview),
-            };
-            row.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .child(name)
-                    .child(
-                        second
-                            .text_size(px(12.))
-                            .line_height(px(16.))
-                            .text_color(if unread {
+        let row =
+            if person {
+                let second = match draft {
+                    Some(draft) => div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .min_w_0()
+                        .child(icon(Icon::Pencil, 11., palette.faint))
+                        .child(div().min_w_0().truncate().child(draft)),
+                    None => div().min_w_0().truncate().child(preview),
+                };
+                row.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .child(name)
+                        .child(second.text_size(px(12.)).line_height(px(16.)).text_color(
+                            if unread {
                                 palette.muted_foreground
                             } else {
                                 palette.faint
-                            }),
-                    ),
-            )
-            .child(trailing)
-        } else {
-            row.child(name.flex_1()).child(trailing)
-        };
+                            },
+                        )),
+                )
+                .child(trailing)
+            } else {
+                row.child(name.flex_1()).child(trailing)
+            };
         div()
             .relative()
             .flex()
@@ -1232,7 +1252,9 @@ impl AnemoApp {
             .w_full()
             .h(px(height))
             .px_2()
-            .when_some(motion, |d, motion| d.top(motion.offset).opacity(motion.opacity))
+            .when_some(motion, |d, motion| {
+                d.top(motion.offset).opacity(motion.opacity)
+            })
             // Unread: a short bar at the sidebar's edge, as on the rail.
             .when(unread && !selected, |d| {
                 d.child(
@@ -1260,7 +1282,11 @@ fn space_initials(name: &str) -> String {
     let initials: String = match words.as_slice() {
         [] => "?".into(),
         [one] => one.chars().take(2).collect(),
-        [first, second, ..] => first.chars().take(1).chain(second.chars().take(1)).collect(),
+        [first, second, ..] => first
+            .chars()
+            .take(1)
+            .chain(second.chars().take(1))
+            .collect(),
     };
     let mut chars = initials.chars();
     match chars.next() {
@@ -1356,11 +1382,19 @@ fn rail_action(
     palette: &Palette,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
-    icon_button_in(id, glyph, 20., palette.muted_foreground, label, palette, on_click)
-        .size(px(TILE))
-        .rounded(px(10.))
-        .colors(palette.background, palette.fill_selected)
-        .into_any_element()
+    icon_button_in(
+        id,
+        glyph,
+        20.,
+        palette.muted_foreground,
+        label,
+        palette,
+        on_click,
+    )
+    .size(px(TILE))
+    .rounded(px(10.))
+    .colors(palette.background, palette.fill_selected)
+    .into_any_element()
 }
 
 fn rail_rule(palette: &Palette) -> AnyElement {
@@ -1386,6 +1420,8 @@ fn sidebar_empty(
         .flex()
         .justify_center()
         .pt_10()
-        .child(crate::widgets::empty_state(glyph, title, text, actions, palette))
+        .child(crate::widgets::empty_state(
+            glyph, title, text, actions, palette,
+        ))
         .into_any_element()
 }

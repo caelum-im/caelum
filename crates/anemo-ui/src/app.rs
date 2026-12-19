@@ -144,9 +144,9 @@ mod directory;
 mod emoji;
 mod info;
 mod media;
+mod members;
 mod overlays;
 mod rooms;
-mod members;
 mod search;
 mod sidebar;
 mod spaces;
@@ -322,7 +322,8 @@ impl AnemoApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("friend@example.org"));
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Words to find"));
         let emoji_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search emoji"));
-        let list_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Find a conversation"));
+        let list_filter =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Find a conversation"));
         let switcher_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Go to a conversation"));
         hooks.bind_input(&composer, Field::Prose, window, cx);
@@ -3048,25 +3049,20 @@ impl AnemoApp {
                     ),
             )
             .when(!narrow, |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .flex_1()
-                        .min_w_0()
-                        .when(!subtitle.is_empty(), |d| {
-                            d.child(div().flex_none().w(px(1.)).h(px(20.)).bg(palette.border))
-                                .child(
-                                    selectable("chat-subtitle", subtitle.clone())
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .t_small()
-                                        .text_color(palette.muted_foreground),
-                                )
-                        }),
-                )
+                d.child(div().flex().items_center().gap_3().flex_1().min_w_0().when(
+                    !subtitle.is_empty(),
+                    |d| {
+                        d.child(div().flex_none().w(px(1.)).h(px(20.)).bg(palette.border))
+                            .child(
+                                selectable("chat-subtitle", subtitle.clone())
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .t_small()
+                                    .text_color(palette.muted_foreground),
+                            )
+                    },
+                ))
             })
             .when(changed, |d| {
                 d.child(icon_button_in(
@@ -3318,11 +3314,7 @@ impl AnemoApp {
 
         let composer = invited.is_none().then(|| {
             let editable_last = self.last_editable(cx);
-            let focused = self
-                .composer
-                .read(cx)
-                .focus_handle(cx)
-                .is_focused(window);
+            let focused = self.composer.read(cx).focus_handle(cx).is_focused(window);
             let input_row = if self.media.recording() {
                 self.render_recording(palette, cx)
             } else {
@@ -3998,8 +3990,8 @@ impl AnemoApp {
                 message.kind,
                 MessageKind::Redacted | MessageKind::Undecryptable
             );
-        let tail = (message.edited || state_note.is_some() || receipt.is_some() || in_clear)
-            .then(|| {
+        let tail =
+            (message.edited || state_note.is_some() || receipt.is_some() || in_clear).then(|| {
                 div()
                     .flex()
                     .flex_none()
@@ -4011,7 +4003,9 @@ impl AnemoApp {
                     .when(in_clear, |d| {
                         d.child(
                             div()
-                                .id(gpui::ElementId::Name(format!("clear-{}", message.id).into()))
+                                .id(gpui::ElementId::Name(
+                                    format!("clear-{}", message.id).into(),
+                                ))
                                 .child(icon(Icon::LockOpen, 12., palette.faint))
                                 .map(|d| with_tooltip(d, "Not encrypted")),
                         )
@@ -4248,7 +4242,8 @@ impl AnemoApp {
             row.relative()
                 .with_animation(
                     gpui::ElementId::Name(format!("arrive-{}", message.id).into()),
-                    gpui::Animation::new(crate::motion::ARRIVE).with_easing(crate::motion::ease_out),
+                    gpui::Animation::new(crate::motion::ARRIVE)
+                        .with_easing(crate::motion::ease_out),
                     |d, t| d.opacity(t).top(px(8. * (1. - t))),
                 )
                 .into_any_element()
@@ -4617,8 +4612,8 @@ impl AnemoApp {
         if self.confirm_delete {
             let id = message.id.clone();
             let destructive_hover = palette.destructive.opacity(0.85);
-            return toolbar(row
-                .child(
+            return toolbar(
+                row.child(
                     div()
                         .px_2()
                         .t_small()
@@ -4646,7 +4641,8 @@ impl AnemoApp {
                         palette,
                     )
                     .on_click(cx.listener(|this, _, _, cx| this.cancel_delete(cx))),
-                ));
+                ),
+            );
         }
         if features.reactions {
             for key in QUICK_REACTIONS {

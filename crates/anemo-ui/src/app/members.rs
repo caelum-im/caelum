@@ -64,9 +64,7 @@ impl AnemoApp {
             }
             Some(all) => {
                 // A label for everyone else only where other groups show.
-                let grouped = all
-                    .iter()
-                    .any(|m| group_of(m).is_some_and(|g| g != 2));
+                let grouped = all.iter().any(|m| group_of(m).is_some_and(|g| g != 2));
                 for (group, label) in GROUPS.iter().enumerate() {
                     let people: Vec<(usize, &Member)> = all
                         .iter()

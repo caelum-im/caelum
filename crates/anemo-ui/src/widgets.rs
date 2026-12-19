@@ -104,7 +104,11 @@ fn button_frame(
             palette.foreground,
             palette.accent,
         ),
-        ButtonKind::Outline => (gpui::transparent_black(), palette.foreground, palette.accent),
+        ButtonKind::Outline => (
+            gpui::transparent_black(),
+            palette.foreground,
+            palette.accent,
+        ),
         ButtonKind::Danger => (
             palette.destructive,
             palette.destructive_foreground,

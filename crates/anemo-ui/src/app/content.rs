@@ -51,103 +51,104 @@ impl AnemoApp {
     ) -> AnyElement {
         let results = poll.shows_results();
         let total: usize = poll.answers.iter().map(|a| a.votes).sum::<usize>().max(1);
-        let answers = poll.answers.iter().enumerate().map(|(ix, answer)| {
-            let chosen = answer.own;
-            let winner = poll.is_winner(answer);
-            let share = answer.votes as f32 / total as f32;
-            let id = message.id.clone();
-            let votes = vote_for(poll, &answer.id);
-            Button::new(gpui::ElementId::Name(
-                format!("poll-{}-{ix}", message.id).into(),
-            ))
-            .accessibility_label(answer.text.clone())
-            .flex()
-            .flex_col()
-            .items_start()
-            .justify_center()
-            .min_h(crate::widgets::target_size(30.))
-            .text_left()
-            .gap_1()
-            .w_full()
-            .px_3()
-            .py_2()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(if chosen {
-                palette.brand
-            } else {
-                palette.border
-            })
-            .hover_fade(
-                if chosen {
-                    palette.accent_subtle
+        let answers =
+            poll.answers.iter().enumerate().map(|(ix, answer)| {
+                let chosen = answer.own;
+                let winner = poll.is_winner(answer);
+                let share = answer.votes as f32 / total as f32;
+                let id = message.id.clone();
+                let votes = vote_for(poll, &answer.id);
+                Button::new(gpui::ElementId::Name(
+                    format!("poll-{}-{ix}", message.id).into(),
+                ))
+                .accessibility_label(answer.text.clone())
+                .flex()
+                .flex_col()
+                .items_start()
+                .justify_center()
+                .min_h(crate::widgets::target_size(30.))
+                .text_left()
+                .gap_1()
+                .w_full()
+                .px_3()
+                .py_2()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(if chosen {
+                    palette.brand
                 } else {
-                    palette.field
-                },
-                match (poll.ended, chosen) {
-                    (true, true) => palette.accent_subtle,
-                    (true, false) => palette.field,
-                    (false, true) => palette.accent_subtle,
-                    (false, false) => palette.fill_selected,
-                },
-            )
-            .when(!poll.ended, |d| {
-                d.cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.chat
-                            .update(cx, |chat, _| chat.vote(id.clone(), votes.clone()));
-                        cx.stop_propagation();
-                    }))
-            })
-            .child(
-                div()
-                    .flex()
-                    .w_full()
-                    .items_center()
-                    .gap_2()
-                    .child(icon(
-                        if chosen {
-                            Icon::CircleCheck
-                        } else {
-                            Icon::Circle
-                        },
-                        14.,
-                        if chosen { palette.brand } else { palette.faint },
-                    ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .t_small()
-                            .when(winner, |d| d.font_weight(FontWeight::MEDIUM))
-                            .child(answer.text.clone()),
-                    )
-                    .when(results, |d| {
-                        d.child(
-                            div()
-                                .t_meta()
-                                .text_color(palette.muted_foreground)
-                                .child(answer.votes.to_string()),
-                        )
-                    }),
-            )
-            .when(results, |d| {
-                d.child(
-                    div()
-                        .h(px(4.))
-                        .w_full()
-                        .rounded_full()
-                        .bg(palette.muted)
-                        .child(div().h_full().w(relative(share)).rounded_full().bg(
-                            if winner {
-                                palette.muted_foreground
-                            } else {
-                                palette.border_strong
-                            },
-                        )),
+                    palette.border
+                })
+                .hover_fade(
+                    if chosen {
+                        palette.accent_subtle
+                    } else {
+                        palette.field
+                    },
+                    match (poll.ended, chosen) {
+                        (true, true) => palette.accent_subtle,
+                        (true, false) => palette.field,
+                        (false, true) => palette.accent_subtle,
+                        (false, false) => palette.fill_selected,
+                    },
                 )
-            })
-        });
+                .when(!poll.ended, |d| {
+                    d.cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.chat
+                                .update(cx, |chat, _| chat.vote(id.clone(), votes.clone()));
+                            cx.stop_propagation();
+                        }))
+                })
+                .child(
+                    div()
+                        .flex()
+                        .w_full()
+                        .items_center()
+                        .gap_2()
+                        .child(icon(
+                            if chosen {
+                                Icon::CircleCheck
+                            } else {
+                                Icon::Circle
+                            },
+                            14.,
+                            if chosen { palette.brand } else { palette.faint },
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .t_small()
+                                .when(winner, |d| d.font_weight(FontWeight::MEDIUM))
+                                .child(answer.text.clone()),
+                        )
+                        .when(results, |d| {
+                            d.child(
+                                div()
+                                    .t_meta()
+                                    .text_color(palette.muted_foreground)
+                                    .child(answer.votes.to_string()),
+                            )
+                        }),
+                )
+                .when(results, |d| {
+                    d.child(
+                        div()
+                            .h(px(4.))
+                            .w_full()
+                            .rounded_full()
+                            .bg(palette.muted)
+                            .child(div().h_full().w(relative(share)).rounded_full().bg(
+                                if winner {
+                                    palette.muted_foreground
+                                } else {
+                                    palette.border_strong
+                                },
+                            )),
+                    )
+                })
+            });
         let mut footer = match poll.voters {
             1 => "1 vote".to_owned(),
             n => format!("{n} votes"),
