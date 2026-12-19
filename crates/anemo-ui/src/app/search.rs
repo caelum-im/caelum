@@ -274,7 +274,7 @@ impl AnemoApp {
             .child(
                 div()
                     .flex()
-                    .items_end()
+                    .items_center()
                     .gap_2()
                     .px_3()
                     .py_2()

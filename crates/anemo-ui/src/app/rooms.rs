@@ -1372,15 +1372,16 @@ impl AnemoApp {
                 format!("Tell your server's administrators about {what}. They see your reason.")
             }
         };
+        let overlay = div()
+            .id("report-overlay")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center();
         Some(
-            div()
-                .id("report-overlay")
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .p_4()
+            self.hooks
+                .pad_dialog(overlay, 16.)
                 .bg(gpui::black().opacity(0.5))
                 .occlude()
                 .child(

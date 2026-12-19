@@ -3338,7 +3338,9 @@ impl AnemoApp {
                             .flex()
                             .flex_1()
                             .min_w_0()
-                            .min_h(px(32.))
+                            // As tall as the buttons beside it, so one line
+                            // of text centers on their icons.
+                            .min_h(target_size(32.))
                             .items_center()
                             // A file or picture on the clipboard is sent
                             // rather than pasted as text.
@@ -5032,7 +5034,15 @@ impl Render for AnemoApp {
         }
         self.showed_chat = showing_chat;
 
-        let content = if !has_accounts || self.adding_account {
+        let signing_in = !has_accounts || self.adding_account;
+        // On a phone the conversation list runs under the status and
+        // navigation bars; there they continue the rail, its darkest part.
+        let window_bg = if narrow && !signing_in && !conversation_open {
+            palette.rail
+        } else {
+            palette.background
+        };
+        let content = if signing_in {
             // Shrink the login area above the soft keyboard so the focused
             // field stays visible; the form itself scrolls if still too tall.
             div()
@@ -5141,7 +5151,7 @@ impl Render for AnemoApp {
             .size_full()
             .flex()
             .flex_col()
-            .bg(palette.background)
+            .bg(window_bg)
             .text_color(palette.foreground)
             .font(gpui::Font {
                 family: ui_font,

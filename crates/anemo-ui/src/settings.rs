@@ -770,7 +770,6 @@ impl Render for SettingsPanel {
             }
             return div().into_any_element();
         };
-        let keyboard = self.hooks.keyboard_height();
         let sections = vec![
             (
                 "Profile",
@@ -795,15 +794,15 @@ impl Render for SettingsPanel {
                 .child(subtitle(title, &palette))
                 .child(content)
         });
-        div()
+        let overlay = div()
             .id("settings-overlay")
             .absolute()
             .inset_0()
             .flex()
             .items_center()
-            .justify_center()
-            .p_4()
-            .pb(px(16. + keyboard))
+            .justify_center();
+        self.hooks
+            .pad_dialog(overlay, 16.)
             .bg(gpui::black().opacity(0.5 * shown))
             .occlude()
             .on_mouse_down(

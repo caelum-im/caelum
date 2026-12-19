@@ -1368,15 +1368,15 @@ impl Render for SecurityPanel {
                 encryption,
             } => self.render_unlock(account, recovery, encryption, &palette, window, cx),
         };
-        div()
+        let overlay = div()
             .id("security-overlay")
             .absolute()
             .inset_0()
             .flex()
             .items_center()
-            .justify_center()
-            .p_4()
-            .pb(px(16. + self.hooks.keyboard_height()))
+            .justify_center();
+        self.hooks
+            .pad_dialog(overlay, 16.)
             .bg(gpui::black().opacity(0.5 * shown))
             .when(!closing, |d| d.occlude())
             .child(

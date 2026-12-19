@@ -279,6 +279,18 @@ impl PlatformHooks {
         self.keyboard_height.as_ref().map(|f| f()).unwrap_or(0.)
     }
 
+    /// Pads a full-window overlay so the dialog it centers keeps `margin`
+    /// clear of the status and navigation bars and of the keyboard. The
+    /// overlay itself still covers the whole window, bars included.
+    pub(crate) fn pad_dialog<E: gpui::Styled>(&self, overlay: E, margin: f32) -> E {
+        let insets = self.safe_area();
+        overlay
+            .pt(px(margin + insets.top))
+            .pb(px(margin + insets.bottom + self.keyboard_height()))
+            .pl(px(margin + insets.left))
+            .pr(px(margin + insets.right))
+    }
+
     pub fn keep_alive(&self, on: bool) {
         if let Some(keep_alive) = &self.keep_alive {
             keep_alive(on);

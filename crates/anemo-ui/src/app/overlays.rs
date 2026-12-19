@@ -72,10 +72,11 @@ impl AnemoApp {
                     .flex()
                     .items_center()
                     .gap_3()
-                    .mx_1()
-                    .px_3()
+                    // The same inset as the menu's actions, so the avatars
+                    // line up with their icons.
+                    .px_2()
                     .py_2()
-                    .rounded(px(8.))
+                    .rounded(px(6.))
                     .cursor_pointer()
                     .hover_fade(gpui::transparent_black(), hover)
                     .on_click(move |_, _, cx| {
