@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Anemo
+GenericName=Chat
+Comment=Chat over Matrix and XMPP
+Exec=anemo
+Icon=im.anemo.Anemo
+Terminal=false
+Categories=Network;InstantMessaging;Chat;
+Keywords=Matrix;XMPP;Jabber;Messenger;
+StartupNotify=true
+StartupWMClass=im.anemo.Anemo

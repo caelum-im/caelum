@@ -310,6 +310,18 @@ pub fn init(cx: &mut App) {
     theme::apply_ui_font(cx);
 }
 
+/// The window's own icon, which X11 shows when no desktop entry matches the
+/// window's class. Wayland has none: compositors find the icon through the
+/// desktop entry named after the app id (`scripts/install-linux.sh`).
+fn window_icon() -> Option<Arc<image::RgbaImage>> {
+    const PNG: &[u8] =
+        include_bytes!("../../anemo-desktop/linux/icons/im.anemo.Anemo-128.png");
+    image::load_from_memory_with_format(PNG, image::ImageFormat::Png)
+        .inspect_err(|e| log::warn!("cannot decode the window icon: {e}"))
+        .ok()
+        .map(|icon| Arc::new(icon.into_rgba8()))
+}
+
 /// Opens the main window. `fullscreen` is for phones, where the system owns
 /// the window size.
 pub fn open_main_window(
@@ -348,6 +360,7 @@ pub fn open_main_window(
             ))),
             window_min_size: Some(size(px(360.), px(480.))),
             app_id: Some(APP_ID.into()),
+            icon: window_icon(),
             titlebar: Some(gpui::TitlebarOptions {
                 title: Some("Anemo".into()),
                 ..Default::default()

@@ -218,6 +218,12 @@ cargo run --release
 The binary is `target/release/anemo`. It runs on Wayland and X11 and needs
 a Vulkan driver.
 
+Wayland compositors find a window's icon through the desktop entry named
+after its app id, `im.anemo.Anemo`, so without one the window shows a
+generic icon. `scripts/install-linux.sh` installs the entry and icons into
+`~/.local/share`; with `--bin` it also installs `anemo` into `~/.local/bin`.
+X11 shows the icon the window sets either way.
+
 ### Windows
 
 Install the Visual Studio Build Tools (the "Desktop development with C++"
