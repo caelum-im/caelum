@@ -9,6 +9,7 @@ mod app;
 mod drafts;
 mod errors;
 mod icons;
+mod images;
 pub mod ime;
 mod keys;
 mod login;

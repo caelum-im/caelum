@@ -21,6 +21,9 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 # The emoji picker's emojis, names and groups.
 emojis = "0.9"
 imagesize = "0.14"
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
+fast_image_resize = { version = "5.5", features = ["image", "only_u8x4"] }
+avif-rust = "0.3"
 serde.workspace = true
 serde_json.workspace = true
 web-time.workspace = true

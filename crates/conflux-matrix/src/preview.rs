@@ -3,9 +3,10 @@ use std::sync::Arc;
 
 use conflux_core::{LinkPreview, LinkPreviewResult};
 use matrix_sdk::Client;
-use matrix_sdk::media::{MediaFormat, MediaRequestParameters, MediaThumbnailSettings};
+use matrix_sdk::media::MediaRequestParameters;
 use matrix_sdk::ruma::OwnedMxcUri;
 use matrix_sdk::ruma::events::room::MediaSource;
+use matrix_sdk::ruma::media::Method;
 
 /// Side of the picture a preview asks for.
 const IMAGE_SIZE: u32 = 400;
@@ -43,10 +44,7 @@ pub async fn fetch(client: &Client, url: &str) -> LinkPreviewResult {
         if uri.is_valid() {
             let request = MediaRequestParameters {
                 source: MediaSource::Plain(uri),
-                format: MediaFormat::Thumbnail(MediaThumbnailSettings::new(
-                    IMAGE_SIZE.into(),
-                    IMAGE_SIZE.into(),
-                )),
+                format: crate::convert::thumbnail_format(Method::Scale, IMAGE_SIZE),
             };
             match client.media().get_media_content(&request, true).await {
                 Ok(bytes) => preview.image = Some(Arc::new(bytes)),

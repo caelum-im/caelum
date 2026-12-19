@@ -27,7 +27,7 @@ struct Match {
     name: String,
     detail: String,
     protocol: Protocol,
-    avatar: Option<std::sync::Arc<gpui::Image>>,
+    avatar: Option<crate::images::Picture>,
     unread: u64,
 }
 

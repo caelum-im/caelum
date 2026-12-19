@@ -770,6 +770,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "avif-image-buffer"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f064a888d7b2d2d78426fe473647c14281494f8994d1e4240d83cff37e5eafc"
+
+[[package]]
+name = "avif-rust"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3daa8cfa663a0fc9d75375b069fdf42bddc9965e367515d070f124bbc33828a4"
+dependencies = [
+ "avif-image-buffer",
+ "bin-rs",
+]
+
+[[package]]
 name = "avif-serialize"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -902,6 +918,12 @@ name = "base64ct"
 version = "1.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
+
+[[package]]
+name = "bin-rs"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "76470098509d8c31d514e231dfd885a2477a8f6a0e500ec30e0b54f125d0ea49"
 
 [[package]]
 name = "bit-set"
@@ -1685,17 +1707,20 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-channel",
+ "avif-rust",
  "chrono",
  "conflux-core",
  "conflux-matrix",
  "conflux-xmpp",
  "emojis",
+ "fast_image_resize",
  "fontconfig",
  "gpui-base",
  "gpui-icons",
  "gpui-pre",
  "gpui-pre-platform",
  "gpui-pre-wgpu",
+ "image",
  "imagesize",
  "log",
  "serde",
@@ -2915,6 +2940,20 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "fast_image_resize"
+version = "5.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fbc7fe45cf92b43817ff62a3723e862b85bd1d06288f63007f7645d1d2f7a060"
+dependencies = [
+ "bytemuck",
+ "cfg-if",
+ "document-features",
+ "image",
+ "num-traits",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

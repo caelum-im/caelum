@@ -174,6 +174,8 @@ Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
   encrypted with a key held in the Android Keystore. In the browser they
   are kept in the site's storage, as other web clients keep theirs (see
   Known limitations).
+- Animated GIF, WebP, PNG (APNG) and AVIF pictures play inline while the
+  window is active. The system’s reduced-motion setting keeps them still.
 - Audio messages play in their bubble, with a waveform to seek in.
   Voice messages are recorded from the microphone button that takes the
   Send button's place while nothing is typed; on Matrix they go as voice

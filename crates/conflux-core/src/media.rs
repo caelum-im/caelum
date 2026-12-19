@@ -1,10 +1,13 @@
-//! Facts about a local file the user picked to send.
+//! Shared media limits and facts about a local file the user picked to send.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
 
 use crate::model::AttachmentKind;
+
+/// Prefer thumbnails for larger files during automatic preview loading.
+pub const PREVIEW_LIMIT: u64 = 15_000_000;
 
 /// Commit a download only after the entire file has been written. A sibling
 /// temporary file also makes saving a local upload over its source safe.

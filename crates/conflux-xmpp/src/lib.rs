@@ -34,6 +34,7 @@ use std::time::Duration;
 use web_time::Instant;
 
 use anyhow::{Context as _, Result, anyhow};
+use conflux_core::media::PREVIEW_LIMIT;
 use conflux_core::{
     Attachment, BackendCommand, BackendContext, BackendEvent, ContactStatus, Conversation,
     ConversationId, ConversationKind, LocalFile, Message, MessageState, NotifyLevel,
@@ -96,8 +97,6 @@ const NS_HINTS: &str = "urn:xmpp:hints";
 const NS_REACTIONS: &str = "urn:xmpp:reactions:0";
 /// Last Message Correction (XEP-0308).
 const NS_CORRECT: &str = "urn:xmpp:message-correct:0";
-/// Largest shared file loaded automatically for a preview.
-const PREVIEW_LIMIT: u64 = 15_000_000;
 /// IQ id of the server's disco#items query for an upload service.
 const UPLOAD_ITEMS: &str = "upload-items";
 /// The body a retraction carries for clients without XEP-0424.

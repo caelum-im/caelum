@@ -14,7 +14,9 @@ use conflux_core::{
     PushEndpoint, ResetAuth, Runtime, Space, SpaceChild, StartMode, Storage, Timeline, Timelines,
     VerificationPeer, VerificationStage, account_channels,
 };
-use gpui::{Context, EventEmitter, ImageFormat, Task};
+use gpui::{Context, EventEmitter, Task};
+
+use crate::images::Picture;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Connection {
@@ -112,7 +114,7 @@ impl Account {
     }
 
     /// The picture known by `key`, once loaded.
-    pub fn avatar_image(&self, key: Option<&str>) -> Option<Arc<gpui::Image>> {
+    pub fn avatar_image(&self, key: Option<&str>) -> Option<Picture> {
         match self.avatars.get(key?)? {
             Avatar::Ready(image) => Some(image.clone()),
             Avatar::Loading | Avatar::Failed => None,
@@ -134,7 +136,7 @@ impl Account {
 #[derive(Clone)]
 pub enum Avatar {
     Loading,
-    Ready(Arc<gpui::Image>),
+    Ready(Picture),
     /// Initials show instead.
     Failed,
 }
@@ -192,7 +194,7 @@ pub enum LinkPreview {
         title: Option<String>,
         description: Option<String>,
         site: Option<String>,
-        image: Option<Arc<gpui::Image>>,
+        image: Option<Picture>,
     },
     /// Loading it would tell someone about the user; the user may ask.
     AskFirst,
@@ -233,7 +235,7 @@ pub enum ChatEvent {
 pub enum Preview {
     Loading,
     Ready {
-        image: Arc<gpui::Image>,
+        image: Picture,
         /// Width and height in pixels.
         size: (u32, u32),
     },
@@ -241,29 +243,30 @@ pub enum Preview {
 }
 
 impl Preview {
-    /// Decodes a downloaded image, if GPUI can draw its format.
-    pub fn decode(bytes: &[u8]) -> Preview {
+    /// Read just the header here. Pixels are decoded when the picture is visible.
+    pub fn decode(bytes: Arc<Vec<u8>>) -> Preview {
         use imagesize::ImageType;
-        let format = match imagesize::image_type(bytes) {
-            Ok(ImageType::Png) => ImageFormat::Png,
-            Ok(ImageType::Jpeg) => ImageFormat::Jpeg,
-            Ok(ImageType::Webp) => ImageFormat::Webp,
-            Ok(ImageType::Gif) => ImageFormat::Gif,
-            Ok(ImageType::Bmp) => ImageFormat::Bmp,
-            Ok(ImageType::Tiff) => ImageFormat::Tiff,
-            _ => return Preview::Failed("This image format cannot be shown".to_owned()),
+        let Ok(kind) = imagesize::image_type(&bytes) else {
+            return Preview::Failed("This image format cannot be shown".into());
         };
-        let Some(size) = imagesize::blob_size(bytes)
+        let Some(size) = imagesize::blob_size(&bytes)
             .ok()
             .and_then(|s| Some((u32::try_from(s.width).ok()?, u32::try_from(s.height).ok()?)))
             .filter(|&(w, h)| w > 0 && h > 0)
         else {
             return Preview::Failed("The image is damaged".to_owned());
         };
-        Preview::Ready {
-            image: Arc::new(gpui::Image::from_bytes(format, bytes.to_vec())),
-            size,
-        }
+        let image = match kind {
+            ImageType::Jpeg
+            | ImageType::Bmp
+            | ImageType::Tiff
+            | ImageType::Gif
+            | ImageType::Webp
+            | ImageType::Png
+            | ImageType::Heif(imagesize::Compression::Av1) => Picture::new(kind, bytes),
+            _ => return Preview::Failed("This image format cannot be shown".into()),
+        };
+        Preview::Ready { image, size }
     }
 }
 
@@ -1259,7 +1262,7 @@ impl ChatState {
             return;
         };
         for (id, preview) in &mut self.previews {
-            *preview = Preview::decode(image);
+            *preview = Preview::decode(Arc::new(image.to_vec()));
             cx.emit(ChatEvent::PreviewChanged(
                 account.clone(),
                 conversation.clone(),
@@ -2199,7 +2202,7 @@ impl ChatState {
                 let open = is_active && active_conversation.as_ref() == Some(&conversation);
                 if open && self.previews.contains_key(&message_id) {
                     let preview = match result {
-                        Ok(bytes) => Preview::decode(&bytes),
+                        Ok(bytes) => Preview::decode(bytes),
                         Err(reason) => Preview::Failed(reason),
                     };
                     self.previews.insert(message_id.clone(), preview);
@@ -2354,7 +2357,7 @@ impl ChatState {
             }
             BackendEvent::LoggedOut => self.remove_account(&id, cx),
             BackendEvent::Avatar { key, result } => {
-                let avatar = match result.map(|bytes| Preview::decode(&bytes)) {
+                let avatar = match result.map(Preview::decode) {
                     Ok(Preview::Ready { image, .. }) => Avatar::Ready(image),
                     _ => Avatar::Failed,
                 };
@@ -2423,7 +2426,7 @@ impl ChatState {
                         title: page.title,
                         description: page.description,
                         site: page.site,
-                        image: page.image.and_then(|bytes| match Preview::decode(&bytes) {
+                        image: page.image.and_then(|bytes| match Preview::decode(bytes) {
                             Preview::Ready { image, .. } => Some(image),
                             _ => None,
                         }),

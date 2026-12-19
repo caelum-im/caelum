@@ -5,7 +5,7 @@ use crate::widgets::Button;
 use conflux_core::{Message, Poll};
 use gpui::{
     AnyElement, Context, FontWeight, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, StyledImage as _, div, img,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, div,
     prelude::FluentBuilder as _, px, relative,
 };
 
@@ -250,15 +250,12 @@ impl ConfluxApp {
                 // so a one-line message does not grow a poster; alone, it is
                 // the preview and shows larger.
                 let picture = image.map(|image| {
-                    let picture = img(image)
+                    let (w, h) = if has_text { (72., 72.) } else { (240., 126.) };
+                    image
+                        .cover(w, h)
+                        .id("link-image")
                         .flex_none()
                         .rounded(px(8.))
-                        .object_fit(gpui::ObjectFit::Cover);
-                    if has_text {
-                        picture.size(px(72.))
-                    } else {
-                        picture.w(px(240.)).h(px(126.))
-                    }
                 });
                 Some(
                     div()

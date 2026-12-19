@@ -18,9 +18,9 @@ use conflux_core::{
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, FocusHandle, Focusable as _, FollowMode,
     FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyBinding, ListAlignment, ListState,
-    ObjectFit, ParentElement as _, PathPromptOptions, Pixels, Point, Render, SharedString,
+    ParentElement as _, PathPromptOptions, Pixels, Point, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription, Task, Window,
-    div, img, list, prelude::FluentBuilder as _, px, relative, size,
+    div, list, prelude::FluentBuilder as _, px, relative, size,
 };
 use gpui_base::input::{Input, InputEvent, InputState, TextareaState};
 use gpui_base::{InputBase, v_virtual_list};
@@ -5178,11 +5178,13 @@ impl ConfluxApp {
                         })
                     })
                     .child(
-                        img(image)
-                            .w(px(w))
-                            .h(px(h))
-                            .rounded(px(10.))
-                            .object_fit(ObjectFit::Cover),
+                        image
+                            .cover(w, h)
+                            .id("attachment")
+                            .with_fallback(|| {
+                                div().child("Cannot display image").into_any_element()
+                            })
+                            .rounded(px(10.)),
                     )
                     .into_any_element(),
                 Some(Preview::Failed(reason)) => {

@@ -11,8 +11,8 @@ use conflux_core::{
 use matrix_sdk::encryption::identities::UserIdentity;
 use matrix_sdk::media::{MediaFormat, MediaRequestParameters, MediaThumbnailSettings};
 use matrix_sdk::ruma::events::poll::start::PollKind;
-use matrix_sdk::ruma::events::room::MediaSource;
 use matrix_sdk::ruma::events::room::message::MessageType;
+use matrix_sdk::ruma::events::room::{ImageInfo, MediaSource};
 use matrix_sdk::ruma::media::Method;
 use matrix_sdk::ruma::{
     MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedMxcUri, OwnedRoomId, OwnedUserId, RoomId, UInt,
@@ -657,16 +657,53 @@ const THUMBNAIL_SIZE: u32 = 800;
 /// shows, for sharp ones on dense screens.
 const AVATAR_SIZE: u32 = 96;
 
+/// A sender thumbnail or a server resize can flatten an animation. Use the
+/// original for likely animations within the usual automatic preview size.
+fn prefer_original(name: &str, info: Option<&ImageInfo>) -> bool {
+    if info
+        .and_then(|i| i.size)
+        .is_some_and(|n| u64::from(n) > conflux_core::media::PREVIEW_LIMIT)
+    {
+        return false;
+    }
+    if let Some(animated) = info.and_then(|i| i.is_animated) {
+        return animated;
+    }
+    let animated = |mime: &str| {
+        matches!(
+            mime.split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "image/gif"
+                | "image/webp"
+                | "image/png"
+                | "image/apng"
+                | "image/avif"
+                | "image/avif-sequence"
+        )
+    };
+    info.and_then(|i| i.mimetype.as_deref())
+        .is_some_and(animated)
+        || conflux_core::media::guess_mime(name)
+            .as_deref()
+            .is_some_and(animated)
+}
+
+pub(super) fn thumbnail_format(method: Method, size: u32) -> MediaFormat {
+    let mut settings = MediaThumbnailSettings::with_method(method, size.into(), size.into());
+    settings.animated = true;
+    MediaFormat::Thumbnail(settings)
+}
+
 /// How to download a picture by its `mxc://` URI: a small square thumbnail.
 pub fn avatar_request(key: &str) -> Option<MediaRequestParameters> {
     let uri: OwnedMxcUri = key.into();
     uri.is_valid().then(|| MediaRequestParameters {
         source: MediaSource::Plain(uri),
-        format: MediaFormat::Thumbnail(MediaThumbnailSettings::with_method(
-            Method::Crop,
-            AVATAR_SIZE.into(),
-            AVATAR_SIZE.into(),
-        )),
+        format: thumbnail_format(Method::Crop, AVATAR_SIZE),
     })
 }
 
@@ -675,12 +712,12 @@ pub fn sticker_request(
     sticker: &matrix_sdk_ui::timeline::Sticker,
     thumbnail: bool,
 ) -> MediaRequestParameters {
-    let source = MediaSource::from(sticker.content().source.clone());
+    let content = sticker.content();
+    let source = MediaSource::from(content.source.clone());
     let format = match (&source, thumbnail) {
-        (MediaSource::Plain(_), true) => MediaFormat::Thumbnail(MediaThumbnailSettings::new(
-            THUMBNAIL_SIZE.into(),
-            THUMBNAIL_SIZE.into(),
-        )),
+        (MediaSource::Plain(_), true) if !prefer_original(&content.body, Some(&content.info)) => {
+            thumbnail_format(Method::Scale, THUMBNAIL_SIZE)
+        }
         _ => MediaFormat::File,
     };
     MediaRequestParameters { source, format }
@@ -713,7 +750,9 @@ pub fn media_request(msgtype: &MessageType, thumbnail: bool) -> Option<MediaRequ
         source,
         format: MediaFormat::File,
     };
-    if !thumbnail {
+    if !thumbnail
+        || matches!(msgtype, MessageType::Image(i) if prefer_original(i.filename(), i.info.as_deref()))
+    {
         return Some(file(source.clone()));
     }
     if let Some(sender_thumbnail) = sender_thumbnail {
@@ -725,10 +764,7 @@ pub fn media_request(msgtype: &MessageType, thumbnail: bool) -> Option<MediaRequ
     Some(match source {
         MediaSource::Plain(_) => MediaRequestParameters {
             source: source.clone(),
-            format: MediaFormat::Thumbnail(MediaThumbnailSettings::new(
-                THUMBNAIL_SIZE.into(),
-                THUMBNAIL_SIZE.into(),
-            )),
+            format: thumbnail_format(Method::Scale, THUMBNAIL_SIZE),
         },
         MediaSource::Encrypted(_) => file(source.clone()),
     })
@@ -768,6 +804,51 @@ mod tests {
     use matrix_sdk::ruma::events::room::message::{
         EmoteMessageEventContent, NoticeMessageEventContent, TextMessageEventContent,
     };
+
+    #[test]
+    fn explicit_animation_flag_takes_precedence_over_the_file_name() {
+        let mut info = ImageInfo::new();
+        info.is_animated = Some(true);
+        assert!(prefer_original("sticker", Some(&info)));
+        info.is_animated = Some(false);
+        assert!(!prefer_original("still.png", Some(&info)));
+    }
+
+    #[test]
+    fn previews_preserve_animation_without_replacing_other_thumbnails() {
+        for (name, mime, size, original) in [
+            ("picture", "image/gif", 100, true),
+            ("picture", "image/webp", 100, true),
+            ("picture", "image/png", 100, true),
+            ("picture", "image/apng", 100, true),
+            ("picture", "image/avif", 100, true),
+            ("picture.avif", "application/octet-stream", 100, true),
+            ("picture.gif", "image/gif", 20_000_000, false),
+            ("picture.jpg", "image/jpeg", 100, false),
+        ] {
+            let msg: MessageType = serde_json::from_value(serde_json::json!({
+                "msgtype":"m.image", "body":name, "url":"mxc://example.org/full",
+                "info":{"mimetype":mime, "size":size, "thumbnail_url":"mxc://example.org/thumb"}
+            }))
+            .unwrap();
+            let request = media_request(&msg, true).unwrap();
+            assert!(matches!(request.format, MediaFormat::File));
+            assert_eq!(
+                match request.source {
+                    MediaSource::Plain(uri) => uri.to_string(),
+                    _ => panic!("expected plain media"),
+                },
+                if original {
+                    "mxc://example.org/full"
+                } else {
+                    "mxc://example.org/thumb"
+                }
+            );
+        }
+        assert!(
+            matches!(avatar_request("mxc://example.org/avatar").unwrap().format, MediaFormat::Thumbnail(settings) if settings.animated)
+        );
+    }
 
     #[test]
     fn group_previews_name_the_sender() {
