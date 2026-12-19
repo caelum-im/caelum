@@ -10,6 +10,11 @@ rust-version.workspace = true
 name = "anemo"
 path = "src/main.rs"
 
+[build-dependencies]
+# Compiles windows/anemo.rc (icon, version info) when targeting Windows; a
+# no-op elsewhere. Cross builds use llvm-rc.
+embed-resource = "3"
+
 [dependencies]
 anemo-ui.workspace = true
 anemo-core.workspace = true
