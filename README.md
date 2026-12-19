@@ -250,14 +250,33 @@ You need:
 rustup target add aarch64-linux-android x86_64-linux-android
 cargo install cargo-ndk
 scripts/build-android.sh            # debug APK for arm64 phones and x86_64 emulators
-scripts/build-android.sh --release  # release APK (unsigned)
+scripts/build-android.sh --release  # release APK, signed with your key (below)
 adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
 The script finds the SDK at `$ANDROID_HOME`, or `~/Android/Sdk` if that is
 unset. It uses the newest NDK unless `ANDROID_NDK_HOME` is set. The debug
-APK is large (about 500 MB) because it is unoptimised and keeps symbols. To
-make a release APK installable, sign it with `apksigner`.
+APK is large (about 500 MB) because it is unoptimised and keeps symbols.
+
+To sign release builds, make a key and point `android/keystore.properties`
+(gitignored) at it:
+
+```sh
+keytool -genkeypair -keystore ~/.config/anemo/anemo-release.jks \
+    -storetype PKCS12 -alias anemo -keyalg RSA -keysize 4096 -validity 10000
+```
+
+```properties
+storeFile=/home/you/.config/anemo/anemo-release.jks
+storePassword=…
+keyAlias=anemo
+keyPassword=…
+```
+
+Without that file the release APK is built unsigned and will not install.
+Android refuses to update an app signed with a different key, so uninstall
+a debug build before installing a release one, and keep the key: a new key
+means reinstalling and signing in again.
 
 Android 13 and later ship a colour emoji font that gpui-mobile's text
 renderer cannot draw. The script therefore copies a bitmap Noto Color Emoji

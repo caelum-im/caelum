@@ -4,5 +4,8 @@ target/
 /android/app/build/
 /android/build/
 /android/local.properties
+/android/keystore.properties
+*.jks
+*.keystore
 *.apk
 /android/app/src/main/assets/fonts/NotoColorEmoji.ttf

@@ -1,5 +1,14 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
+}
+
+// Release signing: android/keystore.properties (gitignored) names the
+// keystore and its passwords; see README. Without it the release APK is
+// built unsigned.
+val keystoreProperties = rootProject.file("keystore.properties").takeIf { it.exists() }?.let { file ->
+    Properties().apply { file.inputStream().use { load(it) } }
 }
 
 // Must match `[lib] name` in crates/anemo-android/Cargo.toml.
@@ -18,13 +27,24 @@ android {
         manifestPlaceholders["nativeLibraryName"] = nativeLibraryName
     }
 
+    signingConfigs {
+        if (keystoreProperties != null) {
+            create("release") {
+                storeFile = rootProject.file(keystoreProperties.getProperty("storeFile"))
+                storePassword = keystoreProperties.getProperty("storePassword")
+                keyAlias = keystoreProperties.getProperty("keyAlias")
+                keyPassword = keystoreProperties.getProperty("keyPassword")
+            }
+        }
+    }
+
     buildTypes {
         debug {
             isJniDebuggable = true
         }
         release {
             isMinifyEnabled = false
-            // Sign release builds with your own key; see README.
+            signingConfig = signingConfigs.findByName("release")
         }
     }
 

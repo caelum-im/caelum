@@ -2,7 +2,7 @@
 # Builds the Rust library with cargo-ndk and packages it into an APK.
 #
 #   scripts/build-android.sh            # debug APK, arm64 + x86_64 (emulator)
-#   scripts/build-android.sh --release  # release APK (unsigned)
+#   scripts/build-android.sh --release  # release APK, signed if android/keystore.properties exists
 #
 # ANDROID_TARGETS overrides the ABIs, e.g. ANDROID_TARGETS=arm64-v8a.
 #
