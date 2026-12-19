@@ -1,0 +1,21 @@
+[package]
+name = "anemo-image"
+description = "Decoding of avatars and inline pictures, animations included, for Anemo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+# Debug builds optimize this crate and its decoders (see the workspace
+# Cargo.toml): the decoders are generic over the reader, so most of their
+# code is compiled here.
+
+[dependencies]
+anyhow.workspace = true
+imagesize = "0.14"
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
+fast_image_resize = { version = "5.5", features = ["image", "only_u8x4"] }
+avif-rust = "0.3"
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+web-time.workspace = true

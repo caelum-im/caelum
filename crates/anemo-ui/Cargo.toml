@@ -10,6 +10,7 @@ rust-version.workspace = true
 # Lucide icons. 0.7.0 is the release built on gpui-pre 0.3.12; see the pins.
 gpui-icons = "=0.7.0"
 anemo-core.workspace = true
+anemo-image.workspace = true
 anemo-matrix.workspace = true
 anemo-xmpp.workspace = true
 anyhow.workspace = true
@@ -21,9 +22,8 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 # The emoji picker's emojis, names and groups.
 emojis = "0.9"
 imagesize = "0.14"
-image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
-fast_image_resize = { version = "5.5", features = ["image", "only_u8x4"] }
-avif-rust = "0.3"
+# The window icon. Pictures are decoded by anemo-image.
+image = { version = "0.25", default-features = false, features = ["png"] }
 serde.workspace = true
 serde_json.workspace = true
 web-time.workspace = true

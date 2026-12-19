@@ -379,6 +379,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "anemo-image"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "avif-rust",
+ "fast_image_resize",
+ "image",
+ "imagesize",
+ "web-time",
+]
+
+[[package]]
 name = "anemo-matrix"
 version = "0.1.0"
 dependencies = [
@@ -440,14 +452,13 @@ name = "anemo-ui"
 version = "0.1.0"
 dependencies = [
  "anemo-core",
+ "anemo-image",
  "anemo-matrix",
  "anemo-xmpp",
  "anyhow",
  "async-channel",
- "avif-rust",
  "chrono",
  "emojis",
- "fast_image_resize",
  "fontconfig",
  "gpui-base",
  "gpui-icons",

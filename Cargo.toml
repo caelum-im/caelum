@@ -16,6 +16,7 @@ anemo-omemo = { path = "crates/anemo-omemo" }
 anemo-xmpp = { path = "crates/anemo-xmpp" }
 anemo-ui = { path = "crates/anemo-ui" }
 anemo-audio = { path = "crates/anemo-audio" }
+anemo-image = { path = "crates/anemo-image" }
 
 # UI. These three pins must move together: gpui-mobile and gpui-base 0.10.0
 # both require gpui-pre =0.3.12. See README "Dependency pins".
@@ -70,6 +71,30 @@ opt-level = 2
 debug-assertions = false
 # Reading a camera frame for a QR code should not take a debug build seconds.
 [profile.dev.package.rqrr]
+opt-level = 3
+# Unoptimized, a short animated GIF or WebP takes many seconds to decode,
+# and the browser build does that on its only thread.
+[profile.dev.package.anemo-image]
+opt-level = 3
+[profile.dev.package.image]
+opt-level = 3
+[profile.dev.package.image-webp]
+opt-level = 3
+[profile.dev.package.gif]
+opt-level = 3
+[profile.dev.package.weezl]
+opt-level = 3
+[profile.dev.package.png]
+opt-level = 3
+[profile.dev.package.fdeflate]
+opt-level = 3
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+[profile.dev.package.tiff]
+opt-level = 3
+[profile.dev.package.avif-rust]
+opt-level = 3
+[profile.dev.package.fast_image_resize]
 opt-level = 3
 
 # Debug builds for devices: no DWARF (it makes the APK gigabytes large), but
