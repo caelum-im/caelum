@@ -466,7 +466,7 @@ impl Render for LoginView {
                                     .flex()
                                     .flex_col()
                                     .gap_1()
-                                    .child(img(self.logo.clone()).w(px(56.)).h(px(48.)).mb_3())
+                                    .child(img(self.logo.clone()).size(px(48.)).mb_3())
                                     .child(div().t_heading().text_color(palette.foreground).child(
                                         if register {
                                             "Create a Matrix account"

@@ -42,6 +42,7 @@ if [[ "$profile" == release ]] && command -v wasm-opt >/dev/null; then
         "$out/anemo_web_bg.wasm" -o "$out/anemo_web_bg.wasm"
 fi
 cp crates/anemo-web/index.html "$out/"
+cp crates/anemo-ui/assets/logo.svg "$out/favicon.svg"
 
 # Serve the same Inter faces as the native builds.
 mkdir -p "$out/fonts"

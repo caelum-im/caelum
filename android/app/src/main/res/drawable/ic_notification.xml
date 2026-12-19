@@ -1,15 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- The launcher's two speech bubbles as a status bar icon, which Android
-     draws from the alpha channel alone. -->
+<!-- The launcher's gust as a status bar icon, which Android draws from the
+     alpha channel alone. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="24dp"
     android:height="24dp"
-    android:viewportWidth="80"
-    android:viewportHeight="80">
-    <group android:translateX="-14" android:translateY="-18.5">
-        <path android:fillColor="#FFFFFF" android:fillAlpha="0.6"
-            android:pathData="M24,28h40a8,8 0,0 1,8 8v22a8,8 0,0 1,-8 8h-26l-10,9v-9h-4a8,8 0,0 1,-8 -8v-22a8,8 0,0 1,8 -8z" />
-        <path android:fillColor="#FFFFFF"
-            android:pathData="M48,46h36a8,8 0,0 1,8 8v18a8,8 0,0 1,-8 8h-2v9l-10,-9h-24a8,8 0,0 1,-8 -8v-18a8,8 0,0 1,8 -8z" />
+    android:viewportWidth="76"
+    android:viewportHeight="76">
+    <group android:translateX="-14.5" android:translateY="-20">
+        <path android:strokeColor="#FFFFFF" android:strokeWidth="8"
+            android:strokeLineCap="round" android:strokeLineJoin="round"
+            android:pathData="M22,52H68a13,13 0,1 0,-13 -13" />
+        <path android:strokeColor="#FFFFFF" android:strokeAlpha="0.6" android:strokeWidth="8"
+            android:strokeLineCap="round" android:strokeLineJoin="round"
+            android:pathData="M30,68H72a11,11 0,1 1,-11 11" />
     </group>
 </vector>
