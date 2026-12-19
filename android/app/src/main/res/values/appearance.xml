@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- The light theme's background (the Anemo tokens' light --surface-chat). -->
+    <!-- The light theme's background (the Anemo tokens' light surface-chat token). -->
     <color name="background">#FFFFFF</color>
     <!-- Whether system bar icons must be dark to show on the background. -->
     <bool name="light_background">true</bool>
