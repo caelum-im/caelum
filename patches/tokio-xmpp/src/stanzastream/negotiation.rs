@@ -453,7 +453,7 @@ impl NegotiationState {
 
                     Ok(
                         XmppStreamElement::SM(sm::Nonza::Failed(sm::Failed { h, .. }))
-                        // Conflux patch: also without `h`.
+                        // Anemo patch: also without `h`.
                         | XmppStreamElement::SmFailed(SmFailed { h }),
                     ) => match sm_state {
                         Some(sm_state) => {

@@ -67,7 +67,7 @@ pub enum StreamEvent {
         features: StreamFeatures,
 
         /// The XEP-0198 id to resume this stream with, if the peer allows
-        /// resuming it (Conflux patch).
+        /// resuming it (Anemo patch).
         resumable: Option<String>,
     },
 
@@ -97,7 +97,7 @@ pub enum Event {
     Stanza(Stanza),
 }
 
-/// What resuming a stream (XEP-0198) in a later process takes (Conflux
+/// What resuming a stream (XEP-0198) in a later process takes (Anemo
 /// patch): its id, from [`StreamEvent::Reset`], and how many stanzas were
 /// received on it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -150,7 +150,7 @@ impl StanzaStream {
     }
 
     /// Like [`Self::new_c2s`], but first tries to resume a stream an earlier
-    /// process left (Conflux patch). If the peer refuses, a new stream is
+    /// process left (Anemo patch). If the peer refuses, a new stream is
     /// set up as usual, with a [`StreamEvent::Reset`].
     pub fn new_c2s_resuming<C: ServerConnector>(
         server: C,
@@ -280,14 +280,14 @@ impl StanzaStream {
     }
 
     /// Tell the peer whether the client is inactive (XEP-0352), if it
-    /// supports that, now and on every new or resumed stream (Conflux
+    /// supports that, now and on every new or resumed stream (Anemo
     /// patch). Inactive, the peer holds back what is not urgent.
     pub fn set_inactive(&self, inactive: bool) {
         self.inactive.send_replace(inactive);
     }
 
     /// Stop using the stream without closing it, so that the peer keeps
-    /// the session for a later [`Self::new_c2s_resuming`] (Conflux patch).
+    /// the session for a later [`Self::new_c2s_resuming`] (Anemo patch).
     /// Stanzas already sent are written out first, then the client is
     /// marked inactive (XEP-0352) if the peer supports that. Without stream
     /// management, the peer ends the session anyway.

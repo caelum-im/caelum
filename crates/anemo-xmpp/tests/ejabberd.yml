@@ -1,0 +1,123 @@
+# Test server for Anemo: loopback only, throwaway users.
+hosts:
+  - localhost
+loglevel: info
+certfiles:
+  - /home/ejabberd/conf/server.pem
+listen:
+  -
+    port: 5222
+    ip: "127.0.0.1"
+    module: ejabberd_c2s
+    max_stanza_size: 262144
+    access: c2s
+    starttls_required: true
+  -
+    port: 5223
+    ip: "127.0.0.1"
+    module: ejabberd_c2s
+    max_stanza_size: 262144
+    access: c2s
+    tls: true
+  -
+    port: 5443
+    ip: "127.0.0.1"
+    module: ejabberd_http
+    tls: true
+    request_handlers:
+      /.well-known/host-meta: mod_host_meta
+      /.well-known/host-meta.json: mod_host_meta
+      /api: mod_http_api
+      /bosh: mod_bosh
+      /upload: mod_http_upload
+      /ws: ejabberd_http_ws
+  # A push app server (XEP-0357) connects here as a component: the tests'
+  # stand-in, or anemo-push itself.
+  -
+    port: 5347
+    ip: "127.0.0.1"
+    module: ejabberd_service
+    hosts:
+      push.localhost:
+        password: anemo-test
+acl:
+  local:
+    user_regexp: ""
+  loopback:
+    ip:
+      - 127.0.0.0/8
+      - ::1/128
+access_rules:
+  local:
+    allow: local
+  c2s:
+    allow: all
+  pubsub_createnode:
+    allow: local
+  muc_create:
+    allow: local
+api_permissions:
+  "console commands":
+    from: ejabberd_ctl
+    who: all
+    what: "*"
+  "loopback api":
+    from: mod_http_api
+    who:
+      ip: 127.0.0.1/8
+    what:
+      - register
+      - add_rosteritem
+      - change_password
+      - kick_user
+      - create_room_with_opts
+      - set_room_affiliation
+      - send_direct_invitation
+      - get_roster
+modules:
+  mod_admin_extra: {}
+  mod_bosh: {}
+  mod_caps: {}
+  mod_carboncopy: {}
+  mod_client_state: {}
+  mod_disco: {}
+  mod_host_meta:
+    bosh_service_url: "https://@HOST@:5443/bosh"
+    websocket_url: "wss://@HOST@:5443/ws"
+  mod_http_api: {}
+  mod_http_upload:
+    put_url: https://localhost:5443/upload
+    max_size: 104857600
+    # Anemo in a browser uploads from another origin.
+    custom_headers:
+      "Access-Control-Allow-Origin": "*"
+      "Access-Control-Allow-Methods": "GET, HEAD, PUT, OPTIONS"
+      "Access-Control-Allow-Headers": "Content-Type"
+  mod_mam:
+    assume_mam_usage: true
+    default: always
+  mod_muc_admin: {}
+  mod_muc:
+    access:
+      - allow
+    access_create: muc_create
+    access_persistent: muc_create
+    default_room_options:
+      mam: true
+  mod_offline: {}
+  mod_ping: {}
+  mod_private: {}
+  mod_push: {}
+  mod_push_keepalive: {}
+  mod_pubsub:
+    access_createnode: pubsub_createnode
+    plugins:
+      - flat
+      - pep
+  mod_roster:
+    versioning: true
+  mod_stream_mgmt:
+    # Messages a session left to the server held when it timed out are
+    # delivered later rather than dropped.
+    resend_on_timeout: if_offline
+  mod_vcard: {}

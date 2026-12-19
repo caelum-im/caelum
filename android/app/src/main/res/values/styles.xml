@@ -3,7 +3,7 @@
     <!-- Background matches the first rendered frame to avoid a flash; the
          colors per mode are in appearance.xml. The app recolors the bars
          when the mode changes while it runs. -->
-    <style name="ConfluxTheme" parent="@android:style/Theme.Material.NoActionBar">
+    <style name="AnemoTheme" parent="@android:style/Theme.Material.NoActionBar">
         <item name="android:windowBackground">@color/background</item>
         <item name="android:windowIsTranslucent">false</item>
         <item name="android:statusBarColor">@color/background</item>

@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "Conflux"
+rootProject.name = "Anemo"
 include(":app")

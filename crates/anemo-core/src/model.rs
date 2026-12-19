@@ -1,0 +1,1269 @@
+//! Protocol-agnostic chat model shared by every backend and the UI.
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+/// The chat protocol an account speaks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Protocol {
+    Matrix,
+    Xmpp,
+}
+
+impl Protocol {
+    pub fn label(self) -> &'static str {
+        match self {
+            Protocol::Matrix => "Matrix",
+            Protocol::Xmpp => "XMPP",
+        }
+    }
+
+    /// What the UI may offer for this protocol's messages.
+    pub fn features(self) -> Features {
+        match self {
+            Protocol::Matrix => Features::ALL,
+            // XMPP's threads (XEP-0201) are not shown as such.
+            Protocol::Xmpp => Features {
+                threads: false,
+                ..Features::ALL
+            },
+        }
+    }
+}
+
+/// Message actions a backend implements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Features {
+    /// Reacting with an emoji: Matrix annotations (MSC2677), XMPP
+    /// reactions (XEP-0444).
+    pub reactions: bool,
+    /// Replying to a message.
+    pub replies: bool,
+    /// Correcting the text of an own message.
+    pub edits: bool,
+    /// Deleting an own message for everyone: Matrix redaction, XMPP
+    /// retraction (XEP-0424).
+    pub deletes: bool,
+    /// Threads of replies to a message, read and answered apart from the
+    /// conversation (Matrix, MSC3440).
+    pub threads: bool,
+}
+
+impl Features {
+    pub const NONE: Features = Features {
+        reactions: false,
+        replies: false,
+        edits: false,
+        deletes: false,
+        threads: false,
+    };
+    pub const ALL: Features = Features {
+        reactions: true,
+        replies: true,
+        edits: true,
+        deletes: true,
+        threads: true,
+    };
+
+    /// Whether a message has any action to offer.
+    pub fn any(self) -> bool {
+        self != Features::NONE
+    }
+}
+
+/// Local identifier of an account. It is assigned when the account is added
+/// and never changes, so it can name on-disk stores and secrets.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct AccountId(pub String);
+
+impl AccountId {
+    /// Creates a new unique id from the protocol and the current time.
+    pub fn generate(protocol: Protocol) -> Self {
+        let nanos = web_time::SystemTime::now()
+            .duration_since(web_time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        let prefix = match protocol {
+            Protocol::Matrix => "mx",
+            Protocol::Xmpp => "xmpp",
+        };
+        Self(format!("{prefix}-{nanos:x}"))
+    }
+}
+
+impl fmt::Display for AccountId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Protocol-level identifier of a conversation: a Matrix room id or an XMPP
+/// bare JID (contact or MUC room).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ConversationId(pub String);
+
+impl fmt::Display for ConversationId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConversationKind {
+    /// One-to-one chat.
+    Direct,
+    /// Matrix room with more than two members, or an XMPP MUC.
+    Group,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Conversation {
+    pub id: ConversationId,
+    pub name: String,
+    pub kind: ConversationKind,
+    /// Includes unread thread replies.
+    pub unread: u64,
+    /// How many of the unread messages mention the user.
+    pub mentions: u64,
+    /// The part of unread belonging to each Matrix thread, keyed by root event ID.
+    pub thread_unread: std::collections::HashMap<String, u64>,
+    pub last_message: Option<String>,
+    /// Milliseconds since the Unix epoch of the latest activity, for sorting.
+    pub last_activity_ms: Option<i64>,
+    pub encrypted: bool,
+    /// The contact's availability, for one-to-one chats whose protocol
+    /// shares it with us; `None` when unknown.
+    pub presence: Option<Presence>,
+    /// Where a one-to-one chat's contact stands in the user's contact list,
+    /// for protocols that have one (XMPP); `None` otherwise.
+    pub contact: Option<ContactStatus>,
+    /// The contact asked to add the user, and waits for an answer (XMPP).
+    pub contact_request: bool,
+    /// The user was invited here and has not answered yet.
+    pub invite: Option<Invite>,
+    /// The other person in a direct chat and how far they are trusted, when
+    /// they have a cross-signing identity (Matrix).
+    pub peer: Option<PeerIdentity>,
+    /// What in this conversation notifies the user.
+    pub notify: NotifyLevel,
+    /// Its picture, by the key `FetchAvatar` loads it with: the room's or
+    /// the contact's.
+    pub avatar: Option<String>,
+    /// The user marked it a favourite (Matrix `m.favourite` tag): listed
+    /// first.
+    pub favourite: bool,
+    /// The user marked it low priority (Matrix `m.lowpriority` tag):
+    /// listed last.
+    pub low_priority: bool,
+    /// The user's own groups it is in (Matrix `u.*` tags), by name.
+    pub tags: Vec<String>,
+    /// The user marked it unread to come back to it, whatever its unread
+    /// count says (Matrix `m.marked_unread`).
+    pub marked_unread: bool,
+    /// What the contact says about their availability, with `presence`.
+    pub status: Option<String>,
+}
+
+/// What in a conversation notifies the user. Matrix keeps it in the
+/// account's push rules, so it follows the user to other clients; XMPP keeps
+/// it on this device.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum NotifyLevel {
+    /// The account's default for this kind of conversation: on XMPP every
+    /// message in one-to-one chats and private group chats, and mentions in
+    /// public ones; on Matrix what the push rules say.
+    #[default]
+    Default,
+    /// Every new message.
+    All,
+    /// Messages that mention the user (and, on Matrix, their keywords).
+    Mentions,
+    /// Nothing.
+    Off,
+}
+
+/// Where pushes for an account go: a UnifiedPush endpoint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PushEndpoint {
+    pub url: String,
+    /// The Web Push keys to encrypt pushes for the endpoint (RFC 8291),
+    /// when the distributor gave them.
+    pub keys: Option<PushKeys>,
+}
+
+/// A UnifiedPush receiver's Web Push keys, base64url as UnifiedPush gives
+/// them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PushKeys {
+    /// The receiver's P-256 public key.
+    pub p256dh: String,
+    /// The authentication secret.
+    pub auth: String,
+}
+
+/// Something new that the account's notification settings say the user
+/// should hear about: a message from someone else, an invitation or a
+/// contact request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Notification {
+    /// Event ID of the Matrix thread to open, if this is a reply.
+    pub thread: Option<String>,
+    pub conversation: ConversationId,
+    /// The conversation's name.
+    pub title: String,
+    /// Who sent it, in group conversations; in a one-to-one chat the title
+    /// already names them.
+    pub sender: Option<String>,
+    /// What it says, short enough for a notification.
+    pub text: String,
+    /// It mentions the user.
+    pub mention: bool,
+    /// Invitations and contact requests must be reviewed in the app.
+    pub actionable: bool,
+}
+
+impl Notification {
+    /// The longest text a notification shows, in characters.
+    pub const MAX_TEXT: usize = 300;
+
+    /// A notification with `text` cut to [`Self::MAX_TEXT`] characters.
+    pub fn new(
+        conversation: ConversationId,
+        title: impl Into<String>,
+        sender: Option<String>,
+        text: &str,
+        mention: bool,
+    ) -> Self {
+        let mut text = text.trim().to_owned();
+        if let Some((cut, _)) = text.char_indices().nth(Self::MAX_TEXT) {
+            text.truncate(cut);
+            text.push('…');
+        }
+        Self {
+            conversation,
+            thread: None,
+            title: title.into(),
+            sender,
+            text,
+            mention,
+            actionable: true,
+        }
+    }
+
+    pub fn open_only(mut self) -> Self {
+        self.actionable = false;
+        self
+    }
+
+    /// The text with its sender in front, for platforms that show one line.
+    pub fn body(&self) -> String {
+        match &self.sender {
+            Some(sender) => format!("{sender}: {}", self.text),
+            None => self.text.clone(),
+        }
+    }
+}
+
+/// Whether `text` mentions `name`: the name as a whole word, ignoring case.
+/// Used for nicknames in XMPP group chats.
+pub fn mentions(text: &str, name: &str) -> bool {
+    let name = name.trim();
+    if name.is_empty() {
+        return false;
+    }
+    let text = text.to_lowercase();
+    let name = name.to_lowercase();
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    text.match_indices(&name).any(|(at, found)| {
+        !word(text[..at].chars().next_back()) && !word(text[at + found.len()..].chars().next())
+    })
+}
+
+/// The few `members` that best match what the user typed after "@": names
+/// starting with `query` first, then a word of the name, then the address,
+/// then the name or address containing it anywhere; alphabetical within
+/// each. Every member matches an empty query.
+pub fn best_members(members: Vec<Member>, query: &str) -> Vec<Member> {
+    const SHOWN: usize = 6;
+    let query = query.trim().to_lowercase();
+    let mut ranked: Vec<(u8, String, Member)> = members
+        .into_iter()
+        .filter_map(|member| {
+            let name = member.name.to_lowercase();
+            let id = member.id.to_lowercase();
+            let address = id.trim_start_matches('@');
+            let rank = if name.starts_with(&query) {
+                0
+            } else if name.split_whitespace().any(|w| w.starts_with(&query)) {
+                1
+            } else if address.starts_with(&query) {
+                2
+            } else if name.contains(&query) || address.contains(&query) {
+                3
+            } else {
+                return None;
+            };
+            Some((rank, name, member))
+        })
+        .collect();
+    ranked.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    ranked.dedup_by(|a, b| a.2.id == b.2.id);
+    ranked.into_iter().take(SHOWN).map(|(_, _, m)| m).collect()
+}
+
+/// The other person in a direct chat, as far as verification goes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerIdentity {
+    pub user_id: String,
+    pub trust: IdentityTrust,
+}
+
+/// Whether the user verified another person's identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdentityTrust {
+    Unverified,
+    Verified,
+    /// Verified once, but their identity changed since.
+    Changed,
+}
+
+/// A member of a group conversation, as offered for mentioning, or a
+/// person found in the user directory.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Member {
+    /// Matrix user ID, or the occupant's address in an XMPP room.
+    pub id: String,
+    /// The name written for them: display name, or room nickname.
+    pub name: String,
+    /// Their picture, as for [`Conversation::avatar`], when known.
+    pub avatar: Option<String>,
+    /// Their power level in the room (Matrix): 100 for administrators, 50
+    /// for moderators by default.
+    pub power: i64,
+    pub membership: Membership,
+}
+
+impl Member {
+    pub fn new(id: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            ..Default::default()
+        }
+    }
+
+    /// What their power level makes them, as people call it.
+    pub fn role(&self) -> Option<&'static str> {
+        match self.power {
+            OWNER_POWER => Some("Owner"),
+            p if p >= 100 => Some("Admin"),
+            p if p >= 50 => Some("Moderator"),
+            p if p > 0 => Some("Custom role"),
+            _ => None,
+        }
+    }
+}
+
+/// The power of a room's creators from Matrix room version 12 on, above
+/// any power level.
+pub const OWNER_POWER: i64 = i64::MAX;
+
+/// Where someone stands in a room.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Membership {
+    #[default]
+    Joined,
+    Invited,
+    /// Banned: cannot join again until unbanned.
+    Banned,
+}
+
+/// An invitation to a conversation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Invite {
+    /// Who sent it, by display name or address, when known.
+    pub inviter: Option<String>,
+    /// The sender's address (Matrix user ID or JID), when known.
+    pub inviter_address: Option<String>,
+}
+
+impl Conversation {
+    pub fn new(id: impl Into<String>, name: impl Into<String>, kind: ConversationKind) -> Self {
+        Self {
+            id: ConversationId(id.into()),
+            name: name.into(),
+            kind,
+            unread: 0,
+            mentions: 0,
+            thread_unread: Default::default(),
+            last_message: None,
+            last_activity_ms: None,
+            encrypted: false,
+            presence: None,
+            contact: None,
+            contact_request: false,
+            invite: None,
+            peer: None,
+            notify: NotifyLevel::Default,
+            avatar: None,
+            favourite: false,
+            low_priority: false,
+            tags: Vec::new(),
+            marked_unread: false,
+            status: None,
+        }
+    }
+
+    /// Whether the list shows it as having something to read: unread
+    /// messages, or marked unread by the user.
+    pub fn looks_unread(&self) -> bool {
+        self.unread > 0 || self.marked_unread
+    }
+}
+
+/// A way the user groups a conversation (Matrix room tags).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ConversationTag {
+    Favourite,
+    LowPriority,
+    /// One of the user's own groups, by name.
+    User(String),
+}
+
+/// Whether `text` holds every word of `query`, ignoring case: how message
+/// search matches where no index does it.
+pub fn matches_query(text: &str, query: &str) -> bool {
+    let text = text.to_lowercase();
+    let mut words = query.split_whitespace().peekable();
+    words.peek().is_some() && words.all(|word| text.contains(&word.to_lowercase()))
+}
+
+/// A Matrix space the user joined: a group of rooms, to show only those.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Space {
+    pub id: ConversationId,
+    pub name: String,
+    /// Its picture, as for [`Conversation::avatar`].
+    pub avatar: Option<String>,
+    /// 0 for a space at the top, 1 for one inside it.
+    pub level: u8,
+    /// The joined rooms it holds: its own children for a space at the top,
+    /// everything below it for one inside.
+    pub rooms: Vec<ConversationId>,
+}
+
+/// A room listed in a space or in a server's room directory, joined or
+/// not.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SpaceChild {
+    pub id: ConversationId,
+    pub name: String,
+    pub topic: Option<String>,
+    pub avatar: Option<String>,
+    /// How many people joined it.
+    pub members: u64,
+    pub joined: bool,
+    /// It is a space itself.
+    pub space: bool,
+    /// Its main address, such as `#room:example.org`, when it has one.
+    pub alias: Option<String>,
+}
+
+/// What a link points at, as a message shows it under its text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkPreview {
+    pub url: String,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    /// The site's name.
+    pub site: Option<String>,
+    /// The page's picture.
+    pub image: Option<std::sync::Arc<Vec<u8>>>,
+}
+
+/// The answer to `FetchLinkPreview`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LinkPreviewResult {
+    Ready(LinkPreview),
+    /// The page says nothing to show.
+    Nothing,
+    /// Fetching it would tell someone the user did not choose to trust
+    /// about the user: the user asks for it first.
+    AskFirst,
+    Failed(String),
+}
+
+/// A poll in a message (Matrix, MSC3381).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Poll {
+    pub question: String,
+    pub answers: Vec<PollAnswer>,
+    /// How many answers each person may choose.
+    pub max_selections: u32,
+    /// The votes show while the poll runs, not only once it ended.
+    pub disclosed: bool,
+    pub ended: bool,
+    /// How many people voted.
+    pub voters: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PollAnswer {
+    /// What a vote for it names.
+    pub id: String,
+    pub text: String,
+    pub votes: usize,
+    /// The user voted for it.
+    pub own: bool,
+}
+
+impl Poll {
+    /// Whether the counts may show: once the user voted or the poll ended,
+    /// or all along when its votes are disclosed.
+    pub fn shows_results(&self) -> bool {
+        self.ended || (self.disclosed && self.answers.iter().any(|a| a.own))
+    }
+
+    /// The answers with the most votes, once the poll ended.
+    pub fn is_winner(&self, answer: &PollAnswer) -> bool {
+        let most = self.answers.iter().map(|a| a.votes).max().unwrap_or(0);
+        self.ended && most > 0 && answer.votes == most
+    }
+}
+
+/// Whether the user added a contact, which lets them see the contact's
+/// presence (an XMPP presence subscription).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContactStatus {
+    /// Not added: the user neither sees their presence nor asked to.
+    NotAdded,
+    /// The user asked to add them; they have not answered yet.
+    Requested,
+    /// Added: the user sees their presence.
+    Added,
+}
+
+/// A contact's availability, from the most available of their devices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Presence {
+    Offline,
+    /// Away or extended away.
+    Away,
+    /// Do not disturb.
+    Busy,
+    Online,
+}
+
+impl Presence {
+    pub fn label(self) -> &'static str {
+        match self {
+            Presence::Online => "Online",
+            Presence::Away => "Away",
+            Presence::Busy => "Busy",
+            Presence::Offline => "Offline",
+        }
+    }
+}
+
+/// How far a message got. For own messages the last two come from the
+/// recipient: a delivery receipt, then a read receipt or chat marker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MessageState {
+    /// Local echo, not yet acknowledged by the server.
+    Sending,
+    Sent,
+    /// The recipient's client received it.
+    Delivered,
+    /// The recipient has seen it.
+    Read,
+    Failed,
+}
+
+impl MessageState {
+    /// Whether a recipient confirmed this message.
+    pub fn is_receipt(self) -> bool {
+        matches!(self, MessageState::Delivered | MessageState::Read)
+    }
+}
+
+/// One emoji reaction to a message and who sent it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reaction {
+    pub key: String,
+    pub count: usize,
+    /// Whether the account's own user is among the senders.
+    pub own: bool,
+}
+
+/// The message a reply answers, as shown above the reply.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplyPreview {
+    pub sender_name: String,
+    /// The quoted text; a placeholder while the original is loading.
+    pub body: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MessageKind {
+    Text,
+    Notice,
+    Emote,
+    /// An encrypted message this device has no key for (yet).
+    Undecryptable,
+    Redacted,
+    /// Content the client cannot display (media, polls, stickers, ...).
+    Unsupported,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Message {
+    /// Unique within its conversation. Backends must keep it stable when a
+    /// local echo becomes a remote event, so the UI can update in place.
+    pub id: String,
+    /// Stable Matrix event ID, independent of the local timeline item ID.
+    pub event_id: Option<String>,
+    pub sender_id: String,
+    pub sender_name: String,
+    pub body: String,
+    pub timestamp_ms: i64,
+    pub own: bool,
+    pub state: MessageState,
+    pub kind: MessageKind,
+    pub encrypted: bool,
+    pub edited: bool,
+    /// Reactions in the order they were first added.
+    pub reactions: Vec<Reaction>,
+    pub reply_to: Option<ReplyPreview>,
+    /// A file sent with the message; `body` is then its caption, if any.
+    pub attachment: Option<Attachment>,
+    /// The thread of replies this message starts, if it has any.
+    pub thread: Option<ThreadSummary>,
+    /// The sender's picture, as for [`Conversation::avatar`], where the
+    /// protocol gives one.
+    pub sender_avatar: Option<String>,
+    /// The poll this message asks, if it is one.
+    pub poll: Option<Poll>,
+    /// The text with its formatting, when the protocol sends it apart from
+    /// `body` (Matrix HTML). Otherwise the UI reads `body` as the protocol
+    /// marks text up.
+    pub formatted: Option<crate::markup::Rich>,
+}
+
+/// A thread in the room’s paginated directory.
+#[derive(Clone, Debug)]
+pub struct ThreadEntry {
+    pub root: String,
+    pub sender: String,
+    pub body: String,
+    pub summary: ThreadSummary,
+}
+
+/// A thread's replies, as its first message shows them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ThreadSummary {
+    pub replies: u32,
+    /// The latest reply's sender and one line of it, once known.
+    pub latest: Option<(String, String)>,
+}
+
+impl Message {
+    /// One line for conversation lists and reply quotes: the text, or a
+    /// summary of the attachment when there is no caption.
+    pub fn preview(&self) -> String {
+        if let Some(poll) = &self.poll {
+            return format!("Poll: {}", poll.question);
+        }
+        match &self.attachment {
+            Some(attachment) if self.body.is_empty() => attachment.summary(),
+            _ => self.body.clone(),
+        }
+    }
+}
+
+/// What kind of file an attachment is, for how to show it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AttachmentKind {
+    Image,
+    Video,
+    Audio,
+    #[default]
+    File,
+}
+
+impl AttachmentKind {
+    /// The kind of a file with this MIME type.
+    pub fn from_mime(mime: &str) -> Self {
+        match mime.split('/').next() {
+            Some("image") => AttachmentKind::Image,
+            Some("video") => AttachmentKind::Video,
+            Some("audio") => AttachmentKind::Audio,
+            _ => AttachmentKind::File,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AttachmentKind::Image => "Image",
+            AttachmentKind::Video => "Video",
+            AttachmentKind::Audio => "Audio",
+            AttachmentKind::File => "File",
+        }
+    }
+}
+
+/// A file attached to a message. The backend that made the message knows
+/// how to fetch its content (`FetchMedia`, `SaveMedia`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Attachment {
+    pub kind: AttachmentKind,
+    /// File name, for display and as the suggested name when saving.
+    pub name: String,
+    pub mime: Option<String>,
+    /// Size in bytes, when known.
+    pub size: Option<u64>,
+    /// Width and height in pixels of an image or video, when known.
+    pub dimensions: Option<(u32, u32)>,
+    /// How long audio or video lasts, in milliseconds, when known.
+    pub duration_ms: Option<u64>,
+    /// The loudness of audio over its length, each from 0 to
+    /// [`WAVEFORM_MAX`]; empty when unknown.
+    pub waveform: Vec<u16>,
+    /// The audio is a recorded voice message (Matrix MSC3245).
+    pub voice: bool,
+    /// The image is a sticker: shown on its own, without a bubble (Matrix).
+    pub sticker: bool,
+}
+
+impl Attachment {
+    /// One line for conversation previews, such as "Image: cat.png".
+    pub fn summary(&self) -> String {
+        if self.voice {
+            return match self.duration_ms {
+                Some(ms) => format!("Voice message ({})", format_duration(ms)),
+                None => "Voice message".to_owned(),
+            };
+        }
+        if self.sticker {
+            return format!("Sticker: {}", self.name);
+        }
+        format!("{}: {}", self.kind.label(), self.name)
+    }
+}
+
+/// The loudest a waveform value is: the scale of Matrix's MSC1767 audio
+/// waveforms.
+pub const WAVEFORM_MAX: u16 = 1024;
+
+/// A waveform of `bars` values from loudness levels between 0 and 1,
+/// taken at even steps: the loudest level of each stretch, or with fewer
+/// levels than bars, each level for as many bars.
+pub fn waveform(levels: &[f32], bars: usize) -> Vec<u16> {
+    if levels.is_empty() {
+        return Vec::new();
+    }
+    (0..bars)
+        .map(|bar| {
+            let start = bar * levels.len() / bars;
+            let end = ((bar + 1) * levels.len() / bars).max(start + 1);
+            let loudest = levels[start..end].iter().copied().fold(0.0f32, f32::max);
+            (loudest.clamp(0.0, 1.0) * f32::from(WAVEFORM_MAX)).round() as u16
+        })
+        .collect()
+}
+
+/// "0:07", "3:25" or "1:02:03" for a duration in milliseconds.
+pub fn format_duration(ms: u64) -> String {
+    let seconds = ms / 1000;
+    let (h, m, s) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+/// "1.5 MB" and the like, for file sizes.
+pub fn format_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if bytes < 1000 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64 / 1000.0;
+    let mut unit = 0;
+    while value >= 1000.0 && unit + 1 < UNITS.len() {
+        value /= 1000.0;
+        unit += 1;
+    }
+    if value < 10.0 {
+        format!("{value:.1} {}", UNITS[unit])
+    } else {
+        format!("{value:.0} {}", UNITS[unit])
+    }
+}
+
+impl Message {
+    pub fn text(
+        id: impl Into<String>,
+        sender_id: impl Into<String>,
+        body: impl Into<String>,
+        timestamp_ms: i64,
+    ) -> Self {
+        let sender_id = sender_id.into();
+        Self {
+            id: id.into(),
+            event_id: None,
+            sender_name: sender_id.clone(),
+            sender_id,
+            body: body.into(),
+            timestamp_ms,
+            own: false,
+            state: MessageState::Sent,
+            kind: MessageKind::Text,
+            encrypted: false,
+            edited: false,
+            reactions: Vec::new(),
+            reply_to: None,
+            attachment: None,
+            thread: None,
+            sender_avatar: None,
+            poll: None,
+            formatted: None,
+        }
+    }
+}
+
+/// An already verified device granting a new Matrix login.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LoginGrant {
+    Waiting,
+    Show { width: usize, modules: Vec<bool> },
+    EnterCode,
+    Approve(String),
+    Transferring,
+    Done,
+    Failed(String),
+}
+
+#[derive(Debug, Clone)]
+pub enum GrantAction {
+    Start,
+    Check(u8),
+    Approved,
+    Cancel,
+}
+
+/// What the user typed into the login form.
+#[derive(Clone, Debug)]
+pub struct LoginRequest {
+    pub protocol: Protocol,
+    /// Matrix: user name or full MXID. XMPP: bare JID.
+    pub user: String,
+    /// Matrix: homeserver name or URL; empty means "derive from the MXID".
+    /// XMPP: optional host override; empty means SRV lookup on the JID domain.
+    pub server: String,
+    pub password: String,
+    /// Matrix: sign in on the homeserver's web page (OAuth 2.0, MSC3861,
+    /// or the older single sign-on) instead of with the password.
+    pub browser: bool,
+    /// Matrix: create the account rather than sign in to it.
+    pub register: bool,
+    /// Matrix: the registration token a server that asks for one gave the
+    /// user.
+    pub token: Option<String>,
+}
+
+/// Returns the current time in milliseconds since the Unix epoch.
+pub fn now_ms() -> i64 {
+    web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or_default()
+}
+
+/// Whether the account's own cross-signing identity vouches for this device.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DeviceTrust {
+    #[default]
+    Unknown,
+    Verified,
+    Unverified,
+}
+
+/// Whether the account keeps its encryption secrets in server-side storage,
+/// unlocked by a recovery key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RecoveryStatus {
+    #[default]
+    Unknown,
+    /// Set up, and this device holds every secret.
+    Enabled,
+    /// Not set up for this account.
+    Disabled,
+    /// Set up, but this device lacks some secrets: enter the recovery key.
+    Incomplete,
+}
+
+/// End-to-end encryption state of one account on this device.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EncryptionStatus {
+    pub device: DeviceTrust,
+    pub recovery: RecoveryStatus,
+}
+
+/// Trust in one device's encryption key (XMPP OMEMO).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KeyTrust {
+    /// New, and not encrypted for: the owner has a verified device.
+    #[default]
+    Undecided,
+    /// Encrypted for without verification, as long as none of the owner's
+    /// devices is verified.
+    Blind,
+    /// The user compared the fingerprint.
+    Verified,
+    /// The user refused the key; not encrypted for.
+    Untrusted,
+}
+
+/// One device's encryption key, as the security panel lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceKey {
+    /// The user the device belongs to: the contact, or the account itself.
+    pub owner: String,
+    pub device: String,
+    /// The key's fingerprint, once known.
+    pub fingerprint: Option<String>,
+    pub trust: KeyTrust,
+    /// Listed among the owner's current devices.
+    pub active: bool,
+}
+
+/// What the user can see and change about a conversation beyond its list
+/// entry, for its details panel. Sent while the conversation is open.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConversationDetails {
+    pub conversation: ConversationId,
+    /// A room's topic (Matrix) or subject (XMPP).
+    pub topic: Option<String>,
+    /// The user may rename it: a room, or a contact in the roster (XMPP).
+    pub can_rename: bool,
+    pub can_set_topic: bool,
+    /// The user may invite people to it.
+    pub can_invite: bool,
+    /// A contact the user may remove from the roster (XMPP).
+    pub can_remove: bool,
+    /// The settings of a Matrix room.
+    pub room: Option<RoomSettings>,
+}
+
+/// A Matrix room's settings and the user's rights in it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RoomSettings {
+    /// The address the room goes by (`m.room.canonical_alias`).
+    pub main_alias: Option<String>,
+    /// Its other published addresses.
+    pub alt_aliases: Vec<String>,
+    pub can_change_aliases: bool,
+    /// Listed in the homeserver's public room directory; `None` until known.
+    pub published: Option<bool>,
+    /// The user may list it in the directory or take it out.
+    pub can_publish: bool,
+    pub join_rule: JoinRule,
+    pub can_change_join_rule: bool,
+    pub history: HistoryVisibility,
+    pub can_change_history: bool,
+    pub encrypted: bool,
+    /// The user may turn on encryption, which cannot be turned off.
+    pub can_encrypt: bool,
+    /// Its room version.
+    pub version: String,
+    /// The user may replace it with an upgraded room.
+    pub can_upgrade: bool,
+    /// The room that replaced this one, with the reason given.
+    pub successor: Option<(ConversationId, Option<String>)>,
+    /// The room this one replaced.
+    pub predecessor: Option<ConversationId>,
+    /// Pinned messages, by event ID, in the order pinned.
+    pub pinned: Vec<String>,
+    pub can_pin: bool,
+    /// The user's own power level.
+    pub own_power: i64,
+    /// The power levels needed to remove someone, to ban them, and to
+    /// change power levels.
+    pub kick_power: i64,
+    pub ban_power: i64,
+    pub change_power: i64,
+}
+
+impl RoomSettings {
+    /// Whether the user may remove a member with `power`: rights to kick,
+    /// and more power than them.
+    pub fn can_kick(&self, power: i64) -> bool {
+        self.own_power >= self.kick_power && power < self.own_power
+    }
+
+    pub fn can_ban(&self, power: i64) -> bool {
+        self.own_power >= self.ban_power && power < self.own_power
+    }
+
+    /// Whether the user may change the power of someone with `power`: no
+    /// one above or level with them, but the user themself.
+    pub fn can_change_power_of(&self, power: i64, own: bool) -> bool {
+        self.own_power >= self.change_power && (own || power < self.own_power)
+    }
+}
+
+/// Who may join a room.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum JoinRule {
+    /// Only people invited.
+    #[default]
+    Invite,
+    /// Anyone who knows its address.
+    Public,
+    /// Anyone may ask to join; members let them in.
+    Knock,
+    /// Members of certain spaces, or people invited.
+    Restricted,
+    /// A rule Anemo does not know.
+    Other,
+}
+
+impl JoinRule {
+    pub fn label(self) -> &'static str {
+        match self {
+            JoinRule::Invite => "Only people invited",
+            JoinRule::Public => "Anyone",
+            JoinRule::Knock => "Anyone can ask to join",
+            JoinRule::Restricted => "Members of its spaces",
+            JoinRule::Other => "Custom",
+        }
+    }
+}
+
+/// Who may read a room's messages from before they joined.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HistoryVisibility {
+    /// Anyone, members or not.
+    WorldReadable,
+    /// Members, all of its history.
+    #[default]
+    Shared,
+    /// Members, from when they were invited.
+    Invited,
+    /// Members, from when they joined.
+    Joined,
+}
+
+impl HistoryVisibility {
+    pub fn label(self) -> &'static str {
+        match self {
+            HistoryVisibility::WorldReadable => "Anyone, even people who did not join",
+            HistoryVisibility::Shared => "Members, since the room was made",
+            HistoryVisibility::Invited => "Members, since they were invited",
+            HistoryVisibility::Joined => "Members, since they joined",
+        }
+    }
+}
+
+/// One of the account's sessions: a device signed in to it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Device {
+    pub id: String,
+    /// The name it shows to the user (and, on Matrix, to others).
+    pub name: Option<String>,
+    /// When it was last active, in milliseconds since the Unix epoch.
+    pub last_seen_ms: Option<i64>,
+    /// The address it was last active from.
+    pub last_seen_ip: Option<String>,
+    /// It is this device.
+    pub current: bool,
+    /// The account's identity vouches for it: `None` when unknown.
+    pub verified: Option<bool>,
+}
+
+/// What to report to the homeserver's administrators.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReportTarget {
+    Message {
+        conversation: ConversationId,
+        /// The Matrix event ID.
+        event_id: String,
+    },
+    Room(ConversationId),
+    /// A user, by address.
+    User(String),
+}
+
+/// The user's own availability as they set it (Matrix presence).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnPresence {
+    pub presence: Presence,
+    pub status: Option<String>,
+}
+
+/// End-to-end encryption of one conversation, for the security panel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConversationSecurity {
+    pub conversation: ConversationId,
+    /// Messages sent now are encrypted.
+    pub enabled: bool,
+    /// The contact has published encryption keys.
+    pub available: bool,
+    pub own_device: String,
+    pub own_fingerprint: String,
+    /// The contact's devices, then the account's other devices.
+    pub devices: Vec<DeviceKey>,
+}
+
+/// Formats a hex fingerprint in groups of eight for reading aloud.
+pub fn group_fingerprint(hex: &str) -> String {
+    hex.as_bytes()
+        .chunks(8)
+        .map(|c| String::from_utf8_lossy(c).into_owned())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// One emoji of a short authentication string.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SasEmoji {
+    pub symbol: String,
+    pub name: String,
+}
+
+/// Someone in a conversation whose identity changed and who the user has
+/// not yet acknowledged (Matrix).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdentityChange {
+    pub user_id: String,
+    /// Display name, or the user ID.
+    pub name: String,
+    /// The user had verified them, so a new verification is due.
+    pub verified_before: bool,
+}
+
+/// What resetting the user's encryption needs before it can go on
+/// (Matrix).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResetAuth {
+    /// The account password; `retry` after the server refused one.
+    Password { retry: bool },
+    /// Approval in the browser, at this URL (accounts signed in with
+    /// OAuth 2.0).
+    Approve(String),
+}
+
+/// Who a verification is with.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum VerificationPeer {
+    /// Another of the user's own devices: verifies this device.
+    #[default]
+    OwnDevice,
+    /// Another person, by display name or user ID: verifies them.
+    User(String),
+}
+
+/// One step of a verification, with another of the user's devices or with
+/// another person.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VerificationStage {
+    /// The other side asked to verify; accept or decline. `device` names the
+    /// device that asked.
+    Incoming {
+        device: String,
+    },
+    /// This side asked; waiting for the other side to accept.
+    Waiting,
+    /// Both sides agreed; the emoji exchange is starting.
+    Starting,
+    /// Compare these with the other side. `emojis` is empty when the other
+    /// device only supports numbers.
+    Compare {
+        emojis: Vec<SasEmoji>,
+        decimals: [u16; 3],
+    },
+    /// This side confirmed a match; waiting for the other device.
+    Confirmed,
+    /// The other side can scan this QR code to verify; emojis remain
+    /// possible instead. `modules` holds `width` rows of `width` modules,
+    /// `true` for dark ones. With `scan`, the other side shows a code too,
+    /// which this device can scan instead.
+    ShowQr {
+        width: usize,
+        modules: Vec<bool>,
+        scan: bool,
+    },
+    /// The other side shows a QR code for this device to scan; emojis
+    /// remain possible instead.
+    ScanQr,
+    /// This device scanned the other side's code: waiting for the user to
+    /// confirm there that it shows the scan.
+    ScannedTheirs,
+    /// The other side scanned the QR code: the user confirms that it shows
+    /// the scan succeeded.
+    QrScanned,
+    /// The user confirmed the scan; waiting for the other device to finish.
+    QrConfirmed,
+    Done,
+    Cancelled(String),
+}
+
+impl VerificationStage {
+    /// `true` once the flow has ended either way.
+    pub fn is_finished(&self) -> bool {
+        matches!(self, Self::Done | Self::Cancelled(_))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn members_matching_the_start_of_their_name_come_first() {
+        let member = |id: &str, name: &str| Member::new(id, name);
+        let members = vec![
+            member("@zed:example.org", "Zed Annex"),
+            member("@bob:example.org", "Bob"),
+            member("@ann:example.org", "Ann Lee"),
+            member("@x:example.org", "Joanna"),
+            member("@annie:example.org", "Q"),
+        ];
+        let names = |found: Vec<Member>| found.into_iter().map(|m| m.name).collect::<Vec<_>>();
+        assert_eq!(
+            names(best_members(members.clone(), "an")),
+            ["Ann Lee", "Zed Annex", "Q", "Joanna"]
+        );
+        assert_eq!(names(best_members(members.clone(), "BOB")), ["Bob"]);
+        assert!(best_members(members.clone(), "nobody").is_empty());
+        assert_eq!(best_members(members, "").len(), 5);
+    }
+
+    #[test]
+    fn mentions_are_whole_words_in_any_case() {
+        assert!(mentions("hey Ann, look", "ann"));
+        assert!(mentions("@ann: hi", "Ann"));
+        assert!(mentions("ANN", "ann"));
+        assert!(mentions("ann_is not here but ann is", "ann"));
+        assert!(!mentions("Anna said", "ann"));
+        assert!(!mentions("joann", "ann"));
+        assert!(!mentions("anything", ""));
+        assert!(mentions("ping Zoë!", "zoë"));
+    }
+
+    #[test]
+    fn notification_text_is_trimmed_and_cut() {
+        let id = ConversationId("c".into());
+        let short = Notification::new(id.clone(), "Room", Some("Ann".into()), "  hi \n", true);
+        assert_eq!(short.text, "hi");
+        assert_eq!(short.body(), "Ann: hi");
+        let long = "é".repeat(Notification::MAX_TEXT + 10);
+        let cut = Notification::new(id, "Bob", None, &long, false);
+        assert_eq!(cut.text.chars().count(), Notification::MAX_TEXT + 1);
+        assert!(cut.text.ends_with('…'));
+        assert_eq!(cut.body(), cut.text);
+    }
+}

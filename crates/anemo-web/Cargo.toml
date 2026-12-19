@@ -1,0 +1,49 @@
+[package]
+name = "anemo-web"
+description = "Anemo in the browser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "anemo_web"
+crate-type = ["cdylib", "rlib"]
+
+# Everything is wasm-only; on other targets this crate is empty.
+[target.'cfg(target_family = "wasm")'.dependencies]
+anemo-ui.workspace = true
+anemo-core.workspace = true
+async-channel.workspace = true
+futures-util.workspace = true
+log.workspace = true
+gpui.workspace = true
+# Single-threaded: the multithreaded web platform needs nightly Rust and a
+# cross-origin isolated page.
+gpui_platform = { workspace = true, default-features = false }
+console_error_panic_hook = "0.1.7"
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+js-sys.workspace = true
+web-sys = { workspace = true, features = [
+    "console",
+    "Blob",
+    "BlobPropertyBag",
+    "Document",
+    "Element",
+    "EventTarget",
+    "File",
+    "FileList",
+    "HtmlAnchorElement",
+    "HtmlElement",
+    "HtmlInputElement",
+    "MediaQueryList",
+    "Notification",
+    "NotificationOptions",
+    "Navigator",
+    "NotificationPermission",
+    "Response",
+    "StorageManager",
+    "Url",
+    "Window",
+] }

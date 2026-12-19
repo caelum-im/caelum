@@ -3,7 +3,7 @@
 //! but could also be initialized by Java or Kotlin code when embedding in an existing Android
 //! project.
 //!
-//! Conflux patch: the context is kept behind a lock and may be set more than once (the last
+//! Anemo patch: the context is kept behind a lock and may be set more than once (the last
 //! one wins), so code that runs without an activity can set it before an activity does.
 use std::ffi::c_void;
 use std::sync::RwLock;

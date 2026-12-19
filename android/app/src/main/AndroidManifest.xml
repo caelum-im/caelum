@@ -25,13 +25,13 @@
         android:icon="@drawable/ic_launcher"
         android:label="@string/app_name"
         android:supportsRtl="true"
-        android:theme="@style/ConfluxTheme">
+        android:theme="@style/AnemoTheme">
 
-        <!-- ConfluxActivity extends gpui-mobile's GpuiInputActivity, a
+        <!-- AnemoActivity extends gpui-mobile's GpuiInputActivity, a
              NativeActivity with the soft-keyboard (IME) bridge, and reports
              the keyboard height to the Rust side. -->
         <activity
-            android:name=".ConfluxActivity"
+            android:name=".AnemoActivity"
             android:enableOnBackInvokedCallback="true"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density"
             android:exported="true"
@@ -60,7 +60,7 @@
              opens them in. -->
         <provider
             android:name=".MediaProvider"
-            android:authorities="rocks.conflux.app.media"
+            android:authorities="im.anemo.app.media"
             android:exported="false"
             android:grantUriPermissions="true" />
 

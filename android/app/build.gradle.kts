@@ -2,15 +2,15 @@ plugins {
     id("com.android.application")
 }
 
-// Must match `[lib] name` in crates/conflux-android/Cargo.toml.
-val nativeLibraryName = "conflux_android"
+// Must match `[lib] name` in crates/anemo-android/Cargo.toml.
+val nativeLibraryName = "anemo_android"
 
 android {
-    namespace = "rocks.conflux.app"
+    namespace = "im.anemo.app"
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "rocks.conflux.app"
+        applicationId = "im.anemo.app"
         minSdk = 26 // Vulkan 1.0 is available from API 26.
         targetSdk = 36
         versionCode = 1

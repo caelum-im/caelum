@@ -193,7 +193,7 @@ features = [
     "sync",
 ]
 
-# Conflux patch: no sockets or tokio timers in the browser (see src/rt.rs).
+# Anemo patch: no sockets or tokio timers in the browser (see src/rt.rs).
 [target.'cfg(not(target_family = "wasm"))'.dependencies.tokio]
 version = "1"
 features = [

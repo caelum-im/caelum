@@ -364,7 +364,7 @@ impl CosmicTextSystemState {
                     let fb_ids = if let Some(cached) = self.font_ids_by_family_cache.get(&fb_key) {
                         cached.clone()
                     } else {
-                        // Conflux: a fallback needs no Latin; emoji fonts
+                        // Anemo: a fallback needs no Latin; emoji fonts
                         // have none.
                         let loaded = self.load_family(fallback_name, features, None, false)?;
                         self.font_ids_by_family_cache

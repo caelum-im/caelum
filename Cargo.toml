@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-default-members = ["crates/conflux-core", "crates/conflux-matrix", "crates/conflux-omemo", "crates/conflux-xmpp", "crates/conflux-ui", "crates/conflux-desktop"]
+default-members = ["crates/anemo-core", "crates/anemo-matrix", "crates/anemo-omemo", "crates/anemo-xmpp", "crates/anemo-ui", "crates/anemo-desktop"]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,12 +10,12 @@ license = "AGPL-3.0-or-later"
 rust-version = "1.98"
 
 [workspace.dependencies]
-conflux-core = { path = "crates/conflux-core" }
-conflux-matrix = { path = "crates/conflux-matrix" }
-conflux-omemo = { path = "crates/conflux-omemo" }
-conflux-xmpp = { path = "crates/conflux-xmpp" }
-conflux-ui = { path = "crates/conflux-ui" }
-conflux-audio = { path = "crates/conflux-audio" }
+anemo-core = { path = "crates/anemo-core" }
+anemo-matrix = { path = "crates/anemo-matrix" }
+anemo-omemo = { path = "crates/anemo-omemo" }
+anemo-xmpp = { path = "crates/anemo-xmpp" }
+anemo-ui = { path = "crates/anemo-ui" }
+anemo-audio = { path = "crates/anemo-audio" }
 
 # UI. These three pins must move together: gpui-mobile and gpui-base 0.10.0
 # both require gpui-pre =0.3.12. See README "Dependency pins".
@@ -36,7 +36,7 @@ log = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # What also builds for the browser. Native crates add "rt-multi-thread", "time"
-# and "fs" for their target (see conflux_core::rt for the browser's runtime).
+# and "fs" for their target (see anemo_core::rt for the browser's runtime).
 tokio = { version = "1", features = ["rt", "macros", "sync"] }
 # Browser builds: std::time panics on wasm32-unknown-unknown, so time comes
 # from web-time, which is std::time elsewhere.
@@ -87,7 +87,7 @@ debug = false
 [patch.crates-io]
 # ndk-context may be set more than once: see patches/ndk-context/README.md.
 ndk-context = { path = "patches/ndk-context" }
-# Streams left for the server to resume: see patches/tokio-xmpp/README.conflux.md.
+# Streams left for the server to resume: see patches/tokio-xmpp/README.anemo.md.
 tokio-xmpp = { path = "patches/tokio-xmpp" }
-# Emoji fonts as font fallbacks: see patches/gpui-pre-wgpu/README.conflux.md.
+# Emoji fonts as font fallbacks: see patches/gpui-pre-wgpu/README.anemo.md.
 gpui-pre-wgpu = { path = "patches/gpui-pre-wgpu" }

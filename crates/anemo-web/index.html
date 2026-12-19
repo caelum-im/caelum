@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+<meta name="color-scheme" content="light dark">
+<title>Anemo</title>
+<style>
+  @font-face {
+    font-family: Inter;
+    src: url("fonts/Inter-Regular.ttf") format("truetype");
+    font-display: swap;
+  }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #f5f6fa; color: #24283b; }
+  @media (prefers-color-scheme: dark) { html, body { background: #1c2030; color: #eff0ff; } }
+  #status {
+    position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+    font: 16px Inter, system-ui, sans-serif; text-align: center; padding: 1em;
+  }
+</style>
+</head>
+<body>
+<div id="status">Loading Anemo…</div>
+<script type="module">
+  const status = document.getElementById('status');
+  const params = new URLSearchParams(location.search);
+  if ((params.has('state') && (params.has('code') || params.has('error'))) ||
+      params.has('loginToken')) {
+    // An OAuth 2.0 server sent the sign-in window back here: hand the
+    // result to the Anemo tab that waits for it (anemo-matrix web.rs).
+    const channel = new BroadcastChannel('anemo-oauth');
+    channel.postMessage(location.search.slice(1));
+    channel.close();
+    status.textContent = 'Back to Anemo. You can close this page.';
+    window.close();
+  } else {
+    try {
+      const { default: init, run } = await import('./anemo_web.js');
+      await init();
+      await run();
+      status.remove();
+    } catch (error) {
+      console.error(error);
+      status.textContent = 'Anemo could not start in this browser: ' + error;
+    }
+  }
+</script>
+</body>
+</html>

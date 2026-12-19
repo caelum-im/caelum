@@ -9,7 +9,7 @@ use hickory_resolver::{
 };
 #[cfg(feature = "dns")]
 use log::debug;
-// Conflux patch: the browser has no TCP; streams there come from elsewhere.
+// Anemo patch: the browser has no TCP; streams there come from elsewhere.
 #[cfg(not(target_family = "wasm"))]
 use tokio::net::TcpStream;
 

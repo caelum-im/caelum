@@ -47,7 +47,7 @@ pub(super) struct SmState {
     /// Information about resumability of the stream
     resumption: SmResumeInfo,
 
-    /// Restored from a [`Resumption`][`super::Resumption`] (Conflux patch):
+    /// Restored from a [`Resumption`][`super::Resumption`] (Anemo patch):
     /// the stanzas sent before were not kept, so whatever count the peer
     /// reports on resumption is taken as is.
     restored: bool,
@@ -240,7 +240,7 @@ impl SmState {
 }
 
 impl SmState {
-    /// State to resume a stream of an earlier process with (Conflux patch).
+    /// State to resume a stream of an earlier process with (Anemo patch).
     pub(super) fn restored(resumption: super::Resumption) -> Self {
         Self {
             outbound_base: 0,

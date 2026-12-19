@@ -1,0 +1,497 @@
+//! Renders the main layouts offscreen with demo data and saves PNGs.
+//!
+//! ```text
+//! cargo run -p anemo-ui --features demo --example screenshots -- docs/screenshots
+//! ```
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anemo_core::{
+    BackendEvent, DeviceTrust, EncryptionStatus, IdentityTrust, Protocol, RecoveryStatus, SasEmoji,
+    Storage, VerificationPeer, VerificationStage,
+};
+use anemo_ui::{AnemoApp, ChatState, PlatformHooks};
+use gpui::{AppContext as _, HeadlessAppContext, WindowAppearance, px, size};
+
+struct Shot {
+    name: &'static str,
+    width: f32,
+    height: f32,
+    dark: bool,
+    demo: bool,
+    open: bool,
+    security: Security,
+}
+
+/// Which encryption prompt a shot shows.
+#[derive(Clone, Copy, PartialEq)]
+enum Security {
+    None,
+    /// The "verify this device" banner and dialog, with a wrong key entered.
+    Unlock,
+    /// Comparing emojis with another device.
+    Emojis,
+    /// A newly created recovery key.
+    NewKey,
+    /// An XMPP chat's OMEMO panel.
+    Omemo,
+    /// Comparing emojis with another person.
+    PersonEmojis,
+    /// A direct chat whose verified peer changed their identity.
+    IdentityChanged,
+    /// Not a prompt: a room with a poll, a sticker and a link preview.
+    Room,
+    /// Not a prompt: the emoji picker over that room.
+    EmojiPicker,
+    /// Not a prompt: a search of that room.
+    Search,
+    /// Not a prompt: the rooms of a space, to join.
+    SpaceRooms,
+    /// Not a prompt: a room's details beside it.
+    RoomInfo,
+    /// Not a prompt: the open room's menu.
+    RoomMenu,
+    /// Not a prompt: the conversation switcher.
+    Switcher,
+    ContactRequest,
+    AccountMenu,
+    Numbers,
+    EmptySearch,
+}
+
+const SHOTS: &[Shot] = &[
+    Shot {
+        name: "desktop-light",
+        width: 1100.,
+        height: 700.,
+        dark: false,
+        demo: true,
+        open: true,
+        security: Security::None,
+    },
+    Shot {
+        name: "desktop-dark",
+        width: 1100.,
+        height: 700.,
+        dark: true,
+        demo: true,
+        open: true,
+        security: Security::None,
+    },
+    Shot {
+        name: "phone-list",
+        width: 390.,
+        height: 800.,
+        dark: false,
+        demo: true,
+        open: false,
+        security: Security::None,
+    },
+    Shot {
+        name: "phone-chat",
+        width: 390.,
+        height: 800.,
+        dark: true,
+        demo: true,
+        open: true,
+        security: Security::None,
+    },
+    Shot {
+        name: "login",
+        width: 900.,
+        height: 640.,
+        dark: false,
+        demo: false,
+        open: false,
+        security: Security::None,
+    },
+    Shot {
+        name: "verify-device",
+        width: 1100.,
+        height: 700.,
+        dark: false,
+        demo: true,
+        open: true,
+        security: Security::Unlock,
+    },
+    Shot {
+        name: "phone-emojis",
+        width: 390.,
+        height: 800.,
+        dark: true,
+        demo: true,
+        open: false,
+        security: Security::Emojis,
+    },
+    Shot {
+        name: "recovery-key",
+        width: 900.,
+        height: 640.,
+        dark: true,
+        demo: true,
+        open: false,
+        security: Security::NewKey,
+    },
+    Shot {
+        name: "identity-changed",
+        width: 1100.,
+        height: 700.,
+        dark: false,
+        demo: true,
+        open: false,
+        security: Security::IdentityChanged,
+    },
+    Shot {
+        name: "phone-verify-person",
+        width: 390.,
+        height: 800.,
+        dark: true,
+        demo: true,
+        open: false,
+        security: Security::PersonEmojis,
+    },
+    Shot {
+        name: "omemo",
+        width: 1100.,
+        height: 700.,
+        dark: false,
+        demo: true,
+        open: false,
+        security: Security::Omemo,
+    },
+    Shot {
+        name: "room-extras",
+        width: 1100.,
+        height: 900.,
+        dark: false,
+        demo: true,
+        open: false,
+        security: Security::Room,
+    },
+    Shot {
+        name: "phone-emoji-picker",
+        width: 390.,
+        height: 800.,
+        dark: true,
+        demo: true,
+        open: false,
+        security: Security::EmojiPicker,
+    },
+    Shot {
+        name: "search",
+        width: 1100.,
+        height: 700.,
+        dark: true,
+        demo: true,
+        open: false,
+        security: Security::Search,
+    },
+    Shot {
+        name: "phone-space-rooms",
+        width: 390.,
+        height: 800.,
+        dark: false,
+        demo: true,
+        open: false,
+        security: Security::SpaceRooms,
+    },
+    Shot {
+        name: "room-info",
+        width: 1100.,
+        height: 700.,
+        dark: false,
+        demo: true,
+        open: true,
+        security: Security::RoomInfo,
+    },
+    Shot {
+        name: "phone-room-menu",
+        width: 390.,
+        height: 800.,
+        dark: false,
+        demo: true,
+        open: true,
+        security: Security::RoomMenu,
+    },
+    Shot {
+        name: "switcher",
+        width: 1100.,
+        height: 700.,
+        dark: true,
+        demo: true,
+        open: true,
+        security: Security::Switcher,
+    },
+    Shot {
+        name: "phone-contact-request",
+        width: 320.,
+        height: 640.,
+        dark: false,
+        demo: true,
+        open: false,
+        security: Security::ContactRequest,
+    },
+    Shot {
+        name: "small-phone-emoji-picker",
+        width: 320.,
+        height: 640.,
+        dark: false,
+        demo: true,
+        open: true,
+        security: Security::EmojiPicker,
+    },
+    Shot {
+        name: "account-menu",
+        width: 1100.,
+        height: 700.,
+        dark: true,
+        demo: true,
+        open: true,
+        security: Security::AccountMenu,
+    },
+    Shot {
+        name: "phone-account-menu",
+        width: 320.,
+        height: 540.,
+        dark: false,
+        demo: true,
+        open: false,
+        security: Security::AccountMenu,
+    },
+    Shot {
+        name: "phone-numbers",
+        width: 320.,
+        height: 640.,
+        dark: false,
+        demo: true,
+        open: false,
+        security: Security::Numbers,
+    },
+    Shot {
+        name: "search-empty",
+        width: 390.,
+        height: 800.,
+        dark: true,
+        demo: true,
+        open: true,
+        security: Security::EmptySearch,
+    },
+];
+
+/// Canned events for a shot's encryption prompt.
+fn security_events(security: Security) -> Vec<BackendEvent> {
+    let status = |device, recovery| BackendEvent::Encryption(EncryptionStatus { device, recovery });
+    match security {
+        Security::None
+        | Security::AccountMenu
+        | Security::ContactRequest
+        | Security::Omemo
+        | Security::Room
+        | Security::EmojiPicker
+        | Security::Search
+        | Security::EmptySearch
+        | Security::SpaceRooms
+        | Security::Switcher => vec![],
+        Security::RoomInfo | Security::RoomMenu => anemo_ui::demo::design_details(),
+        Security::Unlock => vec![
+            status(DeviceTrust::Unverified, RecoveryStatus::Incomplete),
+            BackendEvent::RecoveryFailed("That recovery key or passphrase is not correct.".into()),
+        ],
+        Security::IdentityChanged => {
+            let mut ana = anemo_ui::demo::ana();
+            if let Some(peer) = &mut ana.peer {
+                peer.trust = IdentityTrust::Changed;
+            }
+            vec![
+                status(DeviceTrust::Verified, RecoveryStatus::Enabled),
+                BackendEvent::ConversationUpserted(ana),
+            ]
+        }
+        Security::Numbers | Security::Emojis | Security::PersonEmojis => {
+            let emoji = |symbol: &str, name: &str| SasEmoji {
+                symbol: symbol.into(),
+                name: name.into(),
+            };
+            let (device, recovery, with) = if security == Security::PersonEmojis {
+                (
+                    DeviceTrust::Verified,
+                    RecoveryStatus::Enabled,
+                    VerificationPeer::User("Ana".into()),
+                )
+            } else {
+                (
+                    DeviceTrust::Unverified,
+                    RecoveryStatus::Disabled,
+                    VerificationPeer::OwnDevice,
+                )
+            };
+            vec![
+                status(device, recovery),
+                BackendEvent::VerificationWith(with),
+                BackendEvent::Verification(VerificationStage::Compare {
+                    emojis: if security == Security::Numbers {
+                        Vec::new()
+                    } else {
+                        vec![
+                            emoji("🐶", "Dog"),
+                            emoji("🔑", "Key"),
+                            emoji("🌵", "Cactus"),
+                            emoji("🚀", "Rocket"),
+                            emoji("🎸", "Guitar"),
+                            emoji("☂️", "Umbrella"),
+                            emoji("🍌", "Banana"),
+                        ]
+                    },
+                    decimals: [1234, 5678, 9012],
+                }),
+            ]
+        }
+        Security::NewKey => vec![
+            status(DeviceTrust::Verified, RecoveryStatus::Enabled),
+            BackendEvent::RecoveryKey(
+                "EsTc 4Mkf Ra8e Gk2Q P1gr L6dY h9Wn Vb3x Jq5T u7Zs Ae2K m4Cy".into(),
+            ),
+        ],
+    }
+}
+
+fn main() -> anyhow::Result<()> {
+    let out = PathBuf::from(
+        std::env::args()
+            .nth(1)
+            .unwrap_or_else(|| "screenshots".into()),
+    );
+    std::fs::create_dir_all(&out)?;
+    // `SHOTS=phone-chat,desktop-light` takes only those.
+    let only = std::env::var("SHOTS").ok();
+    let wanted = |name: &str| {
+        only.as_deref()
+            .is_none_or(|only| only.split(',').any(|n| n.trim() == name))
+    };
+    for shot in SHOTS.iter().filter(|shot| wanted(shot.name)) {
+        let text_system = Arc::new(gpui_wgpu::CosmicTextSystem::new("Inter"));
+        let mut cx =
+            HeadlessAppContext::with_platform(text_system, Arc::new(anemo_ui::Assets), || {
+                gpui_platform::current_headless_renderer()
+            });
+        let data = tempfile::tempdir()?;
+        let storage = Storage::new(data.path(), false)?;
+        cx.update(|cx| {
+            anemo_ui::init(cx);
+            // One frame is taken: animations show where they end.
+            cx.set_reduce_motion(true);
+            anemo_ui::set_appearance(
+                if shot.dark {
+                    WindowAppearance::Dark
+                } else {
+                    WindowAppearance::Light
+                },
+                cx,
+            );
+        });
+        let window = cx.open_window(size(px(shot.width), px(shot.height)), |window, cx| {
+            let chat = cx.new(|cx| ChatState::new(storage, cx));
+            let room = shot.demo.then(|| anemo_ui::demo::populate(&chat, cx));
+            for event in security_events(shot.security) {
+                chat.update(cx, |chat, cx| chat.demo_event(Protocol::Matrix, event, cx));
+            }
+            let view =
+                cx.new(|cx| AnemoApp::new(chat.clone(), PlatformHooks::default(), window, cx));
+            if let Some(room) = room.filter(|_| shot.open) {
+                view.update(cx, |view, cx| view.demo_open(room, cx));
+            }
+            if shot.security == Security::Unlock {
+                view.update(cx, |view, cx| view.demo_verify(cx));
+            }
+            if shot.security == Security::Omemo {
+                view.update(cx, |view, cx| {
+                    view.demo_xmpp("juliet@example.net", true, cx)
+                });
+            }
+            if shot.security == Security::ContactRequest {
+                view.update(cx, |view, cx| {
+                    view.demo_xmpp("mercutio@example.net", false, cx)
+                });
+            }
+            if shot.security == Security::AccountMenu {
+                view.update(cx, |view, cx| {
+                    view.demo_account_menu(
+                        gpui::point(px(if shot.open { 334. } else { 30. }), px(30.)),
+                        cx,
+                    )
+                });
+            }
+            if shot.security == Security::IdentityChanged {
+                let ana = anemo_ui::demo::ana().id;
+                view.update(cx, |view, cx| view.demo_open(ana, cx));
+            }
+            if matches!(
+                shot.security,
+                Security::Room | Security::EmojiPicker | Security::Search | Security::EmptySearch
+            ) {
+                let room = anemo_ui::demo::rust_room();
+                view.update(cx, |view, cx| view.demo_open(room, cx));
+            }
+            if shot.security == Security::EmojiPicker {
+                view.update(cx, |view, cx| view.demo_emoji(window, cx));
+            }
+            if matches!(shot.security, Security::Search | Security::EmptySearch) {
+                let query = if shot.security == Security::Search {
+                    "text layout"
+                } else {
+                    "animations"
+                };
+                view.update(cx, |view, cx| view.demo_search(query, window, cx));
+                let results = anemo_ui::demo::search_results(query);
+                chat.update(cx, |chat, cx| {
+                    chat.demo_event(Protocol::Matrix, results, cx)
+                });
+            }
+            if shot.security == Security::RoomInfo {
+                view.update(cx, |view, cx| view.demo_details(window, cx));
+                for event in anemo_ui::demo::design_details() {
+                    chat.update(cx, |chat, cx| chat.demo_event(Protocol::Matrix, event, cx));
+                }
+            }
+            if shot.security == Security::RoomMenu {
+                let at = gpui::point(px(shot.width - 24.), px(30.));
+                view.update(cx, |view, cx| view.demo_room_menu(at, cx));
+            }
+            if shot.security == Security::Switcher {
+                view.update(cx, |view, cx| view.demo_switcher(window, cx));
+            }
+            if shot.security == Security::SpaceRooms {
+                chat.update(cx, |chat, cx| {
+                    let space = anemo_ui::demo::space();
+                    chat.select_space(Some(space.clone()), cx);
+                    chat.browse_space(space, cx);
+                    chat.demo_event(Protocol::Matrix, anemo_ui::demo::space_rooms(), cx);
+                });
+            }
+            cx.new(|cx| gpui_base::Root::new(view, window, cx))
+        })?;
+        cx.run_until_parked();
+        // Opening a window reports the platform appearance; override it after.
+        cx.update(|cx| {
+            anemo_ui::set_appearance(
+                if shot.dark {
+                    WindowAppearance::Dark
+                } else {
+                    WindowAppearance::Light
+                },
+                cx,
+            )
+        });
+        // Two frames: the first lays out lists, the second paints them measured.
+        for _ in 0..2 {
+            cx.update_window(window.into(), |_, window, _| window.refresh())?;
+            cx.run_until_parked();
+        }
+        let image = cx.capture_screenshot(window.into())?;
+        let path = out.join(format!("{}.png", shot.name));
+        image.save(&path)?;
+        println!("{}", path.display());
+    }
+    Ok(())
+}

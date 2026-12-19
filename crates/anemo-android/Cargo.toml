@@ -1,0 +1,36 @@
+[package]
+name = "anemo-android"
+description = "Anemo for Android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "anemo_android"
+crate-type = ["cdylib", "rlib"]
+
+# Everything is Android-only; on other hosts this crate is empty.
+[target.'cfg(target_os = "android")'.dependencies]
+anemo-ui.workspace = true
+anemo-core.workspace = true
+anemo-matrix.workspace = true
+anemo-xmpp.workspace = true
+tokio.workspace = true
+async-channel.workspace = true
+log.workspace = true
+gpui.workspace = true
+gpui-mobile = { workspace = true, default-features = false }
+android-activity = { version = "0.6.1", features = ["native-activity"] }
+android_logger = "0.15"
+anyhow.workspace = true
+# The version gpui-mobile uses, for its JNI helpers.
+jni = "0.22"
+# Patched (patches/ndk-context): a push sets it when no activity has.
+ndk-context = "0.1.1"
+# Reads the QR codes the camera sees.
+rqrr = "0.11"
+
+[dev-dependencies]
+rqrr = "0.11"
+qrcode = { version = "0.14", default-features = false }

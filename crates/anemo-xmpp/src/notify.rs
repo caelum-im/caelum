@@ -1,0 +1,345 @@
+//! What notifies the user: new messages from others, room invitations and
+//! contact requests, filtered by each conversation's notification level,
+//! which this device keeps per account.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use anemo_core::{
+    BackendEvent, ConversationId, Message, MessageKind, Notification, NotifyLevel, mentions,
+};
+use anyhow::Result;
+use tokio_xmpp::jid::BareJid;
+
+use crate::Session;
+
+/// Messages older than this before the session started notify no one: they
+/// arrived while the app was closed, and their chats show them as unread.
+const CATCH_UP_GRACE_MS: i64 = 60_000;
+
+/// An Android action can start a fresh session after the push worker exits.
+/// Keep only routing metadata and the receipt ID, never the message body.
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq)]
+struct Target {
+    marker: Option<String>,
+    group: bool,
+    encrypted: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct Answers {
+    targets: BTreeMap<String, Target>,
+    pub(crate) roster_ready: bool,
+    pending: Vec<(BareJid, Option<String>)>,
+}
+
+impl Session {
+    fn answers_path(&self) -> Option<PathBuf> {
+        self.ctx
+            .storage
+            .account_dir(&self.ctx.account)
+            .ok()
+            .map(|d| d.join("xmpp-notified.json"))
+    }
+
+    pub(crate) fn load_answers(&mut self) {
+        if let Some(bytes) = self
+            .answers_path()
+            .and_then(|path| anemo_core::fs::read(path).ok())
+            && let Ok(targets) = serde_json::from_slice(&bytes)
+        {
+            self.answers.targets = targets;
+            for (address, target) in &self.answers.targets {
+                if let Some(marker) = &target.marker
+                    && let Ok(jid) = BareJid::new(address)
+                {
+                    self.unmarked.insert(jid, marker.clone());
+                }
+            }
+        }
+    }
+
+    fn save_answers(&self) {
+        if let Some(path) = self.answers_path() {
+            let partial = path.with_extension("partial");
+            if let Err(e) = serde_json::to_vec(&self.answers.targets)
+                .map_err(std::io::Error::other)
+                .and_then(|bytes| anemo_core::fs::write(&partial, bytes))
+                .and_then(|()| anemo_core::fs::rename(partial, path))
+            {
+                log::warn!("saving notification targets: {e}");
+            }
+        }
+    }
+
+    pub(crate) fn forget_answer(&mut self, jid: &BareJid) {
+        if self.answers.targets.remove(jid.as_str()).is_some() {
+            self.save_answers();
+        }
+    }
+
+    pub(crate) async fn answer_notification(
+        &mut self,
+        jid: BareJid,
+        reply: Option<String>,
+    ) -> Result<()> {
+        if self.is_invitation(&jid) {
+            anyhow::bail!("Join the room before replying.");
+        }
+        // Stream setup opens OMEMO and requests the roster. A displayed
+        // marker must wait until we know who may see our presence.
+        if !self.answers.roster_ready
+            || (reply.is_some()
+                && self
+                    .rooms
+                    .get(&jid)
+                    .is_some_and(|r| !r.joined || !r.info_ready))
+        {
+            self.answers.pending.push((jid, reply));
+            return Ok(());
+        }
+        if let Some(body) = reply {
+            self.require_encryption_state()?;
+            let target = self
+                .answers
+                .targets
+                .get(jid.as_str())
+                .ok_or_else(|| anyhow::anyhow!("This notification is no longer active."))?;
+            anyhow::ensure!(
+                target.group == self.rooms.contains_key(&jid),
+                "The conversation has changed."
+            );
+            anyhow::ensure!(
+                !target.encrypted || self.encryption_enabled(&jid),
+                "Cannot reply until encryption is available."
+            );
+            self.send_text(jid.clone(), body, None).await?;
+        }
+        self.mark_read(jid).await
+    }
+
+    pub(crate) async fn flush_answers(&mut self) {
+        for (jid, reply) in std::mem::take(&mut self.answers.pending) {
+            if let Err(error) = self.answer_notification(jid, reply).await {
+                self.ctx.events.error(format!("{error:#}"));
+            }
+        }
+    }
+
+    fn notify_path(&self) -> Option<PathBuf> {
+        self.ctx
+            .storage
+            .account_dir(&self.ctx.account)
+            .ok()
+            .map(|d| d.join("xmpp-notifications.json"))
+    }
+
+    pub(crate) fn load_notify_levels(&mut self) {
+        let saved: BTreeMap<String, NotifyLevel> = self
+            .notify_path()
+            .and_then(|p| anemo_core::fs::read(p).ok())
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        self.notify_levels = saved
+            .into_iter()
+            .filter_map(|(jid, level)| Some((BareJid::new(&jid).ok()?, level)))
+            .collect();
+    }
+
+    fn save_notify_levels(&self) {
+        let saved: BTreeMap<String, NotifyLevel> = self
+            .notify_levels
+            .iter()
+            .map(|(jid, level)| (jid.to_string(), *level))
+            .collect();
+        if let Some(path) = self.notify_path()
+            && let Err(e) = serde_json::to_vec(&saved)
+                .map_err(anyhow::Error::from)
+                .and_then(|b| anemo_core::fs::write(path, b).map_err(Into::into))
+        {
+            log::error!("saving notification settings: {e:#}");
+        }
+    }
+
+    /// The level the user chose for a conversation.
+    pub(crate) fn notify_level(&self, jid: &BareJid) -> NotifyLevel {
+        self.notify_levels.get(jid).copied().unwrap_or_default()
+    }
+
+    /// The level in effect: the chosen one, or the default for its kind.
+    fn effective_level(&self, jid: &BareJid, group: bool) -> NotifyLevel {
+        match self.notify_level(jid) {
+            NotifyLevel::Default => default_level(group, self.rooms.get(jid).map(|r| r.private)),
+            chosen => chosen,
+        }
+    }
+
+    pub(crate) fn set_notify(
+        &mut self,
+        conversation: &ConversationId,
+        level: NotifyLevel,
+    ) -> Result<()> {
+        let jid = BareJid::new(&conversation.0)?;
+        if level == NotifyLevel::Default {
+            self.notify_levels.remove(&jid);
+        } else {
+            self.notify_levels.insert(jid.clone(), level);
+        }
+        self.save_notify_levels();
+        if self.rooms.contains_key(&jid) || self.muc.invitations.contains_key(&jid) {
+            self.update_room(&jid);
+        } else if let Some(entry) = self.roster.get_mut(&jid) {
+            entry.notify = level;
+            let entry = entry.clone();
+            self.ctx
+                .events
+                .send(BackendEvent::ConversationUpserted(entry));
+        }
+        Ok(())
+    }
+
+    /// Notifies about a new message from someone else, if its
+    /// conversation's level asks for it.
+    pub(crate) fn notify_message(&mut self, jid: &BareJid, group: bool, message: &Message) {
+        // A push woke the app for messages that waited on the server: in a
+        // stream left to it (group chats too), or offline. (Rooms send no
+        // history on joining.)
+        let waited = self.push.woken;
+        if message.own || (message.timestamp_ms < self.started_ms - CATCH_UP_GRACE_MS && !waited) {
+            return;
+        }
+        let text = match message.kind {
+            MessageKind::Undecryptable => "Encrypted message".to_owned(),
+            _ => message.preview(),
+        };
+        let mention = group
+            && self
+                .rooms
+                .get(jid)
+                .is_some_and(|room| mentions(&message.body, &room.nick));
+        if !wanted(self.effective_level(jid, group), mention) {
+            return;
+        }
+        let (title, sender) = if group {
+            (
+                self.room_conversation(jid).name,
+                Some(message.sender_name.clone()),
+            )
+        } else {
+            let name = self
+                .roster
+                .get(jid)
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| jid.to_string());
+            (name, None)
+        };
+        let target = Target {
+            marker: self.unmarked.get(jid).cloned(),
+            group,
+            encrypted: self.encryption_enabled(jid) || message.encrypted,
+        };
+        if self.answers.targets.get(jid.as_str()) != Some(&target) {
+            self.answers.targets.insert(jid.to_string(), target);
+            self.save_answers();
+        }
+        self.send_notification(Notification::new(
+            ConversationId(jid.to_string()),
+            title,
+            sender,
+            &text,
+            mention,
+        ));
+    }
+
+    /// Notifies about a new invitation to a room.
+    pub(crate) fn notify_invitation(&mut self, room: &BareJid, inviter: &BareJid) {
+        if self.notify_level(room) == NotifyLevel::Off {
+            return;
+        }
+        self.forget_answer(room);
+        let title = self.room_conversation(room).name;
+        let inviter = self
+            .roster
+            .get(inviter)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| inviter.to_string());
+        self.send_notification(
+            Notification::new(
+                ConversationId(room.to_string()),
+                title,
+                None,
+                &format!("{inviter} invited you to this group chat"),
+                false,
+            )
+            .open_only(),
+        );
+    }
+
+    /// Notifies about someone asking to add the user as a contact.
+    pub(crate) fn notify_contact_request(&self, jid: &BareJid) {
+        if self.notify_level(jid) == NotifyLevel::Off {
+            return;
+        }
+        let name = self
+            .roster
+            .get(jid)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| jid.to_string());
+        self.send_notification(
+            Notification::new(
+                ConversationId(jid.to_string()),
+                name,
+                None,
+                "Wants to add you as a contact",
+                false,
+            )
+            .open_only(),
+        );
+    }
+
+    fn send_notification(&self, notification: Notification) {
+        self.ctx.events.send(BackendEvent::Notify(notification));
+    }
+}
+
+/// The level of a conversation left at its default: every message in
+/// one-to-one chats and private group chats, where everyone is known, and
+/// mentions in public ones, as Conversations does. `private` is `None` for
+/// a room not joined.
+fn default_level(group: bool, private: Option<bool>) -> NotifyLevel {
+    if !group || private == Some(true) {
+        NotifyLevel::All
+    } else {
+        NotifyLevel::Mentions
+    }
+}
+
+/// Whether a message notifies at `level`.
+fn wanted(level: NotifyLevel, mention: bool) -> bool {
+    match level {
+        NotifyLevel::All | NotifyLevel::Default => true,
+        NotifyLevel::Mentions => mention,
+        NotifyLevel::Off => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_rooms_notify_mentions_by_default() {
+        assert_eq!(default_level(false, None), NotifyLevel::All);
+        assert_eq!(default_level(true, Some(true)), NotifyLevel::All);
+        assert_eq!(default_level(true, Some(false)), NotifyLevel::Mentions);
+        assert_eq!(default_level(true, None), NotifyLevel::Mentions);
+    }
+
+    #[test]
+    fn levels_filter_messages() {
+        assert!(wanted(NotifyLevel::All, false));
+        assert!(wanted(NotifyLevel::Mentions, true));
+        assert!(!wanted(NotifyLevel::Mentions, false));
+        assert!(!wanted(NotifyLevel::Off, true));
+    }
+}

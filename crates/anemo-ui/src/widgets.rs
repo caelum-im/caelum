@@ -1,0 +1,802 @@
+//! Styled wrappers around gpui-base's unstyled controls.
+
+use std::rc::Rc;
+
+use gpui::{
+    AnyElement, App, ClickEvent, ElementId, Entity, Focusable as _, FontWeight, Hsla,
+    InteractiveElement as _, IntoElement, ParentElement as _, SharedString, Styled as _, Window,
+    div, prelude::FluentBuilder as _, px,
+};
+use gpui_base::InputBase;
+use gpui_base::input::{Input, InputState, Textarea, TextareaState};
+
+/// The color of the ring around the control that has keyboard focus, as the
+/// theme last set it.
+static FOCUS_RING: std::sync::RwLock<Option<Hsla>> = std::sync::RwLock::new(None);
+
+/// Sets the focus ring's color for the controls built from now on.
+pub fn set_focus_ring(color: Hsla) {
+    if let Ok(mut ring) = FOCUS_RING.write() {
+        *ring = Some(color);
+    }
+}
+
+/// [`gpui_base::Button`] with a ring that shows when it has focus from the
+/// keyboard (Tab), so the user can see where Enter or Space will act. A
+/// shadow rather than a border, so focus does not move the layout.
+pub struct Button;
+
+impl Button {
+    #[allow(clippy::new_ret_no_self)]
+    pub fn new(id: impl Into<ElementId>) -> gpui_base::Button {
+        use gpui::InteractiveElement as _;
+        let color = FOCUS_RING.read().ok().and_then(|r| *r);
+        let button = gpui_base::Button::new(id);
+        match color {
+            Some(color) => button.focus_visible(move |style| {
+                style.shadow(vec![gpui::BoxShadow {
+                    color,
+                    offset: gpui::point(px(0.), px(0.)),
+                    blur_radius: px(0.),
+                    spread_radius: px(2.),
+                    inset: false,
+                }])
+            }),
+            None => button,
+        }
+    }
+}
+
+use crate::icons::{self, Icon};
+use crate::motion::{HoverFade, HoverFadeExt as _};
+use crate::theme::{Palette, Type as _};
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum ButtonKind {
+    Primary,
+    Secondary,
+    Ghost,
+    /// Ghost with a hairline border, for a second choice on a tinted strip.
+    Outline,
+    Danger,
+}
+
+/// Preserve desktop density while giving touch controls room for a finger.
+pub fn target_size(desktop: f32) -> gpui::Pixels {
+    px(if cfg!(target_os = "android") {
+        desktop.max(44.)
+    } else {
+        desktop
+    })
+}
+
+/// A filled or ghost button with a text label.
+pub fn button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    kind: ButtonKind,
+    palette: &Palette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> HoverFade<gpui_base::Button> {
+    let label = label.into();
+    button_frame(id, label.clone(), kind, palette, on_click).child(label)
+}
+
+/// A [`button`] without its label, for what goes in it.
+fn button_frame(
+    id: impl Into<ElementId>,
+    label: SharedString,
+    kind: ButtonKind,
+    palette: &Palette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> HoverFade<gpui_base::Button> {
+    let (bg, fg, hover) = match kind {
+        ButtonKind::Primary => (
+            palette.primary,
+            palette.primary_foreground,
+            palette.primary_hover,
+        ),
+        ButtonKind::Secondary => (palette.muted, palette.foreground, palette.brand_wash),
+        ButtonKind::Ghost => (
+            gpui::transparent_black(),
+            palette.foreground,
+            palette.accent,
+        ),
+        ButtonKind::Outline => (palette.background, palette.foreground, palette.accent),
+        ButtonKind::Danger => (
+            palette.destructive,
+            palette.destructive_foreground,
+            palette.destructive.opacity(0.88),
+        ),
+    };
+    let border = palette.border;
+    let muted = palette.muted_foreground;
+    let press = (kind == ButtonKind::Primary).then_some(palette.primary_pressed);
+    let fade = Button::new(id)
+        .accessibility_label(label.clone())
+        .flex()
+        .items_center()
+        .justify_center()
+        .px_3()
+        .h(target_size(36.))
+        .rounded(px(8.))
+        .text_color(fg)
+        .text_sm()
+        .font_weight(FontWeight::MEDIUM)
+        .cursor_pointer()
+        .styles(move |s| s.disabled(move |d| d.opacity(0.5).text_color(muted)))
+        .when(kind == ButtonKind::Outline, |d| {
+            d.border_1().border_color(border)
+        })
+        .on_click(on_click)
+        .hover_fade(bg, hover);
+    match press {
+        Some(press) => fade.press(press),
+        None => fade,
+    }
+}
+
+/// A square button showing `icon` in the foreground color.
+pub fn icon_button(
+    id: impl Into<ElementId>,
+    icon: Icon,
+    accessibility: &'static str,
+    palette: &Palette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> HoverFade<gpui_base::Button> {
+    icon_button_in(
+        id,
+        icon,
+        18.,
+        palette.foreground,
+        accessibility,
+        palette,
+        on_click,
+    )
+}
+
+/// [`icon_button`] with the icon's size and color given.
+pub fn icon_button_in(
+    id: impl Into<ElementId>,
+    icon: Icon,
+    icon_size: f32,
+    color: Hsla,
+    accessibility: &'static str,
+    palette: &Palette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> HoverFade<gpui_base::Button> {
+    let hover = palette.accent;
+    with_tooltip(
+        Button::new(id)
+            .accessibility_label(accessibility)
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(target_size(36.))
+            .rounded(px(8.))
+            .text_color(palette.foreground)
+            .cursor_pointer()
+            .on_click(on_click)
+            .child(icons::icon(icon, icon_size, color))
+            .hover_fade(gpui::transparent_black(), hover),
+        accessibility,
+    )
+}
+
+/// The label a pointer resting on a control shows.
+#[cfg(not(target_os = "android"))]
+struct TooltipText(SharedString);
+
+#[cfg(not(target_os = "android"))]
+impl gpui::Render for TooltipText {
+    fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+        let palette = Palette::get(cx);
+        div()
+            .px_2()
+            .py_1()
+            .rounded(px(6.))
+            .bg(palette.foreground)
+            .text_color(palette.background)
+            .t_meta()
+            .font_weight(FontWeight::MEDIUM)
+            .shadow_md()
+            .child(self.0.clone())
+    }
+}
+
+/// Shows `label` when the pointer rests on `element`. Touch screens have
+/// no pointer to rest, so Android goes without.
+pub fn with_tooltip<E: gpui::StatefulInteractiveElement>(
+    element: E,
+    label: impl Into<SharedString>,
+) -> E {
+    #[cfg(target_os = "android")]
+    {
+        let _ = label;
+        element
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        use gpui::AppContext as _;
+        let label = label.into();
+        element.tooltip(move |_, cx| cx.new(|_| TooltipText(label.clone())).into())
+    }
+}
+
+/// What choosing a [`MenuItem`] does.
+pub type MenuAction = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// One choice in a [`menu`].
+pub enum MenuItem {
+    Action {
+        id: SharedString,
+        icon: Icon,
+        label: SharedString,
+        /// Destroys or signs out: shown in the destructive color.
+        danger: bool,
+        on_click: MenuAction,
+    },
+    /// A thin line between groups of choices.
+    Separator,
+    /// Anything else, such as an account to switch to.
+    Element(AnyElement),
+}
+
+impl MenuItem {
+    pub fn action(
+        id: impl Into<SharedString>,
+        icon: Icon,
+        label: impl Into<SharedString>,
+        on_click: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        Self::Action {
+            id: id.into(),
+            icon,
+            label: label.into(),
+            danger: false,
+            on_click: Rc::new(on_click),
+        }
+    }
+
+    pub fn danger(
+        id: impl Into<SharedString>,
+        icon: Icon,
+        label: impl Into<SharedString>,
+        on_click: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        match Self::action(id, icon, label, on_click) {
+            Self::Action {
+                id,
+                icon,
+                label,
+                on_click,
+                ..
+            } => Self::Action {
+                id,
+                icon,
+                label,
+                danger: true,
+                on_click,
+            },
+            other => other,
+        }
+    }
+}
+
+/// A floating list of choices. The caller places it and closes it.
+pub fn menu(items: Vec<MenuItem>, palette: &Palette) -> gpui::Stateful<gpui::Div> {
+    let hover = palette.accent;
+    let mut list = div()
+        .id("menu")
+        .flex()
+        .flex_col()
+        .min_w(px(232.))
+        .max_w(px(320.))
+        .py_1()
+        .rounded(px(12.))
+        .border_1()
+        .border_color(palette.border)
+        .bg(palette.elevated)
+        .shadow_lg()
+        .occlude();
+    for item in items {
+        list = match item {
+            MenuItem::Action {
+                id,
+                icon,
+                label,
+                danger,
+                on_click,
+            } => {
+                let color = if danger {
+                    palette.destructive
+                } else {
+                    palette.foreground
+                };
+                list.child(
+                    Button::new(ElementId::Name(id))
+                        .accessibility_label(label.clone())
+                        .flex()
+                        .justify_start()
+                        .items_center()
+                        .gap_3()
+                        .mx_1()
+                        .px_3()
+                        .h(px(44.))
+                        .flex_none()
+                        .rounded(px(8.))
+                        .cursor_pointer()
+                        .hover_fade(gpui::transparent_black(), hover)
+                        .text_color(color)
+                        .t_small()
+                        .on_click(move |_, window, cx| on_click(window, cx))
+                        .child(icons::icon(
+                            icon,
+                            16.,
+                            if danger {
+                                palette.destructive
+                            } else {
+                                palette.muted_foreground
+                            },
+                        ))
+                        .child(label),
+                )
+            }
+            MenuItem::Separator => list.child(div().my_1().h(px(1.)).bg(palette.border)),
+            MenuItem::Element(element) => list.child(element),
+        };
+    }
+    list
+}
+
+/// How a [`notice`] reads: news, something to act on, or a warning.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Tone {
+    Info,
+    Action,
+    Warning,
+}
+
+/// A strip under a header: an icon, what happened, and what can be done.
+pub fn notice(
+    tone: Tone,
+    icon: Icon,
+    text: impl Into<SharedString>,
+    actions: Vec<AnyElement>,
+    palette: &Palette,
+) -> gpui::Div {
+    let (wash, mark) = match tone {
+        Tone::Info => (palette.info.opacity(0.14), palette.info),
+        Tone::Action => (palette.brand_wash, palette.brand),
+        Tone::Warning => (palette.warning.opacity(0.14), palette.warning),
+    };
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_x_3()
+        .gap_y_2()
+        .px_4()
+        .py_3()
+        .flex_none()
+        .border_b_1()
+        .border_color(palette.border)
+        .bg(wash)
+        .child(
+            div()
+                .flex()
+                .items_start()
+                .gap_3()
+                .flex_1()
+                .min_w(px(220.))
+                .child(div().pt(px(2.)).child(icons::icon(icon, 18., mark)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .t_small()
+                        .text_color(palette.foreground)
+                        .child(text.into()),
+                ),
+        )
+        .when(!actions.is_empty(), |d| {
+            d.child(div().flex().flex_none().gap_2().ml_auto().children(actions))
+        })
+}
+
+/// What an empty pane says: a mark, a heading, a line of help and what to
+/// do next.
+pub fn empty_state(
+    icon: Icon,
+    title: impl Into<SharedString>,
+    text: impl Into<SharedString>,
+    actions: Vec<AnyElement>,
+    palette: &Palette,
+) -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap_3()
+        .w_full()
+        .max_w(px(360.))
+        .px_6()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(56.))
+                .mb_1()
+                .rounded_full()
+                .bg(palette.brand_wash)
+                .child(icons::icon(icon, 24., palette.brand)),
+        )
+        .child(
+            div()
+                .w_full()
+                .text_center()
+                .t_name()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette.foreground)
+                .child(title.into()),
+        )
+        .child(
+            div()
+                .w_full()
+                .text_center()
+                .t_small()
+                .text_color(palette.muted_foreground)
+                .child(text.into()),
+        )
+        .when(!actions.is_empty(), |d| {
+            d.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .justify_center()
+                    .gap_2()
+                    .pt_1()
+                    .children(actions),
+            )
+        })
+}
+
+/// Give desktop selections focus so Copy reaches Root even when the composer
+/// has its own selection.
+pub fn selectable(
+    id: impl Into<ElementId>,
+    text: impl Into<SharedString>,
+) -> gpui::Stateful<gpui::Div> {
+    let cell = div().id(id);
+    #[cfg(target_os = "android")]
+    {
+        cell.child(text.into())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        use gpui::StatefulInteractiveElement as _;
+        cell.focusable()
+            .cursor_text()
+            .child(gpui_base::SelectableText::new("text", text))
+    }
+}
+
+/// A drag inside a bubble must not also open its actions.
+pub fn on_text_click(
+    listener: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl Fn(&ClickEvent, &mut Window, &mut App) {
+    move |event, window, cx| {
+        if !gpui_base::TextSelection::has_selection(window, cx) {
+            listener(event, window, cx);
+        }
+    }
+}
+
+/// A labelled single-line text field.
+pub fn text_field(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    state: &Entity<InputState>,
+    palette: &Palette,
+    window: &Window,
+    cx: &App,
+) -> impl IntoElement {
+    text_field_with(id, label, state, None, false, palette, window, cx)
+}
+
+/// A labelled single-line text field with something at its end, such as a
+/// button to show a password, outlined in the destructive color when what
+/// it holds was refused.
+#[allow(clippy::too_many_arguments)]
+pub fn text_field_with(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    state: &Entity<InputState>,
+    suffix: Option<AnyElement>,
+    invalid: bool,
+    palette: &Palette,
+    window: &Window,
+    cx: &App,
+) -> impl IntoElement {
+    let label = label.into();
+    let focused = state.read(cx).focus_handle(cx).is_focused(window);
+    let ring = if invalid {
+        palette.destructive
+    } else {
+        palette.ring
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .t_meta()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if invalid {
+                    palette.destructive
+                } else {
+                    palette.muted_foreground
+                })
+                .child(label.clone()),
+        )
+        .child(
+            InputBase::new(id)
+                .accessibility_label(label)
+                .focused(focused)
+                .flex()
+                .items_center()
+                .gap_1()
+                .h(px(40.))
+                .pl_3()
+                .when(suffix.is_some(), |d| d.pr_1())
+                .when(suffix.is_none(), |d| d.pr_3())
+                .rounded(px(8.))
+                .border_1()
+                .border_color(if invalid {
+                    palette.destructive
+                } else {
+                    palette.input
+                })
+                .bg(palette.background)
+                .text_color(palette.foreground)
+                .styles(move |s| s.focused(move |f| f.border_color(ring)))
+                .child(div().flex_1().min_w_0().child(Input::new(state)))
+                .children(suffix),
+        )
+}
+
+/// A button with an icon before its label.
+pub fn icon_label_button(
+    id: impl Into<ElementId>,
+    glyph: Icon,
+    label: impl Into<SharedString>,
+    kind: ButtonKind,
+    palette: &Palette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> HoverFade<gpui_base::Button> {
+    let label = label.into();
+    let fg = match kind {
+        ButtonKind::Primary => palette.primary_foreground,
+        ButtonKind::Danger => palette.destructive_foreground,
+        _ => palette.foreground,
+    };
+    button_frame(id, label.clone(), kind, palette, on_click)
+        .gap_2()
+        .child(icons::icon(glyph, 16., fg))
+        .child(label)
+}
+
+/// The message composer frame.
+pub fn composer_field(
+    state: &Entity<TextareaState>,
+    palette: &Palette,
+    window: &Window,
+    cx: &App,
+) -> impl IntoElement {
+    let focused = state.read(cx).focus_handle(cx).is_focused(window);
+    let ring = palette.ring;
+    InputBase::new("composer")
+        .accessibility_label("Message")
+        .focused(focused)
+        .flex_1()
+        .min_w_0()
+        .min_h(px(40.))
+        .px_3()
+        .py_2()
+        .rounded(px(20.))
+        .border_1()
+        .border_color(palette.input)
+        .bg(palette.background)
+        .text_color(palette.foreground)
+        .styles(move |s| s.focused(move |f| f.border_color(ring)))
+        .child(div().flex_1().min_w_0().child(Textarea::new(state)))
+}
+
+/// A round avatar with initials.
+pub fn avatar(seed: &str, name: &str, size: f32, palette: &Palette) -> impl IntoElement {
+    initials_avatar(name, size, palette.avatar(seed))
+}
+
+pub fn initials_avatar(name: &str, size: f32, fill: Hsla) -> impl IntoElement {
+    let initials: String = name
+        .trim_start_matches(['@', '#', '!'])
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .map(|c| c.to_uppercase().collect())
+        .unwrap_or_else(|| "?".into());
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(size))
+        .rounded_full()
+        .bg(fill)
+        .text_color(crate::theme::contrasting_ink(fill))
+        .when(size >= 40., |d| d.text_base())
+        .when(size < 40., |d| d.text_sm())
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(initials)
+}
+
+/// A round avatar: the picture when there is one, else initials.
+pub fn avatar_or_image(
+    image: Option<crate::images::Picture>,
+    seed: &str,
+    name: &str,
+    size: f32,
+    palette: &Palette,
+) -> gpui::AnyElement {
+    match image {
+        Some(image) => image
+            .cover(size, size)
+            .id(ElementId::Name(format!("avatar-{seed}").into()))
+            .flex_none()
+            .rounded_full()
+            .into_any_element(),
+        None => avatar(seed, name, size, palette).into_any_element(),
+    }
+}
+
+/// A colored dot over the bottom-right of an avatar of `size`, for presence.
+pub fn with_status_dot(
+    avatar: impl IntoElement,
+    size: f32,
+    color: Option<Hsla>,
+    ring: Hsla,
+) -> impl IntoElement {
+    let dot = (size * 0.32).max(10.);
+    div()
+        .relative()
+        .flex_none()
+        .size(px(size))
+        .child(avatar)
+        .when_some(color, |d, color| {
+            d.child(
+                div()
+                    .absolute()
+                    .bottom(px(-1.))
+                    .right(px(-1.))
+                    .size(px(dot))
+                    .rounded_full()
+                    .border_2()
+                    .border_color(ring)
+                    .bg(color),
+            )
+        })
+}
+
+/// A small pill, e.g. for unread counts and protocol tags.
+pub fn badge(text: impl Into<SharedString>, bg: Hsla, fg: Hsla) -> impl IntoElement {
+    div()
+        .flex_none()
+        .px(px(6.))
+        .min_w(px(20.))
+        .h(px(20.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(bg)
+        .text_color(fg)
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(text.into())
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+mod tests {
+    use super::*;
+    use gpui::{
+        AppContext as _, Context, Modifiers, MouseButton, Render, StatefulInteractiveElement as _,
+        TestAppContext, VisualTestContext, point,
+    };
+    use std::cell::Cell;
+
+    struct Bubble(Rc<Cell<bool>>);
+
+    impl Render for Bubble {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let clicked = self.0.clone();
+            div()
+                .id("bubble")
+                .on_click(on_text_click(move |_, _, _| clicked.set(true)))
+                .child(selectable("body", "alpha beta").w(px(240.)).h(px(32.)))
+        }
+    }
+
+    struct Composer(Entity<TextareaState>);
+
+    impl Render for Composer {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .flex()
+                .w(px(320.))
+                .child(composer_field(&self.0, &Palette::get(cx), window, cx))
+        }
+    }
+
+    #[gpui::test]
+    fn drag_selects_in_composer(cx: &mut TestAppContext) {
+        cx.update(gpui_base::init);
+        let mut field = None;
+        let window = cx.add_window(|window, cx| {
+            let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 6));
+            input.update(cx, |input, cx| input.set_value("hello world", window, cx));
+            field = Some(input.clone());
+            gpui_base::Root::new(cx.new(|_| Composer(input)), window, cx)
+        });
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let start = point(px(14.), px(18.));
+        let end = point(px(210.), px(18.));
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::default());
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+        assert_eq!(
+            field
+                .unwrap()
+                .read_with(&cx, |input, _| input.selected_value())
+                .as_ref(),
+            "hello world"
+        );
+    }
+
+    #[gpui::test]
+    fn drag_copies_text_and_click_still_opens_actions(cx: &mut TestAppContext) {
+        cx.update(gpui_base::init);
+        let clicked = Rc::new(Cell::new(false));
+        let window = cx.add_window(|window, cx| {
+            gpui_base::Root::new(cx.new(|_| Bubble(clicked.clone())), window, cx)
+        });
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let start = point(px(1.), px(10.));
+        let end = point(px(220.), px(10.));
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::default());
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(!clicked.get());
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-c"
+        } else {
+            "ctrl-c"
+        });
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            Some("alpha beta")
+        );
+        cx.simulate_click(start, Modifiers::default());
+        assert!(clicked.get());
+    }
+}

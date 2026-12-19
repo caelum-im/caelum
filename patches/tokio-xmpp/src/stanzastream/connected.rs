@@ -152,7 +152,7 @@ impl ConnectedState {
         };
     }
 
-    /// Negotiation is done and the stream is in use (Conflux patch).
+    /// Negotiation is done and the stream is in use (Anemo patch).
     pub(super) fn is_ready(&self) -> bool {
         matches!(self, Self::Ready { .. })
     }

@@ -120,7 +120,7 @@ pub mod connect;
 /// Detailed error types
 pub mod error;
 mod event;
-// Conflux patch: tasks and timers that also run in the browser.
+// Anemo patch: tasks and timers that also run in the browser.
 mod rt;
 pub mod stanzastream;
 pub mod xmlstream;

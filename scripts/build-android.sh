@@ -37,9 +37,9 @@ for abi in ${ANDROID_TARGETS:-arm64-v8a x86_64}; do
     targets+=(-t "$abi")
 done
 cargo ndk "${targets[@]}" -P 26 -o "$jni_libs" \
-    build -p conflux-android "${cargo_flags[@]}"
+    build -p anemo-android "${cargo_flags[@]}"
 # gpui-mobile also builds its own cdylib; the app only loads ours.
-find "$jni_libs" -name '*.so' ! -name 'libconflux_android.so' -delete
+find "$jni_libs" -name '*.so' ! -name 'libanemo_android.so' -delete
 
 # Emoji: Android 13+ ships a COLR v1 emoji font that gpui-mobile cannot
 # draw, so it loads a bitmap (CBDT) Noto Color Emoji from the APK's assets.

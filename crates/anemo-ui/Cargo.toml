@@ -1,0 +1,51 @@
+[package]
+name = "anemo-ui"
+description = "GPUI interface for Anemo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+# Lucide icons. 0.7.0 is the release built on gpui-pre 0.3.12; see the pins.
+gpui-icons = "=0.7.0"
+anemo-core.workspace = true
+anemo-matrix.workspace = true
+anemo-xmpp.workspace = true
+anyhow.workspace = true
+async-channel.workspace = true
+log.workspace = true
+gpui.workspace = true
+gpui-base.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# The emoji picker's emojis, names and groups.
+emojis = "0.9"
+imagesize = "0.14"
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
+fast_image_resize = { version = "5.5", features = ["image", "only_u8x4"] }
+avif-rust = "0.3"
+serde.workspace = true
+serde_json.workspace = true
+web-time.workspace = true
+
+# Local time in the browser comes from JavaScript's Date.
+[target.'cfg(target_family = "wasm")'.dependencies]
+chrono = { version = "0.4", default-features = false, features = ["wasmbind"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+# Finds the desktop's monospace font (see theme::mono_font_family).
+fontconfig = "0.10"
+
+[features]
+# Fake accounts and conversations, for screenshots and UI work without a server.
+demo = []
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+gpui_platform = { workspace = true, features = ["test-support"] }
+gpui_wgpu = { package = "gpui-pre-wgpu", version = "=0.3.12", features = ["test-support"] }
+tempfile = "3"
+
+[[example]]
+name = "screenshots"
+required-features = ["demo"]

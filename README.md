@@ -1,4 +1,4 @@
-# Conflux
+# Anemo
 
 A chat client for **Matrix** and **XMPP**, in one window, on Linux, Windows,
 Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
@@ -43,7 +43,7 @@ Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
   - QR sign-in (MSC4108) on servers with OAuth device authorization. On
     Android, choose **Sign in with a QR code** and scan the code on your
     signed-in device. Enter the two digits there and approve the sign-in.
-    A verified Conflux device with recovery enabled can also show the
+    A verified Anemo device with recovery enabled can also show the
     code from the key button.
   - Simplified Sliding Sync (MSC4186) room list.
   - Timelines with scroll-back.
@@ -96,14 +96,14 @@ Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
   - End-to-end encrypted rooms through matrix-sdk, with an encrypted SQLite
     store.
   - Device verification with another of your devices by QR code, which
-    either side scans (Conflux scans with the camera on Android), by
+    either side scans (Anemo scans with the camera on Android), by
     comparing emojis, or with your recovery key.
     Recovery setup and server-side key backup, so a new device can read
     your earlier encrypted messages. A lost recovery key can be replaced
     from the key button, or, with no device left to unlock it, the
     encryption reset with your password or on your server's account page.
   - Verify the people you chat with by comparing emojis, from the shield
-    in a direct chat's header. Conflux warns when someone in a chat resets
+    in a direct chat's header. Anemo warns when someone in a chat resets
     their identity, and offers to verify again someone you had verified.
 - **XMPP:**
   - Automatic discovery of STARTTLS and direct TLS (XEP-0368). Leave
@@ -111,7 +111,7 @@ Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     5222), or `xmpps://host[:port]` for direct TLS (default 5223).
   - XMPP over WebSocket (RFC 7395) and over HTTP with BOSH (XEP-0206), for
     networks that only let HTTPS through: enter the service's `wss://` or
-    `https://` URL as Server. With Server blank, Conflux tries the services
+    `https://` URL as Server. With Server blank, Anemo tries the services
     the domain announces (XEP-0156) when no TCP connection succeeds.
   - Roster, with each contact's availability. Add contacts with the
     person icon, and accept or decline requests from others in their chat.
@@ -141,7 +141,7 @@ Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     the server supports full-text search (XEP-0431).
   - Pictures of contacts and of yourself (XEP-0084, or the vCard picture
     of XEP-0153) and of rooms (XEP-0486), each checked against its hash.
-  - Link previews are loaded by Conflux itself, and only once you tap
+  - Link previews are loaded by Anemo itself, and only once you tap
     them, as the site learns your IP address.
   - Stream Management.
 - Notifications for new messages in chats you are not looking at, with the
@@ -152,22 +152,22 @@ Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
   which your other clients share; on XMPP they are kept on this device, and
   the default is every message in one-to-one chats and private group chats,
   and messages naming your nickname in public rooms.
-- On Android, Conflux stays connected in the background while an account is
+- On Android, Anemo stays connected in the background while an account is
   signed in, through a foreground service with a silent "Connected"
   notification.
 - Push notifications on Android through
   [UnifiedPush](https://unifiedpush.org), with a distributor app such as
-  ntfy. Once Conflux is closed, the server still tells the phone of each
-  message that notifies, and Conflux starts in the background to fetch and
+  ntfy. Once Anemo is closed, the server still tells the phone of each
+  message that notifies, and Anemo starts in the background to fetch and
   decrypt it and show the notification. No message content passes through
   the push servers:
   - Matrix pushes carry only the event's ID.
   - XMPP pushes (XEP-0357) go through a push app server,
-    `conflux-push` (a separate repository), and say only, encrypted, that a
-    message waits. They are signed (VAPID), and Conflux gives the
+    `anemo-push` (a separate repository), and say only, encrypted, that a
+    message waits. They are signed (VAPID), and Anemo gives the
     distributor the app server's key, so that a distributor that supports
     it takes pushes for the account from that app server only. Group chats
-    push too: closing Conflux leaves the session
+    push too: closing Anemo leaves the session
     on the server, still in its rooms, and the next run resumes it.
 - Sessions persist. Passwords, tokens and store keys go in the OS keyring:
   Secret Service on Linux, Credential Manager on Windows. On Android they are
@@ -192,7 +192,7 @@ Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
 - [docs/MSC-COMPATIBILITY.md](docs/MSC-COMPATIBILITY.md): Matrix spec
   features and MSCs.
 - [docs/XEP-COMPATIBILITY.md](docs/XEP-COMPATIBILITY.md): XMPP RFCs and
-  XEPs. Also published as [`conflux.doap`](conflux.doap) (XEP-0453).
+  XEPs. Also published as [`anemo.doap`](anemo.doap) (XEP-0453).
 
 Both lists are kept true to the code. A change in protocol behaviour updates
 them in the same commit.
@@ -210,7 +210,7 @@ matrix-sdk bundles SQLite, and the TLS stack (aws-lc-rs) compiles C.
 cargo run --release
 ```
 
-The binary is `target/release/conflux`. It runs on Wayland and X11 and needs
+The binary is `target/release/anemo`. It runs on Wayland and X11 and needs
 a Vulkan driver.
 
 ### Windows
@@ -224,7 +224,7 @@ cargo run --release
 
 Release builds use the GUI subsystem, so no console window opens. To
 cross-check from Linux, run
-`cargo xwin check --target x86_64-pc-windows-msvc -p conflux-desktop`.
+`cargo xwin check --target x86_64-pc-windows-msvc -p anemo-desktop`.
 
 ### Android
 
@@ -254,29 +254,29 @@ renderer cannot draw. The script therefore copies a bitmap Noto Color Emoji
 checks its SHA-256. Its licence (SIL OFL 1.1) is committed next to it in
 `android/app/src/main/assets/fonts/`.
 
-The Android app is a `NativeActivity` (`rocks.conflux.app.ConfluxActivity`).
+The Android app is a `NativeActivity` (`im.anemo.app.AnemoActivity`).
 It extends gpui-mobile's `GpuiInputActivity`, which is vendored under
 `android/app/src/main/java/dev/gpui/mobile/`, and adds soft-keyboard height
 reporting.
 
 Push uses the UnifiedPush connector library
 (`org.unifiedpush.android:connector`), which Gradle fetches from Maven
-Central. When a push arrives and Conflux is not running,
-`rocks.conflux.app.ConnectionService` loads the Rust library and runs the
-account without the UI (`crates/conflux-android/src/wake.rs`) for 30
+Central. When a push arrives and Anemo is not running,
+`im.anemo.app.ConnectionService` loads the Rust library and runs the
+account without the UI (`crates/anemo-android/src/wake.rs`) for 30
 seconds after the last push. If the app is opened meanwhile, that run stops
 before the UI starts the account.
 
 TLS trusts the certificate authorities Android lists in its trust store,
-read once per process through `rocks.conflux.app.TrustStore`: the system's,
+read once per process through `im.anemo.app.TrustStore`: the system's,
 less any the user turned off, and those the user installed. Elsewhere
-Conflux asks the platform's verifier (`rustls-platform-verifier`), which
+Anemo asks the platform's verifier (`rustls-platform-verifier`), which
 on Android is not used: it downloads revocation lists during the
 handshake, and those can be megabytes.
 
 ### Web
 
-Conflux also runs in the browser, as a static page with a WebAssembly
+Anemo also runs in the browser, as a static page with a WebAssembly
 module, on GPUI's web platform (WebGPU, or WebGL2 where the browser has no
 WebGPU). Both backends run in the page: Matrix with matrix-sdk's IndexedDB
 stores, XMPP over WebSocket (RFC 7395) or BOSH (XEP-0124/0206).
@@ -293,7 +293,7 @@ The script stops with the version to install when `wasm-bindgen` does not
 match `Cargo.lock`. It copies the bundled Inter fonts into `target/web/fonts`
 and downloads Noto Sans Regular for fallback and Noto Sans Mono for code
 from a pinned commit of the Noto project. It checks the downloads against
-their SHA-256 hashes. The page loads these fonts before Conflux starts.
+their SHA-256 hashes. The page loads these fonts before Anemo starts.
 The browser supplies emoji and other missing characters.
 
 `target/web` needs nothing but a static web server. Serve it over https:
@@ -309,22 +309,22 @@ homeservers and the Matrix Authentication Service do. An XMPP server needs
 `Access-Control-Allow-Origin` on its BOSH endpoint, its host-meta and its
 HTTP upload service; WebSocket needs none. ejabberd sends it for BOSH and
 host-meta, and for uploads with `custom_headers` under `mod_http_upload`
-(as in `crates/conflux-xmpp/tests/ejabberd.yml`).
+(as in `crates/anemo-xmpp/tests/ejabberd.yml`).
 
 ## Running
 
 - Data lives in the platform data directory:
-  - Linux: `~/.local/share/conflux`
-  - Windows: `%APPDATA%\conflux`
+  - Linux: `~/.local/share/anemo`
+  - Windows: `%APPDATA%\anemo`
   - Android: app-private storage
-  - Browser: the site's IndexedDB (`conflux-files` for Conflux's own
+  - Browser: the site's IndexedDB (`anemo-files` for Anemo's own
     files, matrix-sdk's databases for Matrix). Clearing the site's data
-    signs every account out. Conflux asks the browser to keep it when
+    signs every account out. Anemo asks the browser to keep it when
     space runs short; browsers grant that to sites people use, or ask.
-- Set `CONFLUX_DATA_DIR` to use another directory. This is handy for a
+- Set `ANEMO_DATA_DIR` to use another directory. This is handy for a
   second profile or for testing.
 - Set `RUST_LOG=info` (or `debug`) for logs on desktop. On Android, run
-  `adb logcat -s conflux`. In the browser, logs go to the developer
+  `adb logcat -s anemo`. In the browser, logs go to the developer
   console.
 - For Matrix, enter a full ID like `@you:matrix.org`, or a username plus a
   homeserver. The homeserver must support Simplified Sliding Sync. On a
@@ -332,54 +332,54 @@ host-meta, and for uploads with `custom_headers` under `mod_http_upload`
   matrix.org, choose "Sign in with the browser": only the homeserver (or
   your full ID) is needed, and the server's page opens in your browser.
   In the browser it opens in a new tab ("Sign in on the server's page"),
-  which hands the result back to Conflux's tab when you are done.
+  which hands the result back to Anemo's tab when you are done.
 - For XMPP, enter a JID like `you@example.org`. Set the server field only if
   SRV records are missing, as `host` or `host:port`. In the browser, which
-  can neither look up SRV records nor open TCP connections, Conflux finds
+  can neither look up SRV records nor open TCP connections, Anemo finds
   the server's WebSocket or BOSH address in its host-meta (XEP-0156);
   enter a `wss://` or `https://` URL if the server does not publish one.
 - For push on Android, install a UnifiedPush distributor, such as
-  [ntfy](https://ntfy.sh), before or after signing in; Conflux uses the one
-  set as default, or asks which one when there are several. Conflux sets a
+  [ntfy](https://ntfy.sh), before or after signing in; Anemo uses the one
+  set as default, or asks which one when there are several. Anemo sets a
   pusher on the homeserver for the endpoint the distributor gives it, through
   the Matrix gateway of the push server when it has one (ntfy does), or else
   UnifiedPush's public gateway at `matrix.gateway.unifiedpush.org`. For an
-  XMPP account, it registers the endpoint with a conflux-push app server
+  XMPP account, it registers the endpoint with a anemo-push app server
   and enables push on the account's server, which must support XEP-0357
   (ejabberd's `mod_push`, Prosody's `mod_cloud_notify`). It uses the app
   server the account's server offers among its services if there is one, or
-  else `push.conflux.rocks`. Group chats push only if the server lets
-  streams be resumed (XEP-0198): Conflux then leaves its session there when
+  else `push.anemo.im`. Group chats push only if the server lets
+  streams be resumed (XEP-0198): Anemo then leaves its session there when
   it stops. With Client State Indication (XEP-0352) as well, the server
-  holds back presence while Conflux is away, instead of waking the phone
+  holds back presence while Anemo is away, instead of waking the phone
   for each one. On ejabberd, that is `mod_stream_mgmt`, `mod_client_state`
   and `mod_push_keepalive` (which keeps such sessions for 72 hours);
   `resend_on_timeout: if_offline` keeps the messages of one that timed out.
   A distributor may change the endpoint at any time, as those whose
   endpoints expire do (Conversations and its forks, with ejabberd's
-  `mod_unified_push`, renew them daily). While Conflux is closed, it then
+  `mod_unified_push`, renew them daily). While Anemo is closed, it then
   starts the account in the background to tell its server.
 
 ## Project layout
 
 ```
 crates/
-  conflux-core/     protocol-neutral model, backend bridge, storage and secrets
-  conflux-matrix/   Matrix backend (matrix-sdk + matrix-sdk-ui)
-  conflux-xmpp/     XMPP backend (tokio-xmpp + xmpp-parsers)
-  conflux-ui/       GPUI views and app state; `--features demo` adds sample data
-  conflux-desktop/  the `conflux` binary for Linux and Windows
-  conflux-android/  the Android cdylib (android_main)
-  conflux-web/      the browser build (wasm32-unknown-unknown) and its index.html
+  anemo-core/     protocol-neutral model, backend bridge, storage and secrets
+  anemo-matrix/   Matrix backend (matrix-sdk + matrix-sdk-ui)
+  anemo-xmpp/     XMPP backend (tokio-xmpp + xmpp-parsers)
+  anemo-ui/       GPUI views and app state; `--features demo` adds sample data
+  anemo-desktop/  the `anemo` binary for Linux and Windows
+  anemo-android/  the Android cdylib (android_main)
+  anemo-web/      the browser build (wasm32-unknown-unknown) and its index.html
 android/            Gradle project that packages the APK
 docs/               compatibility lists and screenshots
-patches/            crates patched for Conflux; each has a README on why
+patches/            crates patched for Anemo; each has a README on why
 ```
 
 Each account's backend runs on a shared tokio runtime and talks to the UI
 over channels: commands go in and events come out. GPUI never blocks on the
 network. In the browser, where there are no threads, the backends run as
-tasks on the page's event loop; `conflux_core::rt` and `conflux_core::fs`
+tasks on the page's event loop; `anemo_core::rt` and `anemo_core::fs`
 give both builds the same tasks, timers and files.
 
 ### Why the GPUI versions are pinned
@@ -395,31 +395,31 @@ gpui-mobile, `gpui-pre`, `gpui-pre-platform` and `gpui-pre-wgpu` together.
 ```sh
 cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
-cargo clippy --target wasm32-unknown-unknown -p conflux-web -p conflux-ui -p conflux-matrix \
-  -p conflux-xmpp -p conflux-core -p conflux-omemo -- -D warnings
+cargo clippy --target wasm32-unknown-unknown -p anemo-web -p anemo-ui -p anemo-matrix \
+  -p anemo-xmpp -p anemo-core -p anemo-omemo -- -D warnings
 cargo test --workspace
 # Matrix tests against a server need one with open registration, such as a
 # local Synapse with enable_registration_without_verification (and, for the
 # push test's gateway on this machine, ip_range_whitelist: ["127.0.0.0/8"]):
-CONFLUX_TEST_HOMESERVER=http://localhost:8008 cargo test -p conflux-matrix --test e2ee -- --ignored
+ANEMO_TEST_HOMESERVER=http://localhost:8008 cargo test -p anemo-matrix --test e2ee -- --ignored
 # OMEMO interop tests against python-omemo (legacy OMEMO and OMEMO 2), from a
 # Python with `pip install 'oldmemo[xml]' 'twomemo[xml]'`
-# (see crates/conflux-omemo/tests/omemo_peer.py):
-CONFLUX_OMEMO_PYTHON=/path/to/venv/bin/python cargo test -p conflux-omemo --test interop -- --ignored
+# (see crates/anemo-omemo/tests/omemo_peer.py):
+ANEMO_OMEMO_PYTHON=/path/to/venv/bin/python cargo test -p anemo-omemo --test interop -- --ignored
 # Regenerate docs/screenshots (renders offscreen with demo data; needs Vulkan):
-cargo run -p conflux-ui --features demo --example screenshots -- docs/screenshots
+cargo run -p anemo-ui --features demo --example screenshots -- docs/screenshots
 ```
 
 ### Live XMPP tests
 
-`crates/conflux-xmpp/tests/xmpp_live.rs` runs against a real server: contact
+`crates/anemo-xmpp/tests/xmpp_live.rs` runs against a real server: contact
 requests, presence after a reconnect, private group chats (invitations,
 bookmarks across devices, leaving, encrypted messages and their archive),
 creating and managing rooms and contacts (configuration, topic, renaming,
 invitations, removing a contact), push through a stand-in app server
 (registering, enabling, the server's push while away, notifying when woken,
 and disabling),
-and OMEMO, between Conflux sessions (several devices, carbons, corrections,
+and OMEMO, between Anemo sessions (several devices, carbons, corrections,
 encrypted files, trust) and with
 [slixmpp-omemo](https://github.com/Syndace/slixmpp-omemo) through
 `tests/omemo_echo_bot.py`, in a chat and in a room, in OMEMO 2 and in
@@ -429,26 +429,26 @@ ejabberd that lets them register throwaway users and set up rooms. With Podman, 
 (certificate and key) is valid for `localhost`:
 
 ```sh
-podman run -d --name conflux-ejabberd --network host \
-  -v $PWD/crates/conflux-xmpp/tests/ejabberd.yml:/home/ejabberd/conf/ejabberd.yml:ro \
+podman run -d --name anemo-ejabberd --network host \
+  -v $PWD/crates/anemo-xmpp/tests/ejabberd.yml:/home/ejabberd/conf/ejabberd.yml:ro \
   -v /path/to/server.pem:/home/ejabberd/conf/server.pem:ro \
   docker.io/ejabberd/ecs:26.09
 # The slixmpp tests also need `pip install slixmpp-omemo`.
-SSL_CERT_FILE=/path/to/test-ca.pem CONFLUX_TEST_XMPP=127.0.0.1:5222 \
-  CONFLUX_OMEMO_PYTHON=/path/to/venv/bin/python \
-  cargo test -p conflux-xmpp --test xmpp_live -- --ignored
+SSL_CERT_FILE=/path/to/test-ca.pem ANEMO_TEST_XMPP=127.0.0.1:5222 \
+  ANEMO_OMEMO_PYTHON=/path/to/venv/bin/python \
+  cargo test -p anemo-xmpp --test xmpp_live -- --ignored
 ```
 
-For the same tests over direct TLS, set `CONFLUX_TEST_XMPP=xmpps://127.0.0.1:5223`;
+For the same tests over direct TLS, set `ANEMO_TEST_XMPP=xmpps://127.0.0.1:5223`;
 over WebSocket, `wss://localhost:5443/ws`; over BOSH, `https://localhost:5443/bosh`.
 The server listens on loopback only (5222 for STARTTLS, 5223 for direct TLS, 5443 for its HTTP API,
 uploads, WebSocket, BOSH and host-meta, 5347 for the push test's app server, the component
-`push.localhost`). With the server running, `cargo test -p conflux-xmpp --lib -- --ignored`
+`push.localhost`). With the server running, `cargo test -p anemo-xmpp --lib -- --ignored`
 also reads its host-meta (XEP-0156).
 
 ### Live Matrix sign-in tests
 
-`crates/conflux-matrix/tests/oauth.rs` signs in with the browser against a
+`crates/anemo-matrix/tests/oauth.rs` signs in with the browser against a
 Synapse that delegates sign-in to the
 [Matrix Authentication Service](https://github.com/element-hq/matrix-authentication-service)
 (MAS). A cookie-keeping HTTP client fills in MAS's sign-in and consent
@@ -468,42 +468,42 @@ set it up with Podman:
    and turn off `enable_registration`.
 4. Run `mas-cli database migrate`, then `mas-cli server`, both with
    `--network host`, then
-   `mas-cli manage register-user --yes -p conflux-test-password oidcuser`.
+   `mas-cli manage register-user --yes -p anemo-test-password oidcuser`.
 
 ```sh
-CONFLUX_TEST_OAUTH_HOMESERVER=http://localhost:8018 \
-  CONFLUX_TEST_HOMESERVER=http://localhost:8008 \
-  cargo test -p conflux-matrix --test oauth -- --ignored
+ANEMO_TEST_OAUTH_HOMESERVER=http://localhost:8018 \
+  ANEMO_TEST_HOMESERVER=http://localhost:8008 \
+  cargo test -p anemo-matrix --test oauth -- --ignored
 ```
 
-`CONFLUX_TEST_HOMESERVER` (a server without MAS) is only needed by the test
+`ANEMO_TEST_HOMESERVER` (a server without MAS) is only needed by the test
 that expects a refusal there.
 
 ## Known limitations
 
-- **Matrix encryption:** only Conflux on Android scans QR codes, so
-  verifying Conflux on a computer with another device that has no camera
-  means comparing emojis. A recovery passphrase cannot be chosen; Conflux
+- **Matrix encryption:** only Anemo on Android scans QR codes, so
+  verifying Anemo on a computer with another device that has no camera
+  means comparing emojis. A recovery passphrase cannot be chosen; Anemo
   makes a recovery key.
 - **Matrix:** polls cannot be created and stickers cannot be sent, and
   spaces cannot be created or changed. Search finds only messages this
   device has received or loaded by scrolling back, not older history on
   the server.
-- **Pictures:** your own picture cannot be changed from Conflux, on
+- **Pictures:** your own picture cannot be changed from Anemo, on
   either network.
 - **XMPP:** public rooms cannot be encrypted, as OMEMO needs to know every
   member. A room's configuration beyond its name and privacy, and who
-  is a moderator or banned, cannot be changed from Conflux. Contacts'
+  is a moderator or banned, cannot be changed from Anemo. Contacts'
   roster groups cannot be edited.
 - **Notifications:** without a UnifiedPush distributor there is no push:
-  notifications come only while Conflux runs. XMPP pushes need a server
+  notifications come only while Anemo runs. XMPP pushes need a server
   with XEP-0357, and for group chats one that lets streams be resumed
   (XEP-0198) for long enough.
-  On Android, removing Conflux from the recent apps then quits it until it
+  On Android, removing Anemo from the recent apps then quits it until it
   is opened again, and Doze may delay messages. Windows notifications are
   silent. On Wayland, clicking a notification may not
   bring the window forward, as the compositor decides.
-- **Media:** videos do not play inside Conflux but in another app, and
+- **Media:** videos do not play inside Anemo but in another app, and
   only one audio message plays at a time, while its conversation is
   open. Desktop plays Opus, Vorbis, MP3, AAC (in MP4), FLAC and WAV.
   Downloaded media is kept for 14 days. On Android, saved files go to
@@ -511,7 +511,7 @@ that expects a refusal there.
   is no dialog to choose where.
 - **Android secrets:** the Keystore key does not leave the device. If the
   app's data is moved to another device, its accounts must sign in again.
-- **Android TLS:** Conflux trusts the certificate authorities Android
+- **Android TLS:** Anemo trusts the certificate authorities Android
   does, user-installed ones included, but does not check whether a
   certificate was revoked (Android's own TLS checks only answers the server
   staples to the handshake).
@@ -522,7 +522,7 @@ that expects a refusal there.
 - **Web:** notifications come only while the tab is open; there is no
   push. Passwords, tokens and store keys are kept unencrypted in the
   site's IndexedDB, where scripts running on the same origin and anyone
-  with the browser profile can read them; serve Conflux from an origin of
+  with the browser profile can read them; serve Anemo from an origin of
   its own. XMPP works only with servers that offer WebSocket or BOSH. Search
   in Matrix rooms covers only the messages loaded in the room, as there is
   no search index. Files to send are read into memory, and saved files go
@@ -530,15 +530,15 @@ that expects a refusal there.
 
 ## License
 
-Conflux is licensed under the [GNU Affero General Public License v3.0 or later](LICENSE).
+Anemo is licensed under the [GNU Affero General Public License v3.0 or later](LICENSE).
 The vendored `GpuiInputActivity.java` and `GpuiPathPicker.java` come from
-gpui-mobile, which offers AGPL-3.0-or-later among its licences. Conflux uses
+gpui-mobile, which offers AGPL-3.0-or-later among its licences. Anemo uses
 them under that licence; the changes to `GpuiInputActivity.java` are listed in
 the header of that file, and `GpuiPathPicker.java` is unchanged.
 Icons are from [Lucide](https://lucide.dev) (ISC licence), embedded through
 [gpui-icons](https://github.com/karyalabs/gpui-icons) (MIT).
 All builds bundle [Inter 4.1](https://github.com/rsms/inter/releases/tag/v4.1)
-([SIL Open Font License 1.1](crates/conflux-ui/assets/inter/LICENSE.txt))
+([SIL Open Font License 1.1](crates/anemo-ui/assets/inter/LICENSE.txt))
 for the interface. The Android app
 bundles [Noto Color Emoji](https://github.com/googlefonts/noto-emoji) (SIL
 Open Font License 1.1). The web build serves

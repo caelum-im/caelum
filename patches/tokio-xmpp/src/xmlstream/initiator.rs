@@ -116,7 +116,7 @@ impl<Io> PendingFeaturesRecv<Io> {
     }
 
     /// Box the underlying transport stream, so that connectors with
-    /// different transports can return one type (Conflux patch).
+    /// different transports can return one type (Anemo patch).
     pub fn box_stream(self) -> PendingFeaturesRecv<Box<dyn AsyncReadAndWrite + Send + 'static>>
     where
         Io: AsyncReadAndWrite + Send + 'static,

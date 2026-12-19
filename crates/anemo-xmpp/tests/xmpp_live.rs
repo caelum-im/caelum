@@ -1,0 +1,1861 @@
+//! Anemo against a real XMPP server: contact requests, presence after a
+//! reconnect, notifications, and OMEMO. OMEMO between Anemo sessions covers sessions,
+//! replies, corrections, encrypted files, history after a restart, several
+//! devices, carbons, and blind trust before verification; and with another
+//! implementation, slixmpp-omemo (python-omemo), through the echo bot in
+//! `tests/omemo_echo_bot.py`.
+//!
+//! These tests need a server where they can register users, so they are
+//! ignored by default. They expect ejabberd with `mod_http_api` allowing
+//! `register`, `add_rosteritem`, `change_password` and `kick_user` from
+//! loopback, as in `tests/ejabberd.yml`:
+//!
+//! ```text
+//! SSL_CERT_FILE=/path/to/test-ca.pem ANEMO_TEST_XMPP=127.0.0.1:5222 \
+//!   cargo test -p anemo-xmpp --test xmpp_live -- --ignored
+//! ```
+//!
+//! `ANEMO_TEST_XMPP` is the server's address, given as Anemo's
+//! Server field takes it, so `wss://localhost:5443/ws` and
+//! `https://localhost:5443/bosh` run the tests over WebSocket and BOSH. The XMPP domain is
+//! `ANEMO_TEST_XMPP_DOMAIN` (default `localhost`), and the HTTP API is at
+//! `ANEMO_TEST_XMPP_API` (default `https://localhost:5443/api`). The push
+//! test connects a stand-in push app server as the component
+//! `push.localhost` (secret `anemo-test`) on port 5347. The
+//! slixmpp-omemo test also needs `ANEMO_OMEMO_PYTHON`, a Python with
+//! `slixmpp-omemo` 2 installed.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use anemo_core::{
+    AccountHandle, AccountId, BackendCommand, BackendEvent, ContactStatus, Conversation,
+    ConversationDetails, ConversationId, ConversationSecurity, KeyTrust, LoginRequest, Message,
+    MessageKind, MessageState, Notification, NotifyLevel, Presence, Protocol, PushEndpoint,
+    PushKeys, StartMode, Storage, account_channels,
+};
+use async_channel::Receiver;
+
+const STEP: Duration = Duration::from_secs(60);
+const PASSWORD: &str = "anemo-test-password";
+
+struct Server {
+    address: String,
+    domain: String,
+    api: String,
+}
+
+fn server() -> Server {
+    let _ = env_logger::builder().is_test(true).try_init();
+    let address = std::env::var("ANEMO_TEST_XMPP")
+        .expect("set ANEMO_TEST_XMPP to the address of a test XMPP server");
+    let domain = std::env::var("ANEMO_TEST_XMPP_DOMAIN").unwrap_or_else(|_| "localhost".into());
+    let api = std::env::var("ANEMO_TEST_XMPP_API")
+        .unwrap_or_else(|_| format!("https://{domain}:5443/api"));
+    Server {
+        address,
+        domain,
+        api,
+    }
+}
+
+impl Server {
+    async fn api(&self, command: &str, body: serde_json::Value) -> String {
+        let response = reqwest::Client::new()
+            .post(format!("{}/{command}", self.api))
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let text = response.text().await.unwrap();
+        assert!(status.is_success(), "{command}: {status} {text}");
+        text
+    }
+
+    /// Registers a new user and returns their JID.
+    async fn register(&self, prefix: &str) -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let user = format!("{prefix}{nanos:x}");
+        self.api(
+            "register",
+            serde_json::json!({"user": user, "host": self.domain, "password": PASSWORD}),
+        )
+        .await;
+        format!("{user}@{}", self.domain)
+    }
+
+    async fn set_password(&self, jid: &str, password: &str) {
+        let (user, host) = jid.split_once('@').unwrap();
+        self.api(
+            "change_password",
+            serde_json::json!({"user": user, "host": host, "newpass": password}),
+        )
+        .await;
+    }
+
+    /// Ends every session of `jid` on the server, so none can resume.
+    async fn kick(&self, jid: &str) {
+        let (user, host) = jid.split_once('@').unwrap();
+        self.api("kick_user", serde_json::json!({"user": user, "host": host}))
+            .await;
+    }
+
+    /// Creates a private room (members-only, showing addresses to
+    /// members) owned by `owner`, with `members`, and returns its address.
+    async fn private_room(&self, title: &str, owner: &str, members: &[&str]) -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let room = format!("room{nanos:x}");
+        let service = format!("conference.{}", self.domain);
+        let option = |name: &str, value: &str| serde_json::json!({"name": name, "value": value});
+        self.api(
+            "create_room_with_opts",
+            serde_json::json!({
+                "room": room, "service": service, "host": self.domain,
+                "options": [
+                    option("members_only", "true"),
+                    option("anonymous", "false"),
+                    option("persistent", "true"),
+                    option("mam", "true"),
+                    option("title", title),
+                ],
+            }),
+        )
+        .await;
+        let affiliations =
+            std::iter::once((owner, "owner")).chain(members.iter().map(|m| (*m, "member")));
+        for (jid, affiliation) in affiliations {
+            let (user, host) = jid.split_once('@').unwrap();
+            self.api(
+                "set_room_affiliation",
+                serde_json::json!({
+                    "room": room, "service": service, "user": user, "host": host,
+                    "affiliation": affiliation,
+                }),
+            )
+            .await;
+        }
+        format!("{room}@{service}")
+    }
+
+    /// Sends `users` a direct invitation (XEP-0249) to `room`.
+    async fn invite(&self, room: &str, users: &[&str]) {
+        let (name, service) = room.split_once('@').unwrap();
+        self.api(
+            "send_direct_invitation",
+            serde_json::json!({
+                "room": name, "service": service, "password": "", "reason": "",
+                "users": users,
+            }),
+        )
+        .await;
+    }
+
+    /// Makes `a` and `b` each other's contacts, with presence both ways.
+    async fn befriend(&self, a: &str, b: &str) {
+        self.befriend_in(a, b, &[]).await;
+    }
+
+    /// Like `befriend`, with each in the other's roster `groups`.
+    async fn befriend_in(&self, a: &str, b: &str, groups: &[&str]) {
+        for (local, other) in [(a, b), (b, a)] {
+            let (lu, lh) = local.split_once('@').unwrap();
+            let (ou, oh) = other.split_once('@').unwrap();
+            self.api(
+                "add_rosteritem",
+                serde_json::json!({
+                    "localuser": lu, "localhost": lh, "user": ou, "host": oh,
+                    "nick": ou, "groups": groups, "subs": "both",
+                }),
+            )
+            .await;
+        }
+    }
+}
+
+/// One Anemo account, driven through its backend's commands and events.
+struct Anemo {
+    jid: String,
+    id: AccountId,
+    events: Receiver<(AccountId, BackendEvent)>,
+    handle: AccountHandle,
+    task: tokio::task::JoinHandle<()>,
+    dir: tempfile::TempDir,
+    /// The latest security view of each conversation, also from events
+    /// that `expect` passed over.
+    security: Mutex<HashMap<String, ConversationSecurity>>,
+    /// The latest state of each conversation in the list, likewise.
+    conversations: Mutex<HashMap<String, Conversation>>,
+    /// The latest details of each open conversation, likewise.
+    details: Mutex<HashMap<String, ConversationDetails>>,
+}
+
+impl Anemo {
+    fn sign_in(server: &Server, jid: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let id = AccountId::generate(Protocol::Xmpp);
+        let mode = StartMode::Login(LoginRequest {
+            protocol: Protocol::Xmpp,
+            user: jid.into(),
+            server: server.address.clone(),
+            password: PASSWORD.into(),
+            browser: false,
+            register: false,
+            token: None,
+        });
+        Self::start(jid, id, mode, dir)
+    }
+
+    fn start(jid: &str, id: AccountId, mode: StartMode, dir: tempfile::TempDir) -> Self {
+        let storage = Storage::new(dir.path(), false).unwrap();
+        let (tx, events) = async_channel::unbounded();
+        let (handle, ctx) = account_channels(id.clone(), mode, tx, storage);
+        let task = tokio::spawn(anemo_xmpp::run(ctx));
+        Self {
+            jid: jid.into(),
+            id,
+            events,
+            handle,
+            task,
+            dir,
+            security: Mutex::default(),
+            conversations: Mutex::default(),
+            details: Mutex::default(),
+        }
+    }
+
+    /// Ends the session, keeping its stored state.
+    async fn shutdown(self) -> (String, AccountId, tempfile::TempDir) {
+        self.send(BackendCommand::Shutdown);
+        tokio::time::timeout(STEP, self.task)
+            .await
+            .expect("shutdown")
+            .unwrap();
+        (self.jid, self.id, self.dir)
+    }
+
+    /// Stops the session and starts it again from its stored state.
+    async fn restart(self) -> Self {
+        let (jid, id, dir) = self.shutdown().await;
+        let restarted = Self::start(&jid, id, StartMode::Restore, dir);
+        restarted.online().await;
+        restarted
+    }
+
+    fn send(&self, command: BackendCommand) {
+        self.handle.send(command);
+    }
+
+    /// Waits for the first event `want` accepts and returns its value.
+    async fn expect<T>(&self, what: &str, mut want: impl FnMut(&BackendEvent) -> Option<T>) -> T {
+        let mut seen = Vec::new();
+        let found = tokio::time::timeout(STEP, async {
+            loop {
+                let (_, event) = self.events.recv().await.expect("backend ended");
+                if let BackendEvent::Security(s) = &event {
+                    self.security
+                        .lock()
+                        .unwrap()
+                        .insert(s.conversation.0.clone(), s.clone());
+                }
+                match &event {
+                    BackendEvent::Details(d) => {
+                        self.details
+                            .lock()
+                            .unwrap()
+                            .insert(d.conversation.0.clone(), d.clone());
+                    }
+                    BackendEvent::ConversationUpserted(c) => {
+                        self.conversations
+                            .lock()
+                            .unwrap()
+                            .insert(c.id.0.clone(), c.clone());
+                    }
+                    BackendEvent::ConversationsReset(list) => {
+                        let mut conversations = self.conversations.lock().unwrap();
+                        conversations.clear();
+                        for c in list {
+                            conversations.insert(c.id.0.clone(), c.clone());
+                        }
+                    }
+                    _ => {}
+                }
+                if let BackendEvent::LoginFailed(reason) | BackendEvent::Error(reason) = &event {
+                    panic!("{}: {what}: backend reported {reason:?}", self.jid);
+                }
+                if let Some(value) = want(&event) {
+                    return value;
+                }
+                seen.push(format!("{event:?}").chars().take(400).collect::<String>());
+            }
+        })
+        .await;
+        match found {
+            Ok(value) => value,
+            Err(_) => panic!("{}: timed out waiting for {what}; saw {seen:#?}", self.jid),
+        }
+    }
+
+    async fn online(&self) {
+        self.expect("sign-in", |e| {
+            matches!(e, BackendEvent::LoggedIn { .. }).then_some(())
+        })
+        .await;
+    }
+
+    /// Waits for a message in `conversation` that `want` accepts.
+    async fn message(
+        &self,
+        what: &str,
+        conversation: &str,
+        mut want: impl FnMut(&Message) -> bool,
+    ) -> Message {
+        self.expect(what, |e| match e {
+            BackendEvent::MessagesUpserted {
+                conversation: c,
+                messages,
+            }
+            | BackendEvent::TimelineReset {
+                conversation: c,
+                messages,
+            } if c.0 == conversation => messages.iter().find(|m| want(m)).cloned(),
+            _ => None,
+        })
+        .await
+    }
+
+    /// Waits for this account's view of its conversation with `peer`.
+    async fn security(
+        &self,
+        what: &str,
+        peer: &str,
+        mut want: impl FnMut(&ConversationSecurity) -> bool,
+    ) -> ConversationSecurity {
+        let latest = self.security.lock().unwrap().get(peer).cloned();
+        if let Some(latest) = latest.filter(|s| want(s)) {
+            return latest;
+        }
+        self.expect(what, |e| match e {
+            BackendEvent::Security(s) if s.conversation.0 == peer && want(s) => Some(s.clone()),
+            _ => None,
+        })
+        .await
+    }
+
+    /// Waits for details of `conversation` that `want` accepts.
+    async fn details(
+        &self,
+        what: &str,
+        conversation: &str,
+        mut want: impl FnMut(&ConversationDetails) -> bool,
+    ) -> ConversationDetails {
+        let latest = self.details.lock().unwrap().get(conversation).cloned();
+        if let Some(latest) = latest.filter(|d| want(d)) {
+            return latest;
+        }
+        self.expect(what, |e| match e {
+            BackendEvent::Details(d) if d.conversation.0 == conversation && want(d) => {
+                Some(d.clone())
+            }
+            _ => None,
+        })
+        .await
+    }
+
+    /// Waits until the conversation with `peer` is listed in a state that
+    /// `want` accepts.
+    async fn contact(
+        &self,
+        what: &str,
+        peer: &str,
+        mut want: impl FnMut(&Conversation) -> bool,
+    ) -> Conversation {
+        let latest = self.conversations.lock().unwrap().get(peer).cloned();
+        if let Some(latest) = latest.filter(|c| want(c)) {
+            return latest;
+        }
+        self.expect(what, |e| match e {
+            BackendEvent::ConversationUpserted(c) if c.id.0 == peer && want(c) => Some(c.clone()),
+            BackendEvent::ConversationsReset(list) => {
+                list.iter().find(|c| c.id.0 == peer && want(c)).cloned()
+            }
+            _ => None,
+        })
+        .await
+    }
+
+    /// Waits for a notification from `conversation`.
+    async fn notification(&self, what: &str, conversation: &str) -> Notification {
+        self.expect(what, |e| match e {
+            BackendEvent::Notify(n) if n.conversation.0 == conversation => Some(n.clone()),
+            _ => None,
+        })
+        .await
+    }
+
+    /// Waits for a message with `body` in `conversation`, failing on any
+    /// notification before it: the backend notifies before it lists the
+    /// message.
+    async fn quietly(&self, what: &str, conversation: &str, body: &str) {
+        self.expect(what, |e| match e {
+            BackendEvent::Notify(n) => panic!("{}: {what}: notified of {n:?}", self.jid),
+            BackendEvent::MessagesUpserted {
+                conversation: c,
+                messages,
+            } if c.0 == conversation => messages
+                .iter()
+                .any(|m| !m.own && m.body == body)
+                .then_some(()),
+            _ => None,
+        })
+        .await
+    }
+
+    fn set_notify(&self, conversation: &str, level: NotifyLevel) {
+        self.send(BackendCommand::SetNotify {
+            conversation: self::conversation(conversation),
+            level,
+        });
+    }
+
+    fn open(&self, peer: &str) {
+        self.send(BackendCommand::OpenConversation(conversation(peer)));
+    }
+
+    fn say(&self, peer: &str, body: &str) {
+        self.send(BackendCommand::SendText {
+            conversation: conversation(peer),
+            body: body.into(),
+            reply_to: None,
+            mentions: Vec::new(),
+            thread: None,
+        });
+    }
+
+    /// Sends `body` to `peer` and waits until the server has it.
+    async fn say_sent(&self, peer: &str, body: &str) -> Message {
+        self.say(peer, body);
+        let echo = self
+            .message("own echo", peer, |m| m.own && m.body == body)
+            .await;
+        assert!(echo.encrypted, "{body:?} was not shown as encrypted");
+        let id = echo.id.clone();
+        self.message("sent", peer, |m| {
+            assert_ne!(
+                (m.id == id).then_some(m.state),
+                Some(MessageState::Failed),
+                "{body:?} failed"
+            );
+            m.id == id
+                && matches!(
+                    m.state,
+                    MessageState::Sent | MessageState::Delivered | MessageState::Read
+                )
+        })
+        .await
+    }
+
+    /// The device ids of `owner` in a security view.
+    fn devices(security: &ConversationSecurity, owner: &str) -> Vec<String> {
+        security
+            .devices
+            .iter()
+            .filter(|d| d.owner == owner && d.active)
+            .map(|d| d.device.clone())
+            .collect()
+    }
+}
+
+fn conversation(jid: &str) -> ConversationId {
+    ConversationId(jid.into())
+}
+
+/// A received message that decrypted.
+fn readable(m: &Message, body: &str) -> bool {
+    !m.own && m.body == body && m.encrypted && m.kind != MessageKind::Undecryptable
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a test XMPP server; see the module docs"]
+async fn contact_requests() {
+    let server = server();
+    let alice_jid = server.register("alice").await;
+    let bob_jid = server.register("bob").await;
+    let carol_jid = server.register("carol").await;
+    let alice = Anemo::sign_in(&server, &alice_jid);
+    let bob = Anemo::sign_in(&server, &bob_jid);
+    alice.online().await;
+    bob.online().await;
+
+    // Alice adds Bob: he is listed at once, as asked, and Bob sees her
+    // request.
+    alice.send(BackendCommand::AddContact(bob_jid.clone()));
+    alice
+        .contact("Bob, asked", &bob_jid, |c| {
+            c.contact == Some(ContactStatus::Requested)
+        })
+        .await;
+    bob.contact("Alice's request", &alice_jid, |c| {
+        c.contact_request && c.contact == Some(ContactStatus::NotAdded)
+    })
+    .await;
+
+    // The server delivers it again until it is answered.
+    let bob = bob.restart().await;
+    bob.contact("Alice's request after a restart", &alice_jid, |c| {
+        c.contact_request
+    })
+    .await;
+
+    // Bob accepts, which adds Alice back; Alice accepts that by herself.
+    bob.send(BackendCommand::AnswerContactRequest {
+        conversation: conversation(&alice_jid),
+        accept: true,
+    });
+    let added = |c: &Conversation| {
+        !c.contact_request
+            && c.contact == Some(ContactStatus::Added)
+            && c.presence == Some(Presence::Online)
+    };
+    alice.contact("Bob, added", &bob_jid, added).await;
+    bob.contact("Alice, added", &alice_jid, added).await;
+    assert!(
+        !alice.conversations.lock().unwrap()[&bob_jid].contact_request,
+        "Alice was asked about Bob"
+    );
+
+    // Carol asks Alice, who declines.
+    let carol = Anemo::sign_in(&server, &carol_jid);
+    carol.online().await;
+    carol.send(BackendCommand::AddContact(alice_jid.clone()));
+    carol
+        .contact("Alice, asked", &alice_jid, |c| {
+            c.contact == Some(ContactStatus::Requested)
+        })
+        .await;
+    alice
+        .contact("Carol's request", &carol_jid, |c| c.contact_request)
+        .await;
+    alice.send(BackendCommand::AnswerContactRequest {
+        conversation: conversation(&carol_jid),
+        accept: false,
+    });
+    alice
+        .contact("Carol, declined", &carol_jid, |c| {
+            !c.contact_request && c.contact == Some(ContactStatus::NotAdded)
+        })
+        .await;
+    carol
+        .contact("declined by Alice", &alice_jid, |c| {
+            c.contact == Some(ContactStatus::NotAdded) && c.presence.is_none()
+        })
+        .await;
+
+    for session in [alice, bob, carol] {
+        session.shutdown().await;
+    }
+}
+
+/// After a reconnect that cannot resume the stream, contacts who left in
+/// the meantime show as offline.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a test XMPP server; see the module docs"]
+async fn presence_after_a_reconnect() {
+    let server = server();
+    let alice_jid = server.register("alice").await;
+    let bob_jid = server.register("bob").await;
+    server.befriend(&alice_jid, &bob_jid).await;
+    let alice = Anemo::sign_in(&server, &alice_jid);
+    let bob = Anemo::sign_in(&server, &bob_jid);
+    alice.online().await;
+    bob.online().await;
+    alice
+        .contact("Bob online", &bob_jid, |c| {
+            c.presence == Some(Presence::Online)
+        })
+        .await;
+
+    // Cut Alice off, and keep her off while Bob leaves.
+    server.set_password(&alice_jid, "locked-out").await;
+    server.kick(&alice_jid).await;
+    alice
+        .expect("the connection lost", |e| {
+            matches!(e, BackendEvent::Disconnected(_)).then_some(())
+        })
+        .await;
+    bob.shutdown().await;
+
+    server.set_password(&alice_jid, PASSWORD).await;
+    alice
+        .contact("Bob offline", &bob_jid, |c| {
+            c.presence == Some(Presence::Offline)
+        })
+        .await;
+    alice.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a test XMPP server; see the module docs"]
+async fn omemo_between_anemo_users() {
+    let server = server();
+    let alice_jid = server.register("alice").await;
+    let bob_jid = server.register("bob").await;
+    server.befriend(&alice_jid, &bob_jid).await;
+
+    let alice = Anemo::sign_in(&server, &alice_jid);
+    let bob = Anemo::sign_in(&server, &bob_jid);
+    alice.online().await;
+    bob.online().await;
+
+    // Encryption turns on by itself once Bob's device list is known.
+    alice.open(&bob_jid);
+    bob.open(&alice_jid);
+    let view = alice
+        .security("Bob's devices", &bob_jid, |s| s.available && s.enabled)
+        .await;
+    let bob_device = Anemo::devices(&view, &bob_jid);
+    assert_eq!(bob_device.len(), 1, "{view:?}");
+
+    // Alice starts the session with a prekey message; Bob answers on it.
+    let sent = alice.say_sent(&bob_jid, "hello bob").await;
+    let first = bob
+        .message("Alice's first message", &alice_jid, |m| {
+            readable(m, "hello bob")
+        })
+        .await;
+    bob.say_sent(&alice_jid, "hi alice").await;
+    alice
+        .message("Bob's reply", &bob_jid, |m| readable(m, "hi alice"))
+        .await;
+
+    // A correction is encrypted like the message.
+    alice.send(BackendCommand::EditMessage {
+        conversation: conversation(&bob_jid),
+        message_id: sent.id.clone(),
+        body: "hello, bob".into(),
+    });
+    bob.message("the correction", &alice_jid, |m| {
+        m.id == first.id && m.body == "hello, bob" && m.edited
+    })
+    .await;
+
+    // Files are encrypted before upload and shared as aesgcm:// links,
+    // under a random name that keeps only the extension.
+    let file = alice.dir.path().join("notes.txt");
+    let contents = b"OMEMO media sharing works\n".repeat(100);
+    std::fs::write(&file, &contents).unwrap();
+    alice.send(BackendCommand::SendFile {
+        conversation: conversation(&bob_jid),
+        path: file,
+        thread: None,
+    });
+    let shared = bob
+        .message("the shared file", &alice_jid, |m| {
+            !m.own
+                && m.attachment
+                    .as_ref()
+                    .is_some_and(|a| a.name.ends_with(".txt"))
+        })
+        .await;
+    assert!(shared.encrypted);
+    bob.send(BackendCommand::FetchMedia {
+        conversation: conversation(&alice_jid),
+        message_id: shared.id.clone(),
+        thumbnail: false,
+    });
+    let bytes = bob
+        .expect("the file's contents", |e| match e {
+            BackendEvent::Media {
+                message_id, result, ..
+            } if *message_id == shared.id => Some(result.clone()),
+            _ => None,
+        })
+        .await
+        .expect("download");
+    assert_eq!(*bytes, contents);
+
+    // After a restart, history from the archive is still readable: Alice's
+    // own messages and Bob's alike.
+    let alice = alice.restart().await;
+    alice.open(&bob_jid);
+    let mut want = vec!["hello, bob", "hi alice"];
+    alice
+        .expect("readable history", |e| {
+            if let BackendEvent::TimelineReset {
+                conversation: c,
+                messages,
+            }
+            | BackendEvent::MessagesUpserted {
+                conversation: c,
+                messages,
+            } = e
+                && c.0 == bob_jid
+            {
+                for m in messages {
+                    assert_ne!(m.kind, MessageKind::Undecryptable, "{m:?}");
+                    want.retain(|w| *w != m.body);
+                }
+            }
+            want.is_empty().then_some(())
+        })
+        .await;
+
+    // Alice verifies Bob's device. Bob's new device is then not trusted
+    // until she verifies it too (blind trust before verification).
+    alice.send(BackendCommand::SetKeyTrust {
+        conversation: conversation(&bob_jid),
+        owner: bob_jid.clone(),
+        device: bob_device[0].clone(),
+        trust: KeyTrust::Verified,
+    });
+    alice
+        .security("Bob's device verified", &bob_jid, |s| {
+            s.devices
+                .iter()
+                .any(|d| d.device == bob_device[0] && d.trust == KeyTrust::Verified)
+        })
+        .await;
+    let bob2 = Anemo::sign_in(&server, &bob_jid);
+    bob2.online().await;
+    bob2.open(&alice_jid);
+    let view = alice
+        .security("Bob's second device", &bob_jid, |s| {
+            Anemo::devices(s, &bob_jid).len() == 2
+        })
+        .await;
+    let bob2_device = Anemo::devices(&view, &bob_jid)
+        .into_iter()
+        .find(|d| *d != bob_device[0])
+        .unwrap();
+    let new = view
+        .devices
+        .iter()
+        .find(|d| d.device == bob2_device)
+        .unwrap();
+    assert_eq!(new.trust, KeyTrust::Undecided, "{view:?}");
+
+    alice.say_sent(&bob_jid, "only for verified devices").await;
+    bob.message("a message for the verified device", &alice_jid, |m| {
+        readable(m, "only for verified devices")
+    })
+    .await;
+    bob2.message("a message not encrypted for it", &alice_jid, |m| {
+        !m.own && m.kind == MessageKind::Undecryptable
+    })
+    .await;
+
+    // Once verified, the new device is encrypted for too.
+    alice.send(BackendCommand::SetKeyTrust {
+        conversation: conversation(&bob_jid),
+        owner: bob_jid.clone(),
+        device: bob2_device.clone(),
+        trust: KeyTrust::Verified,
+    });
+    alice.say_sent(&bob_jid, "for both of you").await;
+    bob.message("a message for both devices", &alice_jid, |m| {
+        readable(m, "for both of you")
+    })
+    .await;
+    bob2.message("a message for both devices", &alice_jid, |m| {
+        readable(m, "for both of you")
+    })
+    .await;
+
+    // Bob's own devices read each other's messages, through carbons. A
+    // device lists only the user's other devices.
+    bob.security("Bob's other device", &alice_jid, |s| {
+        Anemo::devices(s, &bob_jid) == [bob2_device.clone()]
+    })
+    .await;
+    bob.say_sent(&alice_jid, "sent from my first device").await;
+    bob2.message("a carbon of Bob's own message", &alice_jid, |m| {
+        m.own && m.body == "sent from my first device" && m.encrypted
+    })
+    .await;
+    alice
+        .message("Bob's message", &bob_jid, |m| {
+            readable(m, "sent from my first device")
+        })
+        .await;
+
+    // Turned off, messages go unencrypted.
+    alice.send(BackendCommand::SetEncryption {
+        conversation: conversation(&bob_jid),
+        enabled: false,
+    });
+    alice
+        .security("encryption off", &bob_jid, |s| !s.enabled)
+        .await;
+    alice.say(&bob_jid, "in the clear");
+    let plain = bob
+        .message("an unencrypted message", &alice_jid, |m| {
+            !m.own && m.body == "in the clear"
+        })
+        .await;
+    assert!(!plain.encrypted);
+
+    for session in [alice, bob, bob2] {
+        session.shutdown().await;
+    }
+}
+
+/// The echo bot in `omemo_echo_bot.py`, on slixmpp-omemo.
+struct EchoBot {
+    child: tokio::process::Child,
+    lines: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
+}
+
+/// The namespace the bot names in its output for each OMEMO version.
+fn bot_namespace(legacy_only: bool) -> &'static str {
+    if legacy_only {
+        "eu.siacs.conversations.axolotl"
+    } else {
+        "urn:xmpp:omemo:2"
+    }
+}
+
+impl EchoBot {
+    /// Starts the bot, in `room` if given, with legacy OMEMO only or with
+    /// both versions (so Anemo picks OMEMO 2).
+    async fn start(
+        server: &Server,
+        python: &str,
+        jid: &str,
+        room: Option<&str>,
+        legacy_only: bool,
+    ) -> Self {
+        let (host, port) = server.address.rsplit_once(':').unwrap();
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/omemo_echo_bot.py");
+        let mut command = tokio::process::Command::new(python);
+        command
+            .arg("-I")
+            .arg(script)
+            .args([jid, PASSWORD, host, port])
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        if let Some(room) = room {
+            command.env("OMEMO_BOT_ROOM", room);
+        }
+        if legacy_only {
+            command.env("OMEMO_BOT_VERSIONS", "legacy");
+        }
+        if let Ok(ca) = std::env::var("SSL_CERT_FILE") {
+            command.arg(ca);
+        }
+        let mut child = command.spawn().expect("start the echo bot");
+        let stdout = child.stdout.take().unwrap();
+        let mut bot = Self {
+            child,
+            lines: tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(stdout)),
+        };
+        bot.expect("READY").await;
+        bot
+    }
+
+    /// Waits for a line of the bot's output that starts with `prefix`.
+    async fn expect(&mut self, prefix: &str) -> String {
+        let mut seen = Vec::new();
+        let found = tokio::time::timeout(STEP, async {
+            while let Some(line) = self.lines.next_line().await.unwrap() {
+                assert!(!line.starts_with("DECRYPT-FAILED"), "the bot: {line}");
+                if line.starts_with(prefix) {
+                    return Some(line);
+                }
+                seen.push(line);
+            }
+            None
+        })
+        .await;
+        match found {
+            Ok(Some(line)) => line,
+            _ => panic!("the bot never said {prefix:?}; it said {seen:#?}"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a test XMPP server and slixmpp-omemo; see the module docs"]
+async fn omemo_with_slixmpp_omemo() {
+    omemo_with_python(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a test XMPP server and slixmpp-omemo; see the module docs"]
+async fn omemo_2_with_python_omemo() {
+    omemo_with_python(false).await;
+}
+
+/// Chats with the echo bot, in legacy OMEMO or (when the bot speaks both)
+/// OMEMO 2.
+async fn omemo_with_python(legacy_only: bool) {
+    let server = server();
+    let python = std::env::var("ANEMO_OMEMO_PYTHON")
+        .expect("set ANEMO_OMEMO_PYTHON to a Python with slixmpp-omemo");
+    let me_jid = server.register("me").await;
+    let bot_jid = server.register("bot").await;
+    server.befriend(&me_jid, &bot_jid).await;
+
+    let mut bot = EchoBot::start(&server, &python, &bot_jid, None, legacy_only).await;
+    let me = Anemo::sign_in(&server, &me_jid);
+    me.online().await;
+    me.open(&bot_jid);
+    me.security("the bot's devices", &bot_jid, |s| s.available && s.enabled)
+        .await;
+
+    // Anemo starts the session; the bot answers on it.
+    me.say_sent(&bot_jid, "ping 1").await;
+    let got = bot.expect("GOT").await;
+    assert!(got.contains(bot_namespace(legacy_only)), "{got}");
+    me.message("the bot's echo", &bot_jid, |m| readable(m, "echo: ping 1"))
+        .await;
+    me.say_sent(&bot_jid, "ping 2").await;
+    me.message("the second echo", &bot_jid, |m| readable(m, "echo: ping 2"))
+        .await;
+
+    // A file Anemo shares comes back as the bot's own aesgcm:// share,
+    // which Anemo downloads and decrypts.
+    let file = me.dir.path().join("picture.png");
+    let contents: Vec<u8> = (0..5000u32).map(|i| (i * 7 % 251) as u8).collect();
+    std::fs::write(&file, &contents).unwrap();
+    me.send(BackendCommand::SendFile {
+        conversation: conversation(&bot_jid),
+        path: file,
+        thread: None,
+    });
+    bot.expect("SENT aesgcm://").await;
+    let shared = me
+        .message("the bot's file", &bot_jid, |m| {
+            !m.own
+                && m.attachment
+                    .as_ref()
+                    .is_some_and(|a| a.name.ends_with(".png"))
+        })
+        .await;
+    me.send(BackendCommand::FetchMedia {
+        conversation: conversation(&bot_jid),
+        message_id: shared.id.clone(),
+        thumbnail: false,
+    });
+    let bytes = me
+        .expect("the file's contents", |e| match e {
+            BackendEvent::Media {
+                message_id, result, ..
+            } if *message_id == shared.id => Some(result.clone()),
+            _ => None,
+        })
+        .await
+        .expect("download");
+    assert_eq!(*bytes, contents);
+
+    // On a second device of mine, the bot starts the session: its next
+    // echo reaches it as a prekey message from python-omemo. My message
+    // reaches it too, as a carbon.
+    let me2 = Anemo::sign_in(&server, &me_jid);
+    me2.online().await;
+    me2.open(&bot_jid);
+    me.security("my other device", &bot_jid, |s| {
+        Anemo::devices(s, &me_jid).len() == 1
+    })
+    .await;
+    me.say_sent(&bot_jid, "ping 3").await;
+    me2.message("my message, by carbon", &bot_jid, |m| {
+        m.own && m.body == "ping 3" && m.encrypted
+    })
+    .await;
+    me2.message("an echo on a session the bot started", &bot_jid, |m| {
+        readable(m, "echo: ping 3")
+    })
+    .await;
+
+    for session in [me, me2] {
+        session.shutdown().await;
+    }
+    let _ = bot.child.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a test XMPP server; see the module docs"]
+async fn notification_reply_on_startup() {
+    let server = server();
+    let alice_jid = server.register("alice").await;
+    let bob_jid = server.register("bob").await;
+    server.befriend(&alice_jid, &bob_jid).await;
+    let alice = Anemo::sign_in(&server, &alice_jid);
+    let bob = Anemo::sign_in(&server, &bob_jid);
+    alice.online().await;
+    bob.online().await;
+    alice.open(&bob_jid);
+    bob.open(&alice_jid);
+    alice
+        .security("Bob's devices", &bob_jid, |s| s.available && s.enabled)
+        .await;
+    bob.security("Alice's devices", &alice_jid, |s| s.available && s.enabled)
+        .await;
+    bob.send(BackendCommand::SetTyping {
+        conversation: conversation(&alice_jid),
+        typing: true,
+    });
+    alice
+        .expect("Bob is typing", |event| match event {
+            BackendEvent::Typing {
+                conversation,
+                users,
+            } if conversation.0 == bob_jid && !users.is_empty() => Some(()),
+            _ => None,
+        })
+        .await;
+    alice.send(BackendCommand::CloseConversation(conversation(&bob_jid)));
+    let sent = bob.say_sent(&alice_jid, "Lunch?").await;
+    let n = alice
+        .notification("Bob's encrypted message", &bob_jid)
+        .await;
+    assert!(n.actionable);
+    assert_eq!(n.text, "Lunch?");
+
+    // A notification action can start a new session before it is online.
+    let (jid, id, dir) = alice.shutdown().await;
+    let alice = Anemo::start(&jid, id, StartMode::Restore, dir);
+    alice.send(BackendCommand::ReplyToNotification {
+        conversation: conversation(&bob_jid),
+        thread: None,
+        body: "Yes!".into(),
+    });
+    alice.online().await;
+    let mut read = false;
+    let mut answered = false;
+    bob.expect("encrypted answer and displayed marker", |event| {
+        match event {
+            BackendEvent::Receipt {
+                message_id,
+                state: MessageState::Read,
+                ..
+            } if *message_id == sent.id => read = true,
+            BackendEvent::MessagesUpserted { messages, .. } => {
+                answered |= messages.iter().any(|m| readable(m, "Yes!"));
+            }
+            _ => {}
+        }
+        (read && answered).then_some(())
+    })
+    .await;
+
+    let next = bob.say_sent(&alice_jid, "Noon?").await;
+    alice.notification("Bob's second message", &bob_jid).await;
+    let (jid, id, dir) = alice.shutdown().await;
+    let alice = Anemo::start(&jid, id, StartMode::Restore, dir);
+    alice.send(BackendCommand::MarkNotificationRead {
+        conversation: conversation(&bob_jid),
+        thread: None,
+    });
+    bob.expect("displayed marker without a reply", |event| match event {
+        BackendEvent::Receipt {
+            message_id,
+            state: MessageState::Read,
+            ..
+        } if *message_id == next.id => Some(()),
+        _ => None,
+    })
+    .await;
+    alice.shutdown().await;
+    bob.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a test XMPP server; see the module docs"]
+async fn notifications() {
+    let server = server();
+    let alice_jid = server.register("alice").await;
+    let bob_jid = server.register("bob").await;
+    server.befriend(&alice_jid, &bob_jid).await;
+    let room = server.private_room("Plans", &alice_jid, &[&bob_jid]).await;
+    let local = |jid: &str| jid.split_once('@').unwrap().0.to_owned();
+    let bob = Anemo::sign_in(&server, &bob_jid);
+    bob.online().await;
+    let alice = Anemo::sign_in(&server, &alice_jid);
+    alice.online().await;
+
+    // A message from Bob notifies Alice, under his name.
+    alice
+        .contact("Bob in the roster", &bob_jid, |c| c.name == local(&bob_jid))
+        .await;
+    bob.say(&alice_jid, "Lunch?");
+    let n = alice.notification("Bob's message", &bob_jid).await;
+    assert_eq!(n.title, local(&bob_jid));
+    assert_eq!((n.sender.as_deref(), n.text.as_str()), (None, "Lunch?"));
+
+    // Off silences his chat, also after a restart.
+    alice.set_notify(&bob_jid, NotifyLevel::Off);
+    alice
+        .contact("notifications off", &bob_jid, |c| {
+            c.notify == NotifyLevel::Off
+        })
+        .await;
+    let alice = alice.restart().await;
+    alice
+        .contact("still off", &bob_jid, |c| c.notify == NotifyLevel::Off)
+        .await;
+    bob.say(&alice_jid, "Pizza?");
+    alice
+        .quietly("the silenced message", &bob_jid, "Pizza?")
+        .await;
+    alice.set_notify(&bob_jid, NotifyLevel::Default);
+    alice
+        .contact("notifications back", &bob_jid, |c| {
+            c.notify == NotifyLevel::Default
+        })
+        .await;
+    bob.say(&alice_jid, "Pasta?");
+    let n = alice.notification("the next message", &bob_jid).await;
+    assert_eq!(n.text, "Pasta?");
+
+    // An invitation notifies Bob.
+    alice.send(BackendCommand::Join(room.clone()));
+    alice.expect("the room joined", ready(&room)).await;
+    server.invite(&room, &[&bob_jid]).await;
+    let n = bob.notification("the invitation", &room).await;
+    assert!(!n.actionable);
+    assert!(n.text.contains("invited you"), "{n:?}");
+    bob.send(BackendCommand::AnswerInvite {
+        conversation: conversation(&room),
+        accept: true,
+    });
+    bob.expect("the room joined", ready(&room)).await;
+    bob.open(&room);
+    bob.security("encryption for Alice", &room, |s| {
+        s.enabled && !Anemo::devices(s, &alice_jid).is_empty()
+    })
+    .await;
+
+    // With Mentions, only a message naming Alice's nickname notifies her,
+    // as Bob in the room's name.
+    alice.set_notify(&room, NotifyLevel::Mentions);
+    alice
+        .contact("mentions only", &room, |c| {
+            c.notify == NotifyLevel::Mentions
+        })
+        .await;
+    bob.say(&room, "Who is coming?");
+    alice
+        .quietly("the message without a mention", &room, "Who is coming?")
+        .await;
+    // Bob finds Alice among the room's occupants by her nickname.
+    let query = local(&alice_jid)[..3].to_owned();
+    bob.send(BackendCommand::FindMembers {
+        conversation: conversation(&room),
+        query: query.clone(),
+    });
+    let found = bob
+        .expect("Alice found", |e| match e {
+            BackendEvent::MemberMatches {
+                conversation: c,
+                query: q,
+                members,
+            } if c.0 == room && *q == query => Some(members.clone()),
+            _ => None,
+        })
+        .await;
+    let names: Vec<&str> = found.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(names, [local(&alice_jid)]);
+    let mention = format!("{}, are you coming?", local(&alice_jid).to_uppercase());
+    bob.say(&room, &mention);
+    let n = alice.notification("the mention", &room).await;
+    assert!(n.mention, "{n:?}");
+    assert_eq!(n.title, "Plans");
+    assert_eq!(n.sender.as_deref(), Some(local(&bob_jid).as_str()));
+    assert_eq!(n.text, mention);
+}
+
+fn removed(room: &str) -> impl Fn(&BackendEvent) -> Option<()> + '_ {
+    move |e| matches!(e, BackendEvent::ConversationRemoved(c) if c.0 == room).then_some(())
+}
+
+fn ready(room: &str) -> impl Fn(&BackendEvent) -> Option<()> + '_ {
+    move |e| matches!(e, BackendEvent::ConversationReady(c) if c.0 == room).then_some(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a test XMPP server; see the module docs"]
+async fn private_group_chats() {
+    let server = server();
+    let alice_jid = server.register("alice").await;
+    let bob_jid = server.register("bob").await;
+    let room = server
+        .private_room("Book club", &alice_jid, &[&bob_jid])
+        .await;
+    // Bob first, so his keys are published by the time Alice joins.
+    let bob = Anemo::sign_in(&server, &bob_jid);
+    bob.online().await;
+    let alice = Anemo::sign_in(&server, &alice_jid);
+    alice.online().await;
+
+    // Alice joins: the room has its name, and encrypts for Bob.
+    alice.send(BackendCommand::Join(room.clone()));
+    alice.expect("the room joined", ready(&room)).await;
+    alice
+        .contact("the room's name", &room, |c| c.name == "Book club")
+        .await;
+    alice.open(&room);
+    alice
+        .security("encryption for Bob", &room, |s| {
+            s.enabled && !Anemo::devices(s, &bob_jid).is_empty()
+        })
+        .await;
+
+    // Bob accepts an invitation, and his side encrypts for Alice.
+    server.invite(&room, &[&bob_jid]).await;
+    bob.contact("the invitation", &room, |c| c.invite.is_some())
+        .await;
+    bob.send(BackendCommand::AnswerInvite {
+        conversation: conversation(&room),
+        accept: true,
+    });
+    bob.expect("the room joined", ready(&room)).await;
+    bob.open(&room);
+    bob.security("encryption for Alice", &room, |s| {
+        s.enabled && !Anemo::devices(s, &alice_jid).is_empty()
+    })
+    .await;
+
+    // Messages go both ways, encrypted; Alice's own shows once the room
+    // reflects it.
+    alice.say(&room, "Shall we read Dune?");
+    alice
+        .message("the room's reflection", &room, |m| {
+            m.own && m.body == "Shall we read Dune?" && m.encrypted && m.state == MessageState::Sent
+        })
+        .await;
+    bob.message("Alice's message", &room, |m| {
+        readable(m, "Shall we read Dune?")
+    })
+    .await;
+    bob.say(&room, "Yes, the first one");
+    alice
+        .message("Bob's answer", &room, |m| readable(m, "Yes, the first one"))
+        .await;
+
+    // A message sent while Bob is away, by Alice who has gone by the time
+    // he is back, decrypts from the room's archive: it names her address.
+    let (bob_jid, bob_id, bob_dir) = bob.shutdown().await;
+    alice.say(&room, "Chapter one tonight");
+    alice
+        .message("the reflection", &room, |m| {
+            m.own && m.body == "Chapter one tonight" && m.state == MessageState::Sent
+        })
+        .await;
+    let (alice_jid, alice_id, alice_dir) = alice.shutdown().await;
+    let bob = Anemo::start(&bob_jid, bob_id, StartMode::Restore, bob_dir);
+    bob.online().await;
+    bob.contact("the room again", &room, |c| c.name == "Book club")
+        .await;
+    bob.open(&room);
+    bob.message("Alice's message from the archive", &room, |m| {
+        readable(m, "Chapter one tonight")
+    })
+    .await;
+    let alice = Anemo::start(&alice_jid, alice_id, StartMode::Restore, alice_dir);
+    alice.online().await;
+
+    // Alice's second device joins the room from her bookmarks.
+    let alice_phone = Anemo::sign_in(&server, &alice_jid);
+    alice_phone.online().await;
+    alice_phone
+        .contact("the bookmarked room", &room, |c| c.name == "Book club")
+        .await;
+
+    // Leaving on one device leaves on the other.
+    alice_phone.send(BackendCommand::LeaveConversation(conversation(&room)));
+    alice_phone.expect("the room left", removed(&room)).await;
+    alice
+        .expect("the room left on the other device", removed(&room))
+        .await;
+    let alice = alice.restart().await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        !alice.conversations.lock().unwrap().contains_key(&room),
+        "the left room came back"
+    );
+
+    // An invitation can be declined.
+    let chess = server.private_room("Chess", &alice_jid, &[&bob_jid]).await;
+    server.invite(&chess, &[&bob_jid]).await;
+    bob.contact("the second invitation", &chess, |c| c.invite.is_some())
+        .await;
+    bob.send(BackendCommand::AnswerInvite {
+        conversation: conversation(&chess),
+        accept: false,
+    });
+    bob.expect("the invitation declined", removed(&chess)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a test XMPP server and slixmpp-omemo; see the module docs"]
+async fn group_omemo_with_slixmpp_omemo() {
+    for legacy_only in [true, false] {
+        group_omemo_with_python(legacy_only).await;
+    }
+}
+
+async fn group_omemo_with_python(legacy_only: bool) {
+    let server = server();
+    let python = std::env::var("ANEMO_OMEMO_PYTHON")
+        .expect("set ANEMO_OMEMO_PYTHON to a Python with slixmpp-omemo");
+    let me_jid = server.register("me").await;
+    let bot_jid = server.register("bot").await;
+    let room = server.private_room("Echo room", &me_jid, &[&bot_jid]).await;
+    let mut bot = EchoBot::start(&server, &python, &bot_jid, Some(&room), legacy_only).await;
+    let me = Anemo::sign_in(&server, &me_jid);
+    me.online().await;
+    me.send(BackendCommand::Join(room.clone()));
+    me.expect("the room joined", ready(&room)).await;
+    me.open(&room);
+    me.security("encryption for the bot", &room, |s| {
+        s.enabled && !Anemo::devices(s, &bot_jid).is_empty()
+    })
+    .await;
+
+    me.say(&room, "ping the room");
+    let got = bot.expect("GOT-GROUP").await;
+    assert!(got.ends_with("ping the room"), "{got}");
+    assert!(got.contains(bot_namespace(legacy_only)), "{got}");
+    bot.expect("SENT-GROUP").await;
+    me.message("the bot's echo", &room, |m| {
+        readable(m, "echo: ping the room")
+    })
+    .await;
+}
+
+/// Alice creates a private room for Bob, names it, gives it a topic, and
+/// invites Carol to it; then she renames Bob in her contacts and removes
+/// him.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a test XMPP server; see the module docs"]
+async fn managing_rooms_and_contacts() {
+    let server = server();
+    let alice_jid = server.register("alice").await;
+    let bob_jid = server.register("bob").await;
+    let carol_jid = server.register("carol").await;
+    server.befriend_in(&alice_jid, &bob_jid, &["Friends"]).await;
+    // Carol and Bob first, so their keys are published when Alice makes
+    // them members.
+    let carol = Anemo::sign_in(&server, &carol_jid);
+    carol.online().await;
+    let bob = Anemo::sign_in(&server, &bob_jid);
+    bob.online().await;
+    let alice = Anemo::sign_in(&server, &alice_jid);
+    alice.online().await;
+    alice
+        .contact("Bob in the roster", &bob_jid, |c| {
+            bob_jid.starts_with(&c.name)
+        })
+        .await;
+
+    // Alice creates the room, inviting Bob, and it opens.
+    alice.send(BackendCommand::CreateRoom {
+        name: "Garden club".into(),
+        private: true,
+        invite: vec![bob_jid.clone()],
+    });
+    let room = alice
+        .expect("the room created", |e| match e {
+            BackendEvent::ConversationReady(c) if c.0.starts_with("garden-club-") => {
+                Some(c.0.clone())
+            }
+            _ => None,
+        })
+        .await;
+    assert!(
+        room.ends_with(&format!("@conference.{}", server.domain)),
+        "{room}"
+    );
+    alice.open(&room);
+    alice
+        .details("Alice's rights", &room, |d| {
+            d.can_rename && d.can_set_topic && d.can_invite && !d.can_remove
+        })
+        .await;
+    // It is private, so it encrypts for Bob, its member.
+    alice
+        .security("encryption for Bob", &room, |s| {
+            s.enabled && !Anemo::devices(s, &bob_jid).is_empty()
+        })
+        .await;
+
+    // Bob is invited, joins, and finds the room's name.
+    bob.contact("the invitation", &room, |c| c.invite.is_some())
+        .await;
+    bob.send(BackendCommand::AnswerInvite {
+        conversation: conversation(&room),
+        accept: true,
+    });
+    bob.expect("the room joined", ready(&room)).await;
+    bob.contact("the room's name", &room, |c| c.name == "Garden club")
+        .await;
+    bob.open(&room);
+    bob.details("Bob's rights", &room, |d| !d.can_rename && !d.can_invite)
+        .await;
+
+    // Alice gives it a topic and a new name, which Bob sees.
+    alice.send(BackendCommand::SetTopic {
+        conversation: conversation(&room),
+        topic: "Tomatoes and beans".into(),
+    });
+    bob.details("the topic", &room, |d| {
+        d.topic.as_deref() == Some("Tomatoes and beans")
+    })
+    .await;
+    alice.send(BackendCommand::Rename {
+        conversation: conversation(&room),
+        name: "Allotment".into(),
+    });
+    bob.contact("the new name", &room, |c| c.name == "Allotment")
+        .await;
+    alice
+        .contact("the new name", &room, |c| c.name == "Allotment")
+        .await;
+
+    // Alice invites Carol, who joins; messages to the room are encrypted
+    // for her too.
+    alice.send(BackendCommand::Invite {
+        conversation: conversation(&room),
+        address: carol_jid.clone(),
+    });
+    carol
+        .contact("the invitation", &room, |c| c.invite.is_some())
+        .await;
+    carol.send(BackendCommand::AnswerInvite {
+        conversation: conversation(&room),
+        accept: true,
+    });
+    carol.expect("the room joined", ready(&room)).await;
+    carol
+        .contact("the room's name", &room, |c| c.name == "Allotment")
+        .await;
+    alice
+        .security("encryption for Carol", &room, |s| {
+            !Anemo::devices(s, &carol_jid).is_empty()
+        })
+        .await;
+    alice.say(&room, "Seedlings on Sunday");
+    carol
+        .message("Alice's message", &room, |m| {
+            readable(m, "Seedlings on Sunday")
+        })
+        .await;
+
+    // Alice renames Bob in her contacts, which keeps his group.
+    alice.open(&bob_jid);
+    alice
+        .details("Bob's details", &bob_jid, |d| d.can_rename && d.can_remove)
+        .await;
+    alice.send(BackendCommand::Rename {
+        conversation: conversation(&bob_jid),
+        name: "Bobby".into(),
+    });
+    alice
+        .contact("Bob renamed", &bob_jid, |c| c.name == "Bobby")
+        .await;
+    let (user, host) = alice_jid.split_once('@').unwrap();
+    let roster = server
+        .api(
+            "get_roster",
+            serde_json::json!({"user": user, "host": host}),
+        )
+        .await;
+    let roster: serde_json::Value = serde_json::from_str(&roster).unwrap();
+    let item = roster
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["jid"] == bob_jid.as_str())
+        .unwrap_or_else(|| panic!("Bob is not in {roster}"));
+    assert_eq!(item["nick"], "Bobby", "{item}");
+    assert_eq!(item["groups"], serde_json::json!(["Friends"]), "{item}");
+
+    // Then removes him, which ends the subscriptions both ways.
+    alice.send(BackendCommand::RemoveContact(conversation(&bob_jid)));
+    alice.expect("Bob removed", removed(&bob_jid)).await;
+    bob.contact("Alice gone", &alice_jid, |c| {
+        c.contact != Some(ContactStatus::Added) && c.presence.is_none()
+    })
+    .await;
+
+    for session in [alice, bob, carol] {
+        session.shutdown().await;
+    }
+}
+
+/// The key the stand-in app server says it signs pushes with (RFC 8292's
+/// example).
+const VAPID_KEY: &str =
+    "BA1Hxzyi1RUM1b5wjxsn7nGxAszw2u61m164i3MrAIxHF6YK5h4SDYic-dRuU_RCPCfA5aq9ojSwk5Y2EmClBPs";
+
+/// A stand-in for anemo-push, connected to the test server as the
+/// component `push.localhost` in raw XML (XEP-0114): it registers any
+/// endpoint under a node named after it, and reports what is published.
+struct AppServer {
+    // Two components with this same address would get each other's IQs.
+    _exclusive: tokio::sync::MutexGuard<'static, ()>,
+    registered: tokio::sync::mpsc::UnboundedReceiver<String>,
+    published: tokio::sync::mpsc::UnboundedReceiver<String>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+const APP_SERVER: &str = "push.localhost";
+
+impl AppServer {
+    async fn start() -> Self {
+        use sha1::Digest as _;
+        use tokio::io::AsyncWriteExt as _;
+        static COMPONENT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let exclusive = COMPONENT.lock().await;
+        let mut socket = tokio::net::TcpStream::connect("127.0.0.1:5347")
+            .await
+            .expect("a component port for push.localhost on 127.0.0.1:5347");
+        let mut buffer = String::new();
+        socket
+            .write_all(
+                format!(
+                    "<stream:stream xmlns='jabber:component:accept' \
+                     xmlns:stream='http://etherx.jabber.org/streams' to='{APP_SERVER}'>"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        read_through(&mut socket, &mut buffer, "<stream:stream").await;
+        let header = read_through(&mut socket, &mut buffer, ">").await;
+        let id = attribute(&header, "id").expect("a stream id");
+        let digest = sha1::Sha1::digest(format!("{id}anemo-test"));
+        let digest: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        socket
+            .write_all(format!("<handshake>{digest}</handshake>").as_bytes())
+            .await
+            .unwrap();
+        read_through(&mut socket, &mut buffer, "<handshake").await;
+        let (registered_tx, registered) = tokio::sync::mpsc::unbounded_channel();
+        let (published_tx, published) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            loop {
+                let iq = next_iq(&mut socket, &mut buffer).await;
+                let tag = &iq[..iq.find('>').unwrap()];
+                let (Some(from), Some(id)) = (attribute(tag, "from"), attribute(tag, "id")) else {
+                    continue;
+                };
+                let kind = attribute(tag, "type").unwrap_or_default();
+                let reply = if kind == "get" && iq.contains("disco#info") {
+                    format!(
+                        "<query xmlns='http://jabber.org/protocol/disco#info'>\
+                           <identity category='pubsub' type='push'/>\
+                           <feature var='https://anemo.im/protocol/push'/>\
+                           <x xmlns='jabber:x:data' type='result'>\
+                             <field var='FORM_TYPE' type='hidden'>\
+                               <value>https://anemo.im/protocol/push</value></field>\
+                             <field var='vapid'><value>{VAPID_KEY}</value></field></x></query>"
+                    )
+                } else if kind == "set" && iq.contains("<register") {
+                    let endpoint = attribute(&iq, "endpoint").unwrap();
+                    assert!(attribute(&iq, "p256dh").is_some() && attribute(&iq, "auth").is_some());
+                    let node = format!("node-{}", endpoint.rsplit('/').next().unwrap());
+                    registered_tx.send(endpoint).ok();
+                    format!("<registered xmlns='https://anemo.im/protocol/push' node='{node}'/>")
+                } else if kind == "set" && iq.contains("<publish") {
+                    published_tx.send(attribute(&iq, "node").unwrap()).ok();
+                    String::new()
+                } else if kind == "get" || kind == "set" {
+                    String::new()
+                } else {
+                    continue;
+                };
+                let answer = format!(
+                    "<iq type='result' from='{APP_SERVER}' to='{from}' id='{id}'>{reply}</iq>"
+                );
+                if socket.write_all(answer.as_bytes()).await.is_err() {
+                    return;
+                }
+            }
+        });
+        Self {
+            _exclusive: exclusive,
+            registered,
+            published,
+            task,
+        }
+    }
+
+    async fn registered(&mut self) -> String {
+        tokio::time::timeout(STEP, self.registered.recv())
+            .await
+            .expect("a registration in time")
+            .unwrap()
+    }
+
+    async fn published(&mut self) -> String {
+        tokio::time::timeout(STEP, self.published.recv())
+            .await
+            .expect("a push in time")
+            .unwrap()
+    }
+}
+
+impl Drop for AppServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Reads until the buffer holds `needle`, and takes everything through it.
+async fn read_through(
+    socket: &mut tokio::net::TcpStream,
+    buffer: &mut String,
+    needle: &str,
+) -> String {
+    use tokio::io::AsyncReadExt as _;
+    loop {
+        if let Some(at) = buffer.find(needle) {
+            return buffer.drain(..at + needle.len()).collect();
+        }
+        let mut chunk = [0u8; 4096];
+        let n = socket.read(&mut chunk).await.unwrap();
+        assert!(n > 0, "the server closed the component stream");
+        buffer.push_str(&String::from_utf8_lossy(&chunk[..n]));
+    }
+}
+
+/// The next whole IQ on the stream, as text.
+async fn next_iq(socket: &mut tokio::net::TcpStream, buffer: &mut String) -> String {
+    use tokio::io::AsyncReadExt as _;
+    loop {
+        if let Some(start) = buffer.find("<iq")
+            && let Some(tag_end) = buffer[start..].find('>').map(|i| i + start)
+        {
+            let end = if buffer[..tag_end].ends_with('/') {
+                Some(tag_end + 1)
+            } else {
+                buffer[tag_end..].find("</iq>").map(|i| tag_end + i + 5)
+            };
+            if let Some(end) = end {
+                let iq = buffer[start..end].to_owned();
+                buffer.drain(..end);
+                return iq;
+            }
+        }
+        let mut chunk = [0u8; 4096];
+        let n = socket.read(&mut chunk).await.unwrap();
+        assert!(n > 0, "the server closed the component stream");
+        buffer.push_str(&String::from_utf8_lossy(&chunk[..n]));
+    }
+}
+
+/// The value of an attribute in a bit of XML.
+fn attribute(xml: &str, name: &str) -> Option<String> {
+    let start = xml.find(&format!(" {name}="))? + name.len() + 2;
+    let quote = xml[start..].chars().next()?;
+    let value = &xml[start + 1..];
+    Some(value[..value.find(quote)?].to_owned())
+}
+
+#[tokio::test]
+#[ignore = "needs a local XMPP server; see the module docs"]
+async fn push_wakes_for_messages_that_wait() {
+    let server = server();
+    let alice_jid = server.register("alice").await;
+    let bob_jid = server.register("bob").await;
+    server.befriend(&alice_jid, &bob_jid).await;
+    let mut app_server = AppServer::start().await;
+    let bob = Anemo::sign_in(&server, &bob_jid);
+    bob.online().await;
+    let alice = Anemo::sign_in(&server, &alice_jid);
+    alice.online().await;
+    // Alice tells the app the key the app server signs pushes with, for
+    // the UnifiedPush distributor.
+    let key = alice
+        .expect("the push key", |e| match e {
+            BackendEvent::PushKey(key) => Some(key.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(key.as_deref(), Some(VAPID_KEY));
+    let saved = Storage::new(alice.dir.path(), false)
+        .unwrap()
+        .account_dir(&alice.id)
+        .unwrap()
+        .join("xmpp-push.json");
+
+    // The server offers the app server among its services, so Alice
+    // registers there and enables push with the node she got.
+    let endpoint = PushEndpoint {
+        url: "https://up.example.net/alice".into(),
+        keys: Some(PushKeys {
+            p256dh: "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4".into(),
+            auth: "BTBZMqHH6r4Tts7J_aSIgg".into(),
+        }),
+    };
+    alice.send(BackendCommand::SetPush(Some(endpoint.clone())));
+    assert_eq!(
+        app_server.registered().await,
+        "https://up.example.net/alice"
+    );
+    tokio::time::timeout(STEP, async {
+        while !saved.exists() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("push enabled and saved");
+
+    // Away, Alice's server pushes for Bob's message.
+    let (jid, id, dir) = alice.shutdown().await;
+    bob.say(&alice_jid, "Are you awake?");
+    assert_eq!(app_server.published().await, "node-alice");
+
+    // Woken by the push long after, Alice still hears of it. Over BOSH the
+    // server only sees the session left when it times out, and ejabberd
+    // may push more than once until then.
+    tokio::time::sleep(Duration::from_secs(62)).await;
+    while app_server.published.try_recv().is_ok() {}
+    let alice = Anemo::start(&jid, id, StartMode::Restore, dir);
+    alice.send(BackendCommand::Pushed(b"{\"wake\":true}".to_vec()));
+    let n = alice.notification("Bob's waiting message", &bob_jid).await;
+    assert_eq!(n.text, "Are you awake?");
+
+    // Each run of the app registers anew, in case the app server lost the
+    // key it sealed the node with.
+    alice.send(BackendCommand::SetPush(Some(endpoint)));
+    assert_eq!(
+        app_server.registered().await,
+        "https://up.example.net/alice"
+    );
+
+    // Without an endpoint, push stops.
+    alice.send(BackendCommand::SetPush(None));
+    tokio::time::timeout(STEP, async {
+        while saved.exists() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("push disabled");
+    alice.shutdown().await;
+    bob.say(&alice_jid, "Never mind");
+    let more = tokio::time::timeout(Duration::from_secs(5), app_server.published.recv()).await;
+    assert!(more.is_err(), "pushed after push was disabled");
+    bob.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a local XMPP server; see the module docs"]
+async fn sessions_left_to_the_server_push_for_group_chats() {
+    let server = server();
+    let alice_jid = server.register("alice").await;
+    let bob_jid = server.register("bob").await;
+    server.befriend(&alice_jid, &bob_jid).await;
+    let room = server
+        .private_room("Night shift", &alice_jid, &[&bob_jid])
+        .await;
+    let mut app_server = AppServer::start().await;
+    let bob = Anemo::sign_in(&server, &bob_jid);
+    bob.online().await;
+    let alice = Anemo::sign_in(&server, &alice_jid);
+    alice.online().await;
+    alice.send(BackendCommand::Join(room.clone()));
+    alice.expect("the room joined", ready(&room)).await;
+    bob.send(BackendCommand::Join(room.clone()));
+    bob.expect("the room joined", ready(&room)).await;
+    alice
+        .contact("Bob online", &bob_jid, |c| {
+            c.presence == Some(Presence::Online)
+        })
+        .await;
+
+    let endpoint = PushEndpoint {
+        url: "https://up.example.net/alice".into(),
+        keys: Some(PushKeys {
+            p256dh: "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4".into(),
+            auth: "BTBZMqHH6r4Tts7J_aSIgg".into(),
+        }),
+    };
+    alice.send(BackendCommand::SetPush(Some(endpoint.clone())));
+    app_server.registered().await;
+    let account_dir = Storage::new(alice.dir.path(), false)
+        .unwrap()
+        .account_dir(&alice.id)
+        .unwrap();
+    tokio::time::timeout(STEP, async {
+        while !account_dir.join("xmpp-push.json").exists() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("push enabled and saved");
+    // Let the enable answer arrive before stopping.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    // Stopping with push leaves the session to the server, in the room.
+    let (jid, id, dir) = alice.shutdown().await;
+    assert!(
+        account_dir.join("xmpp-session.json").exists(),
+        "the session was saved for resuming"
+    );
+
+    // Inactive, Alice is not woken for presence: Bob leaving and coming
+    // back, to the room as well.
+    let (bob_id_jid, bob_id, bob_dir) = bob.shutdown().await;
+    let bob = Anemo::start(&bob_id_jid, bob_id, StartMode::Restore, bob_dir);
+    bob.online().await;
+    bob.send(BackendCommand::Join(room.clone()));
+    bob.expect("the room joined again", ready(&room)).await;
+    let early = tokio::time::timeout(Duration::from_secs(5), app_server.published.recv()).await;
+    assert!(early.is_err(), "pushed for presence");
+
+    // A message in the room wakes her.
+    bob.open(&room);
+    bob.say(&room, "Anyone up?");
+    assert_eq!(app_server.published().await, "node-alice");
+
+    // Woken, she resumes the session: the message is there, and she is
+    // still in the room without joining it again.
+    let alice = Anemo::start(&jid, id, StartMode::Restore, dir);
+    alice.send(BackendCommand::Pushed(b"{\"wake\":true}".to_vec()));
+    let n = alice.notification("the room message", &room).await;
+    assert_eq!(n.text, "Anyone up?");
+    assert!(
+        !account_dir.join("xmpp-session.json").exists(),
+        "a saved session is taken once"
+    );
+    alice.open(&room);
+    alice.say(&room, "Me");
+    bob.message("Alice's answer", &room, |m| m.body == "Me")
+        .await;
+    alice
+        .contact("Bob still online", &bob_jid, |c| {
+            c.presence == Some(Presence::Online)
+        })
+        .await;
+
+    // Without push, stopping ends the session.
+    alice.send(BackendCommand::SetPush(None));
+    tokio::time::timeout(STEP, async {
+        while account_dir.join("xmpp-push.json").exists() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("push disabled");
+    alice.shutdown().await;
+    assert!(!account_dir.join("xmpp-session.json").exists());
+    // The message also let out the presence held back for Alice, each
+    // stanza with a push of its own.
+    while app_server.published.try_recv().is_ok() {}
+    bob.say(&room, "Night then");
+    let more = tokio::time::timeout(Duration::from_secs(5), app_server.published.recv()).await;
+    assert!(more.is_err(), "pushed after push was disabled");
+    bob.shutdown().await;
+}

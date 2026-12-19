@@ -2,9 +2,9 @@
 // example/android/gradle/app/src/main/java/dev/gpui/mobile/GpuiInputActivity.java
 // at commit eb213cfacd95458f2a40a2b1562f4051a69ce7ad.
 // gpui-mobile is licensed GPL-3.0-or-later OR AGPL-3.0-or-later OR Apache-2.0;
-// Conflux uses it under AGPL-3.0-or-later.
+// Anemo uses it under AGPL-3.0-or-later.
 //
-// Conflux mirrors the whole focused field in the proxy. Android handles
+// Anemo mirrors the whole focused field in the proxy. Android handles
 // composing spans, suggestions and surrounding-text queries in its EditText.
 // Rust receives the resulting buffer and selection after each batch.
 //
@@ -82,7 +82,7 @@ public class GpuiInputActivity extends NativeActivity {
     private boolean keyboardRequested;
 
     // gpui-mobile only reports transitions between zero and one focused
-    // inputs. Conflux also reports direct field switches and app-side edits.
+    // inputs. Anemo also reports direct field switches and app-side edits.
     public void gpuiShowKeyboard(int keyboardType, long session) {
         runOnUiThread(() -> {
             keyboardSession = session;
@@ -98,7 +98,7 @@ public class GpuiInputActivity extends NativeActivity {
         imm.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT);
     }
 
-    public void confluxSetEditor(long editor, String text, int anchor, int caret,
+    public void anemoSetEditor(long editor, String text, int anchor, int caret,
                                  int kind, boolean multiline) {
         runOnUiThread(() -> {
             if (input == null) {

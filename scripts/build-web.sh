@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds Conflux for the browser into target/web, ready to serve as static
+# Builds Anemo for the browser into target/web, ready to serve as static
 # files.
 #
 #   scripts/build-web.sh            # debug build
@@ -31,22 +31,22 @@ if [[ "$have" != "$wanted" ]]; then
     exit 1
 fi
 
-cargo build -p conflux-web --target wasm32-unknown-unknown "${cargo_flags[@]}"
+cargo build -p anemo-web --target wasm32-unknown-unknown "${cargo_flags[@]}"
 
 out=target/web
 rm -rf "$out"
 wasm-bindgen --target web --no-typescript --out-dir "$out" \
-    "target/wasm32-unknown-unknown/$profile/conflux_web.wasm"
+    "target/wasm32-unknown-unknown/$profile/anemo_web.wasm"
 if [[ "$profile" == release ]] && command -v wasm-opt >/dev/null; then
     wasm-opt -O2 --enable-bulk-memory --enable-nontrapping-float-to-int \
-        "$out/conflux_web_bg.wasm" -o "$out/conflux_web_bg.wasm"
+        "$out/anemo_web_bg.wasm" -o "$out/anemo_web_bg.wasm"
 fi
-cp crates/conflux-web/index.html "$out/"
+cp crates/anemo-web/index.html "$out/"
 
 # Serve the same Inter faces as the native builds.
 mkdir -p "$out/fonts"
-cp crates/conflux-ui/assets/inter/*.ttf "$out/fonts/"
-cp crates/conflux-ui/assets/inter/LICENSE.txt "$out/fonts/Inter-OFL.txt"
+cp crates/anemo-ui/assets/inter/*.ttf "$out/fonts/"
+cp crates/anemo-ui/assets/inter/LICENSE.txt "$out/fonts/Inter-OFL.txt"
 
 # GPUI's fallback and monospace fonts (SIL OFL 1.1), pinned and cached.
 noto=https://raw.githubusercontent.com/notofonts/notofonts.github.io/0e03236297f1d4827976821753e93efc2bce365a/fonts

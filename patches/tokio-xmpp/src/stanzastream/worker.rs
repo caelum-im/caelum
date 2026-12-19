@@ -16,7 +16,7 @@ use futures::{ready, SinkExt, StreamExt};
 
 use tokio::sync::{mpsc, oneshot, watch};
 
-// Conflux patch: timers that also run in the browser.
+// Anemo patch: timers that also run in the browser.
 use crate::rt::time::Instant;
 
 use xmpp_parsers::{
@@ -479,7 +479,7 @@ impl StanzaStreamWorker {
     }
 
     /// Tells the peer whether the client is inactive (XEP-0352) if that
-    /// changed and the stream supports it (Conflux patch). Only on a
+    /// changed and the stream supports it (Anemo patch). Only on a
     /// negotiated stream, unless `any_state` (hibernation, when the stream
     /// is no longer used otherwise). Write errors show on the next read.
     async fn tell_inactive(

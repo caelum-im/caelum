@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- The light theme's background (gpui-base's light palette). -->
-    <color name="background">#FFFFFF</color>
+    <!-- The light theme's background (Anemo Twilight light). -->
+    <color name="background">#F5F6FA</color>
     <!-- Whether system bar icons must be dark to show on the background. -->
     <bool name="light_background">true</bool>
 </resources>

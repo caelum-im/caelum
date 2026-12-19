@@ -300,6 +300,224 @@ dependencies = [
 ]
 
 [[package]]
+name = "anemo-android"
+version = "0.1.0"
+dependencies = [
+ "android-activity",
+ "android_logger",
+ "anemo-core",
+ "anemo-matrix",
+ "anemo-ui",
+ "anemo-xmpp",
+ "anyhow",
+ "async-channel",
+ "gpui-mobile",
+ "gpui-pre",
+ "jni 0.22.4",
+ "log",
+ "ndk-context",
+ "qrcode",
+ "rqrr",
+ "tokio",
+]
+
+[[package]]
+name = "anemo-audio"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "log",
+ "ogg",
+ "opus",
+ "rodio",
+]
+
+[[package]]
+name = "anemo-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "dirs 6.0.0",
+ "futures-util",
+ "getrandom 0.2.17",
+ "getrandom 0.3.4",
+ "getrandom 0.4.4",
+ "imagesize",
+ "js-sys",
+ "keyring",
+ "log",
+ "mime_guess",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "wasmtimer",
+ "web-sys",
+ "web-time",
+]
+
+[[package]]
+name = "anemo-desktop"
+version = "0.1.0"
+dependencies = [
+ "anemo-audio",
+ "anemo-core",
+ "anemo-ui",
+ "anyhow",
+ "async-channel",
+ "async-io",
+ "env_logger",
+ "futures-util",
+ "gpui-pre",
+ "gpui-pre-platform",
+ "log",
+ "zbus 5.19.0",
+]
+
+[[package]]
+name = "anemo-matrix"
+version = "0.1.0"
+dependencies = [
+ "anemo-core",
+ "anyhow",
+ "async-channel",
+ "env_logger",
+ "eyeball-im",
+ "futures-util",
+ "getrandom 0.3.4",
+ "js-sys",
+ "log",
+ "matrix-sdk",
+ "matrix-sdk-common",
+ "matrix-sdk-crypto",
+ "matrix-sdk-ui",
+ "mime",
+ "qrcode",
+ "reqwest",
+ "rqrr",
+ "ruma-html",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "web-time",
+]
+
+[[package]]
+name = "anemo-omemo"
+version = "0.1.0"
+dependencies = [
+ "aes 0.9.4",
+ "aes-gcm",
+ "anemo-core",
+ "base64 0.22.1",
+ "cbc 0.2.1",
+ "curve25519-dalek",
+ "getrandom 0.3.4",
+ "hkdf 0.13.0",
+ "hmac 0.13.0",
+ "log",
+ "minidom",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "thiserror 2.0.21",
+ "web-time",
+ "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
+name = "anemo-ui"
+version = "0.1.0"
+dependencies = [
+ "anemo-core",
+ "anemo-matrix",
+ "anemo-xmpp",
+ "anyhow",
+ "async-channel",
+ "avif-rust",
+ "chrono",
+ "emojis",
+ "fast_image_resize",
+ "fontconfig",
+ "gpui-base",
+ "gpui-icons",
+ "gpui-pre",
+ "gpui-pre-platform",
+ "gpui-pre-wgpu",
+ "image",
+ "imagesize",
+ "log",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "web-time",
+]
+
+[[package]]
+name = "anemo-web"
+version = "0.1.0"
+dependencies = [
+ "anemo-core",
+ "anemo-ui",
+ "async-channel",
+ "console_error_panic_hook",
+ "futures-util",
+ "gpui-pre",
+ "gpui-pre-platform",
+ "js-sys",
+ "log",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
+name = "anemo-xmpp"
+version = "0.1.0"
+dependencies = [
+ "anemo-core",
+ "anemo-omemo",
+ "anyhow",
+ "async-channel",
+ "base64 0.22.1",
+ "bytes",
+ "env_logger",
+ "futures-util",
+ "getrandom 0.3.4",
+ "hickory-resolver",
+ "http-body",
+ "idna",
+ "js-sys",
+ "log",
+ "reqwest",
+ "rustls-platform-verifier",
+ "sasl",
+ "serde",
+ "serde_json",
+ "sha1 0.10.7",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite",
+ "tokio-xmpp",
+ "url",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "web-time",
+ "xso",
+]
+
+[[package]]
 name = "anes"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1563,224 +1781,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4ca0197aee26d1ae37445ee532fefce43251d24cc7c166799f4d46817f1d3973"
 dependencies = [
  "crossbeam-utils",
-]
-
-[[package]]
-name = "conflux-android"
-version = "0.1.0"
-dependencies = [
- "android-activity",
- "android_logger",
- "anyhow",
- "async-channel",
- "conflux-core",
- "conflux-matrix",
- "conflux-ui",
- "conflux-xmpp",
- "gpui-mobile",
- "gpui-pre",
- "jni 0.22.4",
- "log",
- "ndk-context",
- "qrcode",
- "rqrr",
- "tokio",
-]
-
-[[package]]
-name = "conflux-audio"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "log",
- "ogg",
- "opus",
- "rodio",
-]
-
-[[package]]
-name = "conflux-core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-channel",
- "dirs 6.0.0",
- "futures-util",
- "getrandom 0.2.17",
- "getrandom 0.3.4",
- "getrandom 0.4.4",
- "imagesize",
- "js-sys",
- "keyring",
- "log",
- "mime_guess",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "uuid",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "wasmtimer",
- "web-sys",
- "web-time",
-]
-
-[[package]]
-name = "conflux-desktop"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-channel",
- "async-io",
- "conflux-audio",
- "conflux-core",
- "conflux-ui",
- "env_logger",
- "futures-util",
- "gpui-pre",
- "gpui-pre-platform",
- "log",
- "zbus 5.19.0",
-]
-
-[[package]]
-name = "conflux-matrix"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-channel",
- "conflux-core",
- "env_logger",
- "eyeball-im",
- "futures-util",
- "getrandom 0.3.4",
- "js-sys",
- "log",
- "matrix-sdk",
- "matrix-sdk-common",
- "matrix-sdk-crypto",
- "matrix-sdk-ui",
- "mime",
- "qrcode",
- "reqwest",
- "rqrr",
- "ruma-html",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
- "web-time",
-]
-
-[[package]]
-name = "conflux-omemo"
-version = "0.1.0"
-dependencies = [
- "aes 0.9.4",
- "aes-gcm",
- "base64 0.22.1",
- "cbc 0.2.1",
- "conflux-core",
- "curve25519-dalek",
- "getrandom 0.3.4",
- "hkdf 0.13.0",
- "hmac 0.13.0",
- "log",
- "minidom",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "tempfile",
- "thiserror 2.0.21",
- "web-time",
- "x25519-dalek",
- "zeroize",
-]
-
-[[package]]
-name = "conflux-ui"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-channel",
- "avif-rust",
- "chrono",
- "conflux-core",
- "conflux-matrix",
- "conflux-xmpp",
- "emojis",
- "fast_image_resize",
- "fontconfig",
- "gpui-base",
- "gpui-icons",
- "gpui-pre",
- "gpui-pre-platform",
- "gpui-pre-wgpu",
- "image",
- "imagesize",
- "log",
- "serde",
- "serde_json",
- "tempfile",
- "web-time",
-]
-
-[[package]]
-name = "conflux-web"
-version = "0.1.0"
-dependencies = [
- "async-channel",
- "conflux-core",
- "conflux-ui",
- "console_error_panic_hook",
- "futures-util",
- "gpui-pre",
- "gpui-pre-platform",
- "js-sys",
- "log",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
-]
-
-[[package]]
-name = "conflux-xmpp"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-channel",
- "base64 0.22.1",
- "bytes",
- "conflux-core",
- "conflux-omemo",
- "env_logger",
- "futures-util",
- "getrandom 0.3.4",
- "hickory-resolver",
- "http-body",
- "idna",
- "js-sys",
- "log",
- "reqwest",
- "rustls-platform-verifier",
- "sasl",
- "serde",
- "serde_json",
- "sha1 0.10.7",
- "tempfile",
- "tokio",
- "tokio-tungstenite",
- "tokio-xmpp",
- "url",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
- "web-time",
- "xso",
 ]
 
 [[package]]
