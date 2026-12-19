@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anemo_core::BackendEvent;
+use anemo_core::{BackendEvent, ConversationId};
 use anyhow::Result;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -264,6 +264,7 @@ impl Session {
 
     fn avatar_changed(&mut self, jid: &BareJid) {
         let avatar = self.avatar_of(jid);
+        self.refresh_sender_avatars(jid, avatar.as_deref());
         if *jid == self.own {
             self.ctx.events.send(BackendEvent::OwnAvatar(avatar));
         } else if self.rooms.contains_key(jid) {
@@ -276,6 +277,45 @@ impl Session {
             self.ctx
                 .events
                 .send(BackendEvent::ConversationUpserted(entry.clone()));
+        }
+    }
+
+    /// Shows `jid`'s new picture beside the messages they sent.
+    fn refresh_sender_avatars(&mut self, jid: &BareJid, avatar: Option<&str>) {
+        let conversations: Vec<BareJid> = self.timelines.conversations().cloned().collect();
+        for conversation in conversations {
+            let own_sender = self.own_sender(&conversation);
+            let messages = if *jid == self.own {
+                self.timelines
+                    .set_sender_avatar(&conversation, |m| m.own, avatar, &own_sender)
+            } else if self.rooms.contains_key(&conversation) {
+                let nicks: Vec<String> = self.rooms[&conversation]
+                    .occupants
+                    .iter()
+                    .filter(|(_, real)| real.as_ref() == Some(jid))
+                    .map(|(nick, _)| format!("{conversation}/{nick}"))
+                    .collect();
+                if nicks.is_empty() {
+                    continue;
+                }
+                self.timelines.set_sender_avatar(
+                    &conversation,
+                    |m| !m.own && nicks.contains(&m.sender_id),
+                    avatar,
+                    &own_sender,
+                )
+            } else if conversation == *jid {
+                self.timelines
+                    .set_sender_avatar(&conversation, |m| !m.own, avatar, &own_sender)
+            } else {
+                continue;
+            };
+            if !messages.is_empty() {
+                self.ctx.events.send(BackendEvent::MessagesUpserted {
+                    conversation: ConversationId(conversation.to_string()),
+                    messages,
+                });
+            }
         }
     }
 

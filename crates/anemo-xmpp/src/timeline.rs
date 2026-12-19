@@ -100,6 +100,38 @@ impl Timelines {
         }
     }
 
+    /// Gives the messages of `conversation` that `sent_by` picks the
+    /// picture `avatar`. Returns those that changed, to show again.
+    pub fn set_sender_avatar(
+        &mut self,
+        conversation: &BareJid,
+        sent_by: impl Fn(&Message) -> bool,
+        avatar: Option<&str>,
+        own_sender: &str,
+    ) -> Vec<Message> {
+        let Some(conversation) = self.conversations.get_mut(conversation) else {
+            return Vec::new();
+        };
+        let changed: Vec<String> = conversation
+            .records
+            .iter_mut()
+            .filter(|(_, r)| sent_by(&r.message) && r.message.sender_avatar.as_deref() != avatar)
+            .map(|(id, r)| {
+                r.message.sender_avatar = avatar.map(str::to_owned);
+                id.clone()
+            })
+            .collect();
+        changed
+            .iter()
+            .map(|id| conversation.render(id, own_sender))
+            .collect()
+    }
+
+    /// The conversations with messages this session.
+    pub fn conversations(&self) -> impl Iterator<Item = &BareJid> {
+        self.conversations.keys()
+    }
+
     /// Sets the state of an own message. Returns it to show again.
     pub fn set_state(
         &mut self,

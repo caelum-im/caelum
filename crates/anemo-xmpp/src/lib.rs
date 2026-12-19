@@ -670,6 +670,9 @@ impl Session {
         {
             return Ok(());
         }
+        if parsed.message.sender_avatar.is_none() {
+            parsed.message.sender_avatar = sender.as_ref().and_then(|j| self.avatar_of(j));
+        }
         self.pending.remove(&parsed.message.id);
         if archive_query.is_none() && parsed.action == Action::New {
             let seen = self
@@ -688,7 +691,10 @@ impl Session {
     }
 
     /// Records a message or an action on one, and shows what changed.
-    fn apply(&mut self, parsed: Parsed) {
+    fn apply(&mut self, mut parsed: Parsed) {
+        if parsed.message.sender_avatar.is_none() {
+            parsed.message.sender_avatar = self.sender_avatar(&parsed);
+        }
         let conversation = parsed.conversation.clone();
         let own_sender = self.own_sender(&conversation);
         let group = parsed.group;
@@ -708,6 +714,21 @@ impl Session {
                 messages,
             });
         }
+    }
+
+    /// The picture of who sent a message: ours, a contact's, or a room
+    /// occupant's when the room tells us their real address.
+    fn sender_avatar(&self, parsed: &Parsed) -> Option<String> {
+        if parsed.message.own {
+            return self.avatar_of(&self.own);
+        }
+        let sender = if parsed.group {
+            let nick = parsed.message.sender_id.rsplit_once('/')?.1;
+            self.occupant_jid(&parsed.conversation, nick)?
+        } else {
+            BareJid::new(&parsed.message.sender_id).ok()?
+        };
+        self.avatar_of(&sender)
     }
 
     /// Our sender id in a conversation: our occupant JID in a room, our
