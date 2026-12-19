@@ -502,7 +502,7 @@ impl SecurityPanel {
                         .justify_center()
                         .gap_4()
                         .text_2xl()
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_weight(FontWeight::MEDIUM)
                         .children(decimals.iter().map(|n| div().child(format!("{n:04}"))))
                         .into_any_element()
                 } else {

@@ -18,8 +18,8 @@ use gpui::{
 use gpui_base::motion::{Presence, ReducedMotion, Transition, TransitionState};
 
 /// How long a hover takes to show, and to fade when the pointer leaves.
-const HOVER_IN: Duration = Duration::from_millis(90);
-const HOVER_OUT: Duration = Duration::from_millis(180);
+const HOVER_IN: Duration = Duration::from_millis(100);
+const HOVER_OUT: Duration = Duration::from_millis(160);
 /// A press darkens faster than a hover, so a tap reads at once.
 const PRESS: Duration = Duration::from_millis(60);
 /// Rows of the conversation list moving to their new places.
@@ -27,9 +27,29 @@ const REORDER: Duration = Duration::from_millis(280);
 /// A message arriving at the end of the timeline.
 pub const ARRIVE: Duration = Duration::from_millis(220);
 
-/// The ease most motion here uses: quick to start, gentle to land.
+/// The ease most motion here uses, the tokens' `cubic-bezier(0.2, 0, 0,
+/// 1)`: quick to start, gentle to land.
 pub fn ease_out(t: f32) -> f32 {
-    gpui::ease_out_quint()(t.clamp(0., 1.))
+    cubic_bezier(0.2, 0., 0., 1., t.clamp(0., 1.))
+}
+
+/// The y of a CSS cubic Bézier timing curve at x = `t`.
+fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
+    let bezier = |a: f32, b: f32, s: f32| {
+        let r = 1. - s;
+        3. * r * r * s * a + 3. * r * s * s * b + s * s * s
+    };
+    // Find the curve's parameter for x by bisection: x rises with it.
+    let (mut lo, mut hi) = (0f32, 1f32);
+    for _ in 0..24 {
+        let mid = (lo + hi) / 2.;
+        if bezier(x1, x2, mid) < t {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    bezier(y1, y2, (lo + hi) / 2.)
 }
 
 // ── hover and press ──────────────────────────────────────────────────────

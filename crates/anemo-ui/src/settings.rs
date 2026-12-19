@@ -372,7 +372,7 @@ impl SettingsPanel {
                             div()
                                 .t_small()
                                 .text_color(palette.foreground)
-                                .when(on, |d| d.font_weight(FontWeight::SEMIBOLD))
+                                .when(on, |d| d.font_weight(FontWeight::MEDIUM))
                                 .child(label),
                         )
                         .child(
@@ -872,7 +872,7 @@ impl Render for SettingsPanel {
 fn subtitle(text: impl Into<SharedString>, palette: &Palette) -> gpui::Div {
     div()
         .t_small()
-        .font_weight(FontWeight::SEMIBOLD)
+        .font_weight(FontWeight::MEDIUM)
         .text_color(palette.foreground)
         .child(text.into())
 }

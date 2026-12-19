@@ -283,8 +283,7 @@ const SHOTS: &[Shot] = &[
 fn security_events(security: Security) -> Vec<BackendEvent> {
     let status = |device, recovery| BackendEvent::Encryption(EncryptionStatus { device, recovery });
     match security {
-        Security::None
-        | Security::AccountMenu
+        Security::AccountMenu
         | Security::ContactRequest
         | Security::Omemo
         | Security::Room
@@ -293,7 +292,10 @@ fn security_events(security: Security) -> Vec<BackendEvent> {
         | Security::EmptySearch
         | Security::SpaceRooms
         | Security::Switcher => vec![],
-        Security::RoomInfo | Security::RoomMenu => anemo_ui::demo::design_details(),
+        // The member list shows beside the room on wide windows.
+        Security::None | Security::RoomInfo | Security::RoomMenu => {
+            anemo_ui::demo::design_details()
+        }
         Security::Unlock => vec![
             status(DeviceTrust::Unverified, RecoveryStatus::Incomplete),
             BackendEvent::RecoveryFailed("That recovery key or passphrase is not correct.".into()),
@@ -416,10 +418,8 @@ fn main() -> anyhow::Result<()> {
             }
             if shot.security == Security::AccountMenu {
                 view.update(cx, |view, cx| {
-                    view.demo_account_menu(
-                        gpui::point(px(if shot.open { 334. } else { 30. }), px(30.)),
-                        cx,
-                    )
+                    // The account panel at the sidebar's foot.
+                    view.demo_account_menu(gpui::point(px(160.), px(shot.height - 28.)), cx)
                 });
             }
             if shot.security == Security::IdentityChanged {

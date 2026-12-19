@@ -56,8 +56,10 @@ impl AnemoApp {
             return items;
         };
         let protocol = account.protocol;
-        if narrow {
-            let hover = palette.accent;
+        // The accounts to switch to, here on every screen size: the
+        // account panel at the sidebar's foot opens this menu.
+        {
+            let hover = palette.fill_hover;
             for other in chat.signed_in() {
                 let id = other.id.clone();
                 let active = other.id == account.id;
@@ -625,7 +627,7 @@ impl AnemoApp {
                                 .truncate()
                                 .t_small()
                                 .font_weight(if m.unread > 0 {
-                                    FontWeight::SEMIBOLD
+                                    FontWeight::MEDIUM
                                 } else {
                                     FontWeight::NORMAL
                                 })

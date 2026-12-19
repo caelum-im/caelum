@@ -94,7 +94,7 @@ impl AnemoApp {
                         div()
                             .t_small()
                             .text_color(palette.foreground)
-                            .when(chosen, |d| d.font_weight(FontWeight::SEMIBOLD))
+                            .when(chosen, |d| d.font_weight(FontWeight::MEDIUM))
                             .child(label),
                     )
                     .child(
@@ -156,7 +156,7 @@ impl AnemoApp {
                 .child(
                     div()
                         .t_small()
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(palette.foreground)
                         .child(title),
                 )
@@ -372,7 +372,7 @@ impl AnemoApp {
                                 div()
                                     .pt_2()
                                     .t_meta()
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(muted)
                                     .child("Banned"),
                             );
@@ -767,13 +767,13 @@ impl AnemoApp {
                     .border_l_1()
                     .border_color(palette.border)
             })
-            .bg(palette.surface)
+            .bg(palette.sidebar)
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
-                    .h(px(56.))
+                    .h(px(super::sidebar::HEADER_HEIGHT))
                     .px_3()
                     .flex_none()
                     .border_b_1()
@@ -791,7 +791,7 @@ impl AnemoApp {
                         div()
                             .flex_1()
                             .t_name()
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(palette.foreground)
                             .child(if group { "Room info" } else { "Contact info" }),
                     )

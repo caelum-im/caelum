@@ -11,7 +11,7 @@ use anemo_core::{
     AccountId, Attachment, AttachmentKind, BackendCommand, ContactStatus, Conversation,
     ConversationDetails, ConversationKind, ConversationSecurity, DeviceTrust, Features,
     IdentityChange, IdentityTrust, KeyTrust, Member, Message, MessageKind, MessageState,
-    NotifyLevel, PeerIdentity, Protocol, ReplyPreview, ReportTarget, ThreadSummary, format_size,
+    PeerIdentity, Protocol, ReplyPreview, ReportTarget, ThreadSummary, format_size,
     group_fingerprint,
 };
 use chrono::{Datelike as _, Local, TimeZone as _};
@@ -20,10 +20,9 @@ use gpui::{
     FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyBinding, ListAlignment, ListState,
     ParentElement as _, PathPromptOptions, Pixels, Point, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription, Task, Window,
-    div, list, prelude::FluentBuilder as _, px, relative, size,
+    div, list, prelude::FluentBuilder as _, px, relative,
 };
-use gpui_base::input::{Input, InputEvent, InputState, TextareaState};
-use gpui_base::{InputBase, v_virtual_list};
+use gpui_base::input::{InputEvent, InputState, TextareaState};
 
 use crate::icons::{Icon, icon};
 use crate::ime::Field;
@@ -32,7 +31,7 @@ use crate::mention;
 use crate::motion::HoverFadeExt as _;
 use crate::security::SecurityPanel;
 use crate::settings::SettingsPanel;
-use crate::state::{ChatEvent, ChatState, Connection, Preview};
+use crate::state::{ChatEvent, ChatState, Preview};
 use crate::theme::{Palette, Type as _};
 use crate::widgets::{
     ButtonKind, Tone, avatar, avatar_or_image, badge, button, composer_field, empty_state,
@@ -106,17 +105,16 @@ fn account_avatar(
 
 /// Windows narrower than this use the stacked phone layout.
 const WIDE_LAYOUT: f32 = 720.;
-const RAIL_WIDTH: f32 = 64.;
-const SIDEBAR_WIDTH: f32 = 300.;
-const CONVERSATION_ROW: f32 = 68.;
+const RAIL_WIDTH: f32 = 72.;
+const SIDEBAR_WIDTH: f32 = 240.;
+const MEMBERS_WIDTH: f32 = 240.;
+/// Windows narrower than this leave out the member list beside a room.
+const MEMBERS_LAYOUT: f32 = 1040.;
 /// Whether Enter sends in the composer. Phones follow the mobile convention:
 /// Enter starts a new line and the Send button sends.
 const ENTER_SENDS: bool = !cfg!(target_os = "android");
 /// Consecutive messages from one sender within this window share a header.
 const GROUP_WINDOW_MS: i64 = 5 * 60 * 1000;
-/// How wide the messages and the composer get: on a wide window, lines
-/// that run across the whole screen are hard to follow.
-const TIMELINE_MAX_WIDTH: f32 = 960.;
 /// After this long without a keystroke the user counts as no longer typing.
 const TYPING_IDLE: Duration = Duration::from_secs(5);
 /// The reactions offered on a selected message.
@@ -148,7 +146,9 @@ mod info;
 mod media;
 mod overlays;
 mod rooms;
+mod members;
 mod search;
+mod sidebar;
 mod spaces;
 
 /// The visible layer that owns the next system Back action.
@@ -224,6 +224,8 @@ pub struct AnemoApp {
     show_notify: bool,
     /// The open conversation's details are showing.
     show_details: bool,
+    /// The member list beside a group chat is showing, on wide windows.
+    show_members: bool,
     /// Asking whether to remove the open chat's contact.
     confirm_remove: bool,
     /// Whether the platform was last asked to keep the app connected in
@@ -320,7 +322,7 @@ impl AnemoApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("friend@example.org"));
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Words to find"));
         let emoji_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search emoji"));
-        let list_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Search chats"));
+        let list_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Find a conversation"));
         let switcher_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Go to a conversation"));
         hooks.bind_input(&composer, Field::Prose, window, cx);
@@ -722,6 +724,7 @@ impl AnemoApp {
             show_security: false,
             show_notify: false,
             show_details: false,
+            show_members: true,
             confirm_remove: false,
             kept_alive: None,
             typing_idle: None,
@@ -924,6 +927,20 @@ impl AnemoApp {
         self.chat
             .update(cx, |chat, cx| chat.open_conversation(id, cx));
         self.sync_timeline(cx);
+        self.load_members(cx);
+    }
+
+    /// Asks for the open group chat's members, for the list beside it.
+    fn load_members(&mut self, cx: &mut Context<Self>) {
+        let chat = self.chat.read(cx);
+        let group = chat
+            .active()
+            .zip(chat.active_conversation.as_ref())
+            .and_then(|(account, id)| account.conversations.get(id))
+            .is_some_and(|c| c.kind == ConversationKind::Group && c.invite.is_none());
+        if group && self.show_members && chat.open_members().is_none() {
+            self.chat.update(cx, |chat, _| chat.list_members());
+        }
     }
 
     /// Shows the thread a message starts, or would start, in place of the
@@ -1732,111 +1749,6 @@ impl AnemoApp {
 
     // ── panes ──────────────────────────────────────────────────────────────
 
-    fn render_rail(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let chat = self.chat.read(cx);
-        let active = chat.active_account.clone();
-        let mut rail = div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .items_center()
-            .gap_2()
-            .py_3()
-            .w(px(RAIL_WIDTH))
-            .h_full()
-            .bg(palette.muted)
-            .border_r_1()
-            .border_color(palette.border);
-        for account in chat.signed_in() {
-            let id = account.id.clone();
-            let selected = active.as_ref() == Some(&account.id);
-            let protocol = account.protocol;
-            let unread = !selected && account.conversations.items().iter().any(|c| c.unread > 0);
-            let label = format!("{} · {}", protocol.label(), account.user_id);
-            // Keep the unread dot above the button's selection ring.
-            rail = rail.child(
-                div()
-                    .relative()
-                    .child(with_tooltip(
-                        Button::new(gpui::ElementId::Name(format!("acct-{}", account.id).into()))
-                            .accessibility_label(format!(
-                                "{} account {}",
-                                protocol.label(),
-                                account.user_id
-                            ))
-                            .p(px(3.))
-                            .rounded_full()
-                            .border_2()
-                            .border_color(if selected {
-                                palette.ring
-                            } else {
-                                gpui::transparent_black()
-                            })
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if this.chat.read(cx).active_account.as_ref() == Some(&id) {
-                                    return;
-                                }
-                                this.confirm_sign_out = false;
-                                this.clear_conversation_ui();
-                                this.chat
-                                    .update(cx, |chat, cx| chat.select_account(id.clone(), cx));
-                                this.shown.clear();
-                                this.timeline.reset(0);
-                            }))
-                            .child(account_avatar(chat, account, 40., palette)),
-                        label,
-                    ))
-                    .when(unread, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .right_0()
-                                .size(px(12.))
-                                .rounded_full()
-                                .border_2()
-                                .border_color(palette.muted)
-                                .bg(palette.primary),
-                        )
-                    }),
-            );
-        }
-        let hover = palette.accent;
-        rail.child(
-            icon_button_in(
-                "add-account",
-                Icon::Plus,
-                20.,
-                palette.muted_foreground,
-                "Add account",
-                palette,
-                cx.listener(|this, _, window, cx| this.start_adding_account(window, cx)),
-            )
-            .size(px(44.))
-            .rounded_full()
-            .border_1()
-            .border_color(palette.border)
-            .colors(gpui::transparent_black(), hover),
-        )
-    }
-
-    /// The conversations the list shows: the account's or a space's,
-    /// requests first, narrowed to what the search field holds.
-    fn shown_conversations(&self, cx: &gpui::App) -> Vec<anemo_core::ConversationId> {
-        let query = self.list_filter.read(cx).value().trim().to_lowercase();
-        self.chat
-            .read(cx)
-            .listed()
-            .filter(|c| {
-                query.is_empty()
-                    || c.name.to_lowercase().contains(&query)
-                    || c.id.0.to_lowercase().contains(&query)
-            })
-            .map(|c| c.id.clone())
-            .collect()
-    }
-
     /// Opens `kind`'s menu where the user clicked, or closes it.
     fn toggle_menu(&mut self, kind: MenuKind, at: Point<Pixels>, cx: &mut Context<Self>) {
         self.menu = match self.menu {
@@ -1844,833 +1756,6 @@ impl AnemoApp {
             _ => Some((kind, at)),
         };
         cx.notify();
-    }
-
-    fn render_sidebar(
-        &self,
-        palette: &Palette,
-        narrow: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let shown = Rc::new(self.shown_conversations(cx));
-        let filtering = !self.list_filter.read(cx).value().trim().is_empty();
-        let chat = self.chat.read(cx);
-        let Some(account) = chat.active() else {
-            return div().into_any_element();
-        };
-        let status = match &account.connection {
-            Connection::Connecting => "Connecting…".to_owned(),
-            Connection::Online if account.status.is_empty() => "Online".to_owned(),
-            Connection::Online => account.status.clone(),
-            Connection::Offline(reason) => format!("Offline: {reason}"),
-        };
-        let offline = matches!(account.connection, Connection::Offline(_));
-        let total = chat.listed().count();
-        let filtered = chat.space.is_some();
-        let space_filter = self.render_space_filter(account, chat.space.as_ref(), palette, cx);
-        let space_rooms = chat
-            .space_rooms
-            .as_ref()
-            .map(|listing| self.render_space_rooms(account, listing, palette, cx))
-            .or_else(|| {
-                chat.directory
-                    .as_ref()
-                    .map(|d| self.render_directory(account, d, palette, window, cx))
-            });
-        let list_filter = space_rooms
-            .is_none()
-            .then(|| self.render_list_filter(account, &chat.list_filter, palette, cx))
-            .flatten();
-        let narrowed = chat.list_filter != crate::state::ListFilter::All;
-        let sizes = Rc::new(vec![
-            size(px(SIDEBAR_WIDTH), px(CONVERSATION_ROW));
-            shown.len()
-        ]);
-        {
-            // Filtering, or switching account or space, lists other rows:
-            // that is not a reorder.
-            use std::hash::{Hash as _, Hasher as _};
-            let mut context = std::collections::hash_map::DefaultHasher::new();
-            account.id.hash(&mut context);
-            chat.space.hash(&mut context);
-            self.list_filter.read(cx).value().trim().hash(&mut context);
-            let heights: Vec<Pixels> = sizes.iter().map(|s| s.height).collect();
-            self.reorder.borrow_mut().update(
-                &shown,
-                &heights,
-                context.finish(),
-                cx.background_executor().now(),
-            );
-        }
-        let protocol = account.protocol;
-        let user_id = account.user_id.clone();
-        // The name people see leads; the address, which identifies the
-        // account, follows in the line under it.
-        let display_name = account.display_name.clone();
-        let detail = match &display_name {
-            Some(_) => format!("{user_id} · {status}"),
-            None => format!("{} · {status}", protocol.label()),
-        };
-        let entity = cx.entity();
-        let security = SecurityPanel::banner(&self.security, account, palette, cx);
-        let account_avatar = account_avatar(chat, account, 36., palette);
-        let field_ring = palette.ring;
-        let filter_focused = self
-            .list_filter
-            .read(cx)
-            .focus_handle(cx)
-            .is_focused(window);
-
-        let header_row = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .when(narrow, |d| {
-                d.child(
-                    Button::new("account-switch")
-                        .accessibility_label(format!("Accounts: {user_id}"))
-                        .rounded_full()
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
-                            this.toggle_menu(MenuKind::Account, event.position(), cx)
-                        }))
-                        .child(account_avatar),
-                )
-            })
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        selectable("account-id", display_name.unwrap_or(user_id.clone()))
-                            .truncate()
-                            .t_name()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(palette.foreground),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .min_w_0()
-                            .t_meta()
-                            .when(offline, |d| {
-                                d.child(
-                                    div()
-                                        .flex_none()
-                                        .size(px(8.))
-                                        .rounded_full()
-                                        .bg(palette.destructive),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_color(if offline {
-                                        palette.destructive
-                                    } else {
-                                        palette.muted_foreground
-                                    })
-                                    .child(detail),
-                            ),
-                    ),
-            )
-            .when(!narrow, |d| {
-                d.child(icon_button(
-                    "new-chat",
-                    Icon::SquarePen,
-                    "New conversation",
-                    palette,
-                    cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
-                        this.toggle_menu(MenuKind::NewChat, event.position(), cx)
-                    }),
-                ))
-            })
-            .child(icon_button(
-                "account-menu",
-                Icon::EllipsisVertical,
-                "Account menu",
-                palette,
-                cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
-                    this.toggle_menu(MenuKind::Account, event.position(), cx)
-                }),
-            ));
-
-        let filter = ((total > 0 || narrowed) && space_rooms.is_none()).then(|| {
-            InputBase::new("list-filter")
-                .accessibility_label("Search chats")
-                .focused(filter_focused)
-                .flex()
-                .items_center()
-                .gap_2()
-                .h(px(36.))
-                .px_3()
-                .rounded(px(10.))
-                .border_1()
-                // The light sidebar is the color of the dark field: there
-                // the field is white and outlined instead.
-                .border_color(if palette.dark {
-                    palette.muted
-                } else {
-                    palette.border
-                })
-                .bg(if palette.dark {
-                    palette.muted
-                } else {
-                    palette.surface
-                })
-                .text_color(palette.foreground)
-                .t_small()
-                .styles(move |s| s.focused(move |f| f.border_color(field_ring)))
-                .child(icon(Icon::Search, 15., palette.muted_foreground))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(Input::new(&self.list_filter)),
-                )
-                .when(filtering, |d| {
-                    d.child(
-                        icon_button_in(
-                            "list-filter-clear",
-                            Icon::X,
-                            14.,
-                            palette.muted_foreground,
-                            "Clear the search",
-                            palette,
-                            cx.listener(|this, _, window, cx| {
-                                this.list_filter
-                                    .update(cx, |input, cx| input.set_value("", window, cx));
-                            }),
-                        )
-                        .size(px(24.)),
-                    )
-                })
-        });
-
-        let body = if let Some(space_rooms) = space_rooms {
-            space_rooms
-        } else if shown.is_empty() && filtering {
-            let query = self.list_filter.read(cx).value().trim().to_owned();
-            div()
-                .flex_1()
-                .flex()
-                .justify_center()
-                .pt_10()
-                .child(empty_state(
-                    Icon::SearchX,
-                    "No matches",
-                    format!("No conversation here is called “{query}”."),
-                    Vec::new(),
-                    palette,
-                ))
-                .into_any_element()
-        } else if total == 0 && narrowed {
-            let (glyph, title, text) = match &chat.list_filter {
-                crate::state::ListFilter::Unread => (
-                    Icon::CheckCheck,
-                    "All read".to_owned(),
-                    "No conversation here has unread messages.".to_owned(),
-                ),
-                crate::state::ListFilter::Favourites => (
-                    Icon::Star,
-                    "No favourites yet".to_owned(),
-                    "Add a conversation to your favourites from its menu or its info.".to_owned(),
-                ),
-                crate::state::ListFilter::LowPriority => (
-                    Icon::ChevronsDown,
-                    "Nothing in low priority".to_owned(),
-                    "Conversations marked low priority show here.".to_owned(),
-                ),
-                crate::state::ListFilter::Tag(tag) => (
-                    Icon::Tag,
-                    format!("Nothing in {tag}"),
-                    "Put conversations in this group from their info.".to_owned(),
-                ),
-                crate::state::ListFilter::All => {
-                    (Icon::MessageCircle, String::new(), String::new())
-                }
-            };
-            div()
-                .flex_1()
-                .flex()
-                .justify_center()
-                .pt_10()
-                .child(empty_state(glyph, title, text, Vec::new(), palette))
-                .into_any_element()
-        } else if total == 0 && filtered {
-            div()
-                .flex_1()
-                .flex()
-                .justify_center()
-                .pt_10()
-                .child(empty_state(
-                    Icon::LayoutGrid,
-                    "None of this space's rooms yet",
-                    "Browse the space's rooms with All rooms, and join the ones you want.",
-                    Vec::new(),
-                    palette,
-                ))
-                .into_any_element()
-        } else if total == 0 {
-            let loading = !matches!(account.connection, Connection::Online);
-            let actions = if loading {
-                Vec::new()
-            } else {
-                vec![
-                    button(
-                        "empty-start",
-                        match protocol {
-                            Protocol::Matrix => "Start a chat",
-                            Protocol::Xmpp => "Add a contact",
-                        },
-                        ButtonKind::Primary,
-                        palette,
-                        cx.listener(|this, _, window, cx| {
-                            this.toggle_add_box(AddBox::Contact, window, cx)
-                        }),
-                    )
-                    .into_any_element(),
-                    button(
-                        "empty-join",
-                        "Join a group chat",
-                        ButtonKind::Secondary,
-                        palette,
-                        cx.listener(|this, _, window, cx| {
-                            this.toggle_add_box(AddBox::Room, window, cx)
-                        }),
-                    )
-                    .into_any_element(),
-                ]
-            };
-            div()
-                .flex_1()
-                .flex()
-                .justify_center()
-                .pt_10()
-                .child(if loading {
-                    empty_state(
-                        Icon::Loader,
-                        "Loading conversations",
-                        "They show here as the server sends them.",
-                        actions,
-                        palette,
-                    )
-                } else {
-                    empty_state(
-                        Icon::MessageCircle,
-                        "No conversations yet",
-                        "Start one with someone, or join a group chat by its address.",
-                        actions,
-                        palette,
-                    )
-                })
-                .into_any_element()
-        } else {
-            let rows = shown.clone();
-            v_virtual_list(
-                entity,
-                "conversations",
-                sizes,
-                move |this, range, window, cx| {
-                    let palette = Palette::get(cx);
-                    // On a phone the list fills the screen on the background.
-                    let palette = Palette {
-                        sidebar: if narrow {
-                            palette.background
-                        } else {
-                            palette.sidebar
-                        },
-                        ..palette
-                    };
-                    let now = cx.background_executor().now();
-                    let still = cx.reduce_motion();
-                    if !still && this.reorder.borrow().running(now) {
-                        window.request_animation_frame();
-                    }
-                    range
-                        .filter_map(|ix| rows.get(ix).cloned())
-                        .map(|id| {
-                            let motion = (!still)
-                                .then(|| this.reorder.borrow().motion(&id, now))
-                                .flatten();
-                            this.render_conversation_row(&id, motion, &palette, cx)
-                        })
-                        .collect::<Vec<_>>()
-                },
-            )
-            .flex_1()
-            .into_any_element()
-        };
-
-        div()
-            .relative()
-            .flex()
-            .flex_col()
-            .h_full()
-            .when(narrow, |d| d.w_full())
-            .when(!narrow, |d| {
-                d.w(px(SIDEBAR_WIDTH))
-                    .flex_none()
-                    .border_r_1()
-                    .border_color(palette.border)
-            })
-            .bg(if narrow {
-                palette.background
-            } else {
-                palette.sidebar
-            })
-            // Header: account, actions and the list's filters.
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .p_3()
-                    .border_b_1()
-                    .border_color(palette.border)
-                    .child(header_row)
-                    .children(filter)
-                    .children(space_filter.filter(|_| chat.directory.is_none()))
-                    .children(list_filter)
-                    .children(security)
-                    .when(self.confirm_sign_out, |d| {
-                        d.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .p_3()
-                                .rounded(px(10.))
-                                .bg(palette.destructive.opacity(0.1))
-                                .child(div().t_small().text_color(palette.foreground).child(
-                                    format!(
-                                        "Sign out of {user_id}? This device forgets the \
-                                             account and its messages."
-                                    ),
-                                ))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .gap_2()
-                                        .child(
-                                            button(
-                                                "sign-out-cancel",
-                                                "Cancel",
-                                                ButtonKind::Secondary,
-                                                palette,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.confirm_sign_out = false;
-                                                    cx.notify();
-                                                }),
-                                            )
-                                            .flex_1(),
-                                        )
-                                        .child(
-                                            button(
-                                                "sign-out-confirm",
-                                                "Sign out",
-                                                ButtonKind::Danger,
-                                                palette,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.confirm_sign_out = false;
-                                                    this.shown.clear();
-                                                    this.timeline.reset(0);
-                                                    this.chat
-                                                        .update(cx, |chat, cx| chat.sign_out(cx));
-                                                }),
-                                            )
-                                            .flex_1(),
-                                        ),
-                                ),
-                        )
-                    })
-                    .when_some(self.add_box, |d, kind| {
-                        let (label, action) = match (kind, protocol) {
-                            (AddBox::Create, _) => {
-                                return d
-                                    .child(self.render_create_box(protocol, palette, window, cx));
-                            }
-                            (AddBox::Room, Protocol::Matrix) => ("Room ID or alias", "Join"),
-                            (AddBox::Room, Protocol::Xmpp) => ("Room address", "Join"),
-                            (AddBox::Contact, Protocol::Matrix) => ("User ID", "Chat"),
-                            (AddBox::Contact, Protocol::Xmpp) => ("Contact's address", "Add"),
-                        };
-                        let matrix = protocol == Protocol::Matrix;
-                        let extra = match kind {
-                            AddBox::Room if matrix => Some(
-                                div()
-                                    .flex()
-                                    .child(
-                                        action_chip(
-                                            "add-box-browse".into(),
-                                            "Browse public rooms",
-                                            Some(icon(Icon::BookOpen, 14., palette.foreground)),
-                                            palette,
-                                        )
-                                        .on_click(
-                                            cx.listener(|this, _, window, cx| {
-                                                this.open_directory(window, cx)
-                                            }),
-                                        ),
-                                    )
-                                    .into_any_element(),
-                            ),
-                            AddBox::Contact if matrix => self.render_user_matches(
-                                &self.contact_input,
-                                "contact-match",
-                                palette,
-                                cx,
-                                |this, member, window, cx| {
-                                    this.contact_input.update(cx, |input, cx| {
-                                        input.set_value(member.id.clone(), window, cx)
-                                    });
-                                    this.submit_add_box(window, cx);
-                                },
-                            ),
-                            _ => None,
-                        };
-                        let d = d.child(
-                            div()
-                                .flex()
-                                .items_end()
-                                .gap_2()
-                                .child(div().flex_1().child(text_field(
-                                    "add-box-field",
-                                    label,
-                                    self.add_box_input(kind),
-                                    palette,
-                                    window,
-                                    cx,
-                                )))
-                                .child(button(
-                                    "add-box-submit",
-                                    action,
-                                    ButtonKind::Primary,
-                                    palette,
-                                    cx.listener(|this, _, window, cx| {
-                                        this.submit_add_box(window, cx)
-                                    }),
-                                ))
-                                .child(icon_button_in(
-                                    "add-box-close",
-                                    Icon::X,
-                                    16.,
-                                    palette.muted_foreground,
-                                    "Close",
-                                    palette,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.add_box = None;
-                                        cx.notify();
-                                    }),
-                                )),
-                        );
-                        d.children(extra)
-                    }),
-            )
-            // Conversation list, or the rooms of a space to join.
-            .child(body)
-            .when(narrow && !space_rooms_open(chat), |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .right(px(16.))
-                        .bottom(px(16.))
-                        .child(with_tooltip(
-                            Button::new("new-chat-fab")
-                                .accessibility_label("New conversation")
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .size(px(56.))
-                                .rounded(px(18.))
-                                .bg(palette.primary)
-                                .shadow_lg()
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
-                                    this.toggle_menu(MenuKind::NewChat, event.position(), cx)
-                                }))
-                                .child(icon(Icon::SquarePen, 22., palette.primary_foreground)),
-                            "New conversation",
-                        )),
-                )
-            })
-            .into_any_element()
-    }
-
-    fn render_conversation_row(
-        &self,
-        id: &anemo_core::ConversationId,
-        motion: Option<crate::motion::RowMotion>,
-        palette: &Palette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let chat = self.chat.read(cx);
-        let Some(account) = chat.active() else {
-            return div().into_any_element();
-        };
-        let Some(conversation) = account.conversations.get(id) else {
-            return div().into_any_element();
-        };
-        let selected = chat.active_conversation.as_ref() == Some(&conversation.id);
-        let id = conversation.id.clone();
-        let hover = palette.accent;
-        let request = conversation.contact_request || conversation.invite.is_some();
-        let muted = conversation.notify == NotifyLevel::Off;
-        // Marked unread reads as unread, with a dot where the count goes.
-        let unread = conversation.looks_unread();
-        let counted = conversation.unread > 0;
-        let favourite = conversation.favourite;
-        let preview = if let Some(invite) = &conversation.invite {
-            match (conversation.kind, &invite.inviter) {
-                (ConversationKind::Direct, _) => "Wants to chat with you".to_owned(),
-                (ConversationKind::Group, Some(inviter)) => format!("{inviter} invited you"),
-                (ConversationKind::Group, None) => "You are invited".to_owned(),
-            }
-        } else if conversation.contact_request {
-            "Wants to add you as a contact".to_owned()
-        } else {
-            // One line, as the row has room for no more.
-            conversation
-                .last_message
-                .as_ref()
-                .map(|m| m.replace('\n', " "))
-                .unwrap_or_else(|| {
-                    match (&conversation.peer, conversation.kind) {
-                        // A Matrix room's own ID would mean nothing here.
-                        (Some(peer), _) => peer.user_id.clone(),
-                        (None, ConversationKind::Direct) if !conversation.id.0.starts_with('!') => {
-                            conversation.id.0.clone()
-                        }
-                        _ => "No messages yet".into(),
-                    }
-                })
-        };
-        let when = conversation.last_activity_ms.map(format_when);
-        // Words written here and not sent wait in the composer; the list says
-        // so, except for the open conversation, whose composer shows them.
-        let draft = (!selected && !request)
-            .then(|| {
-                chat.draft(&(account.id.clone(), conversation.id.clone(), None))
-                    .map(|d| d.trim().replace('\n', " "))
-            })
-            .flatten()
-            .filter(|d| !d.is_empty());
-        let mentioned = unread && conversation.mentions > 0;
-        // Requests open a review banner with the complete identity and consequences.
-        Button::new(gpui::ElementId::Name(
-            format!("conv-{}", conversation.id).into(),
-        ))
-        .accessibility_label(if request {
-            format!("Review request from {}. {preview}", conversation.name)
-        } else if mentioned {
-            format!("{}, mentioned you", conversation.name)
-        } else if unread && !counted {
-            format!("{}, marked unread", conversation.name)
-        } else {
-            conversation.name.clone()
-        })
-        .selected(selected)
-        .flex()
-        .flex_col()
-        .justify_center()
-        .gap_2()
-        .h(px(CONVERSATION_ROW))
-        .px_3()
-        .w_full()
-        .cursor_pointer()
-        .border_l(px(3.))
-        .border_color(if selected {
-            palette.brand
-        } else {
-            gpui::transparent_black()
-        })
-        .hover_fade(
-            if selected {
-                palette.brand_wash
-            } else {
-                gpui::transparent_black()
-            },
-            if selected { palette.brand_wash } else { hover },
-        )
-        .when_some(motion, |d, motion| {
-            d.relative().top(motion.offset).opacity(motion.opacity)
-        })
-        .on_click(cx.listener(move |this, _, _, cx| this.open_conversation(id.clone(), cx)))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .w_full()
-                .child(with_status_dot(
-                    avatar_or_image(
-                        account.avatar_image(conversation.avatar.as_deref()),
-                        &conversation.id.0,
-                        &conversation.name,
-                        40.,
-                        palette,
-                    ),
-                    40.,
-                    conversation.presence.map(|p| palette.presence(p)),
-                    palette.sidebar,
-                ))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .t_name()
-                                        .font_weight(if unread || selected {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .text_color(palette.foreground)
-                                        .child(conversation.name.clone()),
-                                )
-                                .when(request, |d| {
-                                    d.child(
-                                        div()
-                                            .flex_none()
-                                            .px_2()
-                                            .py(px(1.))
-                                            .rounded_full()
-                                            .bg(palette.brand_wash)
-                                            .t_meta()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(palette.brand)
-                                            .child(if conversation.invite.is_some() {
-                                                "Invite"
-                                            } else {
-                                                "Request"
-                                            }),
-                                    )
-                                })
-                                .when_some(when.filter(|_| !request), |d, when| {
-                                    d.child(
-                                        div()
-                                            .flex_none()
-                                            .t_meta()
-                                            .text_color(if unread && !muted {
-                                                palette.brand
-                                            } else {
-                                                palette.muted_foreground
-                                            })
-                                            .when(unread && !muted, |d| {
-                                                d.font_weight(FontWeight::SEMIBOLD)
-                                            })
-                                            .child(when),
-                                    )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(match draft {
-                                    Some(draft) => div()
-                                        .flex()
-                                        .gap_1()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .t_small()
-                                        .child(
-                                            div()
-                                                .flex_none()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(palette.destructive)
-                                                .child("Draft:"),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .truncate()
-                                                .text_color(palette.muted_foreground)
-                                                .child(draft),
-                                        ),
-                                    None => div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .t_small()
-                                        .text_color(if unread {
-                                            palette.foreground
-                                        } else {
-                                            palette.muted_foreground
-                                        })
-                                        .child(preview),
-                                })
-                                .when(favourite, |d| {
-                                    d.child(icon(Icon::Star, 14., palette.muted_foreground))
-                                })
-                                .when(muted, |d| {
-                                    d.child(icon(Icon::BellOff, 14., palette.muted_foreground))
-                                })
-                                // A mention stands out even in a busy room.
-                                .when(mentioned, |d| {
-                                    d.child(
-                                        div()
-                                            .flex()
-                                            .flex_none()
-                                            .items_center()
-                                            .justify_center()
-                                            .size(px(20.))
-                                            .rounded_full()
-                                            .bg(palette.mention)
-                                            .child(icon(Icon::AtSign, 12., palette.brand)),
-                                    )
-                                })
-                                .when(unread && !counted, |d| {
-                                    d.child(
-                                        div()
-                                            .flex_none()
-                                            .size(px(10.))
-                                            .mx(px(5.))
-                                            .rounded_full()
-                                            .bg(if muted {
-                                                palette.muted_foreground.opacity(0.35)
-                                            } else {
-                                                palette.primary
-                                            }),
-                                    )
-                                })
-                                .when(counted, |d| {
-                                    d.child(badge(
-                                        conversation.unread.min(999).to_string(),
-                                        if muted {
-                                            palette.muted_foreground.opacity(0.35)
-                                        } else {
-                                            palette.primary
-                                        },
-                                        if muted {
-                                            palette.foreground
-                                        } else {
-                                            palette.primary_foreground
-                                        },
-                                    ))
-                                }),
-                        ),
-                ),
-        )
-        .into_any_element()
     }
 
     /// Under a one-to-one chat's header: the contact's request to add the
@@ -3064,7 +2149,7 @@ impl AnemoApp {
                         div()
                             .flex_1()
                             .t_small()
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(palette.foreground)
                             .child("Notifications"),
                     )
@@ -3597,7 +2682,7 @@ impl AnemoApp {
                     .with_animation(
                         gpui::ElementId::Name(format!("info-open-{}", conversation.id).into()),
                         gpui::Animation::new(Duration::from_millis(220))
-                            .with_easing(gpui::ease_out_quint()),
+                            .with_easing(crate::motion::ease_out),
                         |d, t| d.opacity(0.4 + 0.6 * t).left(px(48. * (1. - t))),
                     )
                     .into_any_element();
@@ -3612,7 +2697,7 @@ impl AnemoApp {
                 .with_animation(
                     gpui::ElementId::Name(format!("info-open-{}", conversation.id).into()),
                     gpui::Animation::new(Duration::from_millis(200))
-                        .with_easing(gpui::ease_out_quint()),
+                        .with_easing(crate::motion::ease_out),
                     |d, t| d.opacity(t).left(px(24. * (1. - t))),
                 );
             let pane = self.render_chat_column(
@@ -3658,15 +2743,39 @@ impl AnemoApp {
                 .with_animation(
                     gpui::ElementId::Name(format!("chat-open-{}", conversation.id).into()),
                     gpui::Animation::new(Duration::from_millis(220))
-                        .with_easing(gpui::ease_out_quint()),
+                        .with_easing(crate::motion::ease_out),
                     |d, t| d.opacity(0.4 + 0.6 * t).left(px(48. * (1. - t))),
                 )
                 .into_any_element();
         }
+        let members = self
+            .members_shown(f32::from(window.viewport_size().width), cx)
+            .then(|| self.render_members(palette, window, cx));
         switch_fade(
             &conversation.id,
-            div().flex().flex_1().min_w_0().h_full().child(pane),
+            div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .child(pane)
+                .children(members),
         )
+    }
+
+    /// Whether the member list shows beside the open conversation, in a
+    /// window `width` wide.
+    fn members_shown(&self, width: f32, cx: &gpui::App) -> bool {
+        if width < MEMBERS_LAYOUT || !self.show_members || self.show_details {
+            return false;
+        }
+        let chat = self.chat.read(cx);
+        chat.thread.is_none()
+            && chat
+                .active()
+                .zip(chat.active_conversation.as_ref())
+                .and_then(|(account, id)| account.conversations.get(id))
+                .is_some_and(|c| c.kind == ConversationKind::Group && c.invite.is_none())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3788,7 +2897,7 @@ impl AnemoApp {
                         .py_1()
                         .rounded(px(6.))
                         .cursor_pointer()
-                        .hover_fade(gpui::transparent_black(), palette.muted)
+                        .hover_fade(gpui::transparent_black(), palette.fill_hover)
                         .child(avatar(&member.id, &member.name, 24., palette))
                         .child(
                             div()
@@ -3815,93 +2924,69 @@ impl AnemoApp {
                         }))
                 }))
         });
-        let reply_bar = self.replying_to.as_ref().map(|(_, preview)| {
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .pl_3()
-                .border_l_2()
-                .border_color(palette.primary)
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_w_0()
-                        .text_xs()
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(palette.foreground)
-                                .child(format!("Replying to {}", preview.sender_name)),
-                        )
-                        .child(
-                            selectable("reply-preview", preview.body.clone())
-                                .truncate()
-                                .text_color(palette.muted_foreground),
-                        ),
-                )
-                .child(icon_button_in(
-                    "cancel-reply",
-                    Icon::X,
-                    16.,
-                    palette.muted_foreground,
-                    "Cancel reply",
-                    palette,
-                    cx.listener(|this, _, _, cx| {
-                        this.replying_to = None;
-                        cx.notify();
-                    }),
-                ))
-        });
-
-        let edit_bar = self.editing.as_ref().map(|_| {
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .pl_3()
-                .border_l_2()
-                .border_color(palette.primary)
-                .child(icon(Icon::Pencil, 14., palette.primary))
-                .child(
-                    div()
-                        .flex_1()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette.foreground)
-                        .child("Editing message"),
-                )
-                .child(icon_button_in(
-                    "cancel-edit",
-                    Icon::X,
-                    16.,
-                    palette.muted_foreground,
-                    "Cancel editing",
-                    palette,
-                    cx.listener(|this, _, window, cx| this.cancel_editing(window, cx)),
-                ))
-        });
-
-        let title_hover = palette.accent;
         let changed = conversation
             .peer
             .as_ref()
             .is_some_and(|p| p.trust == IdentityTrust::Changed);
+        let clickable = invited.is_none() && !in_thread;
+        let title = if in_thread {
+            "Thread".to_owned()
+        } else {
+            conversation.name.clone()
+        };
+        let subtitle = if in_thread {
+            conversation.name.clone()
+        } else {
+            subtitle
+        };
+        let lead = if group || in_thread {
+            icon(
+                if in_thread {
+                    Icon::MessagesSquare
+                } else if conversation.encrypted {
+                    Icon::LockKeyhole
+                } else {
+                    Icon::Hash
+                },
+                20.,
+                palette.faint,
+            )
+            .into_any_element()
+        } else {
+            with_status_dot(
+                avatar_or_image(
+                    header_image,
+                    &conversation.id.0,
+                    &conversation.name,
+                    24.,
+                    palette,
+                ),
+                24.,
+                conversation.presence.map(|p| palette.presence(p)),
+                palette.background,
+            )
+            .into_any_element()
+        };
+        let members_toggle = group
+            && !in_thread
+            && invited.is_none()
+            && !self.show_details
+            && f32::from(window.viewport_size().width) >= MEMBERS_LAYOUT;
         let header = div()
             .flex()
             .items_center()
             .gap_1()
-            .h(px(60.))
+            .h(px(sidebar::HEADER_HEIGHT))
             .px_2()
             .flex_none()
             .border_b_1()
             .border_color(palette.border)
             .when(narrow || in_thread, |d| {
-                d.child(icon_button(
+                d.child(icon_button_in(
                     "back",
                     Icon::ArrowLeft,
+                    18.,
+                    palette.muted_foreground,
                     if in_thread {
                         "Back to the conversation"
                     } else {
@@ -3915,8 +3000,8 @@ impl AnemoApp {
                 Button::new("chat-title")
                     .hover_fade(
                         gpui::transparent_black(),
-                        if invited.is_none() && !in_thread {
-                            title_hover
+                        if clickable {
+                            palette.fill_hover
                         } else {
                             gpui::transparent_black()
                         },
@@ -3924,65 +3009,65 @@ impl AnemoApp {
                     .accessibility_label(format!("{}: details", conversation.name))
                     .flex()
                     .items_center()
-                    .gap_3()
-                    .flex_1()
+                    .justify_start()
+                    .gap_2()
                     .min_w_0()
-                    .h(px(48.))
+                    .flex_shrink_0()
+                    .when(!narrow, |d| d.max_w(relative(0.5)))
+                    .h(px(36.))
                     .px_2()
-                    .rounded(px(10.))
-                    .when(invited.is_none() && !in_thread, |d| {
+                    .rounded(px(6.))
+                    .when(narrow, |d| d.flex_1())
+                    .when(clickable, |d| {
                         d.cursor_pointer().on_click(
                             cx.listener(|this, _, window, cx| this.toggle_details(window, cx)),
                         )
                     })
-                    .child(with_status_dot(
-                        avatar_or_image(
-                            header_image,
-                            &conversation.id.0,
-                            &conversation.name,
-                            36.,
-                            palette,
-                        ),
-                        36.,
-                        conversation
-                            .presence
-                            .filter(|_| conversation.kind == ConversationKind::Direct)
-                            .map(|p| palette.presence(p)),
-                        palette.background,
-                    ))
+                    .child(lead)
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .flex_1()
                             .min_w_0()
                             .child(
                                 div()
                                     .truncate()
-                                    .t_name()
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .t_title()
                                     .text_color(palette.foreground)
-                                    .child(if in_thread {
-                                        "Thread".to_owned()
-                                    } else {
-                                        conversation.name.clone()
-                                    }),
+                                    .child(title),
                             )
-                            .when(in_thread || !subtitle.is_empty(), |d| {
+                            .when(narrow && !subtitle.is_empty(), |d| {
                                 d.child(
                                     div()
                                         .truncate()
                                         .t_meta()
                                         .text_color(palette.muted_foreground)
-                                        .child(if in_thread {
-                                            conversation.name.clone()
-                                        } else {
-                                            subtitle.clone()
-                                        }),
+                                        .child(subtitle.clone()),
                                 )
                             }),
                     ),
             )
+            .when(!narrow, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .flex_1()
+                        .min_w_0()
+                        .when(!subtitle.is_empty(), |d| {
+                            d.child(div().flex_none().w(px(1.)).h(px(20.)).bg(palette.border))
+                                .child(
+                                    selectable("chat-subtitle", subtitle.clone())
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .t_small()
+                                        .text_color(palette.muted_foreground),
+                                )
+                        }),
+                )
+            })
             .when(changed, |d| {
                 d.child(icon_button_in(
                     "identity",
@@ -3995,17 +3080,6 @@ impl AnemoApp {
                         this.show_security = !this.show_security;
                         cx.notify();
                     }),
-                ))
-            })
-            .when(!in_thread && invited.is_none(), |d| {
-                d.child(icon_button_in(
-                    "search",
-                    Icon::Search,
-                    18.,
-                    palette.muted_foreground,
-                    "Search this conversation",
-                    palette,
-                    cx.listener(|this, _, window, cx| this.open_search(window, cx)),
                 ))
             })
             .when(
@@ -4031,6 +3105,55 @@ impl AnemoApp {
                     ))
                 },
             )
+            .when(members_toggle, |d| {
+                let on = self.show_members;
+                d.child(
+                    icon_button_in(
+                        "members",
+                        Icon::Users,
+                        18.,
+                        if on {
+                            palette.foreground
+                        } else {
+                            palette.muted_foreground
+                        },
+                        if on {
+                            "Hide the member list"
+                        } else {
+                            "Show the member list"
+                        },
+                        palette,
+                        cx.listener(|this, _, _, cx| {
+                            this.show_members = !this.show_members;
+                            this.load_members(cx);
+                            cx.notify();
+                        }),
+                    )
+                    .colors(
+                        if on {
+                            palette.fill_selected
+                        } else {
+                            gpui::transparent_black()
+                        },
+                        if on {
+                            palette.fill_selected
+                        } else {
+                            palette.fill_hover
+                        },
+                    ),
+                )
+            })
+            .when(!in_thread && invited.is_none(), |d| {
+                d.child(icon_button_in(
+                    "search",
+                    Icon::Search,
+                    18.,
+                    palette.muted_foreground,
+                    "Search this conversation",
+                    palette,
+                    cx.listener(|this, _, window, cx| this.open_search(window, cx)),
+                ))
+            })
             .when(invited.is_none() && !in_thread, |d| {
                 d.child(icon_button_in(
                     "room-menu",
@@ -4055,7 +3178,6 @@ impl AnemoApp {
                     cx.processor(|this, ix: usize, _window, cx| this.render_message(ix, cx)),
                 )
                 .size_full()
-                .px_3()
                 // Space between the newest message and the composer.
                 .pb_4(),
             )
@@ -4078,10 +3200,10 @@ impl AnemoApp {
                                 .px_3()
                                 .py_1()
                                 .rounded_full()
-                                .bg(palette.surface)
+                                .bg(palette.elevated)
                                 .border_1()
                                 .border_color(palette.border)
-                                .shadow_md()
+                                .shadow(palette.popover_shadow())
                                 .t_meta()
                                 .text_color(palette.muted_foreground)
                                 .child(icon(Icon::Loader, 12., palette.muted_foreground))
@@ -4153,12 +3275,12 @@ impl AnemoApp {
                                         cx.notify();
                                     }),
                                 )
-                                .size(px(40.))
-                                .rounded_full()
-                                .colors(palette.surface, palette.accent)
+                                .size(px(36.))
+                                .rounded(px(10.))
+                                .colors(palette.elevated, palette.fill_selected)
                                 .border_1()
                                 .border_color(palette.border)
-                                .shadow_md(),
+                                .shadow(palette.popover_shadow()),
                             )
                             .when(missed > 0, |d| {
                                 d.child(div().absolute().top(px(-6.)).right(px(-4.)).child(badge(
@@ -4172,13 +3294,13 @@ impl AnemoApp {
             })
             .when_some(emoji_shown, |d, shown| {
                 let closing = self.emoji.is_none();
-                let scrim = if palette.dark { 0.4 } else { 0.12 };
+                let scrim = palette.scrim;
                 d.child(
                     div()
                         .id("emoji-scrim")
                         .absolute()
                         .inset_0()
-                        .bg(gpui::black().opacity(scrim * shown))
+                        .bg(scrim.opacity(scrim.a * shown * 0.5))
                         .when(!closing, |d| {
                             d.occlude().on_mouse_down(
                                 gpui::MouseButton::Left,
@@ -4192,149 +3314,224 @@ impl AnemoApp {
                 .child(self.render_emoji_picker(palette, shown, window, cx))
             });
 
-        let typing_row = typing.map(|typing| {
-            centered(
-                div()
-                    .w_full()
-                    .max_w(px(TIMELINE_MAX_WIDTH))
-                    .child(self.render_typing(typing, palette, cx)),
-            )
-        });
+        let typing_row = typing.map(|typing| self.render_typing(typing, palette, cx));
 
         let composer = invited.is_none().then(|| {
             let editable_last = self.last_editable(cx);
-            let column = div()
+            let focused = self
+                .composer
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window);
+            let input_row = if self.media.recording() {
+                self.render_recording(palette, cx)
+            } else {
+                div()
+                    .flex()
+                    .items_end()
+                    .gap_1()
+                    .px_1()
+                    .py(px(4.))
+                    .child(icon_button_in(
+                        "attach",
+                        Icon::CirclePlus,
+                        20.,
+                        palette.muted_foreground,
+                        "Send a file",
+                        palette,
+                        cx.listener(|this, _, _, cx| this.attach(cx)),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h(px(32.))
+                            .items_center()
+                            // A file or picture on the clipboard is sent
+                            // rather than pasted as text.
+                            .capture_action(cx.listener(
+                                |this, _: &gpui_base::input::Paste, _, cx| {
+                                    if this.paste_attachment(cx) {
+                                        cx.stop_propagation();
+                                    }
+                                },
+                            ))
+                            // Up in an empty composer edits the last
+                            // message the user sent.
+                            .capture_key_down(cx.listener(
+                                move |this, event: &gpui::KeyDownEvent, window, cx| {
+                                    let k = &event.keystroke;
+                                    if k.key == "up"
+                                        && !k.modifiers.modified()
+                                        && this.editing.is_none()
+                                        && this.composer.read(cx).value().is_empty()
+                                        && let Some(message) = editable_last.clone()
+                                    {
+                                        this.start_editing(&message, window, cx);
+                                        cx.stop_propagation();
+                                    }
+                                },
+                            ))
+                            .child(composer_field(&self.composer, palette, window, cx)),
+                    )
+                    .child(icon_button_in(
+                        "composer-emoji",
+                        Icon::FaceSlightlySmiling,
+                        20.,
+                        palette.muted_foreground,
+                        "Emoji",
+                        palette,
+                        cx.listener(|this, _, window, cx| {
+                            this.toggle_emoji(emoji::EmojiTarget::Composer, window, cx)
+                        }),
+                    ))
+                    .child(if voice {
+                        icon_button_in(
+                            "record",
+                            Icon::Mic,
+                            20.,
+                            palette.muted_foreground,
+                            "Record a voice message",
+                            palette,
+                            cx.listener(|this, _, _, cx| this.start_recording(cx)),
+                        )
+                    } else if written {
+                        icon_button_in(
+                            "send",
+                            Icon::SendHorizontal,
+                            18.,
+                            palette.primary_foreground,
+                            "Send",
+                            palette,
+                            cx.listener(|this, _, window, cx| this.send(window, cx)),
+                        )
+                        .colors(palette.primary, send_hover)
+                        .press(palette.primary_pressed)
+                    } else {
+                        // Nothing to send yet: the button rests.
+                        icon_button_in(
+                            "send",
+                            Icon::SendHorizontal,
+                            18.,
+                            palette.disabled,
+                            "Write a message to send",
+                            palette,
+                            |_, _, _| {},
+                        )
+                        .cursor_default()
+                        .disabled(true)
+                    })
+                    .into_any_element()
+            };
+            let strip = |glyph: Icon, label: String, detail: Option<AnyElement>, close| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .pl_3()
+                    .pr_1()
+                    .h(px(36.))
+                    .border_b_1()
+                    .border_color(palette.border)
+                    .child(icon(glyph, 14., palette.muted_foreground))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .flex_1()
+                            .min_w_0()
+                            .t_small()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_color(palette.muted_foreground)
+                                    .child(label),
+                            )
+                            .children(detail),
+                    )
+                    .child(close)
+            };
+            let reply_strip = self.replying_to.as_ref().map(|(_, preview)| {
+                strip(
+                    Icon::Reply,
+                    format!("Replying to {}", preview.sender_name),
+                    Some(
+                        selectable("reply-preview", preview.body.clone())
+                            .min_w_0()
+                            .truncate()
+                            .text_color(palette.faint)
+                            .into_any_element(),
+                    ),
+                    icon_button_in(
+                        "cancel-reply",
+                        Icon::X,
+                        16.,
+                        palette.muted_foreground,
+                        "Cancel reply",
+                        palette,
+                        cx.listener(|this, _, _, cx| {
+                            this.replying_to = None;
+                            cx.notify();
+                        }),
+                    )
+                    .size(px(28.)),
+                )
+            });
+            let edit_strip = self.editing.as_ref().map(|_| {
+                strip(
+                    Icon::Pencil,
+                    "Editing your message".to_owned(),
+                    None,
+                    icon_button_in(
+                        "cancel-edit",
+                        Icon::X,
+                        16.,
+                        palette.muted_foreground,
+                        "Cancel editing",
+                        palette,
+                        cx.listener(|this, _, window, cx| this.cancel_editing(window, cx)),
+                    )
+                    .size(px(28.)),
+                )
+            });
+            let mention_list = mention_list.map(|list| {
+                div()
+                    .p_1()
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.elevated)
+                    .shadow(palette.popover_shadow())
+                    .child(list)
+            });
+            div()
                 .flex()
                 .flex_col()
                 .gap_2()
-                .w_full()
-                .max_w(px(TIMELINE_MAX_WIDTH))
+                .flex_none()
+                .px_4()
+                .pt_1()
+                .pb(px(16. + keyboard))
                 .children(mention_list)
-                .children(reply_bar)
-                .children(edit_bar)
-                .child(if self.media.recording() {
-                    self.render_recording(palette, cx)
-                } else {
+                .child(
                     div()
                         .flex()
-                        .items_end()
-                        .gap_2()
-                        .child(
-                            icon_button_in(
-                                "attach",
-                                Icon::Paperclip,
-                                18.,
-                                palette.muted_foreground,
-                                "Send a file",
-                                palette,
-                                cx.listener(|this, _, _, cx| this.attach(cx)),
-                            )
-                            .size(px(40.))
-                            .rounded_full(),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_1()
-                                .min_w_0()
-                                // A file or picture on the clipboard is sent
-                                // rather than pasted as text.
-                                .capture_action(cx.listener(
-                                    |this, _: &gpui_base::input::Paste, _, cx| {
-                                        if this.paste_attachment(cx) {
-                                            cx.stop_propagation();
-                                        }
-                                    },
-                                ))
-                                // Up in an empty composer edits the last
-                                // message the user sent.
-                                .capture_key_down(cx.listener(
-                                    move |this, event: &gpui::KeyDownEvent, window, cx| {
-                                        let k = &event.keystroke;
-                                        if k.key == "up"
-                                            && !k.modifiers.modified()
-                                            && this.editing.is_none()
-                                            && this.composer.read(cx).value().is_empty()
-                                            && let Some(message) = editable_last.clone()
-                                        {
-                                            this.start_editing(&message, window, cx);
-                                            cx.stop_propagation();
-                                        }
-                                    },
-                                ))
-                                .child(composer_field(&self.composer, palette, window, cx)),
-                        )
-                        .child(
-                            icon_button_in(
-                                "composer-emoji",
-                                Icon::FaceSlightlySmiling,
-                                18.,
-                                palette.muted_foreground,
-                                "Emoji",
-                                palette,
-                                cx.listener(|this, _, window, cx| {
-                                    this.toggle_emoji(emoji::EmojiTarget::Composer, window, cx)
-                                }),
-                            )
-                            .size(px(40.))
-                            .rounded_full(),
-                        )
-                        .child(if voice {
-                            icon_button_in(
-                                "record",
-                                Icon::Mic,
-                                18.,
-                                palette.primary_foreground,
-                                "Record a voice message",
-                                palette,
-                                cx.listener(|this, _, _, cx| this.start_recording(cx)),
-                            )
-                            .size(px(40.))
-                            .rounded_full()
-                            .colors(palette.primary, send_hover)
-                            .press(palette.primary_pressed)
-                        } else if written {
-                            icon_button_in(
-                                "send",
-                                Icon::Send,
-                                18.,
-                                palette.primary_foreground,
-                                "Send",
-                                palette,
-                                cx.listener(|this, _, window, cx| this.send(window, cx)),
-                            )
-                            .size(px(40.))
-                            .rounded_full()
-                            .colors(palette.primary, send_hover)
-                            .press(palette.primary_pressed)
+                        .flex_col()
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(if focused {
+                            palette.border_strong
                         } else {
-                            // Nothing to send yet: the button rests.
-                            icon_button_in(
-                                "send",
-                                Icon::Send,
-                                18.,
-                                palette.muted_foreground,
-                                "Write a message to send",
-                                palette,
-                                |_, _, _| {},
-                            )
-                            .size(px(40.))
-                            .rounded_full()
-                            .bg(palette.muted)
-                            .cursor_default()
-                            .disabled(true)
+                            palette.border
                         })
-                        .into_any_element()
-                });
-            div()
-                .flex()
-                .justify_center()
-                .p_3()
-                .pb(px(12. + keyboard))
-                .flex_none()
-                .border_t_1()
-                .border_color(palette.border)
-                .child(column)
+                        .bg(palette.field)
+                        .overflow_hidden()
+                        .children(reply_strip)
+                        .children(edit_strip)
+                        .child(input_row),
+                )
         });
 
         let accepts_files = invited.is_none();
@@ -4419,7 +3616,7 @@ impl AnemoApp {
         let still = cx.reduce_motion();
         let dots = (0..3u32).map(|i| {
             let dot = div()
-                .size(px(6.))
+                .size(px(5.))
                 .rounded_full()
                 .bg(palette.muted_foreground);
             if still {
@@ -4448,18 +3645,8 @@ impl AnemoApp {
             .items_center()
             .gap_2()
             .px_4()
-            .pb_2()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .px_3()
-                    .h(px(26.))
-                    .rounded_full()
-                    .bg(palette.bubble())
-                    .children(dots),
-            )
+            .h(px(22.))
+            .child(div().flex().items_center().gap(px(3.)).children(dots))
             .child(
                 div()
                     .truncate()
@@ -4513,7 +3700,7 @@ impl AnemoApp {
                                 div()
                                     .flex_1()
                                     .truncate()
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .font_weight(FontWeight::MEDIUM)
                                     .child(entry.sender.clone()),
                             )
                             .child(
@@ -4566,7 +3753,7 @@ impl AnemoApp {
                         palette,
                         cx.listener(|this, _, window, cx| this.back(window, cx)),
                     ))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Threads"))
+                    .child(div().font_weight(FontWeight::MEDIUM).child("Threads"))
                     .child(
                         div()
                             .truncate()
@@ -4636,40 +3823,24 @@ impl AnemoApp {
                 && message.timestamp_ms - p.timestamp_ms < GROUP_WINDOW_MS
         });
         let new_day = previous.is_none_or(|p| day(p.timestamp_ms) != day(message.timestamp_ms));
-        let own = message.own;
-        // A sticker shows on its own, without a bubble.
-        let sticker = message.attachment.as_ref().is_some_and(|a| a.sticker);
-        let (bubble_bg, bubble_fg) = if sticker {
-            (gpui::transparent_black(), palette.foreground)
-        } else if own {
-            (palette.bubble_own, palette.foreground)
-        } else {
-            (palette.bubble(), palette.foreground)
-        };
-        // In group chats, others' messages show who sent them by picture.
-        let (group, encrypted_room, own_verified, account_id, sender_image) = {
+        let marker = self.unread_marker.as_ref() == Some(&message.id);
+        // A message starts a group with its sender's picture and name.
+        let first = !continued || new_day || marker || message.reply_to.is_some();
+        let fg = palette.foreground;
+        let (encrypted_room, own_verified, account_id, sender_image) = {
             let chat = self.chat.read(cx);
             let account = chat.active();
             let conversation = account
                 .zip(chat.active_conversation.as_ref())
                 .and_then(|(a, id)| a.conversations.get(id));
-            let group = conversation.is_some_and(|c| c.kind == ConversationKind::Group);
             let encrypted = conversation.is_some_and(|c| c.encrypted);
             let verified = account
                 .and_then(|a| a.encryption)
                 .is_none_or(|e| e.device == DeviceTrust::Verified);
             let image = account.and_then(|a| a.avatar_image(message.sender_avatar.as_deref()));
-            (
-                group,
-                encrypted,
-                verified,
-                account.map(|a| a.id.clone()),
-                image,
-            )
+            (encrypted, verified, account.map(|a| a.id.clone()), image)
         };
         let undecryptable = message.kind == MessageKind::Undecryptable;
-        let first = !continued || new_day;
-        let indent = group && !own;
         let italic = matches!(
             message.kind,
             MessageKind::Undecryptable | MessageKind::Redacted | MessageKind::Unsupported
@@ -4679,22 +3850,17 @@ impl AnemoApp {
             _ => message.body.clone(),
         };
         let rich = self.message_rich(message, cx);
-        let mut meta = format_time(message.timestamp_ms);
-        if message.edited {
-            meta.push_str(" · edited");
-        }
+        // What follows the text: edited, sending or failed, and the ticks.
         let receipt = match message.state {
-            MessageState::Sending => {
-                meta.push_str(" · sending");
-                None
-            }
-            MessageState::Failed => {
-                meta.push_str(" · failed");
-                None
-            }
-            MessageState::Sent => own.then(|| icon(Icon::Check, 12., bubble_fg)),
-            MessageState::Delivered => Some(icon(Icon::CheckCheck, 12., bubble_fg)),
+            MessageState::Sent if message.own => Some(icon(Icon::Check, 12., palette.faint)),
+            MessageState::Delivered => Some(icon(Icon::CheckCheck, 12., palette.faint)),
             MessageState::Read => Some(icon(Icon::CheckCheck, 12., palette.read_receipt())),
+            _ => None,
+        };
+        let state_note = match message.state {
+            MessageState::Sending => Some(("Sending…", palette.faint)),
+            MessageState::Failed => Some(("Not sent", palette.destructive)),
+            _ => None,
         };
         let features = self
             .chat
@@ -4722,32 +3888,42 @@ impl AnemoApp {
         let poll = message
             .poll
             .as_ref()
-            .map(|poll| self.render_poll(message, poll, bubble_fg, &palette, cx));
-        let link = self.render_link_preview(message, bubble_fg, &palette, cx);
+            .map(|poll| self.render_poll(message, poll, fg, &palette, cx));
+        let link = self.render_link_preview(message, &palette, cx);
+        // The message replied to, on a line above the sender's name.
         let reply = message.reply_to.clone().map(|reply| {
             div()
                 .flex()
-                .flex_col()
-                .mb_1()
-                .pl_2()
-                .border_l_2()
-                .border_color(bubble_fg.opacity(0.5))
-                .t_meta()
-                .opacity(0.85)
+                .items_center()
+                .gap_1()
+                .min_w_0()
+                .t_small()
+                .child(icon(Icon::CornerUpRight, 14., palette.faint))
                 .when(!reply.sender_name.is_empty(), |d| {
                     d.child(
                         div()
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .flex_none()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette.muted_foreground)
                             .child(reply.sender_name),
                     )
                 })
-                .child(selectable("quote", reply.body).line_clamp(2))
+                .child(
+                    selectable("quote", reply.body.replace('\n', " "))
+                        .min_w_0()
+                        .truncate()
+                        .text_color(palette.faint),
+                )
         });
         let message_id = message.id.clone();
-        let attachment = message
-            .attachment
-            .as_ref()
-            .map(|a| self.render_attachment(message, a, bubble_fg, &palette, cx));
+        // Attachments keep their own width rather than the row's.
+        let attachment = message.attachment.as_ref().map(|a| {
+            div()
+                .flex()
+                .w_full()
+                .max_w(px(480.))
+                .child(self.render_attachment(message, a, fg, &palette, cx))
+        });
         let show_body =
             poll.is_none() && !undecryptable && (!body.is_empty() || message.attachment.is_none());
         // A message that could not be read says why, and what may help.
@@ -4758,8 +3934,9 @@ impl AnemoApp {
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(icon(Icon::LockKeyhole, 14., bubble_fg))
-                .child(div().min_w_0().t_small().child("Couldn’t decrypt this message."));
+                .text_color(palette.muted_foreground)
+                .child(icon(Icon::LockKeyhole, 14., palette.muted_foreground))
+                .child(div().min_w_0().t_body().italic().child("Couldn’t decrypt this message."));
 
             let status = if own_verified {
                 let label = if expanded { "Hide decryption help" } else { "Show decryption help" };
@@ -4768,11 +3945,11 @@ impl AnemoApp {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .min_h(target_size(36.))
+                    .min_h(target_size(28.))
                     .cursor_pointer()
                     .rounded(px(6.))
                     .child(status)
-                    .child(icon(if expanded { Icon::ChevronUp } else { Icon::ChevronDown }, 16., bubble_fg))
+                    .child(icon(if expanded { Icon::ChevronUp } else { Icon::ChevronDown }, 16., palette.muted_foreground))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle_decryption_help(&id, cx);
                         cx.stop_propagation();
@@ -4784,11 +3961,12 @@ impl AnemoApp {
             div()
                 .flex()
                 .flex_col()
+                .items_start()
                 .gap_2()
-                .max_w(px(320.))
+                .max_w(px(420.))
                 .child(status)
                 .when(expanded && own_verified, |d| {
-                    d.child(div().t_small().child(
+                    d.child(div().t_small().text_color(palette.muted_foreground).child(
                         "The key may still arrive. If the message stays locked, ask the sender to send it again."
                     ))
                 })
@@ -4820,12 +3998,35 @@ impl AnemoApp {
                 message.kind,
                 MessageKind::Redacted | MessageKind::Undecryptable
             );
-        // Short text puts its time beside the words, as other chat apps do;
-        // anything taller puts it below.
-        let inline_meta = show_body
+        let tail = (message.edited || state_note.is_some() || receipt.is_some() || in_clear)
+            .then(|| {
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_1()
+                    .h(px(20.))
+                    .t_meta()
+                    .text_color(palette.faint)
+                    .when(in_clear, |d| {
+                        d.child(
+                            div()
+                                .id(gpui::ElementId::Name(format!("clear-{}", message.id).into()))
+                                .child(icon(Icon::LockOpen, 12., palette.faint))
+                                .map(|d| with_tooltip(d, "Not encrypted")),
+                        )
+                    })
+                    .when(message.edited, |d| d.child("(edited)"))
+                    .when_some(state_note, |d, (note, color)| {
+                        d.child(div().text_color(color).child(note))
+                    })
+                    .children(receipt)
+            });
+        // Short text puts the edit mark and ticks right after its words;
+        // anything taller puts them below.
+        let inline_tail = show_body
             && message.attachment.is_none()
             && link.is_none()
-            && reply.is_none()
             && matches!(rich.blocks.as_slice(), [b] if b.kind == anemo_core::markup::BlockKind::Paragraph);
         let on_link: crate::rich::LinkHandler = {
             let app = cx.entity().downgrade();
@@ -4835,215 +4036,225 @@ impl AnemoApp {
                     .ok();
             })
         };
-        let avatar_slot = indent.then(|| {
-            if first {
-                avatar_or_image(
+        let gutter = if self.compact { 28. } else { 40. };
+        let group = SharedString::from(format!("msg-row-{}", message.id));
+        let time = format_time(message.timestamp_ms);
+        // A picture by the first message, the time on hover by the rest.
+        let lead = if first {
+            div()
+                .flex_none()
+                .w(px(gutter))
+                .pt(px(2.))
+                .child(avatar_or_image(
                     sender_image,
                     &message.sender_id,
                     &message.sender_name,
-                    28.,
+                    gutter,
                     &palette,
+                ))
+                .into_any_element()
+        } else {
+            let faint = palette.faint;
+            div()
+                .flex_none()
+                .w(px(gutter))
+                .h(px(20.))
+                .flex()
+                .items_center()
+                .justify_end()
+                .t_meta()
+                .text_color(gpui::transparent_black())
+                .group_hover(group.clone(), move |s| s.text_color(faint))
+                .when(selected, |d| d.text_color(faint))
+                .child(time.clone())
+                .into_any_element()
+        };
+        let header = first.then(|| {
+            div()
+                .flex()
+                .items_baseline()
+                .gap_2()
+                .min_w_0()
+                .child(
+                    selectable(
+                        gpui::ElementId::Name(format!("sender-{}", message.id).into()),
+                        message.sender_name.clone(),
+                    )
+                    .min_w_0()
+                    .truncate()
+                    .t_name()
+                    .line_height(px(20.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette.sender(&message.sender_id)),
                 )
-            } else {
-                div().w(px(28.)).flex_none().into_any_element()
-            }
+                .child(
+                    div()
+                        .flex_none()
+                        .t_meta()
+                        .text_color(palette.faint)
+                        .child(time.clone()),
+                )
         });
-
+        // Without `min_w_0` a flex item is at least as wide as its longest
+        // line, so the text never wraps and runs out of the row.
+        let colors = crate::rich::RichColors {
+            text: if italic || message.kind == MessageKind::Notice {
+                palette.muted_foreground
+            } else {
+                fg
+            },
+            link: palette.brand,
+            code: palette.muted,
+        };
+        // Focus lets Copy reach the selection even when the composer has
+        // its own (see `selectable`).
+        let text = div()
+            .id("body")
+            .when(cfg!(not(target_os = "android")), |d| d.focusable())
+            .min_w_0()
+            .t_body()
+            .when(message.state == MessageState::Sending, |d| d.opacity(0.6))
+            .child(crate::rich::render(
+                &rich,
+                colors,
+                gpui_base::Theme::global(cx).tokens.typography.mono.clone(),
+                italic,
+                on_link.clone(),
+            ));
+        let content = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .text_color(fg)
+            .children(header)
+            .children(attachment)
+            .children(poll)
+            .children(unreadable)
+            .map(|d| {
+                if inline_tail {
+                    d.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_end()
+                            .gap_x_2()
+                            .child(text)
+                            .children(tail),
+                    )
+                } else {
+                    d.when(show_body, |d| d.child(text))
+                        .children(link)
+                        .children(tail)
+                }
+            })
+            .children(reactions)
+            .children(thread)
+            .children(actions);
+        let hover = palette.fill_hover;
+        let line = || div().flex_1().h(px(1.)).bg(palette.border);
         let row = div()
             .flex()
             .flex_col()
             .w_full()
-            .pt(px(if continued && !new_day {
-                2.
-            } else if self.compact {
-                5.
+            .pt(px(if first && !new_day && !marker {
+                if self.compact { 8. } else { 16. }
             } else {
-                10.
+                0.
             }))
             .when(new_day, |d| {
                 d.child(
                     div()
                         .flex()
-                        .justify_center()
-                        .py_2()
-                        .t_meta()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette.faint)
-                        .child(format_day(message.timestamp_ms)),
+                        .items_center()
+                        .gap_2()
+                        .px_4()
+                        .pt_4()
+                        .pb_2()
+                        .child(line())
+                        .child(
+                            div()
+                                .flex_none()
+                                .t_meta()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.muted_foreground)
+                                .child(format_day(message.timestamp_ms)),
+                        )
+                        .child(line()),
                 )
             })
-            .when(self.unread_marker.as_ref() == Some(&message.id), |d| {
-                let line = || div().flex_1().h(px(1.)).bg(palette.brand.opacity(0.5));
+            .when(marker, |d| {
                 d.child(
                     div()
                         .flex()
                         .items_center()
                         .gap_2()
+                        .pl_4()
+                        .pr_4()
                         .py_2()
-                        .child(line())
+                        .child(div().flex_1().h(px(1.)).bg(palette.brand))
                         .child(
                             div()
+                                .flex_none()
                                 .t_meta()
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette.brand)
                                 .child("New messages"),
-                        )
-                        .child(line()),
+                        ),
                 )
             })
-            .when(first && !own, |d| {
+            .when(reply.is_some(), |d| {
                 d.child(
-                    selectable(
-                        gpui::ElementId::Name(format!("sender-{}", message.id).into()),
-                        message.sender_name.clone(),
-                    )
-                    .px_1()
-                    .pb(px(2.))
-                    .when(indent, |d| d.pl(px(40.)))
-                    .t_meta()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(palette.sender(&message.sender_id)),
+                    div()
+                        .flex()
+                        .pl(px(16. + gutter - 20.))
+                        .pr_4()
+                        .pb(px(2.))
+                        .children(reply),
                 )
             })
             .child(
                 div()
+                    .id(gpui::ElementId::Name(format!("msg-{}", message.id).into()))
+                    .group(group)
                     .flex()
-                    .gap_2()
-                    .w_full()
-                    .when(own, |d| d.justify_end())
-                    .children(avatar_slot)
-                    .child(
-                        div()
-                            .id(gpui::ElementId::Name(format!("msg-{}", message.id).into()))
-                            .flex()
-                            .flex_col()
-                            .min_w_0()
-                            .max_w(relative(0.8))
-                            .when(!sticker, |d| d.px(px(if self.compact { 9. } else { 12. })))
-                            .py(px(if self.compact {
-                                4.
-                            } else if message.attachment.is_some() {
-                                6.
-                            } else {
-                                8.
-                            }))
-                            .rounded(px(14.))
-                            .bg(bubble_bg)
-                            .text_color(bubble_fg)
-                            .when(message.state == MessageState::Failed, |d| {
-                                d.border_1().border_color(palette.destructive)
-                            })
-                            .when(selected, |d| d.border_2().border_color(palette.ring))
-                            .when(actionable, |d| {
-                                d.cursor_pointer().on_click(on_text_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.toggle_selected(message_id.clone(), cx)
-                                    },
-                                )))
-                            })
-                            .children(reply)
-                            .children(attachment)
-                            .children(poll)
-                            .children(unreadable)
-                            .map(|d| {
-                                let meta_row = div()
-                                    .flex()
-                                    .flex_none()
-                                    .justify_end()
-                                    .items_center()
-                                    .gap_1()
-                                    .ml_auto()
-                                    .t_meta()
-                                    .opacity(if own && !sticker { 0.94 } else { 0.72 })
-                                    .when(in_clear, |d| {
-                                        d.child(
-                                            div()
-                                                .id(gpui::ElementId::Name(
-                                                    format!("clear-{}", message.id).into(),
-                                                ))
-                                                .child(icon(Icon::LockOpen, 11., bubble_fg))
-                                                .map(|d| with_tooltip(d, "Not encrypted")),
-                                        )
-                                    })
-                                    .child(meta)
-                                    .children(receipt);
-                                // Without `min_w_0` a flex item is at least as wide
-                                // as its longest line, so the text never wraps and
-                                // runs out of the bubble.
-                                let colors = crate::rich::RichColors {
-                                    text: bubble_fg,
-                                    link: palette.brand,
-                                    code: bubble_fg.opacity(0.09),
-                                };
-                                // Focus lets Copy reach the selection even when the
-                                // composer has its own (see `selectable`).
-                                let text = div()
-                                    .id("body")
-                                    .when(cfg!(not(target_os = "android")), |d| d.focusable())
-                                    .min_w_0()
-                                    .t_body()
-                                    .child(crate::rich::render(
-                                        &rich,
-                                        colors,
-                                        gpui_base::Theme::global(cx).tokens.typography.mono.clone(),
-                                        italic,
-                                        on_link.clone(),
-                                    ))
-                                    .when(italic, |d| d.opacity(0.8))
-                                    .when(message.kind == MessageKind::Notice, |d| d.opacity(0.85));
-                                if inline_meta {
-                                    d.child(
-                                        div()
-                                            .flex()
-                                            .flex_wrap()
-                                            .items_end()
-                                            .gap_x_3()
-                                            .child(text)
-                                            .child(meta_row.pt(px(4.))),
-                                    )
-                                } else {
-                                    d.when(show_body, |d| d.child(text))
-                                        .children(link)
-                                        .child(meta_row)
-                                }
-                            }),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .when(indent, |d| d.pl(px(36.)))
-                    .children(reactions)
-                    .children(thread)
-                    .children(actions),
+                    .items_start()
+                    .gap(px(if self.compact { 12. } else { 16. }))
+                    .px_4()
+                    .py(px(2.))
+                    .when(message.state == MessageState::Failed, |d| {
+                        d.bg(palette.danger_subtle)
+                    })
+                    .when(selected, |d| d.bg(palette.fill_selected))
+                    .when(!selected, |d| d.hover(move |s| s.bg(hover)))
+                    .when(actionable, |d| {
+                        d.cursor_pointer().on_click(on_text_click(cx.listener(
+                            move |this, _, _, cx| this.toggle_selected(message_id.clone(), cx),
+                        )))
+                    })
+                    .child(lead)
+                    .child(content),
             );
-        let row = row.max_w(px(TIMELINE_MAX_WIDTH)).mx_auto();
         let arriving = self.arrived.get(&message.id).is_some_and(|at| {
             cx.background_executor()
                 .now()
                 .saturating_duration_since(*at)
                 < crate::motion::ARRIVE
         });
-        let row = if arriving {
+        if arriving {
             // Rises into place; `top` moves it without changing the list's
             // measured height.
             use gpui::AnimationExt as _;
             row.relative()
                 .with_animation(
                     gpui::ElementId::Name(format!("arrive-{}", message.id).into()),
-                    gpui::Animation::new(crate::motion::ARRIVE).with_easing(gpui::ease_out_quint()),
-                    |d, t| d.opacity(t).top(px(10. * (1. - t))),
+                    gpui::Animation::new(crate::motion::ARRIVE).with_easing(crate::motion::ease_out),
+                    |d, t| d.opacity(t).top(px(8. * (1. - t))),
                 )
                 .into_any_element()
         } else {
             row.into_any_element()
-        };
-        // Auto margins don't centre the list item itself, so it sits in a
-        // block that does. A flex wrapper would measure the row at its
-        // min-content width, and text keeps that measure's wrapping.
-        div().w_full().child(row).into_any_element()
+        }
     }
 
     /// A message's text with its formatting: as the protocol sent it, or
@@ -5099,12 +4310,10 @@ impl AnemoApp {
             1 => "1 reply".to_owned(),
             n => format!("{n} replies"),
         };
-        let hover = palette.accent;
         div()
             .flex()
             .w_full()
             .pt_1()
-            .when(message.own, |d| d.justify_end())
             .child(
                 Button::new(gpui::ElementId::Name(
                     format!("thread-{}", message.id).into(),
@@ -5115,23 +4324,23 @@ impl AnemoApp {
                 .gap_2()
                 .max_w(px(420.))
                 .min_w_0()
-                .px_3()
-                .py_1()
-                .rounded_lg()
+                .px_2()
+                .h(px(32.))
+                .rounded(px(8.))
                 .border_1()
                 .border_color(palette.border)
                 .cursor_pointer()
-                .hover_fade(gpui::transparent_black(), hover)
+                .hover_fade(palette.field, palette.fill_selected)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.open_thread(root.clone(), window, cx);
                 }))
-                .child(icon(Icon::MessagesSquare, 14., palette.primary))
+                .child(icon(Icon::MessagesSquare, 14., palette.brand))
                 .child(
                     div()
                         .flex_none()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette.primary)
+                        .t_small()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.brand)
                         .child(replies),
                 )
                 .when_some(summary.latest.clone(), |d, (sender, line)| {
@@ -5139,7 +4348,7 @@ impl AnemoApp {
                         div()
                             .min_w_0()
                             .truncate()
-                            .text_xs()
+                            .t_small()
                             .text_color(palette.muted_foreground)
                             .child(format!("{sender}: {line}")),
                     )
@@ -5173,10 +4382,10 @@ impl AnemoApp {
                 (w, h)
             };
             let frame = div()
-                .mb_1()
+                .my_1()
                 .w(px(w))
                 .h(px(h))
-                .rounded(px(10.))
+                .rounded(px(8.))
                 .overflow_hidden()
                 .flex()
                 .flex_col()
@@ -5202,12 +4411,11 @@ impl AnemoApp {
                             .with_fallback(|| {
                                 div().child("Cannot display image").into_any_element()
                             })
-                            .rounded(px(10.)),
+                            .rounded(px(8.)),
                     )
                     .into_any_element(),
                 Some(Preview::Failed(reason)) => {
                     let id = message.id.clone();
-                    let hover = palette.accent;
                     frame
                         .p_2()
                         .child(icon(Icon::Image, 22., palette.muted_foreground))
@@ -5226,7 +4434,7 @@ impl AnemoApp {
                                 palette,
                             )
                             .h(target_size(28.))
-                            .colors(palette.background, hover)
+                            .colors(palette.background, palette.fill_selected)
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     this.chat.update(cx, |chat, _| chat.load_media(id.clone()));
@@ -5259,11 +4467,17 @@ impl AnemoApp {
         let tap = message.clone();
         div()
             .id(gpui::ElementId::Name(format!("open-{}", message.id).into()))
-            .mb_1()
+            .my_1()
             .flex()
             .items_center()
-            .gap_2()
-            .min_w(px(180.))
+            .gap_3()
+            .min_w(px(220.))
+            .max_w(px(420.))
+            .p_3()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(palette.border)
+            .bg(palette.field)
             .when(openable, |d| {
                 d.cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -5278,7 +4492,7 @@ impl AnemoApp {
                     .justify_center()
                     .size(px(36.))
                     .rounded(px(8.))
-                    .bg(fg.opacity(0.15))
+                    .bg(palette.muted)
                     .child(icon(
                         match attachment.kind {
                             AttachmentKind::Image => Icon::Image,
@@ -5287,7 +4501,7 @@ impl AnemoApp {
                             AttachmentKind::File => Icon::File,
                         },
                         18.,
-                        fg,
+                        palette.muted_foreground,
                     )),
             )
             .child(
@@ -5297,12 +4511,18 @@ impl AnemoApp {
                     .min_w_0()
                     .child(
                         div()
-                            .text_sm()
+                            .t_name()
                             .font_weight(FontWeight::MEDIUM)
+                            .text_color(if openable { palette.brand } else { fg })
                             .truncate()
                             .child(attachment.name.clone()),
                     )
-                    .child(div().text_xs().opacity(0.75).child(detail)),
+                    .child(
+                        div()
+                            .t_meta()
+                            .text_color(palette.muted_foreground)
+                            .child(detail),
+                    ),
             )
             .into_any_element()
     }
@@ -5319,17 +4539,10 @@ impl AnemoApp {
         if message.reactions.is_empty() {
             return None;
         }
-        let mut row = div()
-            .flex()
-            .flex_wrap()
-            .gap_1()
-            .pt_1()
-            .w_full()
-            .when(message.own, |d| d.justify_end());
+        let mut row = div().flex().flex_wrap().gap_1().pt_1().w_full();
         for reaction in &message.reactions {
             let id = message.id.clone();
             let key = reaction.key.clone();
-            let hover = palette.accent;
             row = row.child(
                 Button::new(gpui::ElementId::Name(
                     format!("reaction-{}-{}", message.id, reaction.key).into(),
@@ -5338,31 +4551,34 @@ impl AnemoApp {
                 .flex()
                 .items_center()
                 .gap_1()
-                .px_2()
-                .h(target_size(26.))
-                .rounded_full()
+                .px(px(6.))
+                .h(target_size(24.))
+                .rounded(px(8.))
                 .border_1()
                 .border_color(if reaction.own {
-                    palette.primary
+                    palette.brand
                 } else {
-                    palette.border
+                    gpui::transparent_black()
                 })
                 .hover_fade(
                     if reaction.own {
-                        palette.accent
+                        palette.accent_subtle
                     } else {
-                        palette.background
+                        palette.muted
                     },
-                    if can_react {
-                        hover
-                    } else if reaction.own {
-                        palette.accent
-                    } else {
-                        palette.background
+                    match (can_react, reaction.own) {
+                        (true, false) => palette.fill_selected,
+                        (_, true) => palette.accent_subtle,
+                        (false, false) => palette.muted,
                     },
                 )
-                .text_xs()
-                .text_color(palette.foreground)
+                .t_small()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if reaction.own {
+                    palette.brand
+                } else {
+                    palette.muted_foreground
+                })
                 .when(can_react, |d| {
                     d.cursor_pointer().on_click(
                         cx.listener(move |this, _, _, cx| this.react(id.clone(), key.clone(), cx)),
@@ -5385,22 +4601,27 @@ impl AnemoApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let hover = palette.accent;
+        // A small toolbar under the message, hugging its buttons.
+        let toolbar = |row: gpui::Div| div().flex().pt_1().child(row).into_any_element();
         let mut row = div()
             .flex()
             .flex_wrap()
             .items_center()
-            .gap_1()
-            .pt_1()
-            .w_full()
-            .when(message.own, |d| d.justify_end());
+            .gap(px(2.))
+            .p(px(3.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(palette.border)
+            .bg(palette.elevated)
+            .shadow(palette.popover_shadow());
         if self.confirm_delete {
             let id = message.id.clone();
             let destructive_hover = palette.destructive.opacity(0.85);
-            return row
+            return toolbar(row
                 .child(
                     div()
-                        .px_1()
-                        .text_sm()
+                        .px_2()
+                        .t_small()
                         .text_color(palette.foreground)
                         .child("Delete for everyone?"),
                 )
@@ -5425,8 +4646,7 @@ impl AnemoApp {
                         palette,
                     )
                     .on_click(cx.listener(|this, _, _, cx| this.cancel_delete(cx))),
-                )
-                .into_any_element();
+                ));
         }
         if features.reactions {
             for key in QUICK_REACTIONS {
@@ -5440,10 +4660,10 @@ impl AnemoApp {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .size(target_size(34.))
-                        .rounded_full()
+                        .size(target_size(28.))
+                        .rounded(px(6.))
                         .cursor_pointer()
-                        .hover_fade(palette.muted, hover)
+                        .hover_fade(gpui::transparent_black(), hover)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.react(id.clone(), key.to_owned(), cx)
                         }))
@@ -5459,10 +4679,10 @@ impl AnemoApp {
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(target_size(34.))
-                .rounded_full()
+                .size(target_size(28.))
+                .rounded(px(6.))
                 .cursor_pointer()
-                .hover_fade(palette.muted, hover)
+                .hover_fade(gpui::transparent_black(), hover)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.toggle_emoji(emoji::EmojiTarget::Reaction(id.clone()), window, cx)
                 }))
@@ -5483,13 +4703,13 @@ impl AnemoApp {
                 .flex()
                 .items_center()
                 .gap_1()
-                .px_3()
-                .h(target_size(34.))
-                .rounded_full()
-                .text_sm()
+                .px_2()
+                .h(target_size(28.))
+                .rounded(px(6.))
+                .t_small()
                 .text_color(palette.foreground)
                 .cursor_pointer()
-                .hover_fade(palette.muted, hover)
+                .hover_fade(gpui::transparent_black(), hover)
                 .on_click(
                     cx.listener(move |this, _, window, cx| this.reply_to(&message, window, cx)),
                 )
@@ -5643,7 +4863,7 @@ impl AnemoApp {
                 })),
             );
         }
-        row.into_any_element()
+        toolbar(row)
     }
 
     /// The pane where a conversation would be: what to do to see one.
@@ -5794,6 +5014,8 @@ impl Render for AnemoApp {
                     - SIDEBAR_WIDTH
                     - if self.show_details {
                         info::INFO_WIDTH
+                    } else if self.members_shown(width, cx) {
+                        MEMBERS_WIDTH
                     } else {
                         0.
                     }
@@ -5834,7 +5056,11 @@ impl Render for AnemoApp {
                     cx.background_executor().now().saturating_duration_since(at)
                         < Duration::from_millis(220)
                 });
-                let list = self.render_sidebar(&palette, true, window, cx);
+                let list = div()
+                    .flex()
+                    .size_full()
+                    .child(self.render_rail(&palette, cx))
+                    .child(self.render_sidebar(&palette, true, window, cx));
                 use gpui::AnimationExt as _;
                 div()
                     .relative()
@@ -5843,7 +5069,7 @@ impl Render for AnemoApp {
                     .with_animation(
                         "phone-list",
                         gpui::Animation::new(Duration::from_millis(220))
-                            .with_easing(gpui::ease_out_quint()),
+                            .with_easing(crate::motion::ease_out),
                         move |d, t| {
                             let t = if returning { t } else { 1. };
                             d.opacity(0.4 + 0.6 * t).left(px(-48. * (1. - t)))
@@ -5963,22 +5189,11 @@ pub fn changed_range(old: &[Message], new: &[Message]) -> (usize, usize, usize) 
 /// On desktop, a conversation chosen from the list fades in over where the
 /// last one was. Keyed by the conversation, so opening its details beside
 /// it does not fade it again.
-/// `content` in the middle of the timeline's width, as wide as
-/// [`TIMELINE_MAX_WIDTH`] at most.
-fn centered(content: impl IntoElement) -> AnyElement {
-    div()
-        .flex()
-        .justify_center()
-        .w_full()
-        .child(content)
-        .into_any_element()
-}
-
 fn switch_fade(id: &anemo_core::ConversationId, pane: gpui::Div) -> AnyElement {
     use gpui::AnimationExt as _;
     pane.with_animation(
         gpui::ElementId::Name(format!("chat-switch-{id}").into()),
-        gpui::Animation::new(Duration::from_millis(160)).with_easing(gpui::ease_out_quint()),
+        gpui::Animation::new(Duration::from_millis(160)).with_easing(crate::motion::ease_out),
         |d, t| d.opacity(0.25 + 0.75 * t),
     )
     .into_any_element()
@@ -5996,28 +5211,6 @@ fn image_box(size: Option<(u32, u32)>) -> (f32, f32) {
     let (w, h) = (w as f32, h as f32);
     let scale = (IMAGE_MAX.0 / w).min(IMAGE_MAX.1 / h).min(1.);
     ((w * scale).max(48.), (h * scale).max(48.))
-}
-
-/// Whether the sidebar shows a space's rooms to join instead of the list.
-fn space_rooms_open(chat: &ChatState) -> bool {
-    chat.space_rooms.is_some() || chat.directory.is_some()
-}
-
-/// When a conversation was last active, short enough for its row: the time
-/// today, "Yesterday", the weekday within a week, else the date.
-fn format_when(ms: i64) -> String {
-    let Some(t) = local(ms) else {
-        return String::new();
-    };
-    let now = Local::now();
-    let days = (now.date_naive() - t.date_naive()).num_days();
-    match days {
-        ..=0 => t.format("%H:%M").to_string(),
-        1 => "Yesterday".to_owned(),
-        2..=6 => t.format("%a").to_string(),
-        _ if t.year() == now.year() => t.format("%b %-d").to_string(),
-        _ => t.format("%b %-d, %Y").to_string(),
-    }
 }
 
 /// What a device's trust means, in a few words.
@@ -6038,15 +5231,15 @@ fn action_chip(
 ) -> crate::motion::HoverFade<gpui_base::Button> {
     let label = label.into();
     Button::new(gpui::ElementId::Name(id.into()))
-        .hover_fade(palette.muted, palette.accent)
+        .hover_fade(gpui::transparent_black(), palette.fill_hover)
         .accessibility_label(label.clone())
         .flex()
         .items_center()
         .gap_1()
-        .px_3()
-        .h(target_size(34.))
-        .rounded_full()
-        .text_sm()
+        .px_2()
+        .h(target_size(28.))
+        .rounded(px(6.))
+        .t_small()
         .text_color(palette.foreground)
         .cursor_pointer()
         .children(leading)

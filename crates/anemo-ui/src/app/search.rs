@@ -147,7 +147,7 @@ impl AnemoApp {
                     .primary
                     .opacity(if palette.dark { 0.55 } else { 0.18 }),
             ),
-            font_weight: Some(FontWeight::SEMIBOLD),
+            font_weight: Some(FontWeight::MEDIUM),
             ..Default::default()
         };
         let at_start = self
@@ -215,7 +215,7 @@ impl AnemoApp {
                                             .flex_1()
                                             .truncate()
                                             .t_small()
-                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .font_weight(FontWeight::MEDIUM)
                                             .text_color(palette.sender(&message.sender_id))
                                             .child(message.sender_name.clone()),
                                     )
@@ -256,7 +256,7 @@ impl AnemoApp {
                 .pt_3()
                 .pb_1()
                 .t_meta()
-                .font_weight(FontWeight::SEMIBOLD)
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(palette.muted_foreground)
                 .child(match found {
                     1 => "1 result".to_owned(),

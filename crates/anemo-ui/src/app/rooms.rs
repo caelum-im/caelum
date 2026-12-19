@@ -528,7 +528,7 @@ impl AnemoApp {
                                 div()
                                     .truncate()
                                     .t_meta()
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(palette.foreground)
                                     .child(message.sender_name.clone()),
                             )
@@ -934,7 +934,7 @@ impl AnemoApp {
                             .min_w_0()
                             .t_small()
                             .text_color(palette.foreground)
-                            .when(main, |d| d.font_weight(FontWeight::SEMIBOLD)),
+                            .when(main, |d| d.font_weight(FontWeight::MEDIUM)),
                         )
                         .when(main, |d| {
                             d.child(div().t_meta().text_color(muted).child("Main address"))
@@ -1325,7 +1325,7 @@ impl AnemoApp {
                             .child(
                                 div()
                                     .t_meta()
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(palette.brand)
                                     .child(match count {
                                         1 => "Pinned message".to_owned(),
@@ -1453,7 +1453,7 @@ fn section(title: impl Into<SharedString>, palette: &Palette) -> gpui::Div {
         .child(
             div()
                 .t_small()
-                .font_weight(FontWeight::SEMIBOLD)
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(palette.foreground)
                 .child(title.into()),
         )
@@ -1605,7 +1605,7 @@ fn choices<T: Copy + PartialEq + 'static>(
                             div()
                                 .t_small()
                                 .text_color(palette.foreground)
-                                .when(on, |d| d.font_weight(FontWeight::SEMIBOLD))
+                                .when(on, |d| d.font_weight(FontWeight::MEDIUM))
                                 .child(label),
                         )
                         .when(!meaning.is_empty(), |d| {
@@ -1679,7 +1679,11 @@ impl AnemoApp {
         if any_low || *chosen == ListFilter::LowPriority {
             filters.push((ListFilter::LowPriority, "Low priority".to_owned()));
         }
-        let mut row = div().id("list-filters").flex().gap_1().overflow_x_scroll();
+        let mut row = div()
+            .id("list-filters")
+            .flex()
+            .gap(px(2.))
+            .overflow_x_scroll();
         for (ix, (filter, label)) in filters.into_iter().enumerate() {
             let on = filter == *chosen;
             row = row.child(
@@ -1689,22 +1693,28 @@ impl AnemoApp {
                     .flex()
                     .flex_none()
                     .items_center()
-                    .px_3()
-                    .h(crate::widgets::target_size(30.))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(if on { palette.brand } else { palette.border })
+                    .px_2()
+                    .h(crate::widgets::target_size(26.))
+                    .rounded(px(6.))
                     .t_small()
-                    .when(on, |d| d.font_weight(FontWeight::MEDIUM))
-                    .text_color(palette.foreground)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if on {
+                        palette.foreground
+                    } else {
+                        palette.muted_foreground
+                    })
                     .cursor_pointer()
                     .hover_fade(
                         if on {
-                            palette.brand_wash
+                            palette.fill_selected
                         } else {
-                            palette.background
+                            gpui::transparent_black()
                         },
-                        palette.accent,
+                        if on {
+                            palette.fill_selected
+                        } else {
+                            palette.fill_hover
+                        },
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let filter = filter.clone();

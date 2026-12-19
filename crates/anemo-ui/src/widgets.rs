@@ -12,12 +12,13 @@ use gpui_base::input::{Input, InputState, Textarea, TextareaState};
 
 /// The color of the ring around the control that has keyboard focus, as the
 /// theme last set it.
-static FOCUS_RING: std::sync::RwLock<Option<Hsla>> = std::sync::RwLock::new(None);
+static FOCUS_RING: std::sync::RwLock<Option<(Hsla, Hsla)>> = std::sync::RwLock::new(None);
 
-/// Sets the focus ring's color for the controls built from now on.
-pub fn set_focus_ring(color: Hsla) {
+/// Sets the focus ring for the controls built from now on: a 2px gap in
+/// the surface color, then 2px of the ring color.
+pub fn set_focus_ring(gap: Hsla, color: Hsla) {
     if let Ok(mut ring) = FOCUS_RING.write() {
-        *ring = Some(color);
+        *ring = Some((gap, color));
     }
 }
 
@@ -30,17 +31,18 @@ impl Button {
     #[allow(clippy::new_ret_no_self)]
     pub fn new(id: impl Into<ElementId>) -> gpui_base::Button {
         use gpui::InteractiveElement as _;
-        let color = FOCUS_RING.read().ok().and_then(|r| *r);
+        let ring = FOCUS_RING.read().ok().and_then(|r| *r);
         let button = gpui_base::Button::new(id);
-        match color {
-            Some(color) => button.focus_visible(move |style| {
-                style.shadow(vec![gpui::BoxShadow {
+        match ring {
+            Some((gap, color)) => button.focus_visible(move |style| {
+                let ring = |color, spread| gpui::BoxShadow {
                     color,
                     offset: gpui::point(px(0.), px(0.)),
                     blur_radius: px(0.),
-                    spread_radius: px(2.),
+                    spread_radius: px(spread),
                     inset: false,
-                }])
+                };
+                style.shadow(vec![ring(gap, 2.), ring(color, 4.)])
             }),
             None => button,
         }
@@ -96,21 +98,21 @@ fn button_frame(
             palette.primary_foreground,
             palette.primary_hover,
         ),
-        ButtonKind::Secondary => (palette.muted, palette.foreground, palette.brand_wash),
+        ButtonKind::Secondary => (palette.muted, palette.foreground, palette.fill_selected),
         ButtonKind::Ghost => (
             gpui::transparent_black(),
             palette.foreground,
             palette.accent,
         ),
-        ButtonKind::Outline => (palette.background, palette.foreground, palette.accent),
+        ButtonKind::Outline => (gpui::transparent_black(), palette.foreground, palette.accent),
         ButtonKind::Danger => (
             palette.destructive,
             palette.destructive_foreground,
             palette.destructive.opacity(0.88),
         ),
     };
-    let border = palette.border;
-    let muted = palette.muted_foreground;
+    let border = palette.border_strong;
+    let muted = palette.disabled;
     let press = (kind == ButtonKind::Primary).then_some(palette.primary_pressed);
     let fade = Button::new(id)
         .accessibility_label(label.clone())
@@ -124,7 +126,7 @@ fn button_frame(
         .text_sm()
         .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
-        .styles(move |s| s.disabled(move |d| d.opacity(0.5).text_color(muted)))
+        .styles(move |s| s.disabled(move |d| d.text_color(muted)))
         .when(kind == ButtonKind::Outline, |d| {
             d.border_1().border_color(border)
         })
@@ -173,7 +175,7 @@ pub fn icon_button_in(
             .flex_none()
             .items_center()
             .justify_center()
-            .size(target_size(36.))
+            .size(target_size(32.))
             .rounded(px(8.))
             .text_color(palette.foreground)
             .cursor_pointer()
@@ -198,9 +200,9 @@ impl gpui::Render for TooltipText {
             .rounded(px(6.))
             .bg(palette.foreground)
             .text_color(palette.background)
-            .t_meta()
+            .t_small()
             .font_weight(FontWeight::MEDIUM)
-            .shadow_md()
+            .shadow(palette.popover_shadow())
             .child(self.0.clone())
     }
 }
@@ -291,14 +293,14 @@ pub fn menu(items: Vec<MenuItem>, palette: &Palette) -> gpui::Stateful<gpui::Div
         .id("menu")
         .flex()
         .flex_col()
-        .min_w(px(232.))
+        .min_w(px(220.))
         .max_w(px(320.))
-        .py_1()
-        .rounded(px(12.))
+        .p_1()
+        .rounded(px(10.))
         .border_1()
         .border_color(palette.border)
         .bg(palette.elevated)
-        .shadow_lg()
+        .shadow(palette.popover_shadow())
         .occlude();
     for item in items {
         list = match item {
@@ -320,16 +322,15 @@ pub fn menu(items: Vec<MenuItem>, palette: &Palette) -> gpui::Stateful<gpui::Div
                         .flex()
                         .justify_start()
                         .items_center()
-                        .gap_3()
-                        .mx_1()
-                        .px_3()
-                        .h(px(44.))
+                        .gap_2()
+                        .px_2()
+                        .h(target_size(32.))
                         .flex_none()
-                        .rounded(px(8.))
+                        .rounded(px(6.))
                         .cursor_pointer()
                         .hover_fade(gpui::transparent_black(), hover)
                         .text_color(color)
-                        .t_small()
+                        .t_name()
                         .on_click(move |_, window, cx| on_click(window, cx))
                         .child(icons::icon(
                             icon,
@@ -343,7 +344,7 @@ pub fn menu(items: Vec<MenuItem>, palette: &Palette) -> gpui::Stateful<gpui::Div
                         .child(label),
                 )
             }
-            MenuItem::Separator => list.child(div().my_1().h(px(1.)).bg(palette.border)),
+            MenuItem::Separator => list.child(div().mx_1().my_1().h(px(1.)).bg(palette.border)),
             MenuItem::Element(element) => list.child(element),
         };
     }
@@ -367,9 +368,9 @@ pub fn notice(
     palette: &Palette,
 ) -> gpui::Div {
     let (wash, mark) = match tone {
-        Tone::Info => (palette.info.opacity(0.14), palette.info),
-        Tone::Action => (palette.brand_wash, palette.brand),
-        Tone::Warning => (palette.warning.opacity(0.14), palette.warning),
+        Tone::Info => (palette.field, palette.muted_foreground),
+        Tone::Action => (palette.accent_subtle, palette.brand),
+        Tone::Warning => (palette.warning_subtle, palette.warning),
     };
     div()
         .flex()
@@ -427,18 +428,17 @@ pub fn empty_state(
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(56.))
+                .size(px(48.))
                 .mb_1()
-                .rounded_full()
-                .bg(palette.brand_wash)
-                .child(icons::icon(icon, 24., palette.brand)),
+                .rounded(px(12.))
+                .bg(palette.muted)
+                .child(icons::icon(icon, 22., palette.muted_foreground)),
         )
         .child(
             div()
                 .w_full()
                 .text_center()
-                .t_name()
-                .font_weight(FontWeight::SEMIBOLD)
+                .t_title()
                 .text_color(palette.foreground)
                 .child(title.into()),
         )
@@ -549,7 +549,7 @@ pub fn text_field_with(
                 .flex()
                 .items_center()
                 .gap_1()
-                .h(px(40.))
+                .h(target_size(36.))
                 .pl_3()
                 .when(suffix.is_some(), |d| d.pr_1())
                 .when(suffix.is_none(), |d| d.pr_3())
@@ -560,7 +560,7 @@ pub fn text_field_with(
                 } else {
                     palette.input
                 })
-                .bg(palette.background)
+                .bg(palette.field)
                 .text_color(palette.foreground)
                 .styles(move |s| s.focused(move |f| f.border_color(ring)))
                 .child(div().flex_1().min_w_0().child(Input::new(state)))
@@ -597,30 +597,29 @@ pub fn composer_field(
     cx: &App,
 ) -> impl IntoElement {
     let focused = state.read(cx).focus_handle(cx).is_focused(window);
-    let ring = palette.ring;
     InputBase::new("composer")
         .accessibility_label("Message")
         .focused(focused)
         .flex_1()
         .min_w_0()
-        .min_h(px(40.))
-        .px_3()
-        .py_2()
-        .rounded(px(20.))
-        .border_1()
-        .border_color(palette.input)
-        .bg(palette.background)
+        .min_h(px(28.))
+        .py(px(4.))
+        .t_body()
         .text_color(palette.foreground)
-        .styles(move |s| s.focused(move |f| f.border_color(ring)))
         .child(div().flex_1().min_w_0().child(Textarea::new(state)))
 }
 
 /// A round avatar with initials.
 pub fn avatar(seed: &str, name: &str, size: f32, palette: &Palette) -> impl IntoElement {
-    initials_avatar(name, size, palette.avatar(seed))
+    inked_avatar(name, size, palette.avatar(seed), palette.foreground)
 }
 
+/// Initials on a color the user chose, in black or white to read on it.
 pub fn initials_avatar(name: &str, size: f32, fill: Hsla) -> impl IntoElement {
+    inked_avatar(name, size, fill, crate::theme::contrasting_ink(fill))
+}
+
+fn inked_avatar(name: &str, size: f32, fill: Hsla, ink: Hsla) -> impl IntoElement {
     let initials: String = name
         .trim_start_matches(['@', '#', '!'])
         .chars()
@@ -635,10 +634,9 @@ pub fn initials_avatar(name: &str, size: f32, fill: Hsla) -> impl IntoElement {
         .size(px(size))
         .rounded_full()
         .bg(fill)
-        .text_color(crate::theme::contrasting_ink(fill))
-        .when(size >= 40., |d| d.text_base())
-        .when(size < 40., |d| d.text_sm())
-        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(ink)
+        .text_size(px((size * 0.4).round().clamp(10., 18.)))
+        .font_weight(FontWeight::MEDIUM)
         .child(initials)
 }
 
@@ -693,17 +691,17 @@ pub fn with_status_dot(
 pub fn badge(text: impl Into<SharedString>, bg: Hsla, fg: Hsla) -> impl IntoElement {
     div()
         .flex_none()
-        .px(px(6.))
-        .min_w(px(20.))
-        .h(px(20.))
+        .px(px(5.))
+        .min_w(px(18.))
+        .h(px(18.))
         .flex()
         .items_center()
         .justify_center()
-        .rounded_full()
+        .rounded(px(9.))
         .bg(bg)
         .text_color(fg)
-        .text_xs()
-        .font_weight(FontWeight::SEMIBOLD)
+        .t_meta()
+        .font_weight(FontWeight::MEDIUM)
         .child(text.into())
 }
 
@@ -753,8 +751,9 @@ mod tests {
         cx.update(|window, cx| {
             let _ = window.draw(cx);
         });
-        let start = point(px(14.), px(18.));
-        let end = point(px(210.), px(18.));
+        // The field has no padding of its own: the composer's box has it.
+        let start = point(px(1.), px(14.));
+        let end = point(px(210.), px(14.));
         cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::default());
         cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());

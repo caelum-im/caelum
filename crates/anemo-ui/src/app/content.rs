@@ -69,17 +69,26 @@ impl AnemoApp {
             .text_left()
             .gap_1()
             .w_full()
-            .px_2()
-            .py_1()
+            .px_3()
+            .py_2()
             .rounded(px(8.))
             .border_1()
-            .border_color(if chosen { fg } else { fg.opacity(0.3) })
+            .border_color(if chosen {
+                palette.brand
+            } else {
+                palette.border
+            })
             .hover_fade(
-                gpui::transparent_black(),
-                if poll.ended {
-                    gpui::transparent_black()
+                if chosen {
+                    palette.accent_subtle
                 } else {
-                    fg.opacity(0.1)
+                    palette.field
+                },
+                match (poll.ended, chosen) {
+                    (true, true) => palette.accent_subtle,
+                    (true, false) => palette.field,
+                    (false, true) => palette.accent_subtle,
+                    (false, false) => palette.fill_selected,
                 },
             )
             .when(!poll.ended, |d| {
@@ -103,18 +112,23 @@ impl AnemoApp {
                             Icon::Circle
                         },
                         14.,
-                        fg,
+                        if chosen { palette.brand } else { palette.faint },
                     ))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .t_small()
-                            .when(winner, |d| d.font_weight(FontWeight::SEMIBOLD))
+                            .when(winner, |d| d.font_weight(FontWeight::MEDIUM))
                             .child(answer.text.clone()),
                     )
                     .when(results, |d| {
-                        d.child(div().text_xs().child(answer.votes.to_string()))
+                        d.child(
+                            div()
+                                .t_meta()
+                                .text_color(palette.muted_foreground)
+                                .child(answer.votes.to_string()),
+                        )
                     }),
             )
             .when(results, |d| {
@@ -123,12 +137,12 @@ impl AnemoApp {
                         .h(px(4.))
                         .w_full()
                         .rounded_full()
-                        .bg(fg.opacity(0.2))
+                        .bg(palette.muted)
                         .child(div().h_full().w(relative(share)).rounded_full().bg(
-                            match (winner, message.own) {
-                                (true, false) => palette.brand,
-                                (true, true) => fg,
-                                (false, _) => fg.opacity(0.55),
+                            if winner {
+                                palette.muted_foreground
+                            } else {
+                                palette.border_strong
                             },
                         )),
                 )
@@ -167,7 +181,7 @@ impl AnemoApp {
                             .flex_1()
                             .min_w_0()
                             .t_body()
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_weight(FontWeight::MEDIUM)
                             .child(poll.question.clone()),
                     ),
             )
@@ -203,7 +217,6 @@ impl AnemoApp {
     pub(super) fn render_link_preview(
         &self,
         message: &Message,
-        fg: Hsla,
         palette: &Palette,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
@@ -232,7 +245,7 @@ impl AnemoApp {
                         d.child(
                             div()
                                 .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_weight(FontWeight::MEDIUM)
                                 .line_clamp(2)
                                 .child(title),
                         )
@@ -263,10 +276,12 @@ impl AnemoApp {
                         .flex()
                         .gap_3()
                         .mt_1()
-                        .max_w(px(400.))
-                        .pl_2()
-                        .border_l_2()
-                        .border_color(fg.opacity(0.5))
+                        .max_w(px(420.))
+                        .p_3()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.field)
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.hooks.open_url(&open, cx);
@@ -283,7 +298,6 @@ impl AnemoApp {
                     .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or(rest))
                     .unwrap_or(&url)
                     .to_owned();
-                let hover = palette.accent;
                 Some(
                     div()
                         .flex()
@@ -298,11 +312,11 @@ impl AnemoApp {
                             .gap_1()
                             .px_2()
                             .h(crate::widgets::target_size(26.))
-                            .rounded_full()
-                            .text_xs()
+                            .rounded(px(6.))
+                            .t_small()
                             .text_color(palette.foreground)
                             .cursor_pointer()
-                            .hover_fade(palette.background, hover)
+                            .hover_fade(palette.muted, palette.fill_selected)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.chat
                                     .update(cx, |chat, _| chat.show_link_preview(url.clone()));

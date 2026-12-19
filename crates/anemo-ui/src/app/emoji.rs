@@ -465,7 +465,7 @@ impl AnemoApp {
                 .pb_1()
                 .px_1()
                 .t_meta()
-                .font_weight(FontWeight::SEMIBOLD)
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(palette.muted_foreground)
                 .child(section_name(*section))
                 .into_any_element(),

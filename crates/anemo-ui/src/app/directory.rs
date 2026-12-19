@@ -186,7 +186,7 @@ impl AnemoApp {
                         div()
                             .flex_1()
                             .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_weight(FontWeight::MEDIUM)
                             .child(format!("Public rooms on {whose}")),
                     ),
             )

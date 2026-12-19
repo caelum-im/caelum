@@ -21,12 +21,16 @@ Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
 
 ## Features
 
+- A Discord-style layout: a rail of spaces, a sidebar of conversations in
+  sections (requests, favourites, direct messages, rooms), the timeline,
+  and on wide windows the members of the open group chat beside it.
 - Several accounts at once, from either network, with one conversation list
-  per account. Open the account menu to choose a local avatar color
-  or switch between roomy and compact messages on desktop.
+  per account. The account panel at the foot of the sidebar opens the
+  account menu: switch or add accounts, choose a local avatar color, or
+  switch between roomy and compact messages on desktop.
 - Pictures of people, rooms and your own account where they have one, and
-  initials where they do not. In Matrix group chats, other people's
-  messages show their sender's picture.
+  initials where they do not. Each run of messages from one sender starts
+  with their picture and name; the time of the others shows on hover.
 - Text you write and do not send stays with its conversation, or thread,
   as a draft, also across restarts.
 - Search the open conversation from the magnifier in its header, and tap
@@ -60,12 +64,13 @@ Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     encrypted rooms).
   - Reactions (MSC2677), replies, and editing and deleting your own
     messages: tap or click a message for its actions.
-  - Spaces: chips over the conversation list show one space's rooms at a
-    time, and **All rooms** lists all of a space's rooms, joined or not,
-    to join them.
+  - Spaces: the rail at the window's edge holds Home and your spaces.
+    A space's rooms show in the sidebar, those of its inner spaces under
+    their own headings, and the grid button beside its name lists all of
+    its rooms, joined or not, to join them.
   - Polls (MSC3381): vote, change your vote, and end your own polls. The
     votes show once you have voted, or for some polls once they end.
-  - Stickers, as small pictures without a bubble.
+  - Stickers, as small pictures.
   - Search through an encrypted index, on the device, of the messages it
     has loaded, encrypted rooms included.
   - Link previews come from your homeserver; in encrypted rooms only
@@ -73,8 +78,8 @@ Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
   - Threads (MSC3440): replies in a thread stay out of the room's
     timeline, and the message that starts one shows how many replies it
     has and the latest. Tapping that, or a message's Thread action, opens
-    the thread, where everything sent goes into it. The double speech
-    bubble in the room header lists its threads. Unread replies count
+    the thread, where everything sent goes into it. The threads button
+    (two speech bubbles) in the room header lists its threads. Unread replies count
     toward the room total, and a reply notification opens its thread.
   - Read receipts, shown as ticks on your messages, or kept private
     (`m.read.private`), and typing notifications.
@@ -176,7 +181,7 @@ Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
   Known limitations).
 - Animated GIF, WebP, PNG (APNG) and AVIF pictures play inline while the
   window is active. The system’s reduced-motion setting keeps them still.
-- Audio messages play in their bubble, with a waveform to seek in.
+- Audio messages play in the timeline, with a waveform to seek in.
   Voice messages are recorded from the microphone button that takes the
   Send button's place while nothing is typed; on Matrix they go as voice
   messages (MSC3245) with their waveform, on XMPP as an audio file. Tapping

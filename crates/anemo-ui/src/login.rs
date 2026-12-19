@@ -723,7 +723,7 @@ impl LoginView {
                             .child(
                                 div()
                                     .text_xl()
-                                    .font_weight(FontWeight::BOLD)
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(palette.foreground)
                                     .child(browser_sign_in::WAIT_TITLE),
                             )

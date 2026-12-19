@@ -1,93 +1,159 @@
 //! Colors and the light/dark switch, built on gpui-base's semantic tokens.
 
-use gpui::{App, Hsla, SharedString, WindowAppearance, hsla};
+use gpui::{App, Hsla, SharedString, WindowAppearance};
 use gpui_base::{ColorTokens, Theme, ThemeAppearance};
 
-/// One theme's colors: the Anemo Twilight palette.
-struct Scheme {
-    background: u32,
-    sidebar: u32,
-    surface: u32,
-    surface_elevated: u32,
-    border: u32,
-    text_primary: u32,
-    text_secondary: u32,
-    text_muted: u32,
-    accent: u32,
-    accent_hover: u32,
-    accent_pressed: u32,
-    on_accent: u32,
-    secondary: u32,
-    hover: u32,
-    selected: u32,
-    focus_ring: u32,
-    message_incoming: u32,
-    message_outgoing: u32,
-    mention: u32,
-    success: u32,
-    warning: u32,
-    error: u32,
-    info: u32,
+/// The Anemo tokens: a neutral gray ramp with one teal accent, reserved
+/// for primary actions, active indicators, mention badges, links and the
+/// focus ring. Hover and selection stay neutral.
+mod gray {
+    pub const G0: u32 = 0xFFFFFF;
+    pub const G50: u32 = 0xF3F3F4;
+    pub const G75: u32 = 0xECECEE;
+    pub const G100: u32 = 0xE8E8EA;
+    pub const G150: u32 = 0xE1E1E4;
+    pub const G200: u32 = 0xDADADD;
+    pub const G250: u32 = 0xD6D6DA;
+    pub const G300: u32 = 0xA2A2A8;
+    pub const G400: u32 = 0x8C8C92;
+    pub const G450: u32 = 0x77777D;
+    pub const G500: u32 = 0x5E5E64;
+    pub const G600: u32 = 0x3A3A3F;
+    pub const G650: u32 = 0x333336;
+    pub const G700: u32 = 0x2E2E32;
+    pub const G750: u32 = 0x222225;
+    pub const G850: u32 = 0x1B1B1D;
+    pub const G900: u32 = 0x141415;
 }
 
-const DARK: Scheme = Scheme {
-    background: 0x1c2030,
-    sidebar: 0x141722,
-    surface: 0x24283b,
-    surface_elevated: 0x2e3348,
-    border: 0x3b4156,
-    text_primary: 0xeff0ff,
-    text_secondary: 0xb0b6ca,
-    text_muted: 0x8c93ad,
-    accent: 0xb5c9ff,
-    accent_hover: 0xcbd6ff,
-    accent_pressed: 0x95aaee,
-    on_accent: 0x24283b,
-    secondary: 0xc5adeb,
-    hover: 0x2e3348,
-    selected: 0x3d456d,
-    focus_ring: 0xb5c9ff,
-    message_incoming: 0x2e3348,
-    message_outgoing: 0x3d456d,
-    mention: 0x4e588c,
-    success: 0x83d6b2,
-    warning: 0xe9c180,
-    error: 0xe995a5,
-    info: 0x91c4f2,
-};
+mod teal {
+    pub const T50: u32 = 0xE3F4F2;
+    pub const T200: u32 = 0x8FD4CD;
+    pub const T250: u32 = 0x6AD6CC;
+    pub const T300: u32 = 0x4CC9BE;
+    pub const T600: u32 = 0x1D7A73;
+    pub const T700: u32 = 0x17625C;
+    pub const T800: u32 = 0x114A46;
+    pub const T900: u32 = 0x08201E;
+}
+
+use gray::*;
+use teal::*;
+
+/// A color with its alpha, for the translucent tokens.
+#[derive(Clone, Copy)]
+struct Rgba(u32, f32);
+
+const fn solid(hex: u32) -> Rgba {
+    Rgba(hex, 1.)
+}
+
+/// One theme's semantic tokens.
+struct Scheme {
+    surface_rail: Rgba,
+    surface_sidebar: Rgba,
+    surface_chat: Rgba,
+    /// Menus, popovers and dialogs.
+    surface_raised: Rgba,
+    /// The composer and other fields.
+    surface_field: Rgba,
+    text_primary: Rgba,
+    text_secondary: Rgba,
+    text_muted: Rgba,
+    text_disabled: Rgba,
+    border: Rgba,
+    border_strong: Rgba,
+    fill_hover: Rgba,
+    fill_selected: Rgba,
+    fill_avatar: Rgba,
+    fill_skeleton: Rgba,
+    accent: Rgba,
+    accent_hover: Rgba,
+    accent_active: Rgba,
+    /// Behind a reacted pill or a mention.
+    accent_subtle: Rgba,
+    on_accent: Rgba,
+    danger: Rgba,
+    danger_subtle: Rgba,
+    warning: Rgba,
+    warning_subtle: Rgba,
+    success: Rgba,
+    /// Part of the token set; nothing fills with it yet.
+    #[allow(dead_code)]
+    success_subtle: Rgba,
+    on_status: Rgba,
+    scrim: Rgba,
+}
 
 const LIGHT: Scheme = Scheme {
-    background: 0xf5f6fa,
-    sidebar: 0xe8eaf2,
-    surface: 0xffffff,
-    surface_elevated: 0xf5f6fa,
-    border: 0xd2d6e3,
-    text_primary: 0x24283b,
-    text_secondary: 0x51586f,
-    text_muted: 0x6d748e,
-    accent: 0x4e588c,
-    accent_hover: 0x3d456d,
-    accent_pressed: 0x2d334f,
-    on_accent: 0xffffff,
-    secondary: 0x8063b0,
-    hover: 0xe0e5ff,
-    selected: 0xcbd6ff,
-    focus_ring: 0x626eaa,
-    message_incoming: 0xe8eaf2,
-    message_outgoing: 0xcbd6ff,
-    mention: 0xe0e5ff,
-    success: 0x317c60,
-    warning: 0x94651e,
-    error: 0xae4058,
-    info: 0x356dab,
+    surface_rail: solid(G100),
+    surface_sidebar: solid(G50),
+    surface_chat: solid(G0),
+    surface_raised: solid(G0),
+    surface_field: solid(G50),
+    text_primary: solid(G850),
+    text_secondary: solid(G500),
+    text_muted: solid(G400),
+    text_disabled: solid(G300),
+    border: solid(G200),
+    border_strong: solid(G300),
+    fill_hover: Rgba(0x141415, 0.05),
+    fill_selected: solid(G150),
+    fill_avatar: solid(G250),
+    fill_skeleton: solid(G100),
+    accent: solid(T600),
+    accent_hover: solid(T700),
+    accent_active: solid(T800),
+    accent_subtle: solid(T50),
+    on_accent: solid(G0),
+    danger: solid(0xB3382C),
+    danger_subtle: solid(0xFBECEA),
+    warning: solid(0x8A5A00),
+    warning_subtle: solid(0xFBF1DC),
+    success: solid(0x2F7D4F),
+    success_subtle: solid(0xE5F3EA),
+    on_status: solid(G0),
+    scrim: Rgba(0x141415, 0.45),
+};
+
+const DARK: Scheme = Scheme {
+    surface_rail: solid(G900),
+    surface_sidebar: solid(G850),
+    surface_chat: solid(G750),
+    surface_raised: solid(0x2A2A2E),
+    surface_field: solid(G850),
+    text_primary: solid(G75),
+    text_secondary: solid(G300),
+    text_muted: solid(G450),
+    text_disabled: solid(G500),
+    border: solid(G650),
+    border_strong: solid(G600),
+    fill_hover: Rgba(0xFFFFFF, 0.06),
+    fill_selected: solid(G700),
+    fill_avatar: solid(G600),
+    fill_skeleton: solid(G700),
+    accent: solid(T300),
+    accent_hover: solid(T250),
+    accent_active: solid(T200),
+    accent_subtle: Rgba(0x4CC9BE, 0.14),
+    on_accent: solid(T900),
+    danger: solid(0xFF8A80),
+    danger_subtle: Rgba(0xFF8A80, 0.14),
+    warning: solid(0xF2B84B),
+    warning_subtle: Rgba(0xF2B84B, 0.14),
+    success: solid(0x6FD08F),
+    success_subtle: Rgba(0x6FD08F, 0.14),
+    on_status: solid(G900),
+    scrim: Rgba(0, 0.6),
 };
 
 fn scheme(dark: bool) -> &'static Scheme {
     if dark { &DARK } else { &LIGHT }
 }
 
-fn color(hex: u32) -> Hsla {
-    gpui::rgb(hex).into()
+fn color(token: Rgba) -> Hsla {
+    let c: Hsla = gpui::rgb(token.0).into();
+    c.alpha(token.1)
 }
 
 /// Follows the system appearance.
@@ -104,31 +170,31 @@ pub fn apply(appearance: WindowAppearance, cx: &mut App) {
     };
     let s = scheme(dark);
     // gpui-base's tokens, as its own widgets read them. `muted` fills
-    // quiet controls and others' messages; `accent` is the hover wash.
+    // quiet controls; `accent` is the neutral hover wash.
     let mut colors = if dark {
         ColorTokens::dark()
     } else {
         ColorTokens::light()
     };
-    colors.background = color(s.background);
+    colors.background = color(s.surface_chat);
     colors.foreground = color(s.text_primary);
-    colors.surface = color(s.surface);
+    colors.surface = color(s.surface_raised);
     colors.surface_foreground = color(s.text_primary);
     colors.primary = color(s.accent);
     colors.primary_foreground = color(s.on_accent);
-    colors.secondary = color(s.surface_elevated);
+    colors.secondary = color(s.surface_field);
     colors.secondary_foreground = color(s.text_primary);
-    colors.muted = color(s.message_incoming);
+    colors.muted = color(s.fill_skeleton);
     colors.muted_foreground = color(s.text_secondary);
-    colors.accent = color(s.hover);
+    colors.accent = color(s.fill_hover);
     colors.accent_foreground = color(s.text_primary);
-    colors.destructive = color(s.error);
-    colors.destructive_foreground = color(s.on_accent);
+    colors.destructive = color(s.danger);
+    colors.destructive_foreground = color(s.on_status);
     colors.border = color(s.border);
     colors.input = color(s.border);
-    colors.ring = color(s.focus_ring);
+    colors.ring = color(s.accent);
     colors.selection = color(s.accent).alpha(0.3);
-    crate::widgets::set_focus_ring(colors.ring);
+    crate::widgets::set_focus_ring(color(s.surface_chat), colors.ring);
     theme.tokens.colors = colors;
     cx.refresh_windows();
 }
@@ -150,36 +216,37 @@ pub fn font_fallbacks() -> gpui::FontFallbacks {
     )
 }
 
-/// The type scale: a few sizes with clear steps, so names, message text and
-/// details read apart at a glance.
+/// The type scale, from the tokens: 11px details and category labels,
+/// 12.5px secondary lines, 14px message text and names, 16px titles. Two
+/// weights only, regular and medium.
 pub trait Type: gpui::Styled + Sized {
-    /// Times, counts and other details.
+    /// Times, counts, badges and category labels.
     fn t_meta(self) -> Self {
-        self.text_size(gpui::px(12.)).line_height(gpui::px(16.))
+        self.text_size(gpui::px(11.)).line_height(gpui::px(14.))
     }
     /// Secondary lines: previews, explanations, labels.
     fn t_small(self) -> Self {
-        self.text_size(gpui::px(14.)).line_height(gpui::px(20.))
+        self.text_size(gpui::px(12.5)).line_height(gpui::px(18.))
     }
     /// Message text.
     fn t_body(self) -> Self {
-        self.text_size(gpui::px(15.)).line_height(gpui::px(21.))
+        self.text_size(gpui::px(14.)).line_height(gpui::px(20.))
     }
     /// Names in lists.
     fn t_name(self) -> Self {
-        self.text_size(gpui::px(16.)).line_height(gpui::px(22.))
+        self.text_size(gpui::px(14.)).line_height(gpui::px(18.))
     }
     /// A pane's title.
     fn t_title(self) -> Self {
-        self.text_size(gpui::px(18.))
-            .line_height(gpui::px(24.))
-            .font_weight(gpui::FontWeight::SEMIBOLD)
+        self.text_size(gpui::px(16.))
+            .line_height(gpui::px(21.))
+            .font_weight(gpui::FontWeight::MEDIUM)
     }
     /// A dialog's or screen's heading.
     fn t_heading(self) -> Self {
-        self.text_size(gpui::px(22.))
-            .line_height(gpui::px(28.))
-            .font_weight(gpui::FontWeight::BOLD)
+        self.text_size(gpui::px(20.))
+            .line_height(gpui::px(26.))
+            .font_weight(gpui::FontWeight::MEDIUM)
     }
 }
 
@@ -261,45 +328,57 @@ fn desktop_font(_: &str) -> Option<String> {
     None
 }
 
-/// The colors views use, read once per render.
+/// The colors views use, read once per render. The first group keeps the
+/// names the views were written with; the second names the tokens.
 #[derive(Clone, Copy)]
 pub struct Palette {
+    /// The chat surface, behind the timeline.
     pub background: Hsla,
     pub foreground: Hsla,
+    /// Raised surfaces: cards, menus and dialogs.
     pub surface: Hsla,
+    /// A quiet neutral fill for controls and placeholders.
     pub muted: Hsla,
+    /// Secondary text.
     pub muted_foreground: Hsla,
     pub primary: Hsla,
     pub primary_foreground: Hsla,
+    /// The neutral wash under the pointer.
     pub accent: Hsla,
     pub destructive: Hsla,
     pub destructive_foreground: Hsla,
     pub border: Hsla,
     pub input: Hsla,
     pub ring: Hsla,
-    /// The accent as text or an icon on the background.
+    /// The accent as text or an icon: links and active indicators.
     pub brand: Hsla,
     /// The accent under the pointer and while pressed.
     pub primary_hover: Hsla,
     pub primary_pressed: Hsla,
-    /// What is selected, and action notices.
+    /// What is selected: neutral.
     pub brand_wash: Hsla,
-    /// The second accent, lavender.
-    pub secondary: Hsla,
-    /// Behind the list of conversations beside a chat.
+    /// Behind the conversation list.
     pub sidebar: Hsla,
     /// Menus and pickers that float over the rest.
     pub elevated: Hsla,
-    /// The quietest text, on the background only: day separators.
+    /// The quietest text: times and day separators.
     pub faint: Hsla,
-    /// The user's own messages.
-    pub bubble_own: Hsla,
-    /// Behind the mark of a conversation that mentions the user.
-    pub mention: Hsla,
     pub success: Hsla,
     /// Warnings: amber, for what needs attention but is not an error.
     pub warning: Hsla,
-    pub info: Hsla,
+    /// The space rail at the far edge.
+    pub rail: Hsla,
+    /// The composer and other fields.
+    pub field: Hsla,
+    pub disabled: Hsla,
+    pub border_strong: Hsla,
+    pub fill_hover: Hsla,
+    pub fill_selected: Hsla,
+    pub fill_avatar: Hsla,
+    pub accent_subtle: Hsla,
+    pub danger_subtle: Hsla,
+    pub warning_subtle: Hsla,
+    pub scrim: Hsla,
     pub dark: bool,
 }
 
@@ -324,77 +403,61 @@ pub fn contrasting_ink(fill: Hsla) -> Hsla {
     }
 }
 
-fn sender_ink(mut color: Hsla, dark: bool) -> Hsla {
-    color.l = if dark { 0.72 } else { 0.4 };
-    // Keep the avatar hue. Green and yellow need more correction than blue.
-    while if dark {
-        luminance(color) < 0.34
-    } else {
-        luminance(color) > 0.13
-    } {
-        color.l += if dark { 0.025 } else { -0.025 };
-    }
-    color
-}
-
 impl Palette {
     pub fn get(cx: &App) -> Self {
         let theme = Theme::global(cx);
-        let c = theme.tokens.colors;
         let dark = theme.appearance == ThemeAppearance::Dark;
-        let s = scheme(dark);
+        Self::of(scheme(dark), dark)
+    }
+
+    fn of(s: &Scheme, dark: bool) -> Self {
         Self {
-            background: c.background,
-            foreground: c.foreground,
-            surface: c.surface,
-            muted: c.muted,
-            muted_foreground: c.muted_foreground,
-            primary: c.primary,
-            primary_foreground: c.primary_foreground,
-            accent: c.accent,
-            destructive: c.destructive,
-            destructive_foreground: c.destructive_foreground,
-            border: c.border,
-            input: c.input,
-            ring: c.ring,
+            background: color(s.surface_chat),
+            foreground: color(s.text_primary),
+            surface: color(s.surface_raised),
+            muted: color(s.fill_skeleton),
+            muted_foreground: color(s.text_secondary),
+            primary: color(s.accent),
+            primary_foreground: color(s.on_accent),
+            accent: color(s.fill_hover),
+            destructive: color(s.danger),
+            destructive_foreground: color(s.on_status),
+            border: color(s.border),
+            input: color(s.border),
+            ring: color(s.accent),
             brand: color(s.accent),
             primary_hover: color(s.accent_hover),
-            primary_pressed: color(s.accent_pressed),
-            brand_wash: color(s.selected),
-            secondary: color(s.secondary),
-            sidebar: color(s.sidebar),
-            elevated: color(s.surface_elevated),
+            primary_pressed: color(s.accent_active),
+            brand_wash: color(s.fill_selected),
+            sidebar: color(s.surface_sidebar),
+            elevated: color(s.surface_raised),
             faint: color(s.text_muted),
-            bubble_own: color(s.message_outgoing),
-            mention: color(s.mention),
             success: color(s.success),
             warning: color(s.warning),
-            info: color(s.info),
+            rail: color(s.surface_rail),
+            field: color(s.surface_field),
+            disabled: color(s.text_disabled),
+            border_strong: color(s.border_strong),
+            fill_hover: color(s.fill_hover),
+            fill_selected: color(s.fill_selected),
+            fill_avatar: color(s.fill_avatar),
+            accent_subtle: color(s.accent_subtle),
+            danger_subtle: color(s.danger_subtle),
+            warning_subtle: color(s.warning_subtle),
+            scrim: color(s.scrim),
             dark,
         }
     }
 
-    /// Bubble color for other people's messages.
-    pub fn bubble(&self) -> Hsla {
-        self.muted
+    /// The fill behind someone's initials. Neutral for everyone: a name,
+    /// not a color, says who wrote.
+    pub fn avatar(&self, _id: &str) -> Hsla {
+        self.fill_avatar
     }
 
-    /// A stable avatar color for an id.
-    pub fn avatar(&self, id: &str) -> Hsla {
-        let hash = id.bytes().fold(2166136261u32, |h, b| {
-            (h ^ u32::from(b)).wrapping_mul(16777619)
-        });
-        let hue = (hash % 360) as f32 / 360.0;
-        if self.dark {
-            hsla(hue, 0.45, 0.42, 1.0)
-        } else {
-            hsla(hue, 0.55, 0.55, 1.0)
-        }
-    }
-
-    /// A readable text color for a sender name, matching their avatar hue.
-    pub fn sender(&self, id: &str) -> Hsla {
-        sender_ink(self.avatar(id), self.dark)
+    /// The color of a sender's name.
+    pub fn sender(&self, _id: &str) -> Hsla {
+        self.foreground
     }
 
     /// The dot color for a contact's availability.
@@ -404,14 +467,35 @@ impl Palette {
             Presence::Online => self.success,
             Presence::Away => self.warning,
             Presence::Busy => self.destructive,
-            Presence::Offline => self.muted_foreground,
+            Presence::Offline => self.faint,
         }
     }
 
-    /// The color of the "read" ticks on an own message's bubble: the
-    /// lavender accent, apart from the text color of the other ticks.
+    /// The color of the "read" ticks on an own message: the accent, apart
+    /// from the quieter ticks for sent and delivered.
     pub fn read_receipt(&self) -> Hsla {
-        self.secondary
+        self.brand
+    }
+
+    /// The popover shadow: a soft offset drop and a tight contact shadow.
+    pub fn popover_shadow(&self) -> Vec<gpui::BoxShadow> {
+        let (far, near) = if self.dark { (0.5, 0.4) } else { (0.12, 0.08) };
+        vec![
+            gpui::BoxShadow {
+                color: gpui::black().opacity(far),
+                offset: gpui::point(gpui::px(0.), gpui::px(8.)),
+                blur_radius: gpui::px(24.),
+                spread_radius: gpui::px(0.),
+                inset: false,
+            },
+            gpui::BoxShadow {
+                color: gpui::black().opacity(near),
+                offset: gpui::point(gpui::px(0.), gpui::px(2.)),
+                blur_radius: gpui::px(6.),
+                spread_radius: gpui::px(0.),
+                inset: false,
+            },
+        ]
     }
 }
 
@@ -453,24 +537,20 @@ mod tests {
     }
 
     #[test]
-    fn names_and_initials_remain_legible_across_hues() {
-        for degree in 0..360 {
-            for (dark, saturation, lightness, background) in [
-                (true, 0.45, 0.42, color(DARK.message_incoming)),
-                (false, 0.55, 0.55, color(LIGHT.message_incoming)),
-            ] {
-                let avatar = hsla(degree as f32 / 360., saturation, lightness, 1.);
-                for (ink, fill) in [
-                    (contrasting_ink(avatar), avatar),
-                    (sender_ink(avatar, dark), background),
-                ] {
-                    let (a, b) = (luminance(ink), luminance(fill));
-                    assert!(
-                        (a.max(b) + 0.05) / (a.min(b) + 0.05) >= 4.5,
-                        "{degree} dark={dark}"
-                    );
-                }
+    fn text_stays_legible_on_every_surface() {
+        let ratio = |a: Hsla, b: Hsla| {
+            let (a, b) = (luminance(a), luminance(b));
+            (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        };
+        for (s, dark) in [(&LIGHT, false), (&DARK, true)] {
+            let p = Palette::of(s, dark);
+            for surface in [p.background, p.sidebar, p.rail, p.field, p.surface] {
+                assert!(ratio(p.foreground, surface) >= 4.5, "dark={dark}");
+                assert!(ratio(p.muted_foreground, surface) >= 4.5, "dark={dark}");
             }
+            assert!(ratio(p.foreground, p.fill_avatar) >= 4.5, "dark={dark}");
+            assert!(ratio(p.foreground, p.fill_selected) >= 4.5, "dark={dark}");
+            assert!(ratio(p.primary_foreground, p.primary) >= 4.5, "dark={dark}");
         }
     }
 }
