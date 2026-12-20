@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use anemo_core::{BackendEvent, ConversationId, secret_keys};
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, anyhow, bail};
 use base64::Engine as _;
 use sha1::{Digest as _, Sha1};
 use tokio_xmpp::jid::{BareJid, Jid};
@@ -422,6 +422,182 @@ impl Session {
     }
 }
 
+/// The data forms namespace (XEP-0004).
+const NS_DATA: &str = "jabber:x:data";
+/// Out-of-band data (XEP-0066): where a server sends people to register.
+const NS_OOB: &str = "jabber:x:oob";
+
+/// Creates the account on its server, before signing in to it (XEP-0077
+/// §3.1): on a stream of its own, as registration comes before
+/// authentication.
+pub(crate) async fn register(own: &BareJid, server: &str, password: &str) -> Result<()> {
+    use futures_util::{SinkExt, StreamExt as _};
+    use tokio_xmpp::parsers::iq::Iq;
+    use tokio_xmpp::xmlstream::XmppStreamElement;
+    use tokio_xmpp::xmlstream::{ReadError, Timeouts};
+    use tokio_xmpp::{Stanza, connect::ServerConnector};
+
+    let name = own.node().context("enter a JID like you@example.org")?;
+    crate::set_tls_config();
+    // The connector waits forever once no one hears its attempts.
+    let (connector, _attempts) = crate::connector::ReportingConnector::new(server)?;
+    let (pending, _) = ServerConnector::connect(
+        &connector,
+        &Jid::from(own.clone()),
+        ns::JABBER_CLIENT,
+        Timeouts::tight(),
+    )
+    .await
+    .with_context(|| format!("cannot reach {}", own.domain()))?;
+    let (_, mut stream) = pending
+        .recv_features::<XmppStreamElement>()
+        .await
+        .with_context(|| format!("{} did not start the connection", own.domain()))?;
+
+    let mut exchange = async |id: &str, iq: Iq| -> Result<Result<Option<Element>, StanzaError>> {
+        stream
+            .send(&XmppStreamElement::Stanza(Stanza::Iq(iq)))
+            .await
+            .context("the connection failed")?;
+        loop {
+            match stream.next().await {
+                Some(Ok(XmppStreamElement::Stanza(Stanza::Iq(answer)))) => match answer {
+                    Iq::Result {
+                        id: answer,
+                        payload,
+                        ..
+                    } if answer == id => return Ok(Ok(payload)),
+                    Iq::Error {
+                        id: answer, error, ..
+                    } if answer == id => return Ok(Err(error)),
+                    _ => {}
+                },
+                Some(Ok(XmppStreamElement::StreamError(error))) => {
+                    bail!("the server ended the connection: {error}")
+                }
+                Some(Ok(_)) | Some(Err(ReadError::SoftTimeout | ReadError::ParseError(_))) => {}
+                Some(Err(e)) => bail!("the connection failed: {e}"),
+                None => bail!("the server ended the connection"),
+            }
+        }
+    };
+
+    let fields = match exchange(
+        "register-fields",
+        crate::iq_get("register-fields".into(), None, register_query(vec![])),
+    )
+    .await?
+    {
+        Ok(Some(query)) => query,
+        Ok(None) | Err(_) => bail!(
+            "{} does not let apps create accounts. Create one on its website, then sign in.",
+            own.domain()
+        ),
+    };
+    let request = registration_request(own, name.as_str(), password, &fields)?;
+    let answer = exchange("register", crate::iq_set("register".into(), None, request)).await?;
+    let _ = SinkExt::<&XmppStreamElement>::close(&mut stream).await;
+    answer
+        .map(drop)
+        .map_err(|e| anyhow!(registration_refused(own, &e)))
+}
+
+/// The request that registers `name` with `password`, if the server asks
+/// for nothing more than these; or why Anemo cannot register there.
+fn registration_request(
+    own: &BareJid,
+    name: &str,
+    password: &str,
+    fields: &Element,
+) -> Result<Element> {
+    let elsewhere = || {
+        let website = fields
+            .get_child("x", NS_OOB)
+            .and_then(|x| x.get_child("url", NS_OOB))
+            .map(|url| url.text())
+            .filter(|url| !url.trim().is_empty());
+        match website {
+            Some(url) => format!(
+                "{} asks for more than a name and a password. Create the account at {}, then sign in.",
+                own.domain(),
+                url.trim()
+            ),
+            None => format!(
+                "{} asks for more than a name and a password. Create the account on its website, then sign in.",
+                own.domain()
+            ),
+        }
+    };
+    if fields.has_child("registered", ns::REGISTER) {
+        bail!("{own} already exists. Sign in instead.");
+    }
+    if let Some(form) = fields.get_child("x", NS_DATA) {
+        // A form is what the server wants filled (XEP-0077 §6): its hidden
+        // fields go back as they came.
+        let mut submit = Element::builder("x", NS_DATA).attr(xml_ncname!("type").into(), "submit");
+        for field in form.children().filter(|c| c.is("field", NS_DATA)) {
+            let var = field.attr("var").unwrap_or_default();
+            let value = match (var, field.attr("type")) {
+                ("username", _) => name.to_owned(),
+                ("password", _) => password.to_owned(),
+                (_, Some("hidden")) => field
+                    .get_child("value", NS_DATA)
+                    .map(Element::text)
+                    .unwrap_or_default(),
+                (_, Some("fixed")) => continue,
+                _ if field.has_child("required", NS_DATA) => bail!(elsewhere()),
+                _ => continue,
+            };
+            submit = submit.append(
+                Element::builder("field", NS_DATA)
+                    .attr(xml_ncname!("var").into(), var)
+                    .append(text_element("value", NS_DATA, &value))
+                    .build(),
+            );
+        }
+        return Ok(register_query(vec![submit.build()]));
+    }
+    // Every field a server lists is one it wants (XEP-0077 §3.1).
+    let wanted = fields
+        .children()
+        .filter(|c| c.ns() == ns::REGISTER)
+        .any(|c| !matches!(c.name(), "instructions" | "username" | "password"));
+    if wanted {
+        bail!(elsewhere());
+    }
+    Ok(register_query(vec![
+        text_element("username", ns::REGISTER, name),
+        text_element("password", ns::REGISTER, password),
+    ]))
+}
+
+/// Why the server did not create the account, for the user.
+fn registration_refused(own: &BareJid, error: &StanzaError) -> String {
+    let said = error
+        .texts
+        .values()
+        .next()
+        .map(|t| format!(" ({t})"))
+        .unwrap_or_default();
+    match error.defined_condition {
+        DefinedCondition::Conflict => format!("{own} is taken. Choose another name."),
+        DefinedCondition::NotAcceptable | DefinedCondition::BadRequest => {
+            format!(
+                "{} did not accept this name or password{said}.",
+                own.domain()
+            )
+        }
+        DefinedCondition::ResourceConstraint | DefinedCondition::PolicyViolation => format!(
+            "{} is not taking new accounts from here right now{said}. Try again later.",
+            own.domain()
+        ),
+        _ => format!(
+            "{} does not let apps create accounts{said}. Create one on its website, then sign in.",
+            own.domain()
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -437,7 +613,7 @@ mod tests {
         assert_eq!(data.text(), "cG5nIGJ5dGVz");
         let request = String::from(&publish(ns::AVATAR_DATA, Some(&hash), data, true));
         assert!(request.contains("pubsub#access_model"));
-        assert!(request.contains(&format!("id=\"{hash}\"")));
+        assert!(request.contains(&format!("id='{hash}'")), "{request}");
     }
 
     #[test]
@@ -446,5 +622,90 @@ mod tests {
         let photo = vcard.get_child("PHOTO", NS_VCARD).unwrap();
         assert_eq!(photo.get_child("BINVAL", NS_VCARD).unwrap().text(), "eA==");
         assert!(room_vcard(None).children().next().is_none());
+    }
+
+    fn own() -> BareJid {
+        BareJid::new("alice@example.org").unwrap()
+    }
+
+    #[test]
+    fn plain_fields_get_a_name_and_a_password() {
+        let fields: Element = "<query xmlns='jabber:iq:register'><instructions>Choose</instructions><username/><password/></query>".parse().unwrap();
+        let request = registration_request(&own(), "alice", "secret", &fields).unwrap();
+        assert_eq!(
+            request.get_child("username", ns::REGISTER).unwrap().text(),
+            "alice"
+        );
+        assert_eq!(
+            request.get_child("password", ns::REGISTER).unwrap().text(),
+            "secret"
+        );
+    }
+
+    #[test]
+    fn other_fields_send_people_to_the_website() {
+        let fields: Element = "<query xmlns='jabber:iq:register'><username/><password/><email/><x xmlns='jabber:x:oob'><url>https://example.org/join</url></x></query>".parse().unwrap();
+        let refusal = registration_request(&own(), "alice", "secret", &fields).unwrap_err();
+        assert!(
+            refusal.to_string().contains("https://example.org/join"),
+            "{refusal}"
+        );
+    }
+
+    #[test]
+    fn a_form_is_filled_and_its_hidden_fields_returned() {
+        let fields: Element =
+            "<query xmlns='jabber:iq:register'><x xmlns='jabber:x:data' type='form'>\
+            <field var='FORM_TYPE' type='hidden'><value>jabber:iq:register</value></field>\
+            <field var='note' type='fixed'><value>Hello</value></field>\
+            <field var='username' type='text-single'><required/></field>\
+            <field var='password' type='text-private'><required/></field>\
+            <field var='nickname' type='text-single'/>\
+            </x></query>"
+                .parse()
+                .unwrap();
+        let request = registration_request(&own(), "alice", "secret", &fields).unwrap();
+        let form = request.get_child("x", NS_DATA).unwrap();
+        assert_eq!(form.attr("type"), Some("submit"));
+        let values: Vec<_> = form
+            .children()
+            .map(|f| {
+                (
+                    f.attr("var").unwrap().to_owned(),
+                    f.get_child("value", NS_DATA).unwrap().text(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            values,
+            [
+                ("FORM_TYPE".to_owned(), "jabber:iq:register".to_owned()),
+                ("username".to_owned(), "alice".to_owned()),
+                ("password".to_owned(), "secret".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_captcha_is_refused() {
+        let fields: Element =
+            "<query xmlns='jabber:iq:register'><x xmlns='jabber:x:data' type='form'>\
+            <field var='username'><required/></field><field var='password'><required/></field>\
+            <field var='ocr' type='text-single'><required/></field>\
+            </x></query>"
+                .parse()
+                .unwrap();
+        assert!(registration_request(&own(), "alice", "secret", &fields).is_err());
+    }
+
+    #[test]
+    fn a_taken_name_is_reported() {
+        let error = StanzaError::new(
+            tokio_xmpp::parsers::stanza_error::ErrorType::Cancel,
+            DefinedCondition::Conflict,
+            "en",
+            "",
+        );
+        assert!(registration_refused(&own(), &error).contains("taken"));
     }
 }

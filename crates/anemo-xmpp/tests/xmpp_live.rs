@@ -214,6 +214,37 @@ impl Anemo {
         Self::start(jid, id, mode, dir)
     }
 
+    /// Creates the account at sign-in, as the sign-in form's **Create an
+    /// account** does.
+    fn create(server: &Server, jid: &str) -> Self {
+        let mode = StartMode::Login(LoginRequest {
+            protocol: Protocol::Xmpp,
+            user: jid.into(),
+            server: server.address.clone(),
+            password: PASSWORD.into(),
+            browser: false,
+            register: true,
+            token: None,
+        });
+        let dir = tempfile::tempdir().unwrap();
+        Self::start(jid, AccountId::generate(Protocol::Xmpp), mode, dir)
+    }
+
+    /// Waits for the sign-in to fail, and returns why.
+    async fn refused(&self) -> String {
+        tokio::time::timeout(STEP, async {
+            loop {
+                match self.events.recv().await.expect("backend ended").1 {
+                    BackendEvent::LoginFailed(reason) => return reason,
+                    BackendEvent::LoggedIn { .. } => panic!("{}: signed in", self.jid),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("a refusal in time")
+    }
+
     fn start(jid: &str, id: AccountId, mode: StartMode, dir: tempfile::TempDir) -> Self {
         let storage = Storage::new(dir.path(), false).unwrap();
         let (tx, events) = async_channel::unbounded();
@@ -2083,4 +2114,24 @@ async fn blocking_pictures_password_and_closing_the_account() {
     .await
     .unwrap();
     assert!(failed, "signed in to a closed account");
+}
+
+#[tokio::test]
+#[ignore = "needs a test XMPP server"]
+async fn creating_an_account_at_sign_in() {
+    let server = server();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let jid = format!("newcomer{nanos:x}@{}", server.domain);
+    let created = Anemo::create(&server, &jid);
+    created.online().await;
+    created.shutdown().await;
+
+    // The name is someone's now.
+    let reason = Anemo::create(&server, &jid).refused().await;
+    assert!(reason.contains("taken"), "{reason}");
+    // The account signs in like any other.
+    Anemo::sign_in(&server, &jid).online().await;
 }

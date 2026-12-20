@@ -108,6 +108,20 @@ const RETRACT_FALLBACK: &str =
 /// Runs one XMPP account until it logs out, shuts down or the UI goes away.
 pub async fn run(ctx: BackendContext) {
     let events = ctx.events.clone();
+    if let StartMode::Login(request) = &ctx.mode
+        && request.register
+    {
+        events.send(BackendEvent::Status("Creating the account…".into()));
+        let created = async {
+            let own =
+                BareJid::new(request.user.trim()).context("enter a JID like you@example.org")?;
+            account::register(&own, request.server.trim(), &request.password).await
+        };
+        if let Err(e) = created.await {
+            events.send(BackendEvent::LoginFailed(format!("{e:#}")));
+            return;
+        }
+    }
     match Session::start(ctx) {
         Ok(session) => session.run().await,
         Err(e) => {

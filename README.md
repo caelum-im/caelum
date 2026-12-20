@@ -112,6 +112,8 @@ Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     in a direct chat's header. Anemo warns when someone in a chat resets
     their identity, and offers to verify again someone you had verified.
 - **XMPP:**
+  - Create an account from the sign-in form, on servers that let apps
+    register (XEP-0077).
   - Automatic discovery of STARTTLS and direct TLS (XEP-0368). Leave
     Server blank for discovery, enter `host[:port]` for STARTTLS (default
     5222), or `xmpps://host[:port]` for direct TLS (default 5223).
@@ -454,7 +456,8 @@ requests, presence after a reconnect, private group chats (invitations,
 bookmarks across devices, leaving, encrypted messages and their archive),
 creating and managing rooms and contacts (configuration, topic, renaming,
 pictures, invitations, removing a contact), blocking and reporting, the
-user's picture, changing the password and closing the account, push through a stand-in app server
+user's picture, creating an account at sign-in, changing the password and
+closing the account, push through a stand-in app server
 (registering, enabling, the server's push while away, notifying when woken,
 and disabling),
 and OMEMO, between Anemo sessions (several devices, carbons, corrections,

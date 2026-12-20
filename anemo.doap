@@ -395,9 +395,9 @@
     <implements>
       <xmpp:SupportedXep>
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0077.html"/>
-        <xmpp:status>partial</xmpp:status>
+        <xmpp:status>complete</xmpp:status>
         <xmpp:since>0.1.0</xmpp:since>
-        <xmpp:note xml:lang="en">Changes the password and closes the account; does not register accounts</xmpp:note>
+        <xmpp:note xml:lang="en">Creates accounts at sign-in (plain fields or a form without CAPTCHA), changes the password and closes the account</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>

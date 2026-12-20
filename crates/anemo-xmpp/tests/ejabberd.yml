@@ -2,6 +2,9 @@
 hosts:
   - localhost
 loglevel: info
+# The tests create accounts in-band one after another, which ejabberd
+# otherwise allows once every 10 minutes per address.
+registration_timeout: infinity
 certfiles:
   - /home/ejabberd/conf/server.pem
 listen:

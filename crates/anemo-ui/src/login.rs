@@ -207,10 +207,6 @@ impl LoginView {
     fn set_protocol(&mut self, protocol: Protocol, window: &mut Window, cx: &mut Context<Self>) {
         self.protocol = protocol;
         self.show_server = false;
-        // Anemo creates Matrix accounts only.
-        if protocol != Protocol::Matrix {
-            self.register = false;
-        }
         let (user, server) = match protocol {
             Protocol::Matrix => ("@you:matrix.org", "matrix.org"),
             Protocol::Xmpp => ("you@example.org", XMPP_HOST_PLACEHOLDER),
@@ -286,7 +282,12 @@ impl LoginView {
             cx.notify();
             return;
         }
-        if self.register && !browser && server.is_empty() && !user.contains(':') {
+        if self.register
+            && self.protocol == Protocol::Matrix
+            && !browser
+            && server.is_empty()
+            && !user.contains(':')
+        {
             self.error = Some("Enter the homeserver to create the account on.".into());
             self.show_server = true;
             cx.notify();
@@ -300,7 +301,8 @@ impl LoginView {
             password: if browser { String::new() } else { password },
             browser,
             register: self.register,
-            token: (self.register && !token.is_empty()).then_some(token),
+            token: (self.register && self.protocol == Protocol::Matrix && !token.is_empty())
+                .then_some(token),
         };
         self.pending = true;
         self.error = None;
@@ -468,19 +470,24 @@ impl Render for LoginView {
                                     .gap_1()
                                     .child(img(self.logo.clone()).size(px(48.)).mb_3())
                                     .child(div().t_heading().text_color(palette.foreground).child(
-                                        if register {
-                                            "Create a Matrix account"
-                                        } else {
-                                            "Sign in to Anemo"
+                                        match (register, protocol) {
+                                            (true, Protocol::Matrix) => "Create a Matrix account",
+                                            (true, Protocol::Xmpp) => "Create an XMPP account",
+                                            (false, _) => "Sign in to Anemo",
                                         },
                                     ))
                                     .child(
                                         div().t_small().text_color(palette.muted_foreground).child(
-                                            if register {
-                                                "Choose a user name and a password on a \
-                                                 homeserver that lets people sign up."
-                                            } else {
-                                                "Add a Matrix or XMPP account."
+                                            match (register, protocol) {
+                                                (true, Protocol::Matrix) => {
+                                                    "Choose a user name and a password on a \
+                                                     homeserver that lets people sign up."
+                                                }
+                                                (true, Protocol::Xmpp) => {
+                                                    "Choose an address and a password on a \
+                                                     server that lets apps create accounts."
+                                                }
+                                                (false, _) => "Add a Matrix or XMPP account.",
                                             },
                                         ),
                                     ),
@@ -537,7 +544,7 @@ impl Render for LoginView {
                                 window,
                                 cx,
                             ))
-                            .when(register, |d| {
+                            .when(register && protocol == Protocol::Matrix, |d| {
                                 d.child(text_field(
                                     "login-token",
                                     "Registration token",
@@ -662,24 +669,24 @@ impl Render for LoginView {
                                             },
                                         ),
                                     )
-                                    .child(
-                                        link(
-                                            "login-register",
-                                            if register {
-                                                "I already have an account"
-                                            } else {
-                                                "Create an account"
-                                            },
-                                        )
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.register = !this.register;
-                                                this.error = None;
-                                                cx.notify();
-                                            }),
-                                        ),
-                                    )
-                            }),
+                            })
+                            .child(
+                                link(
+                                    "login-register",
+                                    if register {
+                                        "I already have an account"
+                                    } else {
+                                        "Create an account"
+                                    },
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.register = !this.register;
+                                        this.error = None;
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
                     ),
             )
             .into_any_element()
