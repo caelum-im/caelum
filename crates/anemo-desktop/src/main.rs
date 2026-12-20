@@ -29,10 +29,14 @@ fn main() -> anyhow::Result<()> {
                 macos_menu(cx);
             }
             follow_reduced_motion(cx);
-            if let Err(e) = anemo_ui::open_main_window(storage, hooks(), false, cx) {
-                log::error!("cannot open window: {e:#}");
-                cx.quit();
-            }
+            let window = anemo_ui::open_main_window(storage, hooks(), false, cx);
+            cx.spawn(async move |cx| {
+                if let Err(e) = window.await {
+                    log::error!("cannot open window: {e:#}");
+                    cx.update(|cx| cx.quit());
+                }
+            })
+            .detach();
         });
     Ok(())
 }

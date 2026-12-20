@@ -269,14 +269,6 @@ impl<E: InteractiveElement + Styled + IntoElement + 'static> Element for HoverFa
     }
 }
 
-impl<E: InteractiveElement + Styled + IntoElement + 'static> IntoElement for HoverFade<E> {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl<E: Styled> Styled for HoverFade<E> {
     fn style(&mut self) -> &mut StyleRefinement {
         self.element.as_mut().expect("styled before layout").style()

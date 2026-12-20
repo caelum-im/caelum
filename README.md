@@ -453,11 +453,12 @@ give both builds the same tasks, timers and files.
 
 ### Why the GPUI versions are pinned
 
-gpui-mobile (pinned to a git revision) depends on `gpui-pre =0.3.12`.
-gpui-base **0.10.0** is the last release built against that exact GPUI, so
-both are pinned with `=`. Moving to a newer gpui-base means moving
-gpui-mobile, `gpui-pre`, `gpui-pre-platform` and `gpui-pre-wgpu` together.
-`cargo tree -i gpui-pre` must show a single version.
+gpui-mobile (pinned to a git revision) depends on the official `gpui =0.3.0`.
+gpui-base **1.0.0** and gpui-icons **0.11.0** are built against that exact
+GPUI, so all of them are pinned with `=`. Moving any of them means moving
+gpui-mobile, `gpui`, `gpui_platform`, `gpui_renderer_wgpu` (vendored in
+`patches/`), gpui-base and gpui-icons together. `cargo tree -i gpui` must
+show a single version.
 
 ## Development
 

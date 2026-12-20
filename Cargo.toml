@@ -18,12 +18,12 @@ anemo-ui = { path = "crates/anemo-ui" }
 anemo-audio = { path = "crates/anemo-audio" }
 anemo-image = { path = "crates/anemo-image" }
 
-# UI. These three pins must move together: gpui-mobile and gpui-base 0.10.0
-# both require gpui-pre =0.3.12. See README "Dependency pins".
-gpui = { package = "gpui-pre", version = "=0.3.12", default-features = false }
-gpui_platform = { package = "gpui-pre-platform", version = "=0.3.12", default-features = false }
-gpui-base = { version = "=0.10.0" }
-gpui-mobile = { git = "https://github.com/itsbalamurali/gpui-mobile", rev = "eb213cfacd95458f2a40a2b1562f4051a69ce7ad" }
+# UI. These pins must move together: gpui-mobile and gpui-base 1.0.0 both
+# require the official gpui =0.3.0. See README "Dependency pins".
+gpui = { version = "=0.3.0", default-features = false }
+gpui_platform = { version = "=0.3.0", default-features = false }
+gpui-base = { version = "=1.0.0" }
+gpui-mobile = { git = "https://github.com/itsbalamurali/gpui-mobile", rev = "fc9bd578b6e8966955b5888e8544bb3822b90701" }
 
 # Protocols
 matrix-sdk = { version = "0.20", default-features = false }
@@ -114,5 +114,5 @@ debug = false
 ndk-context = { path = "patches/ndk-context" }
 # Streams left for the server to resume: see patches/tokio-xmpp/README.anemo.md.
 tokio-xmpp = { path = "patches/tokio-xmpp" }
-# Emoji fonts as font fallbacks: see patches/gpui-pre-wgpu/README.anemo.md.
-gpui-pre-wgpu = { path = "patches/gpui-pre-wgpu" }
+# Emoji fonts as font fallbacks: see patches/gpui_renderer_wgpu/README.anemo.md.
+gpui_renderer_wgpu = { path = "patches/gpui_renderer_wgpu" }

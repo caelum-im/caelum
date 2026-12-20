@@ -15,6 +15,7 @@ mod notifications;
 use std::rc::Rc;
 
 use anemo_core::Storage;
+use gpui::TaskExt as _;
 use wasm_bindgen::JsCast as _;
 use wasm_bindgen::prelude::*;
 
@@ -57,9 +58,7 @@ pub async fn run() -> Result<(), JsValue> {
             }
             let hooks = hooks(storage.root());
             // The page is the window: the browser owns its size.
-            if let Err(e) = anemo_ui::open_main_window(storage, hooks, true, cx) {
-                log::error!("cannot open window: {e:#}");
-            }
+            anemo_ui::open_main_window(storage, hooks, true, cx).detach_and_log_err(cx);
         });
     Ok(())
 }

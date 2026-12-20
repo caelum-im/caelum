@@ -1,6 +1,6 @@
-# gpui-pre-wgpu 0.3.12, patched for Anemo
+# gpui_renderer_wgpu 0.3.0, patched for Anemo
 
-Upstream: <https://crates.io/crates/gpui-pre-wgpu> (Apache-2.0). The workspace
+Upstream: <https://crates.io/crates/gpui_renderer_wgpu> (Apache-2.0). The workspace
 uses this copy through `[patch.crates-io]`; it must stay at the version the
 other GPUI crates pin.
 

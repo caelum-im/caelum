@@ -113,7 +113,7 @@ impl Notifier for GpuiNotifier {
     }
 
     fn dismiss(&self, tag: &str, cx: &mut App) {
-        cx.dismiss_system_notification(tag);
+        cx.dismiss_system_notification(tag).detach();
     }
 }
 
@@ -393,13 +393,14 @@ fn window_icon() -> Option<Arc<image::RgbaImage>> {
 }
 
 /// Opens the main window. `fullscreen` is for phones, where the system owns
-/// the window size.
+/// the window size. GPUI opens windows on a later tick: the task finishes
+/// once the window is open.
 pub fn open_main_window(
     storage: Storage,
     mut hooks: PlatformHooks,
     fullscreen: bool,
     cx: &mut App,
-) -> anyhow::Result<()> {
+) -> gpui::Task<anyhow::Result<()>> {
     cx.set_app_identity(APP_ID, "Anemo");
     if hooks.notifier.is_none() {
         hooks.notifier = Some(Rc::new(GpuiNotifier));
@@ -458,13 +459,18 @@ pub fn open_main_window(
     .detach();
     // Everything in the window, overlays included, inherits the root's font.
     let font = gpui_base::Theme::global(cx).tokens.typography.sans;
-    cx.open_window(options, |window, cx| {
+    let window = cx.open_window(options, |window, cx| {
         let view = cx.new(|cx| AnemoApp::new(chat, hooks, window, cx));
         cx.new(|cx| gpui::Styled::font_family(gpui_base::Root::new(view, window, cx), font))
-    })?;
-    keys::install(cx);
-    cx.activate(true);
-    Ok(())
+    });
+    cx.spawn(async move |cx| {
+        window.await?;
+        cx.update(|cx| {
+            keys::install(cx);
+            cx.activate(true);
+        });
+        Ok(())
+    })
 }
 
 #[cfg(test)]

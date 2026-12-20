@@ -26,7 +26,7 @@ mod android {
         BackHooks, Insets, NotificationAction, NotificationResponse, Notifier, PlatformHooks,
         PushHooks,
     };
-    use gpui::{App, Application};
+    use gpui::{App, Application, TaskExt as _};
     use gpui_mobile::android::jni;
 
     fn init_logging() {
@@ -77,9 +77,7 @@ mod android {
                     cx.set_reduce_motion(true);
                 }
                 anemo_ui::observe_theme(color_system_bars, cx);
-                if let Err(e) = anemo_ui::open_main_window(storage, hooks(), true, cx) {
-                    log::error!("cannot open window: {e:#}");
-                }
+                anemo_ui::open_main_window(storage, hooks(), true, cx).detach_and_log_err(cx);
             });
         // GPUI makes its App once per process, so a later activity in this
         // process could not start. Android keeps a process whose connection

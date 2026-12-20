@@ -9,8 +9,8 @@ use std::rc::Rc;
 use anemo_core::markup::{Block, BlockKind, Rich, Style};
 use gpui::{
     App, Bounds, CursorStyle, Element, ElementId, FontStyle, FontWeight, GlobalElementId,
-    HighlightStyle, Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement, LayoutId,
-    MouseButton, MouseDownEvent, MouseUpEvent, ParentElement as _, Pixels, Point, SharedString,
+    HighlightStyle, Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId, MouseButton,
+    MouseDownEvent, MouseUpEvent, ParentElement as _, Pixels, Point, SharedString,
     StrikethroughStyle, Styled as _, StyledText, UnderlineStyle, Window, div, px,
 };
 
@@ -179,14 +179,6 @@ struct Retained {
 
 pub struct LinkPrepaint {
     links: Vec<(Hitbox, usize)>,
-}
-
-impl IntoElement for LinkText {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 impl Element for LinkText {
@@ -395,7 +387,7 @@ mod tests {
     use std::cell::RefCell;
 
     use gpui::{
-        AppContext as _, Context, InteractiveElement as _, Modifiers, Render,
+        AppContext as _, Context, InteractiveElement as _, IntoElement, Modifiers, Render,
         StatefulInteractiveElement as _, TestAppContext, VisualTestContext, point,
     };
 
