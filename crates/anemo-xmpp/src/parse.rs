@@ -190,6 +190,12 @@ pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
         }
         _ => (body, None),
     };
+    // An action, "/me waves" (XEP-0245), shows as one. A correction keeps
+    // the command, for the message it changes to tell.
+    let (kind, body) = match action {
+        Action::New => text_kind(body),
+        _ => (MessageKind::Text, body),
+    };
     let from = message.from.clone();
     let to = message.to.clone();
 
@@ -281,7 +287,7 @@ pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
             timestamp_ms,
             own,
             state: MessageState::Sent,
-            kind: MessageKind::Text,
+            kind,
             encrypted: false,
             edited: false,
             reactions: Vec::new(),
@@ -293,6 +299,15 @@ pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
             formatted: None,
         },
     })
+}
+
+/// What a text says and how: an action by its sender when it starts with
+/// the /me command (XEP-0245), which is then cut, else plain text.
+pub fn text_kind(body: String) -> (MessageKind, String) {
+    match body.strip_prefix("/me ") {
+        Some(action) if !action.trim().is_empty() => (MessageKind::Emote, action.to_owned()),
+        _ => (MessageKind::Text, body),
+    }
 }
 
 /// The attachment of a message whose body is just an out-of-band URL.
@@ -732,6 +747,20 @@ mod tests {
             }
         );
         assert_eq!(reactions.message.sender_id, "room@muc.example.org/alice");
+    }
+
+    #[test]
+    fn slash_me_is_an_action() {
+        let parsed = run(
+            "<message xmlns='jabber:client' type='chat' from='friend@example.org/phone' to='me@example.org' id='a1'>
+               <body>/me sighs</body>
+             </message>",
+        )
+        .unwrap();
+        assert_eq!(parsed.message.kind, MessageKind::Emote);
+        assert_eq!(parsed.message.body, "sighs");
+        assert_eq!(text_kind("/meow".into()).0, MessageKind::Text);
+        assert_eq!(text_kind("/me ".into()).0, MessageKind::Text);
     }
 
     #[test]

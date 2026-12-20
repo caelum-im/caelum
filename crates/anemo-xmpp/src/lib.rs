@@ -1092,8 +1092,12 @@ impl Session {
     fn touch_conversation(&mut self, jid: &BareJid, group: bool, message: &Message, live: bool) {
         self.latest.insert(jid.clone(), message.id.clone());
         let open = self.open.contains(jid);
+        let action = message.kind == anemo_core::MessageKind::Emote;
         let conversation = if group {
-            let preview = format!("{}: {}", message.sender_name, message.preview());
+            let preview = match action {
+                true => format!("{} {}", message.sender_name, message.body),
+                false => format!("{}: {}", message.sender_name, message.preview()),
+            };
             if let Some(room) = self.rooms.get_mut(jid) {
                 room.preview = Some((preview, message.timestamp_ms));
                 if live && !message.own && !open {
@@ -1109,7 +1113,10 @@ impl Session {
             let fresh = self.direct_conversation(jid, jid.as_str());
             let entry = self.roster.entry(jid.clone()).or_insert(fresh);
             entry.encrypted = encrypted;
-            entry.last_message = Some(message.preview());
+            entry.last_message = Some(match action {
+                true => format!("{} {}", message.sender_name, message.body),
+                false => message.preview(),
+            });
             if live && !message.own && !open {
                 entry.unread += 1;
             }
@@ -2222,7 +2229,9 @@ impl Session {
         }
 
         let own_sender = self.own_sender(&to);
+        let (kind, body) = parse::text_kind(body);
         let mut echo = Message::text(id.clone(), own_sender.as_str(), body, now_ms());
+        echo.kind = kind;
         echo.own = true;
         echo.state = MessageState::Sending;
         echo.encrypted = encrypted;

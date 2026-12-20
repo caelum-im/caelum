@@ -1438,7 +1438,11 @@ impl AnemoApp {
             self.editing_draft = Some(self.composer.read(cx).value().to_string());
         }
         self.editing = Some(message.id.clone());
-        let body = message.body.clone();
+        // An action keeps its command, so it stays one.
+        let body = match message.kind {
+            MessageKind::Emote => format!("/me {}", message.body),
+            _ => message.body.clone(),
+        };
         self.composer
             .update(cx, |s, cx| s.set_value(body, window, cx));
         self.toggle_selected(message.id.clone(), cx);

@@ -324,7 +324,7 @@ impl Conversation {
                     return false;
                 }
                 record.corrected_at = action.at;
-                record.message.body = action.body;
+                (record.message.kind, record.message.body) = crate::parse::text_kind(action.body);
                 record.message.edited = true;
             }
             Action::Retraction { .. } => {

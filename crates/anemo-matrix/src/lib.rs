@@ -1380,7 +1380,7 @@ impl Session {
             } => {
                 let (timeline, event) = self.find_message(&conversation, &message_id).await?;
                 let content =
-                    RoomMessageEventContentWithoutRelation::new(MessageType::text_markdown(body));
+                    RoomMessageEventContentWithoutRelation::new(mention::message_type(body));
                 timeline
                     .edit(&event.identifier(), EditedContent::RoomMessage(content))
                     .await

@@ -7,8 +7,8 @@ use anyhow::{Context as _, Result};
 use matrix_sdk::RoomMemberships;
 use matrix_sdk::ruma::events::Mentions;
 use matrix_sdk::ruma::events::room::message::{
-    FormattedBody, MessageFormat, MessageType, RoomMessageEventContentWithoutRelation,
-    TextMessageEventContent,
+    EmoteMessageEventContent, FormattedBody, MessageFormat, MessageType,
+    RoomMessageEventContentWithoutRelation, TextMessageEventContent,
 };
 use matrix_sdk::ruma::{OwnedUserId, UserId};
 
@@ -100,12 +100,17 @@ pub(crate) async fn send_members(
 /// A text message from the composer's Markdown. It always says whom it
 /// mentions (`m.mentions`, possibly no one), which keeps other people's
 /// clients from guessing mentions from names in the text. Each mentioned
-/// name becomes a link to the member, which clients show as a pill.
+/// name becomes a link to the member, which clients show as a pill. A
+/// message starting with `/me ` goes as an action by the user (`m.emote`).
 pub fn text_message(body: String, mentions: &[Member]) -> RoomMessageEventContentWithoutRelation {
     let mentioned: Vec<(OwnedUserId, &str)> = mentions
         .iter()
         .filter_map(|m| Some((UserId::parse(&m.id).ok()?, m.name.as_str())))
         .collect();
+    let (emote, body) = match emote_body(&body) {
+        Some(action) => (true, action),
+        None => (false, body),
+    };
     let mut text = TextMessageEventContent::markdown(body);
     if !mentioned.is_empty() {
         let mut html = match text.formatted.take() {
@@ -122,8 +127,32 @@ pub fn text_message(body: String, mentions: &[Member]) -> RoomMessageEventConten
         text.formatted = Some(FormattedBody::html(html));
     }
     let users = mentioned.into_iter().map(|(user, _)| user);
-    RoomMessageEventContentWithoutRelation::new(MessageType::Text(text))
+    let message = match emote {
+        true => {
+            let mut emote = EmoteMessageEventContent::plain(text.body);
+            emote.formatted = text.formatted;
+            MessageType::Emote(emote)
+        }
+        false => MessageType::Text(text),
+    };
+    RoomMessageEventContentWithoutRelation::new(message)
         .add_mentions(Mentions::with_user_ids(users))
+}
+
+/// The message type for the composer's Markdown, without mentions: an
+/// action (`m.emote`) for text starting with `/me `, else plain text. For
+/// edits, which keep what the message was.
+pub fn message_type(body: String) -> MessageType {
+    match emote_body(&body) {
+        Some(action) => MessageType::emote_markdown(action),
+        None => MessageType::text_markdown(body),
+    }
+}
+
+/// What the user does in a `/me` message: the text after the command.
+fn emote_body(body: &str) -> Option<String> {
+    let action = body.strip_prefix("/me ")?.trim_start();
+    (!action.is_empty()).then(|| action.to_owned())
 }
 
 /// Escapes text for HTML as the Markdown renderer does.
@@ -227,5 +256,28 @@ mod tests {
         let (text, mentions) = sent("hi Ann", &[member("room@muc/Ann", "Ann")]);
         assert!(text.formatted.is_none());
         assert!(mentions.user_ids.is_empty());
+    }
+
+    #[test]
+    fn slash_me_sends_an_emote() {
+        let ann = member("@ann:example.org", "Ann");
+        let content = text_message("/me waves at Ann".into(), &[ann]);
+        let MessageType::Emote(emote) = content.msgtype else {
+            panic!("an emote");
+        };
+        assert_eq!(emote.body, "waves at Ann");
+        assert!(
+            emote
+                .formatted
+                .unwrap()
+                .body
+                .contains("matrix.to/#/@ann:example.org")
+        );
+        assert!(
+            matches!(message_type("/me nods".into()), MessageType::Emote(e) if e.body == "nods")
+        );
+        // Without an action, or without the space, it is text.
+        assert!(matches!(message_type("/me ".into()), MessageType::Text(_)));
+        assert!(matches!(message_type("/meow".into()), MessageType::Text(_)));
     }
 }
