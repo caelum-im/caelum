@@ -122,6 +122,15 @@ const QUIET: f32 = 0.05;
 
 /// `waveform` as `bars` values from 0 to 1, the loudest at 1, or flat when
 /// there is none.
+/// How far a download has come: a percentage of its size, or else the
+/// bytes so far.
+pub(super) fn progress(received: u64, total: Option<u64>) -> String {
+    match total.filter(|&t| t > 0) {
+        Some(total) => format!("{}%", received.saturating_mul(100) / total),
+        None => anemo_core::format_size(received),
+    }
+}
+
 fn bars(waveform: &[u16], bars: usize) -> Vec<f32> {
     if waveform.is_empty() {
         return vec![0.3; bars];
@@ -566,7 +575,11 @@ impl AnemoApp {
             (Some(s), Some(d)) if d > 0 => (s.position_ms as f32 / d as f32).min(1.0),
             _ => 0.0,
         };
+        let download = self.chat.read(cx).download(&message.id);
         let time = match (status, duration) {
+            (None, _) if loading && let Some((received, total)) = download => {
+                format!("Downloading… {}", progress(received, total))
+            }
             (Some(s), Some(d)) if !s.finished => {
                 format!(
                     "{} / {}",
@@ -791,6 +804,14 @@ impl AnemoApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_is_a_share_of_the_size_or_the_bytes_so_far() {
+        assert_eq!(progress(512, Some(2048)), "25%");
+        assert_eq!(progress(2048, Some(2048)), "100%");
+        assert_eq!(progress(0, Some(0)), anemo_core::format_size(0));
+        assert_eq!(progress(1536, None), anemo_core::format_size(1536));
+    }
 
     #[test]
     fn only_media_opens() {

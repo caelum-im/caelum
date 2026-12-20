@@ -329,6 +329,11 @@ pub struct ChatState {
     open_when_listed: Option<(AccountId, ConversationId, Option<String>)>,
     /// Image previews of the open conversation's messages, by message id.
     previews: HashMap<String, Preview>,
+    /// How far attachments of the open conversation have downloaded, by
+    /// message id: bytes received, and the size where known.
+    downloads: HashMap<String, (u64, Option<u64>)>,
+    /// Attachments being saved, by the path they go to: their message ids.
+    saving: HashMap<PathBuf, String>,
     /// Conversations with a system notification showing.
     notified: HashSet<(AccountId, ConversationId, Option<String>)>,
     /// The platform scans QR codes (see [`ChatState::with_camera`]).
@@ -422,6 +427,8 @@ impl ChatState {
             window_active: true,
             open_when_listed: None,
             previews: HashMap::new(),
+            downloads: HashMap::new(),
+            saving: HashMap::new(),
             notified: HashSet::new(),
             can_scan_qr,
             drafts,
@@ -689,6 +696,7 @@ impl ChatState {
         self.thread = Some(OpenThread { root, timeline });
         self.marked_read = None;
         self.previews.clear();
+        self.downloads.clear();
         cx.emit(ChatEvent::TimelineChanged(
             account_id.clone(),
             conversation.clone(),
@@ -717,6 +725,7 @@ impl ChatState {
             self.send_to_open(BackendCommand::CloseThread);
             self.marked_read = None;
             self.previews.clear();
+            self.downloads.clear();
             cx.emit(ChatEvent::TimelineChanged(
                 account_id.clone(),
                 conversation.clone(),
@@ -1121,6 +1130,7 @@ impl ChatState {
         }
         self.marked_read = None;
         self.previews.clear();
+        self.downloads.clear();
         self.search = None;
         cx.notify();
     }
@@ -1272,6 +1282,7 @@ impl ChatState {
     }
 
     pub fn save_media(&mut self, message_id: String, path: PathBuf) {
+        self.saving.insert(path.clone(), message_id.clone());
         self.send_to_open(|conversation| BackendCommand::SaveMedia {
             conversation,
             message_id,
@@ -1302,6 +1313,20 @@ impl ChatState {
     /// The image preview of a message in the open conversation.
     pub fn preview(&self, message_id: &str) -> Option<&Preview> {
         self.previews.get(message_id)
+    }
+
+    /// How far the attachment of a message in the open conversation has
+    /// downloaded, while it does: bytes received, and the size where
+    /// known.
+    pub fn download(&self, message_id: &str) -> Option<(u64, Option<u64>)> {
+        self.downloads.get(message_id).copied()
+    }
+
+    /// A save finished or failed: its download no longer shows.
+    fn save_ended(&mut self, path: &std::path::Path) {
+        if let Some(message_id) = self.saving.remove(path) {
+            self.downloads.remove(&message_id);
+        }
     }
 
     /// Loads a message's image at full size, for previews that were not
@@ -2253,6 +2278,9 @@ impl ChatState {
                 ..
             } => {
                 let open = is_active && active_conversation.as_ref() == Some(&conversation);
+                if open {
+                    self.downloads.remove(&message_id);
+                }
                 if open && self.previews.contains_key(&message_id) {
                     let preview = match result {
                         Ok(bytes) => Preview::decode(bytes),
@@ -2260,6 +2288,16 @@ impl ChatState {
                     };
                     self.previews.insert(message_id.clone(), preview);
                     cx.emit(ChatEvent::PreviewChanged(id, conversation, message_id));
+                }
+            }
+            BackendEvent::DownloadProgress {
+                conversation,
+                message_id,
+                received,
+                total,
+            } => {
+                if is_active && active_conversation.as_ref() == Some(&conversation) {
+                    self.downloads.insert(message_id, (received, total));
                 }
             }
             BackendEvent::Receipt {
@@ -2391,8 +2429,12 @@ impl ChatState {
                     account.identity_changes.insert(conversation, changes);
                 }
             }
-            BackendEvent::Saved(path) => cx.emit(ChatEvent::Saved(path)),
+            BackendEvent::Saved(path) => {
+                self.save_ended(&path);
+                cx.emit(ChatEvent::Saved(path));
+            }
             BackendEvent::SaveFailed { path, error } => {
+                self.save_ended(&path);
                 self.error = Some(error);
                 cx.emit(ChatEvent::SaveFailed(path));
             }
@@ -3411,6 +3453,40 @@ mod tests {
             assert_eq!(search.note.as_deref(), Some("Only loaded messages."));
             chat.close_conversation(cx);
             assert!(chat.search.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn downloads_show_until_the_file_is_saved(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path(), false).unwrap();
+        let chat = cx.new(|cx| ChatState::new(storage, cx));
+        chat.update(cx, |chat, cx| {
+            let room = ConversationId("!room:example.org".into());
+            let other = ConversationId("!other:example.org".into());
+            let (id, _commands) = chat.add_offline_account(
+                Protocol::Matrix,
+                "@me:example.org",
+                vec![listed(&room.0), listed(&other.0)],
+                cx,
+            );
+            chat.open_conversation(room.clone(), cx);
+            let path = dir.path().join("report.pdf.part");
+            chat.save_media("1".into(), path.clone());
+            let progress =
+                |conversation: &ConversationId, received| BackendEvent::DownloadProgress {
+                    conversation: conversation.clone(),
+                    message_id: "1".into(),
+                    received,
+                    total: Some(1000),
+                };
+            chat.apply(id.clone(), progress(&room, 250), cx);
+            assert_eq!(chat.download("1"), Some((250, Some(1000))));
+            // Another conversation's download is not this one's.
+            chat.apply(id.clone(), progress(&other, 900), cx);
+            assert_eq!(chat.download("1"), Some((250, Some(1000))));
+            chat.apply(id.clone(), BackendEvent::Saved(path), cx);
+            assert_eq!(chat.download("1"), None);
         });
     }
 

@@ -1299,9 +1299,10 @@ async fn send_and_fetch_files() {
             (results.len() == 2).then_some(())
         })
         .await;
-    // A server thumbnail of a 1×1 image may be re-encoded; it must exist.
+    // The picture was sent from here, so the whole of it is on this device
+    // and serves as its thumbnail.
     let thumbnail = results[&image.id].clone().expect("thumbnail");
-    assert!(!thumbnail.is_empty());
+    assert_eq!(thumbnail.as_slice(), PNG);
     let text = results[&file.id].clone().expect("file");
     assert_eq!(text.as_slice(), b"hello file");
 
@@ -1318,6 +1319,52 @@ async fn send_and_fetch_files() {
     })
     .await
     .expect("the file was never saved");
+
+    // Saving a file from the server tells how far it has come.
+    let data: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    room.send_attachment(
+        "data.bin",
+        &"application/octet-stream".parse().unwrap(),
+        data.clone(),
+        matrix_sdk::attachment::AttachmentConfig::new(),
+    )
+    .await
+    .unwrap();
+    let received = expect_timeline(&anemo, "the friend's file", &room_id, |messages| {
+        messages
+            .iter()
+            .find(|m| m.attachment.as_ref().is_some_and(|a| a.name == "data.bin"))
+            .cloned()
+    })
+    .await;
+    let saved = dir.path().join("data.bin");
+    anemo.handle.send(BackendCommand::SaveMedia {
+        conversation: room_id.clone(),
+        message_id: received.id.clone(),
+        path: saved.clone(),
+    });
+    anemo
+        .expect("download progress", |e| match e {
+            BackendEvent::DownloadProgress {
+                message_id,
+                received: bytes,
+                total,
+                ..
+            } if *message_id == received.id => {
+                assert!(*bytes <= data.len() as u64);
+                assert!(total.is_none_or(|t| t == data.len() as u64), "{total:?}");
+                Some(())
+            }
+            _ => None,
+        })
+        .await;
+    anemo
+        .expect("the friend's file saved", |e| match e {
+            BackendEvent::Saved(path) if *path == saved => Some(()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(std::fs::read(&saved).unwrap(), data);
 
     // A large picture goes with a thumbnail of the same shape, which other
     // clients show without downloading the whole.

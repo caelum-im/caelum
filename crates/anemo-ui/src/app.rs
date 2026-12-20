@@ -4466,16 +4466,25 @@ impl AnemoApp {
                     .child(icon(Icon::Image, 22., palette.muted_foreground))
                     .child(div().text_xs().text_color(palette.muted_foreground).child(
                         if message.state == MessageState::Sending {
-                            "Uploading…"
+                            "Uploading…".to_owned()
                         } else {
-                            "Loading image…"
+                            match self.chat.read(cx).download(&message.id) {
+                                Some((received, total)) => {
+                                    format!("Loading image… {}", media::progress(received, total))
+                                }
+                                None => "Loading image…".to_owned(),
+                            }
                         },
                     ))
                     .into_any_element(),
             };
         }
+        let download = self.chat.read(cx).download(&message.id);
         let detail = match (attachment.size, message.state) {
             (_, MessageState::Sending) => "Uploading…".to_owned(),
+            _ if let Some((received, total)) = download => {
+                format!("Downloading… {}", media::progress(received, total))
+            }
             (Some(size), _) => format_size(size),
             (None, _) => attachment.kind.label().to_owned(),
         };

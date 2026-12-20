@@ -16,6 +16,7 @@ mod error;
 mod html;
 mod identity;
 mod manage;
+mod media;
 mod mention;
 mod notify;
 mod preview;
@@ -1259,11 +1260,15 @@ impl Session {
                     .await;
                 let client = self.client.clone();
                 let events = self.ctx.events.clone();
+                // Thumbnails are small; a whole picture may take a while.
+                let download = (!thumbnail).then(|| media::Download {
+                    events: events.clone(),
+                    conversation: conversation.clone(),
+                    message_id: message_id.clone(),
+                });
                 anemo_core::rt::spawn(async move {
                     let result = match request {
-                        Ok(request) => client
-                            .media()
-                            .get_media_content(&request, true)
+                        Ok(request) => media::content(&client, &request, download)
                             .await
                             .map(Arc::new)
                             .map_err(|e| e.to_string()),
@@ -1284,9 +1289,7 @@ impl Session {
                 anemo_core::rt::spawn(async move {
                     let _permit = fetches.acquire().await;
                     let result = match convert::avatar_request(&key) {
-                        Some(request) => client
-                            .media()
-                            .get_media_content(&request, true)
+                        Some(request) => media::content(&client, &request, None)
                             .await
                             .map(Arc::new)
                             .map_err(|e| e.to_string()),
@@ -1388,11 +1391,14 @@ impl Session {
                 let request = self.media_request(&conversation, &message_id, false).await;
                 let client = self.client.clone();
                 let events = self.ctx.events.clone();
+                let download = media::Download {
+                    events: events.clone(),
+                    conversation,
+                    message_id,
+                };
                 anemo_core::rt::spawn(async move {
                     let saved = async {
-                        let bytes = client
-                            .media()
-                            .get_media_content(&request?, true)
+                        let bytes = media::content(&client, &request?, Some(download))
                             .await
                             .into_anyhow()?;
                         anemo_core::media::save_attachment(&path, move |file| {

@@ -74,6 +74,15 @@ pub enum BackendEvent {
         thumbnail: bool,
         result: Result<std::sync::Arc<Vec<u8>>, String>,
     },
+    /// How far the download of a message's attachment has come, while
+    /// `FetchMedia` loads it at full size or `SaveMedia` saves it. `total`
+    /// is the size in bytes, where the server tells it.
+    DownloadProgress {
+        conversation: ConversationId,
+        message_id: String,
+        received: u64,
+        total: Option<u64>,
+    },
     /// A Matrix history request finished without reaching the start.
     HistoryPageFinished {
         conversation: ConversationId,
