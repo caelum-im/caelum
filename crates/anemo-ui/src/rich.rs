@@ -40,7 +40,9 @@ pub struct RichColors {
 const SELECTABLE: bool = cfg!(not(target_os = "android"));
 
 /// `rich` as blocks one under another. Custom emoji whose picture is in
-/// `pictures` show as that picture.
+/// `pictures` show as that picture. The blocks are at `order` and after
+/// among the texts a selection takes in (see
+/// [`selectable_in_order`](crate::widgets::selectable_in_order)).
 pub fn render(
     rich: &Rich,
     colors: RichColors,
@@ -48,6 +50,7 @@ pub fn render(
     italic: bool,
     on_link: LinkHandler,
     pictures: &Pictures,
+    order: u64,
 ) -> gpui::Div {
     div()
         .flex()
@@ -62,7 +65,8 @@ pub fn render(
                 italic,
                 on_link.clone(),
                 pictures,
-            );
+            )
+            .in_order(order + ix as u64);
             let cell = div().min_w_0().cursor_text().child(text);
             match block.kind {
                 BlockKind::Paragraph => cell,
@@ -128,6 +132,7 @@ pub struct LinkText {
     links: Vec<(Range<usize>, SharedString)>,
     emoticons: Vec<(Range<usize>, Picture)>,
     on_link: LinkHandler,
+    order: u64,
 }
 
 impl LinkText {
@@ -182,7 +187,14 @@ impl LinkText {
             links,
             emoticons,
             on_link,
+            order: 0,
         }
+    }
+
+    /// Sets where the text is among the texts a selection takes in.
+    fn in_order(mut self, order: u64) -> Self {
+        self.order = order;
+        self
     }
 }
 
@@ -321,6 +333,7 @@ impl Element for LinkText {
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         if let Some(handle) = &state.selection {
             let registration = gpui_base::TextSelectionRegistration::new(hitbox, bounds)
+                .with_document_order(self.order)
                 .with_text_bounds(vec![bounds])
                 .with_rendered_element(handle, window, cx);
             handle.register(registration, window, cx);
@@ -536,6 +549,7 @@ mod tests {
                     false,
                     Rc::new(move |url, _, _| *opened.borrow_mut() = Some(url.to_owned())),
                     &self.pictures,
+                    0,
                 ))
         }
     }
@@ -637,19 +651,53 @@ mod tests {
         assert!(!clicked.get());
     }
 
+    /// Messages as the timeline shows them: each under its sender's name.
+    struct Timeline(Vec<(&'static str, Rich)>, Pictures);
+
+    impl Render for Timeline {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let messages = self.0.iter().enumerate().map(|(ix, (name, rich))| {
+                let order = crate::app::message_order(ix);
+                div()
+                    .id(("message", ix))
+                    .flex()
+                    .flex_col()
+                    .child(crate::widgets::selectable_in_order(
+                        "name",
+                        *name,
+                        order + 1,
+                    ))
+                    .child(render(
+                        rich,
+                        colors(),
+                        "Mono".into(),
+                        false,
+                        Rc::new(|_, _, _| {}),
+                        &self.1,
+                        order + 2,
+                    ))
+            });
+            div().w(px(400.)).flex().flex_col().children(messages)
+        }
+    }
+
     #[gpui::test]
-    fn copying_custom_emoji_gives_their_shortcode_in_place(cx: &mut TestAppContext) {
-        let (mut rich, pictures) = waving();
-        rich.blocks
-            .insert(0, Block::new(BlockKind::Paragraph, "first"));
-        rich.blocks.push(Block::new(BlockKind::Paragraph, "last"));
-        let Opened { mut cx, .. } = open(rich, pictures, cx);
-        let copied = drag(&mut cx, (1., 8.), (399., 200.));
-        let mut lines: Vec<_> = copied.lines().collect();
-        lines.sort_unstable();
+    fn copying_messages_keeps_their_order_and_emoji_shortcodes(cx: &mut TestAppContext) {
+        cx.update(gpui_base::init);
+        let (waving, pictures) = waving();
+        let mut first = Rich::plain("first");
+        first.blocks.extend(waving.blocks);
+        let messages = vec![("Ana", first), ("Kofi", Rich::plain("last"))];
+        let window = cx.add_window(|window, cx| {
+            gpui_base::Root::new(cx.new(|_| Timeline(messages, pictures)), window, cx)
+        });
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
         assert_eq!(
-            lines,
-            ["first", "hi :wave: https://example.org/a/long/page", "last"]
+            drag(&mut cx, (1., 8.), (399., 300.)),
+            "Ana\nfirst\nhi :wave: https://example.org/a/long/page\nKofi\nlast"
         );
     }
 

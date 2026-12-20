@@ -35,8 +35,8 @@ use crate::state::{ChatEvent, ChatState, Preview};
 use crate::theme::{Palette, Type as _};
 use crate::widgets::{
     ButtonKind, Tone, avatar, avatar_or_image, badge, button, composer_field, empty_state,
-    icon_button, icon_button_in, notice, on_text_click, selectable, target_size, text_field,
-    with_status_dot, with_tooltip,
+    icon_button, icon_button_in, notice, on_text_click, selectable, selectable_in_order,
+    target_size, text_field, with_status_dot, with_tooltip,
 };
 use crate::{NotificationAction, PlatformHooks};
 
@@ -115,6 +115,18 @@ const MEMBERS_LAYOUT: f32 = 1040.;
 const ENTER_SENDS: bool = !cfg!(target_os = "android");
 /// Consecutive messages from one sender within this window share a header.
 const GROUP_WINDOW_MS: i64 = 5 * 60 * 1000;
+
+/// Where the texts of the timeline's message `ix` are among the texts a
+/// selection takes in, which is the order they are copied in: after the
+/// messages above it, its reply quote, then its sender's name, then its
+/// paragraphs. Texts above the timeline come before them all, and
+/// [`BELOW_TIMELINE`] after.
+pub(crate) fn message_order(ix: usize) -> u64 {
+    (ix as u64 + 1) << 16
+}
+
+/// Where texts under the timeline are among those a selection takes in.
+const BELOW_TIMELINE: u64 = u64::MAX;
 /// Side of a custom emoji in a message of custom emoji alone.
 const EMOTICON_ALONE: f32 = 40.;
 /// Side of a custom emoji on a reaction.
@@ -3494,7 +3506,7 @@ impl AnemoApp {
                     Icon::Reply,
                     format!("Replying to {}", preview.sender_name),
                     Some(
-                        selectable("reply-preview", preview.body.clone())
+                        selectable_in_order("reply-preview", preview.body.clone(), BELOW_TIMELINE)
                             .min_w_0()
                             .truncate()
                             .text_color(palette.faint)
@@ -3853,6 +3865,7 @@ impl AnemoApp {
         let Some(message) = self.shown.get(ix) else {
             return div().into_any_element();
         };
+        let order = message_order(ix);
         let previous = ix.checked_sub(1).and_then(|i| self.shown.get(i));
         let continued = previous.is_some_and(|p| {
             p.sender_id == message.sender_id
@@ -3945,7 +3958,7 @@ impl AnemoApp {
                     )
                 })
                 .child(
-                    selectable("quote", reply.body.replace('\n', " "))
+                    selectable_in_order("quote", reply.body.replace('\n', " "), order)
                         .min_w_0()
                         .truncate()
                         .text_color(palette.faint),
@@ -4114,9 +4127,10 @@ impl AnemoApp {
                 .gap_2()
                 .min_w_0()
                 .child(
-                    selectable(
+                    selectable_in_order(
                         gpui::ElementId::Name(format!("sender-{}", message.id).into()),
                         message.sender_name.clone(),
+                        order + 1,
                     )
                     .min_w_0()
                     .truncate()
@@ -4187,6 +4201,7 @@ impl AnemoApp {
                     italic,
                     on_link.clone(),
                     &pictures,
+                    order + 2,
                 )),
             });
         let content = div()

@@ -473,9 +473,21 @@ pub fn selectable(
     id: impl Into<ElementId>,
     text: impl Into<SharedString>,
 ) -> gpui::Stateful<gpui::Div> {
+    selectable_in_order(id, text, 0)
+}
+
+/// [`selectable`] text at `order` among the texts a selection may take in,
+/// which is the order they are copied in. Texts of the same order are
+/// copied in any order.
+pub fn selectable_in_order(
+    id: impl Into<ElementId>,
+    text: impl Into<SharedString>,
+    order: u64,
+) -> gpui::Stateful<gpui::Div> {
     let cell = div().id(id);
     #[cfg(target_os = "android")]
     {
+        let _ = order;
         cell.child(text.into())
     }
     #[cfg(not(target_os = "android"))]
@@ -483,7 +495,7 @@ pub fn selectable(
         use gpui::StatefulInteractiveElement as _;
         cell.focusable()
             .cursor_text()
-            .child(gpui_base::SelectableText::new("text", text))
+            .child(gpui_base::SelectableText::new("text", text).document_order(order))
     }
 }
 
