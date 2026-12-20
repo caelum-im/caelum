@@ -748,6 +748,16 @@ impl Session {
         {
             parsed.occupant_id = None;
         }
+        // The user's own, from before a nickname change too.
+        if parsed.occupant_id.is_some()
+            && parsed.occupant_id.as_ref()
+                == self
+                    .rooms
+                    .get(&parsed.conversation)
+                    .and_then(|r| r.own_occupant_id.as_ref())
+        {
+            parsed.message.own = true;
+        }
         if parsed.message.sender_avatar.is_none() {
             parsed.message.sender_avatar = sender.as_ref().and_then(|j| self.avatar_of(j));
         }
@@ -844,7 +854,8 @@ impl Session {
             .timelines
             .get(conversation, id)
             .ok_or_else(|| anyhow!("that message is no longer loaded"))?;
-        if message.sender_id != self.own_sender(conversation) {
+        // Own messages from before a nickname change are still the user's.
+        if !message.own {
             anyhow::bail!("only your own messages can be changed");
         }
         Ok(message.clone())
@@ -947,10 +958,7 @@ impl Session {
     }
 
     async fn delete_message(&mut self, to: BareJid, id: String) -> Result<()> {
-        let theirs = self
-            .timelines
-            .get(&to, &id)
-            .is_some_and(|m| m.sender_id != self.own_sender(&to));
+        let theirs = self.timelines.get(&to, &id).is_some_and(|m| !m.own);
         if theirs && self.rooms.contains_key(&to) {
             return self.moderate_message(to, &id).await;
         }
@@ -2091,6 +2099,13 @@ impl Session {
             }
             BackendCommand::Rename { conversation, name } => {
                 self.rename(&BareJid::new(&conversation.0)?, &name).await?
+            }
+            BackendCommand::SetNickname {
+                conversation,
+                nickname,
+            } => {
+                self.set_nickname(BareJid::new(&conversation.0)?, nickname)
+                    .await?
             }
             BackendCommand::SetTopic {
                 conversation,

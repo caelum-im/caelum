@@ -956,6 +956,9 @@ pub struct ConversationDetails {
     pub can_invite: bool,
     /// A contact the user may remove from the roster (XMPP).
     pub can_remove: bool,
+    /// The user's nickname in an XMPP room they are in, which they may
+    /// change.
+    pub nickname: Option<String>,
     /// The settings of a Matrix room.
     pub room: Option<RoomSettings>,
 }

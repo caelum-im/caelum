@@ -460,6 +460,7 @@ impl Session {
                 can_set_avatar: room.joined && room.affiliation == Affiliation::Owner,
                 can_invite: room.joined && (!room.members_only || room.is_admin()),
                 can_remove: false,
+                nickname: room.joined.then(|| room.nick.clone()),
                 room: self.moderation_settings(jid),
             }
         } else if self.subscriptions.contains_key(jid) {
@@ -471,6 +472,7 @@ impl Session {
                 can_set_avatar: false,
                 can_invite: false,
                 can_remove: true,
+                nickname: None,
                 room: None,
             }
         } else {
@@ -482,6 +484,7 @@ impl Session {
                 can_set_avatar: false,
                 can_invite: false,
                 can_remove: false,
+                nickname: None,
                 room: None,
             }
         };

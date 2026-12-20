@@ -521,17 +521,27 @@ impl AnemoApp {
 
         // What the user may change.
         let settings = details.and_then(|details| {
+            // Anyone in an XMPP room goes by a nickname of their choosing.
+            let nickname = details.nickname.as_ref().map(|_| {
+                row(
+                    "nickname",
+                    "Your nickname",
+                    &self.nick_input,
+                    "Change",
+                    Detail::Nickname,
+                )
+            });
             if !details.can_rename && !details.can_set_topic && !details.can_set_avatar {
                 return group.then(|| {
-                    section("Settings".into()).child(
+                    section("Settings".into()).children(nickname).child(
                         div()
                             .t_meta()
                             .text_color(muted)
-                            .child("Only the room's owners and moderators can change it."),
+                            .child("Only the room's owners and moderators can change its name, topic and picture."),
                     )
                 });
             }
-            let mut settings = section("Settings".into());
+            let mut settings = section("Settings".into()).children(nickname);
             if details.can_rename {
                 settings = settings.child(row(
                     "rename",

@@ -66,12 +66,16 @@ pub struct Room {
     pub members_only: bool,
     /// The room gives each occupant a stable id (XEP-0421).
     pub occupant_ids: bool,
+    /// The user's own id there, from their presence.
+    pub own_occupant_id: Option<String>,
     /// The Message Moderation namespace the room takes, if any (XEP-0425).
     pub moderate: Option<&'static str>,
     /// The room's subject: its topic.
     pub subject: Option<String>,
     /// The user is creating the room: set it up once the service made it.
     pub creating: Option<Creation>,
+    /// The nickname the user asked to change to, until the room answers.
+    pub renaming: Option<String>,
 }
 
 /// A room the user is creating, to configure and invite people to once
@@ -111,7 +115,9 @@ impl Room {
             moderator: false,
             members_only: false,
             occupant_ids: false,
+            own_occupant_id: None,
             moderate: None,
+            renaming: None,
             subject: None,
             creating: None,
         }
@@ -378,6 +384,18 @@ fn join_refusal(error: &StanzaError) -> String {
 }
 
 /// The `<x xmlns='…muc#user'/>` in a stanza's payloads.
+/// Why a room refused a nickname, for the user.
+fn nickname_refusal(error: &StanzaError) -> String {
+    match error.defined_condition {
+        DefinedCondition::Conflict => ": someone there has that nickname".into(),
+        DefinedCondition::NotAcceptable => ": the room keeps that nickname for someone".into(),
+        DefinedCondition::NotAllowed | DefinedCondition::Forbidden => {
+            ": the room does not let you change it".into()
+        }
+        _ => format!(": {}", crate::reason(error)),
+    }
+}
+
 pub fn muc_user(payloads: &[Element]) -> Option<MucUser> {
     payloads
         .iter()
@@ -633,6 +651,25 @@ impl Session {
         self.send(presence.into()).await
     }
 
+    /// Changes the user's nickname in a room (XEP-0045 §7.6): presence to
+    /// the new occupant address, which the room answers with the old
+    /// one leaving under the new name (status 303), or with an error.
+    pub(crate) async fn set_nickname(&mut self, jid: BareJid, nick: String) -> Result<()> {
+        let nick = nick.trim().to_owned();
+        let Some(room) = self.rooms.get_mut(&jid).filter(|r| r.joined) else {
+            anyhow::bail!("you are not in that room");
+        };
+        if nick.is_empty() || nick == room.nick {
+            return Ok(());
+        }
+        let occupant = jid
+            .with_resource_str(&nick)
+            .map_err(|_| anyhow!("“{nick}” cannot be a nickname"))?;
+        room.renaming = Some(nick);
+        self.send(Presence::available().with_to(occupant).into())
+            .await
+    }
+
     /// Joins a room; `asked` opens it once joined.
     pub(crate) async fn join_room(
         &mut self,
@@ -826,6 +863,24 @@ impl Session {
         let (real, member) = occupant_item(&presence.payloads);
         let real = real.filter(|j| *j != own);
         match presence.type_ {
+            PresenceType::Error if room.joined => {
+                // A refused nickname change; the user stays as they were.
+                if room.renaming.is_some() && room.renaming == nick {
+                    room.renaming = None;
+                    let name = room.name.clone().unwrap_or_else(|| bare.to_string());
+                    let why = presence
+                        .payloads
+                        .iter()
+                        .find(|p| p.name() == "error")
+                        .and_then(|e| StanzaError::try_from(e.clone()).ok())
+                        .map(|e| nickname_refusal(&e))
+                        .unwrap_or_default();
+                    self.ctx
+                        .events
+                        .error(format!("Could not change your nickname in {name}{why}"));
+                    self.send_details(&bare);
+                }
+            }
             PresenceType::Error => {
                 if !room.joined {
                     self.rooms.remove(&bare);
@@ -846,6 +901,14 @@ impl Session {
                 }
             }
             PresenceType::None if is_self => {
+                if let Some(id) = presence
+                    .payloads
+                    .iter()
+                    .find(|p| p.is("occupant-id", crate::parse::NS_OCCUPANT_ID))
+                    .and_then(|p| p.attr("id"))
+                {
+                    room.own_occupant_id = Some(id.to_owned());
+                }
                 let user = muc_user(&presence.payloads);
                 let created = user
                     .as_ref()
@@ -907,6 +970,28 @@ impl Session {
                 {
                     self.member_joined(&bare, &jid).await?;
                 }
+                self.members_changed(&bare);
+            }
+            // A new nickname: the old one leaves, the new one comes next.
+            PresenceType::Unavailable
+                if is_self
+                    && let Some(new) = muc_user(&presence.payloads)
+                        .filter(|u| u.status.contains(&MucStatus::NewNick))
+                        .and_then(|u| u.items.first().and_then(|i| i.nick.clone())) =>
+            {
+                if let Some(old) = &nick {
+                    room.occupants.remove(old);
+                    room.powers.remove(old);
+                }
+                room.nick = new;
+                room.renaming = None;
+                let bookmarked = room.bookmarked;
+                self.save_rooms();
+                // Other devices join under the same name.
+                if bookmarked {
+                    self.publish_bookmark(&bare, true).await?;
+                }
+                self.send_details(&bare);
                 self.members_changed(&bare);
             }
             PresenceType::Unavailable if is_self => {

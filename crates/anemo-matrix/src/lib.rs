@@ -1764,10 +1764,11 @@ impl Session {
             | BackendCommand::Unban { .. }
             | BackendCommand::UpgradeRoom(_)) => Box::pin(self.manage(command)).await?,
             // Device trust goes through verification instead. Matrix has
-            // no contact list.
+            // no contact list, and room nicknames are not offered.
             BackendCommand::SetKeyTrust { .. }
             | BackendCommand::AnswerContactRequest { .. }
-            | BackendCommand::RemoveContact(_) => {}
+            | BackendCommand::RemoveContact(_)
+            | BackendCommand::SetNickname { .. } => {}
             BackendCommand::Logout
             | BackendCommand::Shutdown
             | BackendCommand::DeleteAccount { .. } => unreachable!(),

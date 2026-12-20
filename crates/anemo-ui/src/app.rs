@@ -126,6 +126,7 @@ const STICKER_MAX: f32 = 160.;
 #[derive(Clone, Copy, PartialEq)]
 enum Detail {
     Name,
+    Nickname,
     Topic,
     Invite,
 }
@@ -186,6 +187,8 @@ pub struct AnemoApp {
     create_private: bool,
     /// The details panel's fields.
     rename_input: Entity<InputState>,
+    /// The user's nickname in an XMPP room.
+    nick_input: Entity<InputState>,
     topic_input: Entity<InputState>,
     invite_input: Entity<InputState>,
     /// The box under the account header that joins a room or adds a contact.
@@ -317,6 +320,7 @@ impl AnemoApp {
         let create_invite_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("friend@example.org"));
         let rename_input = cx.new(|cx| InputState::new(window, cx));
+        let nick_input = cx.new(|cx| InputState::new(window, cx));
         let topic_input = cx.new(|cx| InputState::new(window, cx).placeholder("What it is about"));
         let invite_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("friend@example.org"));
@@ -330,6 +334,7 @@ impl AnemoApp {
         for input in [
             &create_name_input,
             &rename_input,
+            &nick_input,
             &topic_input,
             &search_input,
             &emoji_input,
@@ -614,6 +619,15 @@ impl AnemoApp {
                 },
             ),
             cx.subscribe_in(
+                &nick_input,
+                window,
+                |this, _, event: &InputEvent, window, cx| {
+                    if let InputEvent::PressEnter { .. } = event {
+                        this.submit_detail(Detail::Nickname, window, cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(
                 &topic_input,
                 window,
                 |this, _, event: &InputEvent, window, cx| {
@@ -706,6 +720,7 @@ impl AnemoApp {
             create_invite_input,
             create_private: true,
             rename_input,
+            nick_input,
             topic_input,
             invite_input,
             add_box: None,
@@ -1678,9 +1693,15 @@ impl AnemoApp {
                 .open_details()
                 .and_then(|d| d.topic.clone())
                 .unwrap_or_default();
+            let nickname = chat
+                .open_details()
+                .and_then(|d| d.nickname.clone())
+                .unwrap_or_default();
             let hint = self.address_hint(cx);
             self.rename_input
                 .update(cx, |s, cx| s.set_value(name, window, cx));
+            self.nick_input
+                .update(cx, |s, cx| s.set_value(nickname, window, cx));
             self.topic_input
                 .update(cx, |s, cx| s.set_value(topic, window, cx));
             self.invite_input.update(cx, |s, cx| {
@@ -1695,6 +1716,7 @@ impl AnemoApp {
     fn submit_detail(&mut self, detail: Detail, window: &mut Window, cx: &mut Context<Self>) {
         let input = match detail {
             Detail::Name => &self.rename_input,
+            Detail::Nickname => &self.nick_input,
             Detail::Topic => &self.topic_input,
             Detail::Invite => &self.invite_input,
         }
@@ -1705,6 +1727,7 @@ impl AnemoApp {
         }
         self.chat.update(cx, |chat, _| match detail {
             Detail::Name => chat.rename(value),
+            Detail::Nickname => chat.set_nickname(value),
             Detail::Topic => chat.set_topic(value),
             Detail::Invite => chat.invite(value),
         });

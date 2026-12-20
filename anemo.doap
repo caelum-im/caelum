@@ -46,7 +46,7 @@
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0045.html"/>
         <xmpp:status>partial</xmpp:status>
         <xmpp:since>0.1.0</xmpp:since>
-        <xmpp:note xml:lang="en">Join, leave, groupchat messages and rejoin; room name and privacy from disco#info; occupant list by nickname, real JIDs where visible and member affiliations; mediated invitations received and sent; room creation, renaming and subject; ranks shown, kick, ban and unban, admin, moderator and member changes; public room browsing and search; no private messages or nickname change</xmpp:note>
+        <xmpp:note xml:lang="en">Join, leave, groupchat messages and rejoin; room name and privacy from disco#info; occupant list by nickname, real JIDs where visible and member affiliations; mediated invitations received and sent; room creation, renaming and subject; ranks shown, kick, ban and unban, admin, moderator and member changes; public room browsing and search; nickname changes; no private messages</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>
@@ -477,7 +477,7 @@
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0421.html"/>
         <xmpp:status>partial</xmpp:status>
         <xmpp:since>0.1.0</xmpp:since>
-        <xmpp:note xml:lang="en">Corrections and retractions are matched to their author by occupant id where the room sets it</xmpp:note>
+        <xmpp:note xml:lang="en">Corrections and retractions are matched to their author by occupant id where the room sets it, and own messages are recognised under any nickname</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>

@@ -1444,6 +1444,13 @@ impl ChatState {
         self.send_to_open(|conversation| BackendCommand::Rename { conversation, name });
     }
 
+    pub fn set_nickname(&mut self, nickname: String) {
+        self.send_to_open(|conversation| BackendCommand::SetNickname {
+            conversation,
+            nickname,
+        });
+    }
+
     pub fn set_topic(&mut self, topic: String) {
         self.send_to_open(|conversation| BackendCommand::SetTopic {
             conversation,
@@ -3110,6 +3117,7 @@ mod tests {
                 can_set_avatar: true,
                 can_invite: true,
                 can_remove: false,
+                nickname: None,
                 room: None,
             };
             chat.apply(id.clone(), BackendEvent::Details(details.clone()), cx);

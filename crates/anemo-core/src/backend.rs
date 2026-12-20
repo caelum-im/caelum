@@ -457,6 +457,11 @@ pub enum BackendCommand {
         conversation: ConversationId,
         name: String,
     },
+    /// Change the user's nickname in an XMPP room.
+    SetNickname {
+        conversation: ConversationId,
+        nickname: String,
+    },
     /// Set a room's topic (XMPP: its subject); empty clears it.
     SetTopic {
         conversation: ConversationId,

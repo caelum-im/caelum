@@ -2558,3 +2558,112 @@ async fn moderating_messages() {
         .await;
     assert!(welcomed);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a test XMPP server; see the module docs"]
+async fn changing_nicknames() {
+    let server = server();
+    let alice_jid = server.register("alice").await;
+    let bob_jid = server.register("bob").await;
+    let alice = Anemo::sign_in(&server, &alice_jid);
+    alice.online().await;
+    let bob = Anemo::sign_in(&server, &bob_jid);
+    bob.online().await;
+
+    alice.send(BackendCommand::CreateRoom {
+        name: "Porch".into(),
+        private: false,
+        invite: vec![bob_jid.clone()],
+    });
+    let room = alice
+        .expect("the room created", |e| match e {
+            BackendEvent::ConversationReady(c) if c.0.starts_with("porch-") => Some(c.0.clone()),
+            _ => None,
+        })
+        .await;
+    bob.contact("the invitation", &room, |c| c.invite.is_some())
+        .await;
+    bob.send(BackendCommand::AnswerInvite {
+        conversation: conversation(&room),
+        accept: true,
+    });
+    bob.expect("the room joined", ready(&room)).await;
+    alice.open(&room);
+    bob.open(&room);
+    let alice_nick = alice_jid.split('@').next().unwrap().to_owned();
+    let bob_nick = bob_jid.split('@').next().unwrap().to_owned();
+    bob.details("Bob's nickname", &room, |d| {
+        d.nickname.as_deref() == Some(bob_nick.as_str())
+    })
+    .await;
+
+    bob.say(&room, "helo");
+    let typo = bob
+        .message("Bob's message, sent", &room, |m| {
+            m.own && m.body == "helo" && m.state == MessageState::Sent
+        })
+        .await;
+    alice
+        .message("Bob's message", &room, |m| m.body == "helo")
+        .await;
+
+    // Someone else's nickname is refused.
+    bob.send(BackendCommand::SetNickname {
+        conversation: conversation(&room),
+        nickname: alice_nick.clone(),
+    });
+    let refused = bob.error("taking Alice's nickname").await;
+    assert!(refused.contains("someone there has that nickname"), "{refused}");
+
+    bob.send(BackendCommand::SetNickname {
+        conversation: conversation(&room),
+        nickname: "Robert".into(),
+    });
+    bob.details("the new nickname", &room, |d| {
+        d.nickname.as_deref() == Some("Robert")
+    })
+    .await;
+    alice.send(BackendCommand::ListMembers(conversation(&room)));
+    alice
+        .members("Bob renamed", &room, |m| {
+            m.iter().any(|m| m.name == "Robert") && !m.iter().any(|m| m.name == bob_nick)
+        })
+        .await;
+
+    // His messages go by the new name, and the one from before is still
+    // his to correct: the room knows him by his occupant id.
+    bob.say(&room, "Call me Robert");
+    let renamed = alice
+        .message("Robert's message", &room, |m| m.body == "Call me Robert")
+        .await;
+    assert_eq!(renamed.sender_name, "Robert");
+    bob.send(BackendCommand::EditMessage {
+        conversation: conversation(&room),
+        message_id: typo.id.clone(),
+        body: "hello".into(),
+    });
+    alice
+        .message("the correction", &room, |m| m.body == "hello" && m.edited)
+        .await;
+
+    // Another device of Bob's, reading the room's archive, knows his
+    // messages under either nickname as his: whichever it goes by, one
+    // of them is known by his occupant id alone.
+    let tablet = Anemo::sign_in(&server, &bob_jid);
+    tablet.online().await;
+    tablet.send(BackendCommand::Join(room.clone()));
+    tablet.expect("the room joined", ready(&room)).await;
+    tablet.open(&room);
+    let (mut before, mut after) = (None, None);
+    tablet
+        .message("Bob's messages", &room, |m| {
+            match m.body.as_str() {
+                "hello" => before = Some(m.own),
+                "Call me Robert" => after = Some(m.own),
+                _ => {}
+            }
+            before.is_some() && after.is_some()
+        })
+        .await;
+    assert_eq!((before, after), (Some(true), Some(true)));
+}

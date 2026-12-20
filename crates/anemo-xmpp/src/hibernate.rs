@@ -48,6 +48,8 @@ struct SavedOccupancy {
     members_only: bool,
     #[serde(default)]
     occupant_ids: bool,
+    #[serde(default)]
+    own_occupant_id: Option<String>,
     /// The Message Moderation namespace the room takes.
     #[serde(default)]
     moderate: Option<String>,
@@ -161,6 +163,7 @@ impl Session {
                 private: room.private,
                 members_only: room.members_only,
                 occupant_ids: room.occupant_ids,
+                own_occupant_id: room.own_occupant_id.clone(),
                 moderate: room.moderate.map(str::to_owned),
             })
             .collect();
@@ -224,6 +227,7 @@ impl Session {
             room.private = occupancy.private;
             room.members_only = occupancy.members_only;
             room.occupant_ids = occupancy.occupant_ids;
+            room.own_occupant_id = occupancy.own_occupant_id;
             room.moderate = [crate::parse::NS_MODERATE, crate::parse::NS_MODERATE_0]
                 .into_iter()
                 .find(|ns| occupancy.moderate.as_deref() == Some(*ns));

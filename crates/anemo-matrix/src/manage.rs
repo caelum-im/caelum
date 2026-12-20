@@ -141,6 +141,7 @@ impl Session {
                 can_set_avatar: levels.user_can_send_state(own, StateEventType::RoomAvatar),
                 can_invite: group && levels.user_can_invite(own),
                 can_remove: false,
+                nickname: None,
                 room: (room.state() == RoomState::Joined)
                     .then(|| settings(room, own, &levels, published, default_version)),
             }));
