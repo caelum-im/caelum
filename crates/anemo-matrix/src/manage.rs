@@ -6,7 +6,7 @@
 use crate::error::SdkResult as _;
 use anemo_core::{
     BackendEvent, ConversationDetails, ConversationId, ConversationTag, HistoryVisibility,
-    JoinRule, OWNER_POWER, ReportTarget, RoomSettings,
+    JoinRule, MessageLifetime, OWNER_POWER, ReportTarget, RoomSettings,
 };
 use anyhow::{Context as _, Result, anyhow, bail};
 use matrix_sdk::Room;
@@ -130,6 +130,7 @@ impl Session {
             .ok()
             .and_then(|p| p.get(room.room_id()).copied());
         let default_version = self.default_room_version().await;
+        let lifetime = self.retention.borrow().lifetime(room);
         self.ctx
             .events
             .send(BackendEvent::Details(ConversationDetails {
@@ -142,7 +143,7 @@ impl Session {
                 can_remove: false,
                 nickname: None,
                 room: (room.state() == RoomState::Joined)
-                    .then(|| settings(room, own, &levels, published, default_version)),
+                    .then(|| settings(room, own, &levels, published, default_version, lifetime)),
             }));
     }
 
@@ -775,6 +776,7 @@ fn settings(
     levels: &RoomPowerLevels,
     published: Option<bool>,
     default_version: Option<String>,
+    message_lifetime: Option<MessageLifetime>,
 ) -> RoomSettings {
     let can = |kind: StateEventType| levels.user_can_send_state(own, kind);
     let join_rule = match room.join_rule() {
@@ -832,5 +834,6 @@ fn settings(
         ban_power: levels.ban.into(),
         change_power: change_power.into(),
         redact_power: Some(levels.redact.into()),
+        message_lifetime,
     }
 }

@@ -1208,6 +1208,29 @@ impl AnemoApp {
                     .child(settings.history.label()),
             );
         }
+        // How long messages stay, where the room limits it.
+        if let Some(lifetime) = settings.message_lifetime {
+            let span = lifetime_text(lifetime.max_ms);
+            history = history.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(icon(Icon::Clock, 18., muted))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .t_small()
+                            .text_color(palette.foreground)
+                            .child(if lifetime.enforced {
+                                format!("Messages are deleted after {span}.")
+                            } else {
+                                format!("The room asks servers to delete messages after {span}.")
+                            }),
+                    ),
+            );
+        }
         sections.push(history);
 
         // Turning on encryption, which is for good.
@@ -1890,8 +1913,44 @@ pub(super) fn ignore_label(xmpp: bool, ignored: bool) -> &'static str {
     }
 }
 
+/// A message lifetime in words, in the largest unit it is a whole number
+/// of, such as "30 days" or "90 minutes". From a day on it is hours, and
+/// from a week on days, rounded down.
+fn lifetime_text(ms: u64) -> String {
+    const MINUTE: u64 = 60_000;
+    const HOUR: u64 = 60 * MINUTE;
+    const DAY: u64 = 24 * HOUR;
+    let (n, unit) = if ms >= DAY && ms.is_multiple_of(DAY) || ms >= 7 * DAY {
+        (ms / DAY, "day")
+    } else if ms >= HOUR && ms.is_multiple_of(HOUR) || ms >= DAY {
+        (ms / HOUR, "hour")
+    } else {
+        ((ms / MINUTE).max(1), "minute")
+    };
+    if n == 1 {
+        format!("1 {unit}")
+    } else {
+        format!("{n} {unit}s")
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::lifetime_text;
+
+    #[test]
+    fn lifetimes_read_in_their_largest_unit() {
+        assert_eq!(lifetime_text(30 * 24 * 3_600_000), "30 days");
+        assert_eq!(lifetime_text(24 * 3_600_000), "1 day");
+        assert_eq!(lifetime_text(36 * 3_600_000), "36 hours");
+        assert_eq!(lifetime_text(3_600_000), "1 hour");
+        assert_eq!(lifetime_text(90 * 60_000), "90 minutes");
+        assert_eq!(lifetime_text(15 * 60_000), "15 minutes");
+        assert_eq!(lifetime_text(1_000), "1 minute");
+        // Long ones go by days, rounded down.
+        assert_eq!(lifetime_text(400 * 24 * 3_600_000 + 5), "400 days");
+    }
+
     use super::with_last_replaced;
 
     #[test]

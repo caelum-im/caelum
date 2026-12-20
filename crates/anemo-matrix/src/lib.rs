@@ -24,6 +24,7 @@ mod push;
 mod qr_login;
 mod recovery;
 mod register;
+mod retention;
 mod search;
 mod spaces;
 mod threads;
@@ -602,6 +603,10 @@ struct Session {
     /// Rooms whose tags changed.
     tags_changed: mpsc::UnboundedReceiver<OwnedRoomId>,
     tags_handler: EventHandlerHandle,
+    /// How long rooms keep messages, and which have expired.
+    retention: tokio::sync::watch::Receiver<retention::Retention>,
+    /// Looks for expired messages again.
+    retention_check: Arc<tokio::sync::Notify>,
 }
 
 /// A person's availability, or `None` where the server does not share it.
@@ -725,6 +730,8 @@ impl Session {
         // without being asked; the user's own groups are read when the tags
         // change.
         let (tags_tx, tags_changed) = mpsc::unbounded_channel();
+        let client_for_retention = client.clone();
+        let retention_check = Arc::new(tokio::sync::Notify::new());
         let tags_handler = client.add_event_handler(
             move |_: matrix_sdk::ruma::events::tag::TagEvent, room: Room| {
                 let _ = tags_tx.send(room.room_id().to_owned());
@@ -757,6 +764,8 @@ impl Session {
             presence_found: mpsc::unbounded_channel(),
             tags_changed,
             tags_handler,
+            retention: retention::follow(client_for_retention, retention_check.clone()),
+            retention_check,
         })
     }
 
@@ -2189,6 +2198,7 @@ impl Session {
         let events = self.ctx.events.clone();
         let conversation = id.clone();
         let fetcher = timeline.clone();
+        let mut retention = self.retention.clone();
         let task = anemo_core::rt::spawn(async move {
             // Dropping the guard (when the task ends) stops typing updates.
             let _typing_guard = _typing_guard;
@@ -2199,7 +2209,7 @@ impl Session {
                 conversation: conversation.clone(),
                 users: Vec::new(),
             });
-            send_timeline(&events, &conversation, &items, &own);
+            send_timeline(&events, &conversation, &items, &own, &retention.borrow());
             fetch_replies(&fetcher, &items, &mut fetched);
             loop {
                 tokio::select! {
@@ -2208,10 +2218,17 @@ impl Session {
                         for diff in diffs {
                             diff.apply(&mut items);
                         }
-                        if !send_timeline(&events, &conversation, &items, &own) {
+                        if !send_timeline(&events, &conversation, &items, &own, &retention.borrow()) {
                             break;
                         }
                         fetch_replies(&fetcher, &items, &mut fetched);
+                    }
+                    // Messages expired.
+                    Ok(()) = retention.changed() => {
+                        let current = retention.borrow_and_update().clone();
+                        if !send_timeline(&events, &conversation, &items, &own, &current) {
+                            break;
+                        }
                     }
                     users = typing.recv() => {
                         let users = match users {
@@ -2237,6 +2254,9 @@ impl Session {
             }
         });
         let pinned = self.follow_pinned(&id).await;
+        // Its stored messages may have expired since they were last
+        // looked at.
+        self.retention_check.notify_one();
         let members_listed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let members = mention::follow_members(
             self.room(&id)?,
@@ -2502,27 +2522,42 @@ impl Session {
         let events = self.ctx.events.clone();
         let fetcher = timeline.clone();
         let (id, first) = (conversation.clone(), root.clone());
+        let mut retention = self.retention.clone();
         let task = anemo_core::rt::spawn(async move {
             let mut items: Vector<Arc<TimelineItem>> = items;
             let mut fetched = HashSet::new();
-            let send = |items: &Vector<Arc<TimelineItem>>| {
+            let send = |items: &Vector<Arc<TimelineItem>>, retention: &retention::Retention| {
                 let items: Vec<Arc<TimelineItem>> = items.iter().cloned().collect();
+                let mut messages = convert::messages(&items, &own);
+                retention.keep_current(&mut messages);
                 events.send(BackendEvent::ThreadReset {
                     conversation: id.clone(),
                     root: first.clone(),
-                    messages: convert::messages(&items, &own),
+                    messages,
                 })
             };
-            send(&items);
+            send(&items, &retention.borrow());
             fetch_replies(&fetcher, &items, &mut fetched);
-            while let Some(diffs) = stream.next().await {
-                for diff in diffs {
-                    diff.apply(&mut items);
+            loop {
+                tokio::select! {
+                    diffs = stream.next() => {
+                        let Some(diffs) = diffs else { break };
+                        for diff in diffs {
+                            diff.apply(&mut items);
+                        }
+                        if !send(&items, &retention.borrow()) {
+                            break;
+                        }
+                        fetch_replies(&fetcher, &items, &mut fetched);
+                    }
+                    // Messages expired.
+                    Ok(()) = retention.changed() => {
+                        let current = retention.borrow_and_update().clone();
+                        if !send(&items, &current) {
+                            break;
+                        }
+                    }
                 }
-                if !send(&items) {
-                    break;
-                }
-                fetch_replies(&fetcher, &items, &mut fetched);
             }
         });
         self.threads.insert(
@@ -2857,11 +2892,14 @@ fn send_timeline(
     conversation: &ConversationId,
     items: &Vector<Arc<TimelineItem>>,
     own: &UserId,
+    retention: &retention::Retention,
 ) -> bool {
     let items: Vec<Arc<TimelineItem>> = items.iter().cloned().collect();
+    let mut messages = convert::messages(&items, own);
+    retention.keep_current(&mut messages);
     events.send(BackendEvent::TimelineReset {
         conversation: conversation.clone(),
-        messages: convert::messages(&items, own),
+        messages,
     })
 }
 

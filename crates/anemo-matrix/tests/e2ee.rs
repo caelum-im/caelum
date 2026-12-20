@@ -4167,3 +4167,185 @@ async fn pictures_password_and_closing_the_account() {
         .unwrap();
     assert!(!password_works(&hs, &alice, new).await);
 }
+
+/// The homeserver as one with message retention policies (MSC1763) would
+/// look, which Synapse does not offer: it forwards every request but its
+/// retention configuration, which has no policies or limits of its own,
+/// so rooms' `m.room.retention` events apply as they are. Discovery is
+/// answered here too, so clients keep to this address.
+async fn with_retention_policies(hs: &str) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let hs = hs.trim_end_matches('/').to_owned();
+    let http = reqwest::Client::new();
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            tokio::spawn(forward(stream, hs.clone(), http.clone()));
+        }
+    });
+    base
+}
+
+/// Serves one connection of [`with_retention_policies`].
+async fn forward(stream: tokio::net::TcpStream, hs: String, http: reqwest::Client) {
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
+    let mut stream = tokio::io::BufReader::new(stream);
+    loop {
+        let mut request = String::new();
+        if stream.read_line(&mut request).await.unwrap_or(0) == 0 {
+            return;
+        }
+        let mut parts = request.split_whitespace();
+        let (Some(method), Some(path)) = (parts.next(), parts.next()) else {
+            return;
+        };
+        let (method, path) = (method.to_owned(), path.to_owned());
+        let mut headers = reqwest::header::HeaderMap::new();
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
+                return;
+            }
+            let line = line.trim_end();
+            if line.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                let value = value.trim();
+                if name.eq_ignore_ascii_case("content-length") {
+                    length = value.parse().unwrap();
+                } else if !name.eq_ignore_ascii_case("host")
+                    && !name.eq_ignore_ascii_case("connection")
+                    && let (Ok(name), Ok(value)) = (
+                        reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+                        reqwest::header::HeaderValue::from_str(value),
+                    )
+                {
+                    headers.append(name, value);
+                }
+            }
+        }
+        let mut body = vec![0; length];
+        if stream.read_exact(&mut body).await.is_err() {
+            return;
+        }
+        let (status, kind, answer) = if path.contains("/org.matrix.msc1763/retention/configuration")
+        {
+            (
+                200,
+                "application/json".to_owned(),
+                br#"{"policies":{},"limits":{}}"#.to_vec(),
+            )
+        } else if path.starts_with("/.well-known/") {
+            (404, "application/json".to_owned(), b"{}".to_vec())
+        } else {
+            let method = reqwest::Method::from_bytes(method.as_bytes()).unwrap();
+            let Ok(response) = http
+                .request(method, format!("{hs}{path}"))
+                .headers(headers)
+                .body(body)
+                .send()
+                .await
+            else {
+                return;
+            };
+            let status = response.status().as_u16();
+            let kind = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("application/octet-stream")
+                .to_owned();
+            let Ok(answer) = response.bytes().await else {
+                return;
+            };
+            (status, kind, answer.to_vec())
+        };
+        let head = format!(
+            "HTTP/1.1 {status} X\r\ncontent-type: {kind}\r\ncontent-length: {}\r\n\r\n",
+            answer.len()
+        );
+        let writer = stream.get_mut();
+        if writer.write_all(head.as_bytes()).await.is_err()
+            || writer.write_all(&answer).await.is_err()
+        {
+            return;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ANEMO_TEST_HOMESERVER"]
+async fn messages_past_the_rooms_lifetime_are_hidden() {
+    let hs = homeserver();
+    let me = unique("me");
+    let friend = unique("friend");
+    register(&hs, &me).await;
+    register(&hs, &friend).await;
+    let other = OtherDevice::sign_in(&hs, &friend).await;
+    let my_id = format!("@{me}:{}", other.client.user_id().unwrap().server_name());
+
+    // A room that keeps messages for ten seconds.
+    const LIFETIME_MS: u64 = 10_000;
+    let mut create = create_room::v3::Request::new();
+    create.name = Some("Fleeting".into());
+    create.invite = vec![my_id.as_str().try_into().unwrap()];
+    let room = other.client.create_room(create).await.unwrap();
+    room.send_state_event_raw(
+        "m.room.retention",
+        "",
+        serde_json::json!({ "max_lifetime": LIFETIME_MS }),
+    )
+    .await
+    .unwrap();
+    room.send(RoomMessageEventContent::text_plain("old news"))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(LIFETIME_MS + 1_000)).await;
+    let room_id = ConversationId(room.room_id().to_string());
+
+    let anemo = Anemo::sign_in(&with_retention_policies(&hs).await, &me);
+    anemo.handle.send(BackendCommand::Join(room_id.0.clone()));
+    assert_eq!(anemo.ready("joined").await, room_id);
+    anemo
+        .handle
+        .send(BackendCommand::OpenConversation(room_id.clone()));
+    expect_details(
+        &anemo,
+        "the room's message lifetime",
+        &room_id,
+        room_settings(|r| {
+            r.message_lifetime
+                == Some(anemo_core::MessageLifetime {
+                    max_ms: LIFETIME_MS,
+                    enforced: true,
+                })
+        }),
+    )
+    .await;
+
+    // Once the old message is stored here, opening the room again finds it
+    // expired, while a new one stays.
+    room.send(RoomMessageEventContent::text_plain("fresh"))
+        .await
+        .unwrap();
+    expect_timeline(&anemo, "the new message", &room_id, |messages| {
+        messages.iter().any(|m| m.body == "fresh").then_some(())
+    })
+    .await;
+    anemo
+        .handle
+        .send(BackendCommand::CloseConversation(room_id.clone()));
+    anemo
+        .handle
+        .send(BackendCommand::OpenConversation(room_id.clone()));
+    expect_timeline(&anemo, "the old message hidden", &room_id, |messages| {
+        (messages.iter().any(|m| m.body == "fresh")
+            && !messages.iter().any(|m| m.body == "old news"))
+        .then_some(())
+    })
+    .await;
+    anemo.stop().await;
+}

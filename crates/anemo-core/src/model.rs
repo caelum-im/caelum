@@ -1017,6 +1017,18 @@ pub struct RoomSettings {
     /// The power level needed to delete other people's messages; `None`
     /// where nobody can.
     pub redact_power: Option<i64>,
+    /// How long the room keeps messages, where it limits that.
+    pub message_lifetime: Option<MessageLifetime>,
+}
+
+/// How long a room keeps its messages (Matrix MSC1763).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MessageLifetime {
+    /// Messages are deleted once this many milliseconds old.
+    pub max_ms: u64,
+    /// The account's server applies it. Otherwise the room only asks
+    /// servers to, and they may not.
+    pub enforced: bool,
 }
 
 impl RoomSettings {
