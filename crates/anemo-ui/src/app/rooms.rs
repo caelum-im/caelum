@@ -795,13 +795,13 @@ impl AnemoApp {
         }
         if !own {
             // An XMPP occupant's address is the room's, with their
-            // nickname: not someone to add.
-            if !xmpp {
+            // nickname: a private chat through the room, not a contact.
+            {
                 let id = member.id.clone();
                 actions = actions.child(
                     action_chip(
                         format!("member-message-{id}"),
-                        "Message",
+                        if xmpp { "Private message" } else { "Message" },
                         Some(icon(Icon::MessageCircle, 14., palette.foreground)),
                         palette,
                     )

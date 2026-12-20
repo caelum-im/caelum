@@ -2667,3 +2667,105 @@ async fn changing_nicknames() {
         .await;
     assert_eq!((before, after), (Some(true), Some(true)));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a test XMPP server; see the module docs"]
+async fn private_messages_in_a_room() {
+    let server = server();
+    let alice_jid = server.register("alice").await;
+    let bob_jid = server.register("bob").await;
+    let alice = Anemo::sign_in(&server, &alice_jid);
+    alice.online().await;
+    let bob = Anemo::sign_in(&server, &bob_jid);
+    bob.online().await;
+
+    alice.send(BackendCommand::CreateRoom {
+        name: "Lobby".into(),
+        private: false,
+        invite: vec![bob_jid.clone()],
+    });
+    let room = alice
+        .expect("the room created", |e| match e {
+            BackendEvent::ConversationReady(c) if c.0.starts_with("lobby-") => Some(c.0.clone()),
+            _ => None,
+        })
+        .await;
+    bob.contact("the invitation", &room, |c| c.invite.is_some())
+        .await;
+    bob.send(BackendCommand::AnswerInvite {
+        conversation: conversation(&room),
+        accept: true,
+    });
+    bob.expect("the room joined", ready(&room)).await;
+    let alice_nick = alice_jid.split('@').next().unwrap().to_owned();
+    let bob_nick = bob_jid.split('@').next().unwrap().to_owned();
+
+    // From the members list: the occupant's address in the room.
+    let to_alice = |bob: &Anemo| {
+        bob.send(BackendCommand::AddContact(format!("{room}/{alice_nick}")));
+    };
+    to_alice(&bob);
+    let chat = bob
+        .expect("the private chat", |e| match e {
+            BackendEvent::ConversationReady(c) if c.0 != room => Some(c.0.clone()),
+            _ => None,
+        })
+        .await;
+    // Named after the room once its name is known; not a contact to add.
+    let named = bob
+        .contact("its name", &chat, |c| c.name == format!("{alice_nick} (Lobby)"))
+        .await;
+    assert_eq!(named.contact, None);
+    bob.open(&chat);
+    bob.say(&chat, "psst");
+    bob.message("sent", &chat, |m| {
+        m.own && m.body == "psst" && m.state == MessageState::Sent
+    })
+    .await;
+
+    // Alice gets it apart from the room, in a chat of her own with Bob's
+    // occupant address, and answers.
+    let with_bob = alice
+        .expect("the private chat listed", |e| match e {
+            BackendEvent::ConversationUpserted(c)
+                if c.name == format!("{bob_nick} (Lobby)") && c.unread == 1 =>
+            {
+                assert_eq!(c.last_message.as_deref(), Some("psst"));
+                Some(c.id.0.clone())
+            }
+            _ => None,
+        })
+        .await;
+    assert_ne!(with_bob, room);
+    alice.open(&with_bob);
+    let heard = alice
+        .message("the private message", &with_bob, |m| m.body == "psst")
+        .await;
+    assert_eq!(heard.sender_name, bob_nick);
+    assert!(!heard.own);
+    alice.say(&with_bob, "what?");
+    bob.message("the answer", &chat, |m| m.body == "what?" && !m.own)
+        .await;
+
+    // Another device of Bob's reads the chat from his archive.
+    let tablet = Anemo::sign_in(&server, &bob_jid);
+    tablet.online().await;
+    tablet.send(BackendCommand::Join(room.clone()));
+    tablet.expect("the room joined", ready(&room)).await;
+    to_alice(&tablet);
+    tablet
+        .expect("the private chat", |e| match e {
+            BackendEvent::ConversationReady(c) if c.0 == chat => Some(()),
+            _ => None,
+        })
+        .await;
+    tablet.open(&chat);
+    let (mut asked, mut answered) = (false, false);
+    tablet
+        .message("the archived chat", &chat, |m| {
+            asked |= m.own && m.body == "psst";
+            answered |= !m.own && m.body == "what?";
+            asked && answered
+        })
+        .await;
+}

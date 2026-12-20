@@ -457,6 +457,10 @@ impl Session {
         let Some(omemo) = self.omemo() else {
             return false;
         };
+        // A room's occupant may be anyone: there is no one to encrypt to.
+        if crate::pm::occupant(jid).is_some() {
+            return false;
+        }
         if let Some(room) = self.rooms.get(jid)
             && !room.private
         {

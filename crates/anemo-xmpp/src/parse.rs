@@ -176,7 +176,7 @@ pub struct ParseContext<'a> {
 
 /// Converts an unwrapped stanza to a timeline message or an action on one.
 /// Returns `None` for stanzas that are neither (chat states, receipts,
-/// subjects) and for kinds Anemo does not show yet (MUC private messages,
+/// subjects) and for kinds Anemo does not show yet (
 /// headlines, errors).
 pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
     let Unwrapped {
@@ -268,13 +268,27 @@ pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
             let from_bare = from.as_ref().map(|j| j.to_bare());
             let outgoing =
                 envelope == Envelope::CarbonSent || from_bare.as_ref().is_some_and(|b| b == cx.own);
+            // A private message with a room's occupant (XEP-0045 §7.5)
+            // has a conversation of its own.
+            let private = |jid: Option<&tokio_xmpp::jid::Jid>| {
+                let jid = jid?;
+                (cx.room_nick)(&jid.to_bare())?;
+                crate::pm::key(&jid.clone().try_into_full().ok()?)
+            };
             if outgoing {
-                let peer = to?.to_bare();
+                let peer = match private(to.as_ref()) {
+                    Some(key) => key,
+                    None => to?.to_bare(),
+                };
                 (peer, false, true, cx.own.to_string(), cx.own.to_string())
+            } else if let Some(key) = private(from.as_ref()) {
+                let from = from?;
+                let nick = from.resource()?.to_string();
+                (key, false, false, from.to_string(), nick)
             } else {
                 let peer = from_bare?;
                 if (cx.room_nick)(&peer).is_some() {
-                    // A MUC private message; not shown in the MVP.
+                    // From the room itself, not one of its occupants.
                     return None;
                 }
                 let name = (cx.contact_name)(&peer).unwrap_or_else(|| peer.to_string());
@@ -990,7 +1004,7 @@ mod tests {
     }
 
     #[test]
-    fn bodyless_and_private_messages_are_skipped() {
+    fn bodyless_messages_are_skipped() {
         assert!(
             run(
                 "<message xmlns='jabber:client' type='chat' from='friend@example.org/a'>
@@ -999,13 +1013,45 @@ mod tests {
             )
             .is_none()
         );
+        // A chat from the room itself is no one's.
         assert!(
             run(
-                "<message xmlns='jabber:client' type='chat' from='room@muc.example.org/alice'>
+                "<message xmlns='jabber:client' type='chat' from='room@muc.example.org'>
                    <body>psst</body>
                  </message>"
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn private_messages_have_their_own_conversation() {
+        let alice = tokio_xmpp::jid::FullJid::new("room@muc.example.org/alice").unwrap();
+        let received = run(
+            "<message xmlns='jabber:client' type='chat' from='room@muc.example.org/alice' id='p1'>
+               <body>psst</body>
+               <x xmlns='http://jabber.org/protocol/muc#user'/>
+             </message>",
+        )
+        .unwrap();
+        assert_eq!(received.conversation, crate::pm::key(&alice).unwrap());
+        assert!(!received.group);
+        assert!(!received.message.own);
+        assert_eq!(received.message.sender_name, "alice");
+        // Another of the user's clients sent one.
+        let sent = run(
+            "<message xmlns='jabber:client' from='me@example.org' to='me@example.org/anemo'>
+               <sent xmlns='urn:xmpp:carbons:2'>
+                 <forwarded xmlns='urn:xmpp:forward:0'>
+                   <message xmlns='jabber:client' type='chat' from='me@example.org/laptop' to='room@muc.example.org/alice' id='p2'>
+                     <body>hi there</body>
+                   </message>
+                 </forwarded>
+               </sent>
+             </message>",
+        )
+        .unwrap();
+        assert_eq!(sent.conversation, received.conversation);
+        assert!(sent.message.own);
     }
 }

@@ -1150,6 +1150,7 @@ impl Session {
                 let bookmarked = room.bookmarked;
                 let known: Vec<BareJid> = room.members.iter().cloned().collect();
                 if renamed {
+                    self.rename_private_chats(&jid);
                     self.save_rooms();
                     // Other clients name the room from the bookmark.
                     if bookmarked {

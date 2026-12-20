@@ -25,6 +25,7 @@ mod muc;
 mod notify;
 mod omemo;
 mod parse;
+mod pm;
 mod preview;
 mod push;
 mod search;
@@ -47,7 +48,7 @@ use anemo_core::{
 use anyhow::{Context as _, Result, anyhow};
 use futures_util::StreamExt as _;
 use tokio::sync::mpsc;
-use tokio_xmpp::jid::{BareJid, Jid};
+use tokio_xmpp::jid::{BareJid, FullJid, Jid};
 use tokio_xmpp::minidom::Element;
 use tokio_xmpp::minidom::rxml::xml_ncname;
 use tokio_xmpp::parsers::caps::{self, Caps};
@@ -876,6 +877,15 @@ impl Session {
             })
     }
 
+    /// Where a one-to-one conversation's messages go: the contact, or the
+    /// room's occupant of a private chat.
+    fn address(&self, conversation: &BareJid) -> Jid {
+        match pm::occupant(conversation) {
+            Some(occupant) => Jid::from(occupant),
+            None => Jid::from(conversation.clone()),
+        }
+    }
+
     /// A message stanza to a conversation with a fresh id and origin-id.
     fn stanza_to(&mut self, to: &BareJid) -> (String, XmppMessage) {
         let id = self.next_id("msg");
@@ -888,8 +898,11 @@ impl Session {
         let mut stanza = if self.rooms.contains_key(to) {
             XmppMessage::groupchat(Some(Jid::from(to.clone())))
         } else {
-            XmppMessage::chat(Some(Jid::from(to.clone())))
+            XmppMessage::chat(Some(self.address(to)))
         };
+        if pm::occupant(to).is_some() {
+            stanza.payloads.push(pm::marker());
+        }
         stanza.id = Some(MessageId(id.to_owned()));
         stanza.payloads.push(OriginId { id: id.to_owned() }.into());
         stanza
@@ -992,7 +1005,13 @@ impl Session {
         let Some(from) = message.from.clone() else {
             return Ok(());
         };
-        let peer = from.to_bare();
+        // A private message's signals belong to its own conversation.
+        let private = from
+            .try_as_full()
+            .ok()
+            .filter(|o| message.type_ != MessageType::Groupchat && self.rooms.contains_key(&o.to_bare()))
+            .and_then(pm::key);
+        let peer = private.clone().unwrap_or_else(|| from.to_bare());
         let has_body = !message.bodies.is_empty();
         let typing = match signals.chat_state {
             Some(state) => Some(state == ChatState::Composing),
@@ -1018,7 +1037,10 @@ impl Session {
                     return Ok(());
                 }
                 if let Some(typing) = typing {
-                    let name = self.contact_name(&peer);
+                    let name = match &private {
+                        Some(_) => from.resource().map(|r| r.to_string()).unwrap_or_default(),
+                        None => self.contact_name(&peer),
+                    };
                     self.set_typing(&peer, name, typing);
                 }
                 let conversation = ConversationId(peer.to_string());
@@ -1136,6 +1158,16 @@ impl Session {
 
     /// A new one-to-one conversation with what we know of the contact.
     fn direct_conversation(&self, jid: &BareJid, name: &str) -> Conversation {
+        if let Some(occupant) = pm::occupant(jid) {
+            // Not a contact: nothing to add or ask, nor presence to share.
+            let mut conversation = Conversation::new(
+                jid.as_str(),
+                self.private_chat_name(&occupant),
+                ConversationKind::Direct,
+            );
+            conversation.notify = self.notify_level(jid);
+            return conversation;
+        }
         let mut conversation = Conversation::new(jid.as_str(), name, ConversationKind::Direct);
         conversation.presence = self.availability(jid);
         conversation.contact = Some(self.contact_status(jid));
@@ -1149,6 +1181,9 @@ impl Session {
     /// Recomputes a one-to-one conversation's presence and contact state,
     /// and reports a change.
     fn update_contact(&mut self, jid: &BareJid) {
+        if pm::occupant(jid).is_some() {
+            return;
+        }
         let presence = self.availability(jid);
         let contact = Some(self.contact_status(jid));
         let request = self.requests.contains(jid);
@@ -1878,6 +1913,12 @@ impl Session {
 
     /// Adds a contact to the roster and asks to see their presence.
     async fn add_contact(&mut self, address: &str) -> Result<()> {
+        // A room's occupant, from its members list: a private chat.
+        if let Ok(occupant) = FullJid::new(address.trim())
+            && self.rooms.contains_key(&occupant.to_bare())
+        {
+            return self.open_private_chat(&occupant);
+        }
         let jid = BareJid::new(address.trim())
             .ok()
             .filter(|jid| jid.node().is_some())
@@ -2463,7 +2504,7 @@ impl Session {
         let stanza = if group {
             XmppMessage::groupchat(Some(Jid::from(to)))
         } else {
-            XmppMessage::chat(Some(Jid::from(to)))
+            XmppMessage::chat(Some(self.address(&to)))
         };
         let stanza = stanza.with_payloads(vec![state.into(), hint("no-store")]);
         self.send(stanza.into()).await
@@ -2481,7 +2522,10 @@ impl Session {
         let fields = if group {
             vec![]
         } else {
-            vec![Field::text_single("with", conversation.as_str())]
+            vec![Field::text_single(
+                "with",
+                &self.address(&conversation).to_string(),
+            )]
         };
         let query = mam::Query {
             queryid: Some(mam::QueryId(query_id.clone())),

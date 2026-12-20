@@ -133,7 +133,8 @@ Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     people; owners rename them and moderators set their topic. From a
     room's details, moderators remove people and delete their messages
     (XEP-0425), and admins ban and unban them and make them admins,
-    moderators or members. Change your nickname in a room's details. **Browse public
+    moderators or members. Change your nickname in a room's details, and
+    message an occupant privately from the members list. **Browse public
     rooms** on your server's group chat service or another server's, and
     search them by name or description. Rooms are kept as bookmarks on the
     server (XEP-0402), so your other clients join and leave them too.
@@ -463,7 +464,8 @@ bookmarks across devices, leaving, encrypted messages and their archive),
 creating and managing rooms and contacts (configuration, topic, renaming,
 pictures, invitations, removing a contact), moderating a room (ranks,
 removing, banning and unbanning), deleting others' messages as a
-moderator, changing nicknames, browsing public rooms, blocking and reporting, the
+moderator, changing nicknames, private messages in a room, browsing
+public rooms, blocking and reporting, the
 user's picture, creating an account at sign-in, changing the password and
 closing the account, reading on one device clearing the others, push through a stand-in app server
 (registering, enabling, the server's push while away, notifying when woken,
