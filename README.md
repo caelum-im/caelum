@@ -61,7 +61,7 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
   - Mention people in a group chat by typing @ and picking them from its
     members; their clients notify them (`m.mentions`).
   - Images in the timeline, and sending files and images (encrypted in
-    encrypted rooms).
+    encrypted rooms), large pictures with a thumbnail.
   - Reactions (MSC2677), replies, and editing and deleting your own
     messages: tap or click a message for its actions.
   - Spaces: the rail at the window's edge holds Home and your spaces.

@@ -1,6 +1,6 @@
 //! Recovery, device verification, history, reactions, replies, threads,
-//! typing, read receipts, invitations, direct chats, room list previews and
-//! notifications against a real homeserver.
+//! typing, read receipts, invitations, direct chats, room list previews,
+//! files and their thumbnails and notifications against a real homeserver.
 //!
 //! These tests need a homeserver with open registration, so they are ignored
 //! by default. Run them against one with
@@ -39,7 +39,7 @@ use matrix_sdk::ruma::events::key::verification::VerificationMethod;
 use matrix_sdk::ruma::events::key::verification::request::ToDeviceKeyVerificationRequestEvent;
 use matrix_sdk::ruma::events::receipt::ReceiptThread;
 use matrix_sdk::ruma::events::relation::Thread;
-use matrix_sdk::ruma::events::room::message::{Relation, RoomMessageEventContent};
+use matrix_sdk::ruma::events::room::message::{MessageType, Relation, RoomMessageEventContent};
 use matrix_sdk::ruma::events::{
     AnySyncMessageLikeEvent, AnySyncTimelineEvent, SyncMessageLikeEvent,
 };
@@ -1317,6 +1317,52 @@ async fn send_and_fetch_files() {
     })
     .await
     .expect("the file was never saved");
+
+    // A large picture goes with a thumbnail of the same shape, which other
+    // clients show without downloading the whole.
+    let big = dir.path().join("field.png");
+    image::RgbImage::from_pixel(1200, 900, image::Rgb([30, 140, 60]))
+        .save(&big)
+        .unwrap();
+    anemo.handle.send(BackendCommand::SendFile {
+        conversation: room_id.clone(),
+        path: big,
+        thread: None,
+    });
+    let thumbnail = tokio::time::timeout(STEP, async {
+        loop {
+            let chunk = room
+                .messages(MessagesOptions::backward())
+                .await
+                .unwrap()
+                .chunk;
+            let info = chunk.iter().find_map(|event| {
+                let AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomMessage(
+                    SyncMessageLikeEvent::Original(message),
+                )) = event.raw().deserialize().ok()?
+                else {
+                    return None;
+                };
+                let MessageType::Image(image) = message.content.msgtype else {
+                    return None;
+                };
+                (image.body == "field.png").then_some(image.info?)
+            });
+            if let Some(info) = info {
+                break info;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .expect("the friend never received the picture");
+    assert!(thumbnail.thumbnail_source.is_some(), "{thumbnail:?}");
+    let thumbnail = thumbnail.thumbnail_info.expect("thumbnail info");
+    assert_eq!(
+        (thumbnail.width, thumbnail.height),
+        (Some(800u32.into()), Some(600u32.into()))
+    );
+    assert_eq!(thumbnail.mimetype.as_deref(), Some("image/jpeg"));
 }
 
 const PNG: &[u8] = &[

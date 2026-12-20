@@ -62,6 +62,59 @@ pub async fn avatar_png(bytes: &[u8], size: u32) -> Result<Vec<u8>> {
     Ok(png)
 }
 
+/// A smaller copy of a picture, for others to show before or instead of
+/// the whole.
+pub struct Thumbnail {
+    pub data: Vec<u8>,
+    pub mime: &'static str,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// A picture's first frame, turned as its file says and scaled to fit
+/// within `max` pixels both ways, keeping its shape: as JPEG, or PNG where
+/// it is see-through. `None` when the picture fits already. It decodes the
+/// whole picture, so it belongs on a background thread.
+pub fn thumbnail(bytes: &[u8], max: u32) -> Result<Option<Thumbnail>> {
+    let size = imagesize::blob_size(bytes).context("Not a picture Anemo can read")?;
+    let (width, height) = (size.width as u64, size.height as u64);
+    ensure!(
+        width.saturating_mul(height) <= u64::from(MAX_PIXELS),
+        "Image too large"
+    );
+    if width <= u64::from(max) && height <= u64::from(max) {
+        return Ok(None);
+    }
+    let mut decoder = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()?
+        .into_decoder()?;
+    let orientation = decoder.orientation()?;
+    let mut image = DynamicImage::from_decoder(decoder)?;
+    image.apply_orientation(orientation);
+    let pixels = image.thumbnail(max, max).into_rgba8();
+    let (width, height) = pixels.dimensions();
+    let see_through = pixels.pixels().any(|p| p.0[3] < u8::MAX);
+    let mut data = Vec::new();
+    let mime = if see_through {
+        DynamicImage::ImageRgba8(pixels)
+            .write_to(&mut Cursor::new(&mut data), image::ImageFormat::Png)
+            .context("Could not write the thumbnail")?;
+        "image/png"
+    } else {
+        let rgb = DynamicImage::ImageRgba8(pixels).into_rgb8();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut data, 80)
+            .encode_image(&rgb)
+            .context("Could not write the thumbnail")?;
+        "image/jpeg"
+    };
+    Ok(Some(Thumbnail {
+        data,
+        mime,
+        width,
+        height,
+    }))
+}
+
 /// [`decode`] in one go, for a background thread. Only the browser build
 /// pauses, so the future is done the first time it is polled.
 #[cfg(not(target_family = "wasm"))]
@@ -447,5 +500,57 @@ mod tests {
     fn still_avif() {
         let bytes = include_bytes!("../tests/images/still.avif");
         assert_eq!(decode(bytes, (32, 32)).len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod thumbnail_tests {
+    use super::*;
+
+    fn encoded(image: DynamicImage, format: image::ImageFormat) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        image
+            .write_to(&mut Cursor::new(&mut bytes), format)
+            .unwrap();
+        bytes
+    }
+
+    #[test]
+    fn large_pictures_get_a_smaller_copy_of_the_same_shape() {
+        let photo = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            1600,
+            1000,
+            image::Rgb([200, 120, 40]),
+        ));
+        let thumb = thumbnail(&encoded(photo, image::ImageFormat::Jpeg), 800)
+            .unwrap()
+            .unwrap();
+        assert_eq!((thumb.width, thumb.height), (800, 500));
+        assert_eq!(thumb.mime, "image/jpeg");
+        assert_eq!(
+            imagesize::blob_size(&thumb.data).unwrap(),
+            imagesize::ImageSize {
+                width: 800,
+                height: 500
+            }
+        );
+    }
+
+    #[test]
+    fn see_through_pictures_stay_png_and_small_ones_need_none() {
+        let clear = DynamicImage::ImageRgba8(RgbaImage::from_pixel(900, 1800, Rgba([0, 0, 0, 0])));
+        let thumb = thumbnail(&encoded(clear, image::ImageFormat::Png), 800)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (thumb.width, thumb.height, thumb.mime),
+            (400, 800, "image/png")
+        );
+        let small = DynamicImage::ImageRgba8(RgbaImage::new(640, 480));
+        assert!(
+            thumbnail(&encoded(small, image::ImageFormat::Png), 800)
+                .unwrap()
+                .is_none()
+        );
     }
 }

@@ -1181,6 +1181,7 @@ impl Session {
                 let file = LocalFile::read(&path)?;
                 let mime: mime::Mime = file.mime.parse().unwrap_or(mime::APPLICATION_OCTET_STREAM);
                 let size = UInt::try_from(file.size).ok();
+                let image = file.kind == AttachmentKind::Image;
                 let config = AttachmentConfig {
                     info: Some(match file.kind {
                         AttachmentKind::Image => AttachmentInfo::Image(BaseImageInfo {
@@ -1193,7 +1194,15 @@ impl Session {
                     }),
                     ..Default::default()
                 };
-                send_attachment(timeline, path, mime, config, file.name, &self.ctx.events);
+                send_attachment(
+                    timeline,
+                    path,
+                    mime,
+                    config,
+                    image,
+                    file.name,
+                    &self.ctx.events,
+                );
             }
             BackendCommand::SendVoice {
                 conversation,
@@ -1218,7 +1227,15 @@ impl Session {
                     })),
                     ..Default::default()
                 };
-                send_attachment(timeline, path, mime, config, file.name, &self.ctx.events);
+                send_attachment(
+                    timeline,
+                    path,
+                    mime,
+                    config,
+                    false,
+                    file.name,
+                    &self.ctx.events,
+                );
             }
             BackendCommand::FetchMedia {
                 conversation,
@@ -2625,13 +2642,18 @@ impl Session {
     }
 }
 
+/// The largest thumbnail sent with a picture, in pixels each way.
+const THUMBNAIL_SIZE: u32 = 800;
+
 /// Uploads the file at `path` and sends it through the send queue, whose
-/// local echo shows meanwhile.
+/// local echo shows meanwhile. A large `image` goes with a thumbnail, which
+/// clients show in the timeline instead of downloading the whole.
 fn send_attachment(
     timeline: Arc<Timeline>,
     path: PathBuf,
     mime: mime::Mime,
-    config: AttachmentConfig,
+    mut config: AttachmentConfig,
+    image: bool,
     name: String,
     events: &EventSink,
 ) {
@@ -2648,6 +2670,9 @@ fn send_attachment(
                 return;
             }
         };
+        if image {
+            config.thumbnail = thumbnail(&bytes).await;
+        }
         let filename = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -2659,6 +2684,32 @@ fn send_attachment(
             events.error(format!("Could not send {name}: {e}"));
         }
     });
+}
+
+/// A thumbnail of a picture larger than [`THUMBNAIL_SIZE`], or none: for
+/// a small one, or one that cannot be read, which is sent without.
+async fn thumbnail(bytes: &[u8]) -> Option<matrix_sdk::attachment::Thumbnail> {
+    #[cfg(not(target_family = "wasm"))]
+    let made = {
+        let bytes = bytes.to_vec();
+        anemo_core::rt::spawn_blocking(move || anemo_image::thumbnail(&bytes, THUMBNAIL_SIZE)).await
+    };
+    #[cfg(target_family = "wasm")]
+    let made = anemo_image::thumbnail(bytes, THUMBNAIL_SIZE);
+    let thumbnail = match made {
+        Ok(thumbnail) => thumbnail?,
+        Err(e) => {
+            log::warn!("no thumbnail: {e:#}");
+            return None;
+        }
+    };
+    Some(matrix_sdk::attachment::Thumbnail {
+        size: UInt::try_from(thumbnail.data.len()).ok()?,
+        data: thumbnail.data,
+        content_type: thumbnail.mime.parse().ok()?,
+        width: thumbnail.width.into(),
+        height: thumbnail.height.into(),
+    })
 }
 
 /// Marks a timeline from [`Session::notified_timeline`] read. One

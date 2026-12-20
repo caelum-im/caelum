@@ -403,6 +403,7 @@ dependencies = [
  "eyeball-im",
  "futures-util",
  "getrandom 0.3.4",
+ "image",
  "js-sys",
  "log",
  "matrix-sdk",
