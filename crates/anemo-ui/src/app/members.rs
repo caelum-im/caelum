@@ -1,7 +1,7 @@
 //! Who is in the open group chat, beside it on wide windows, grouped by
 //! what they may do.
 
-use anemo_core::{Member, Membership, Protocol};
+use anemo_core::{Member, Membership};
 use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
@@ -34,7 +34,6 @@ impl AnemoApp {
     ) -> AnyElement {
         let chat = self.chat.read(cx);
         let account = chat.active();
-        let matrix = account.is_some_and(|a| a.protocol == Protocol::Matrix);
         let own = account.map(|a| a.user_id.clone()).unwrap_or_default();
         let members = chat.open_members();
         let joined = members.map_or(0, |all| {
@@ -104,7 +103,7 @@ impl AnemoApp {
                                 .px_2()
                                 .rounded(px(6.))
                                 .when(invited, |d| d.opacity(0.6))
-                                .when(matrix, |d| {
+                                .map(|d| {
                                     // Opens their actions in the room's details.
                                     let hover = palette.fill_hover;
                                     d.cursor_pointer().hover(move |s| s.bg(hover)).on_click(

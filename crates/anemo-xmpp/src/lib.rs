@@ -19,6 +19,7 @@ mod hostmeta;
 mod manage;
 mod mds;
 mod media;
+mod moderation;
 mod muc;
 mod notify;
 mod omemo;
@@ -263,6 +264,7 @@ struct Session {
     /// Pictures of contacts, rooms and the user.
     avatars: avatar::AvatarSession,
     mds: mds::MdsSession,
+    moderation: moderation::ModerationSession,
     /// Searches of the archive.
     search: search::SearchSession,
     /// The people the user blocked (XEP-0191).
@@ -352,6 +354,7 @@ impl Session {
             saved_session,
             avatars: avatar::AvatarSession::default(),
             mds: mds::MdsSession::default(),
+            moderation: moderation::ModerationSession::default(),
             search: search::SearchSession::default(),
             blocking: blocking::BlockSession::default(),
             account: account::AccountSession::default(),
@@ -515,6 +518,7 @@ impl Session {
             room.joined = false;
             room.info_ready = false;
             room.occupants.clear();
+            room.powers.clear();
         }
         self.answers.roster_ready = false;
         self.resources.clear();
@@ -1203,6 +1207,8 @@ impl Session {
                     self.on_avatar_iq(kind, Ok(payload));
                 } else if let Some(kind) = self.mds.iqs.remove(&id) {
                     self.on_mds_iq(kind, Ok(payload));
+                } else if let Some(kind) = self.moderation.iqs.remove(&id) {
+                    self.on_moderation_iq(kind, Ok(payload)).await?;
                 } else if let Some(kind) = self.search.iqs.remove(&id) {
                     self.on_search_iq(kind, Ok(payload)).await?;
                 } else if let Some(kind) = self.muc.iqs.remove(&id) {
@@ -1251,6 +1257,8 @@ impl Session {
                     self.on_avatar_iq(kind, Err(error));
                 } else if let Some(kind) = self.mds.iqs.remove(&id) {
                     self.on_mds_iq(kind, Err(error));
+                } else if let Some(kind) = self.moderation.iqs.remove(&id) {
+                    self.on_moderation_iq(kind, Err(error)).await?;
                 } else if let Some(kind) = self.search.iqs.remove(&id) {
                     self.on_search_iq(kind, Err(error)).await?;
                 } else if let Some(kind) = self.muc.iqs.remove(&id) {
@@ -2080,7 +2088,8 @@ impl Session {
                 self.find_members(conversation, query);
             }
             BackendCommand::ListMembers(conversation) => {
-                self.list_members(conversation);
+                self.list_members(conversation.clone());
+                self.fetch_banned(&BareJid::new(&conversation.0)?).await?;
             }
             BackendCommand::AnswerContactRequest {
                 conversation,
@@ -2210,10 +2219,6 @@ impl Session {
             | BackendCommand::SetPinned { .. }
             | BackendCommand::ListPublicRooms { .. }
             | BackendCommand::SearchUsers(_)
-            | BackendCommand::Kick { .. }
-            | BackendCommand::Ban { .. }
-            | BackendCommand::Unban { .. }
-            | BackendCommand::SetPowerLevel { .. }
             | BackendCommand::SetJoinRule { .. }
             | BackendCommand::SetHistoryVisibility { .. }
             | BackendCommand::SetPublished { .. }
@@ -2222,6 +2227,22 @@ impl Session {
             | BackendCommand::SetMainAlias { .. }
             | BackendCommand::UpgradeRoom(_)
             | BackendCommand::OpenSuccessor(_) => {}
+            BackendCommand::Kick {
+                conversation,
+                user,
+                reason,
+            } => self.kick(conversation, user, reason).await?,
+            BackendCommand::Ban {
+                conversation,
+                user,
+                reason,
+            } => self.ban(conversation, user, reason).await?,
+            BackendCommand::Unban { conversation, user } => self.unban(conversation, user).await?,
+            BackendCommand::SetPowerLevel {
+                conversation,
+                user,
+                level,
+            } => self.set_rank(conversation, user, level).await?,
             BackendCommand::Pushed(_) => {
                 self.push.woken = true;
                 // Run for a push: what is not urgent may wait.

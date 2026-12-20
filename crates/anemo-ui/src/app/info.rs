@@ -402,7 +402,8 @@ impl AnemoApp {
                                 .py_1()
                                 .px_1()
                                 .rounded(px(8.))
-                                .when(matrix, |d| {
+                                // XMPP rooms have actions once joined.
+                                .when(matrix || room.is_some(), |d| {
                                     d.cursor_pointer().hover(|s| s.bg(palette.accent)).on_click(
                                         cx.listener(move |this, _, _, cx| {
                                             this.rooms.member =
@@ -613,7 +614,9 @@ impl AnemoApp {
             .and_then(|r| self.render_pinned(r, palette, cx))
             .map(|list| section("Pinned messages".into()).child(list));
         let own_server = own_id.split_once(':').map(|(_, s)| s).unwrap_or_default();
+        // XMPP rooms have none of these settings.
         let room_settings = room
+            .filter(|_| matrix)
             .map(|r| self.render_room_settings(conversation, r, own_server, palette, window, cx))
             .unwrap_or_default();
 

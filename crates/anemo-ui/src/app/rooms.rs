@@ -794,23 +794,27 @@ impl AnemoApp {
             return actions;
         }
         if !own {
-            let id = member.id.clone();
-            actions = actions.child(
-                action_chip(
-                    format!("member-message-{id}"),
-                    "Message",
-                    Some(icon(Icon::MessageCircle, 14., palette.foreground)),
-                    palette,
-                )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    let id = id.clone();
-                    this.show_details = false;
-                    this.rooms.member = None;
-                    this.leave_timeline(window, cx);
-                    this.chat.update(cx, |chat, _| chat.add_contact(id));
-                    cx.notify();
-                })),
-            );
+            // An XMPP occupant's address is the room's, with their
+            // nickname: not someone to add.
+            if !xmpp {
+                let id = member.id.clone();
+                actions = actions.child(
+                    action_chip(
+                        format!("member-message-{id}"),
+                        "Message",
+                        Some(icon(Icon::MessageCircle, 14., palette.foreground)),
+                        palette,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let id = id.clone();
+                        this.show_details = false;
+                        this.rooms.member = None;
+                        this.leave_timeline(window, cx);
+                        this.chat.update(cx, |chat, _| chat.add_contact(id));
+                        cx.notify();
+                    })),
+                );
+            }
             let id = member.id.clone();
             actions = actions.child(
                 action_chip(
@@ -855,7 +859,11 @@ impl AnemoApp {
                     (50, "Make moderator"),
                     (0, "Make member"),
                 ] {
-                    if member.power == level || level > settings.own_power {
+                    // Only an XMPP room's owners make admins.
+                    if member.power == level
+                        || level > settings.own_power
+                        || (xmpp && level == settings.own_power)
+                    {
                         continue;
                     }
                     let user = member.id.clone();

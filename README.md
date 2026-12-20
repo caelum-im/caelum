@@ -130,7 +130,9 @@ Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
   - Group chats (MUC): join by address, accept or decline invitations,
     and leave from the room's header. Create rooms on your server's group
     chat service, private (members only, encrypted) or public, and invite
-    people; owners rename them and moderators set their topic. Rooms are kept as bookmarks on the
+    people; owners rename them and moderators set their topic. From a
+    room's details, moderators remove people, and admins ban and unban
+    them and make them admins, moderators or members. Rooms are kept as bookmarks on the
     server (XEP-0402), so your other clients join and leave them too.
   - Reactions (XEP-0444), replies (XEP-0461), corrections (XEP-0308) and
     retractions (XEP-0424), from a message's actions.
@@ -456,7 +458,8 @@ cargo run -p anemo-ui --features demo --example screenshots -- docs/screenshots
 requests, presence after a reconnect, private group chats (invitations,
 bookmarks across devices, leaving, encrypted messages and their archive),
 creating and managing rooms and contacts (configuration, topic, renaming,
-pictures, invitations, removing a contact), blocking and reporting, the
+pictures, invitations, removing a contact), moderating a room (ranks,
+removing, banning and unbanning), blocking and reporting, the
 user's picture, creating an account at sign-in, changing the password and
 closing the account, reading on one device clearing the others, push through a stand-in app server
 (registering, enabling, the server's push while away, notifying when woken,

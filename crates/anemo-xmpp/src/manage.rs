@@ -470,7 +470,7 @@ impl Session {
                 can_set_avatar: room.joined && room.affiliation == Affiliation::Owner,
                 can_invite: room.joined && (!room.members_only || room.is_admin()),
                 can_remove: false,
-                room: None,
+                room: self.moderation_settings(jid),
             }
         } else if self.subscriptions.contains_key(jid) {
             ConversationDetails {

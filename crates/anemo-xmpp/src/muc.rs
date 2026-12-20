@@ -48,6 +48,10 @@ pub struct Room {
     pub private: bool,
     /// Occupants by nickname, with their address when the room shows it.
     pub occupants: HashMap<String, Option<BareJid>>,
+    /// Occupants' ranks as power levels, by nickname (see `moderation`).
+    pub powers: HashMap<String, i64>,
+    /// The people banned from the room, when the user is an admin.
+    pub banned: Vec<BareJid>,
     /// Owners, admins and members, other than the user.
     pub members: HashSet<BareJid>,
     /// Saved in the user's bookmarks on the server.
@@ -94,6 +98,8 @@ impl Room {
             password: None,
             private: false,
             occupants: HashMap::new(),
+            powers: HashMap::new(),
+            banned: Vec::new(),
             members: HashSet::new(),
             bookmarked: false,
             preview: None,
@@ -167,6 +173,10 @@ pub struct MucSession {
     /// Rooms to create once the service is known: name, whether private,
     /// and whom to invite.
     pub waiting: Vec<(String, bool, Vec<String>)>,
+    /// Rooms the user was removed or banned from during this run: their
+    /// bookmark, which may still arrive from before, does not join them
+    /// again, but the user may.
+    removed: HashSet<BareJid>,
 }
 
 /// One bookmark, as kept on the server.
@@ -340,6 +350,27 @@ fn occupant_item(payloads: &[Element]) -> (Option<BareJid>, Option<bool>) {
     (jid, member)
 }
 
+/// Why a room did not let the user in (XEP-0045 §7.2), for the user.
+fn join_refusal(error: &StanzaError) -> String {
+    let said = error
+        .texts
+        .values()
+        .next()
+        .map(|t| format!(" ({t})"))
+        .unwrap_or_default();
+    let why = match error.defined_condition {
+        DefinedCondition::Forbidden => "you are banned from it",
+        DefinedCondition::RegistrationRequired => "only its members may join",
+        DefinedCondition::NotAuthorized => "it needs a password",
+        DefinedCondition::Conflict => "someone there has your nickname",
+        DefinedCondition::ServiceUnavailable => "it is full",
+        DefinedCondition::ItemNotFound => "it does not exist",
+        DefinedCondition::NotAllowed => "it cannot be created",
+        _ => return format!(": {:?}{said}", error.defined_condition),
+    };
+    format!(": {why}{said}")
+}
+
 /// The `<x xmlns='…muc#user'/>` in a stanza's payloads.
 pub fn muc_user(payloads: &[Element]) -> Option<MucUser> {
     payloads
@@ -447,9 +478,29 @@ impl Session {
             .ok()
             .and_then(|jid| Some((self.rooms.get(&jid)?, jid)))
             .map(|(room, jid)| {
+                let own_role = if room.moderator {
+                    Role::Moderator
+                } else {
+                    Role::Participant
+                };
+                let own_power = crate::moderation::power(&room.affiliation, &own_role);
+                // The user's own presence is not kept with the others'.
+                let own = room.joined.then_some(&room.nick);
                 room.occupants
                     .keys()
-                    .map(|nick| Member::new(format!("{jid}/{nick}"), nick.clone()))
+                    .filter(|nick| Some(*nick) != own)
+                    .chain(own)
+                    .map(|nick| match Some(nick) == own {
+                        // By the account's address, as the UI knows the user.
+                        true => Member {
+                            power: own_power,
+                            ..Member::new(self.own.to_string(), nick.clone())
+                        },
+                        false => Member {
+                            power: room.powers.get(nick).copied().unwrap_or(0),
+                            ..Member::new(format!("{jid}/{nick}"), nick.clone())
+                        },
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -458,6 +509,9 @@ impl Session {
             .and_then(|jid| self.rooms.get(&jid))
             .map(|room| room.nick.clone());
         members.sort_by_key(|m| (Some(&m.name) != own.as_ref(), m.name.to_lowercase()));
+        if let Ok(room) = BareJid::new(&conversation.0) {
+            members.extend(self.banned_members(&room));
+        }
         self.ctx.events.send(BackendEvent::Members {
             conversation,
             members,
@@ -581,6 +635,7 @@ impl Session {
         asked: bool,
     ) -> Result<()> {
         self.muc.invitations.remove(&jid);
+        self.muc.removed.remove(&jid);
         if let Some(room) = self.rooms.get_mut(&jid) {
             room.asked |= asked;
             if room.joined && asked {
@@ -774,7 +829,14 @@ impl Session {
                         .send(BackendEvent::ConversationRemoved(ConversationId(
                             bare.to_string(),
                         )));
-                    self.ctx.events.error(format!("Could not join {bare}"));
+                    let why = presence
+                        .payloads
+                        .iter()
+                        .find(|p| p.name() == "error")
+                        .and_then(|e| StanzaError::try_from(e.clone()).ok())
+                        .map(|e| join_refusal(&e))
+                        .unwrap_or_default();
+                    self.ctx.events.error(format!("Could not join {bare}{why}"));
                 }
             }
             PresenceType::None if is_self => {
@@ -824,10 +886,14 @@ impl Session {
                 }
                 if rights_changed {
                     self.send_details(&bare);
+                    self.members_changed(&bare);
+                    self.fetch_banned(&bare).await?;
                 }
             }
             PresenceType::None => {
                 if let Some(nick) = nick {
+                    let power = crate::moderation::item_power(&presence.payloads);
+                    room.powers.insert(nick.clone(), power);
                     room.occupants.insert(nick, real.clone());
                 }
                 if let (Some(jid), Some(true)) = (real, member)
@@ -835,11 +901,48 @@ impl Session {
                 {
                     self.member_joined(&bare, &jid).await?;
                 }
+                self.members_changed(&bare);
             }
-            PresenceType::Unavailable if is_self => room.joined = false,
+            PresenceType::Unavailable if is_self => {
+                room.joined = false;
+                // Sent away (XEP-0045 §8.2, §9.1, §9.4, §10.2): the room
+                // goes here and, through the bookmark, on other devices.
+                let removal = muc_user(&presence.payloads).and_then(|user| {
+                    let how = if user.status.contains(&MucStatus::Banned) {
+                        "banned from"
+                    } else if user.status.iter().any(|s| {
+                        matches!(
+                            s,
+                            MucStatus::Kicked
+                                | MucStatus::RemovalFromRoom
+                                | MucStatus::ConfigMembersOnly
+                        )
+                    }) {
+                        "removed from"
+                    } else {
+                        return None;
+                    };
+                    let reason = user
+                        .items
+                        .first()
+                        .and_then(|item| item.reason.as_ref())
+                        .map(|reason| format!(": {}", reason.0))
+                        .unwrap_or_default();
+                    Some((how, reason))
+                });
+                if let Some((how, reason)) = removal {
+                    let name = room.name.clone().unwrap_or_else(|| bare.to_string());
+                    self.muc.removed.insert(bare.clone());
+                    self.ctx
+                        .events
+                        .error(format!("You were {how} {name}{reason}"));
+                    self.leave_room(bare).await?;
+                }
+            }
             PresenceType::Unavailable => {
                 if let Some(nick) = &nick {
                     room.occupants.remove(nick);
+                    room.powers.remove(nick);
                 }
                 // Their membership ended: kicked, banned or let go.
                 if let (Some(jid), Some(false)) = (real, member)
@@ -850,6 +953,7 @@ impl Session {
                 if let Some(nick) = nick {
                     self.set_typing(&bare, nick, false);
                 }
+                self.members_changed(&bare);
             }
             _ => {}
         }
@@ -1089,7 +1193,7 @@ impl Session {
             }
             return Ok(());
         }
-        if !bookmark.autojoin {
+        if !bookmark.autojoin || self.muc.removed.contains(&bookmark.room) {
             return Ok(());
         }
         let nick = bookmark

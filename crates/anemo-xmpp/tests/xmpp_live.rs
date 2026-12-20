@@ -230,6 +230,37 @@ impl Anemo {
         Self::start(jid, AccountId::generate(Protocol::Xmpp), mode, dir)
     }
 
+    /// Waits for a member list of `room` that `want` accepts.
+    async fn members(
+        &self,
+        what: &str,
+        room: &str,
+        want: impl Fn(&[anemo_core::Member]) -> bool,
+    ) -> Vec<anemo_core::Member> {
+        self.expect(what, |e| match e {
+            BackendEvent::Members {
+                conversation,
+                members,
+            } if conversation.0 == room && want(members) => Some(members.clone()),
+            _ => None,
+        })
+        .await
+    }
+
+    /// Waits for an error, which `expect` takes for a failure, and returns
+    /// it.
+    async fn error(&self, what: &str) -> String {
+        tokio::time::timeout(STEP, async {
+            loop {
+                if let BackendEvent::Error(e) = self.events.recv().await.expect("backend ended").1 {
+                    return e;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{}: no error for {what}", self.jid))
+    }
+
     /// Waits for the sign-in to fail, and returns why.
     async fn refused(&self) -> String {
         tokio::time::timeout(STEP, async {
@@ -2199,4 +2230,130 @@ async fn reading_on_one_device_clears_the_others() {
     phone
         .contact("the room read on the laptop", &room, |c| c.unread == 0)
         .await;
+}
+
+#[tokio::test]
+#[ignore = "needs a test XMPP server"]
+async fn moderating_a_room() {
+    use anemo_core::{Membership, OWNER_POWER};
+    let server = server();
+    let alice_jid = server.register("alice").await;
+    let bob_jid = server.register("bob").await;
+    let carol_jid = server.register("carol").await;
+    let alice = Anemo::sign_in(&server, &alice_jid);
+    alice.online().await;
+    let bob = Anemo::sign_in(&server, &bob_jid);
+    bob.online().await;
+    let carol = Anemo::sign_in(&server, &carol_jid);
+    carol.online().await;
+
+    alice.send(BackendCommand::CreateRoom {
+        name: "Book club".into(),
+        private: false,
+        invite: vec![bob_jid.clone(), carol_jid.clone()],
+    });
+    let room = alice
+        .expect("the room created", |e| match e {
+            BackendEvent::ConversationReady(c) if c.0.starts_with("book-club-") => {
+                Some(c.0.clone())
+            }
+            _ => None,
+        })
+        .await;
+    for guest in [&bob, &carol] {
+        guest
+            .contact("the invitation", &room, |c| c.invite.is_some())
+            .await;
+        guest.send(BackendCommand::AnswerInvite {
+            conversation: conversation(&room),
+            accept: true,
+        });
+        guest.expect("the room joined", ready(&room)).await;
+    }
+    alice.open(&room);
+    alice.send(BackendCommand::ListMembers(conversation(&room)));
+    let everyone = alice.members("all three", &room, |m| m.len() == 3).await;
+    let occupant = |jid: &str| {
+        let nick = jid.split('@').next().unwrap();
+        everyone
+            .iter()
+            .find(|m| m.name.starts_with(nick))
+            .unwrap_or_else(|| panic!("{jid} not in {everyone:?}"))
+            .id
+            .clone()
+    };
+    let (bob_id, carol_id) = (occupant(&bob_jid), occupant(&carol_jid));
+    let power_of = |members: &[anemo_core::Member], id: &str| {
+        members.iter().find(|m| m.id == id).map(|m| m.power)
+    };
+    // The user is listed by their own address.
+    assert_eq!(power_of(&everyone, &alice_jid), Some(OWNER_POWER));
+    assert_eq!(power_of(&everyone, &bob_id), Some(0));
+    alice
+        .details("Alice's rights", &room, |d| {
+            d.room.as_ref().is_some_and(|r| r.own_power == OWNER_POWER)
+        })
+        .await;
+
+    // Alice makes Bob a moderator, then an admin.
+    for level in [50, 100] {
+        alice.send(BackendCommand::SetPowerLevel {
+            conversation: conversation(&room),
+            user: bob_id.clone(),
+            level,
+        });
+        alice
+            .members("Bob's new rank", &room, |m| {
+                power_of(m, &bob_id) == Some(level)
+            })
+            .await;
+    }
+    bob.open(&room);
+    bob.details("Bob's rights", &room, |d| {
+        d.room.as_ref().is_some_and(|r| r.own_power == 100)
+    })
+    .await;
+
+    // Bob removes Carol, who is told why, and may come back.
+    bob.send(BackendCommand::Kick {
+        conversation: conversation(&room),
+        user: carol_id.clone(),
+        reason: Some("Off topic".into()),
+    });
+    let notice = carol.error("removal").await;
+    assert!(
+        notice.contains("removed") && notice.contains("Off topic"),
+        "{notice}"
+    );
+    carol.send(BackendCommand::Join(room.clone()));
+    carol.expect("back in the room", ready(&room)).await;
+    alice
+        .members("Carol back", &room, |m| power_of(m, &carol_id).is_some())
+        .await;
+
+    // Alice bans her, and lists her as banned until she lets her back.
+    alice.send(BackendCommand::Ban {
+        conversation: conversation(&room),
+        user: carol_id.clone(),
+        reason: None,
+    });
+    let notice = carol.error("ban").await;
+    assert!(notice.contains("banned"), "{notice}");
+    alice
+        .members("Carol banned", &room, |m| {
+            m.iter()
+                .any(|m| m.id == carol_jid && m.membership == Membership::Banned)
+        })
+        .await;
+    alice.send(BackendCommand::Unban {
+        conversation: conversation(&room),
+        user: carol_jid.clone(),
+    });
+    alice
+        .members("Carol let back", &room, |m| {
+            !m.iter().any(|m| m.membership == Membership::Banned)
+        })
+        .await;
+    carol.send(BackendCommand::Join(room.clone()));
+    carol.expect("back again", ready(&room)).await;
 }
