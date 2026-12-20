@@ -125,7 +125,8 @@ Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     person icon, and accept or decline requests from others in their chat.
     Rename or remove a contact from the details in their chat's header.
   - One-to-one chat, with typing notifications (XEP-0085), delivery
-    receipts (XEP-0184) and read markers (XEP-0333).
+    receipts (XEP-0184) and read markers (XEP-0333). What you read on one
+    device shows as read on your others (XEP-0490).
   - Group chats (MUC): join by address, accept or decline invitations,
     and leave from the room's header. Create rooms on your server's group
     chat service, private (members only, encrypted) or public, and invite
@@ -457,7 +458,7 @@ bookmarks across devices, leaving, encrypted messages and their archive),
 creating and managing rooms and contacts (configuration, topic, renaming,
 pictures, invitations, removing a contact), blocking and reporting, the
 user's picture, creating an account at sign-in, changing the password and
-closing the account, push through a stand-in app server
+closing the account, reading on one device clearing the others, push through a stand-in app server
 (registering, enabling, the server's push while away, notifying when woken,
 and disabling),
 and OMEMO, between Anemo sessions (several devices, carbons, corrections,

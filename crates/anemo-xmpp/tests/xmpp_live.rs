@@ -2135,3 +2135,68 @@ async fn creating_an_account_at_sign_in() {
     // The account signs in like any other.
     Anemo::sign_in(&server, &jid).online().await;
 }
+
+#[tokio::test]
+#[ignore = "needs a test XMPP server"]
+async fn reading_on_one_device_clears_the_others() {
+    let server = server();
+    let alice_jid = server.register("alice").await;
+    let bob_jid = server.register("bob").await;
+    server.befriend(&alice_jid, &bob_jid).await;
+    let bob = Anemo::sign_in(&server, &bob_jid);
+    bob.online().await;
+    let laptop = Anemo::sign_in(&server, &alice_jid);
+    laptop.online().await;
+    let phone = Anemo::sign_in(&server, &alice_jid);
+    phone.online().await;
+
+    // A message from Bob is unread on both of Alice's devices; reading it
+    // on the laptop clears it on the phone.
+    bob.say(&alice_jid, "Lunch?");
+    for device in [&laptop, &phone] {
+        device
+            .contact("Bob's message unread", &bob_jid, |c| c.unread == 1)
+            .await;
+    }
+    laptop.open(&bob_jid);
+    laptop.send(BackendCommand::MarkRead(conversation(&bob_jid)));
+    phone
+        .contact("read on the laptop", &bob_jid, |c| c.unread == 0)
+        .await;
+
+    // The same in a room, whose archive names the messages.
+    laptop.send(BackendCommand::CreateRoom {
+        name: "Lunch club".into(),
+        private: false,
+        invite: vec![bob_jid.clone()],
+    });
+    let room = laptop
+        .expect("the room created", |e| match e {
+            BackendEvent::ConversationReady(c) if c.0.starts_with("lunch-club-") => {
+                Some(c.0.clone())
+            }
+            _ => None,
+        })
+        .await;
+    laptop.send(BackendCommand::CloseConversation(conversation(&room)));
+    // The phone joins through the bookmark.
+    phone.contact("the room", &room, |_| true).await;
+    bob.contact("the invitation", &room, |c| c.invite.is_some())
+        .await;
+    bob.send(BackendCommand::AnswerInvite {
+        conversation: conversation(&room),
+        accept: true,
+    });
+    bob.expect("the room joined", ready(&room)).await;
+    bob.say(&room, "Pizza on Friday");
+    for device in [&laptop, &phone] {
+        device
+            .contact("Bob's room message unread", &room, |c| c.unread == 1)
+            .await;
+    }
+    laptop.open(&room);
+    laptop.send(BackendCommand::MarkRead(conversation(&room)));
+    phone
+        .contact("the room read on the laptop", &room, |c| c.unread == 0)
+        .await;
+}

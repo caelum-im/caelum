@@ -37,6 +37,8 @@ struct Record {
     message: Message,
     stanza_id: Option<String>,
     room_id: Option<String>,
+    /// The id the conversation's archive knows it by (XEP-0359).
+    archive_id: Option<String>,
     reply: Option<ReplyRef>,
     /// Where the attachment can be downloaded.
     media_url: Option<String>,
@@ -216,6 +218,35 @@ impl Timelines {
             .unwrap_or_default()
     }
 
+    /// The archive id of the latest message in a conversation that has
+    /// one: what a displayed marker for all of it names (XEP-0490).
+    pub fn latest_archive_id(&self, conversation: &BareJid) -> Option<String> {
+        self.conversations
+            .get(conversation)?
+            .records
+            .values()
+            .filter(|r| r.archive_id.is_some() && r.message.kind != MessageKind::Redacted)
+            .max_by_key(|r| r.message.timestamp_ms)
+            .and_then(|r| r.archive_id.clone())
+    }
+
+    /// How many messages from others came after the one the archive knows
+    /// as `archive_id`; `None` when that message is not known here.
+    pub fn unread_after(&self, conversation: &BareJid, archive_id: &str) -> Option<u64> {
+        let conversation = self.conversations.get(conversation)?;
+        let read = conversation
+            .records
+            .get(conversation.ids.get(archive_id)?)?
+            .message
+            .timestamp_ms;
+        let unread = conversation
+            .records
+            .values()
+            .filter(|r| !r.message.own && r.message.timestamp_ms > read)
+            .count();
+        Some(unread as u64)
+    }
+
     fn record(&self, conversation: &BareJid, id: &str) -> Option<&Record> {
         let conversation = self.conversations.get(conversation)?;
         let id = conversation.ids.get(id)?;
@@ -229,6 +260,7 @@ impl Conversation {
             Some(parsed.message.id.clone()),
             parsed.stanza_id.clone(),
             parsed.room_id.clone(),
+            parsed.archive_id.clone(),
         ]
         .into_iter()
         .flatten()
@@ -244,6 +276,7 @@ impl Conversation {
             let record = self.records.get_mut(&id).expect("indexed record");
             record.stanza_id = record.stanza_id.take().or(parsed.stanza_id);
             record.room_id = record.room_id.take().or(parsed.room_id);
+            record.archive_id = record.archive_id.take().or(parsed.archive_id);
             if record.message.kind != MessageKind::Redacted {
                 record.media_url = record.media_url.take().or(parsed.media_url);
             }
@@ -277,6 +310,7 @@ impl Conversation {
                 message: parsed.message,
                 stanza_id: parsed.stanza_id,
                 room_id: parsed.room_id,
+                archive_id: parsed.archive_id,
                 reply: parsed.reply,
                 media_url: parsed.media_url,
                 corrected_at: i64::MIN,
@@ -437,6 +471,7 @@ mod tests {
             action,
             stanza_id: Some(id.to_owned()),
             room_id: None,
+            archive_id: None,
             reply: None,
             media_url: None,
         }

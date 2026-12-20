@@ -123,6 +123,10 @@ pub struct Parsed {
     /// The id the room's archive assigned (XEP-0359): group chat reactions,
     /// replies and retractions refer to messages by it.
     pub room_id: Option<String>,
+    /// The id the archive that keeps the conversation assigned (XEP-0359):
+    /// the room's in group chats, the account's otherwise. Displayed
+    /// markers synced between the user's clients name it (XEP-0490).
+    pub archive_id: Option<String>,
     pub reply: Option<ReplyRef>,
     /// Where the attachment can be downloaded (XEP-0066).
     pub media_url: Option<String>,
@@ -258,11 +262,8 @@ pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
         .into_iter()
         .find(|sid| sid.by.to_bare() == *archive_jid)
         .map(|sid| sid.id);
-    let room_id = if group {
-        stanza_id.clone().or(archive_result_id.clone())
-    } else {
-        None
-    };
+    let archive_id = stanza_id.clone().or(archive_result_id.clone());
+    let room_id = if group { archive_id.clone() } else { None };
     let attribute_id = message.id.as_ref().map(|i| i.0.clone());
     let id = origin_id
         .or(stanza_id)
@@ -276,6 +277,7 @@ pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
         action,
         stanza_id: attribute_id,
         room_id,
+        archive_id,
         reply,
         media_url: media.as_ref().map(|(url, _)| url.clone()),
         message: Message {

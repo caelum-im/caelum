@@ -17,6 +17,7 @@ mod framing;
 mod hibernate;
 mod hostmeta;
 mod manage;
+mod mds;
 mod media;
 mod muc;
 mod notify;
@@ -261,6 +262,7 @@ struct Session {
     saved_session: Option<hibernate::SavedSession>,
     /// Pictures of contacts, rooms and the user.
     avatars: avatar::AvatarSession,
+    mds: mds::MdsSession,
     /// Searches of the archive.
     search: search::SearchSession,
     /// The people the user blocked (XEP-0191).
@@ -349,6 +351,7 @@ impl Session {
             counter: 0,
             saved_session,
             avatars: avatar::AvatarSession::default(),
+            mds: mds::MdsSession::default(),
             search: search::SearchSession::default(),
             blocking: blocking::BlockSession::default(),
             account: account::AccountSession::default(),
@@ -592,6 +595,7 @@ impl Session {
         self.discover_services().await?;
         self.blocking_stream_started().await?;
         self.rooms_stream_started().await?;
+        self.mds_stream_started().await?;
         self.omemo_stream_started().await
     }
 
@@ -623,6 +627,7 @@ impl Session {
         for jid in joined {
             self.request_room_info(&jid).await?;
         }
+        self.mds_stream_started().await?;
         self.omemo_stream_started().await
     }
 
@@ -653,6 +658,7 @@ impl Session {
             return Ok(());
         }
         if self.on_avatar_event(&message)
+            || self.on_mds_event(&message)
             || self.on_bookmarks_event(&message).await?
             || self.on_pep_event(&message).await?
         {
@@ -808,6 +814,7 @@ impl Session {
             action,
             stanza_id: None,
             room_id: None,
+            archive_id: None,
             reply: None,
             media_url: None,
         });
@@ -1194,6 +1201,8 @@ impl Session {
                     self.on_omemo_iq(kind, Ok(payload)).await?;
                 } else if let Some(kind) = self.avatars.iqs.remove(&id) {
                     self.on_avatar_iq(kind, Ok(payload));
+                } else if let Some(kind) = self.mds.iqs.remove(&id) {
+                    self.on_mds_iq(kind, Ok(payload));
                 } else if let Some(kind) = self.search.iqs.remove(&id) {
                     self.on_search_iq(kind, Ok(payload)).await?;
                 } else if let Some(kind) = self.muc.iqs.remove(&id) {
@@ -1240,6 +1249,8 @@ impl Session {
                     self.on_omemo_iq(kind, Err(error)).await?;
                 } else if let Some(kind) = self.avatars.iqs.remove(&id) {
                     self.on_avatar_iq(kind, Err(error));
+                } else if let Some(kind) = self.mds.iqs.remove(&id) {
+                    self.on_mds_iq(kind, Err(error));
                 } else if let Some(kind) = self.search.iqs.remove(&id) {
                     self.on_search_iq(kind, Err(error)).await?;
                 } else if let Some(kind) = self.muc.iqs.remove(&id) {
@@ -1568,6 +1579,7 @@ impl Session {
             action: Action::New,
             stanza_id: Some(id.clone()),
             room_id: None,
+            archive_id: None,
             reply: None,
             media_url: None,
         });
@@ -2244,7 +2256,7 @@ impl Session {
         }
         self.unmarked.remove(&jid);
         self.forget_answer(&jid);
-        Ok(())
+        self.publish_displayed(&jid).await
     }
 
     async fn send_text(
@@ -2322,6 +2334,7 @@ impl Session {
             action: Action::New,
             stanza_id: Some(id.clone()),
             room_id: None,
+            archive_id: None,
             reply: reply.map(|(target, quoted)| ReplyRef {
                 id: target,
                 quote: Some(quoted.preview()),
@@ -2657,6 +2670,7 @@ fn disco_info(node: Option<String>) -> DiscoInfoResult {
             omemo::DEVICE_LIST_NOTIFY_2,
             muc::BOOKMARKS_NOTIFY,
             avatar::METADATA_NOTIFY,
+            mds::NOTIFY,
         ]
         .into_iter()
         .map(String::from)
@@ -2861,6 +2875,7 @@ mod tests {
             action: Action::New,
             stanza_id: Some("msg-1".into()),
             room_id: None,
+            archive_id: None,
             reply: None,
             media_url: None,
         });
