@@ -463,7 +463,15 @@ async fn build_client(server: &str, store_dir: &Path, passphrase: &str) -> Resul
     }
     #[cfg(not(target_family = "wasm"))]
     let builder = builder
-        .sqlite_store(store_dir, Some(passphrase))
+        // Databases made before matrix-sdk 0.21 are rewritten once, so that
+        // like new ones they give the space of deleted messages, rooms and
+        // media back instead of keeping it for later.
+        .sqlite_store_with_config_and_cache_path(
+            matrix_sdk::SqliteStoreConfig::new(store_dir)
+                .passphrase(Some(passphrase))
+                .convert_to_incremental_auto_vacuum(true),
+            None::<&Path>,
+        )
         // Message search, in an index of the messages this device loaded,
         // encrypted like the stores.
         .search_index_store(
