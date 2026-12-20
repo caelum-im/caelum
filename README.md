@@ -194,9 +194,9 @@ Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
 
 ### Protocol compatibility
 
-- [docs/MSC-COMPATIBILITY.md](docs/MSC-COMPATIBILITY.md): Matrix spec
+- [docs/MATRIX-COMPATIBILITY.md](docs/MATRIX-COMPATIBILITY.md): Matrix spec
   features and MSCs.
-- [docs/XEP-COMPATIBILITY.md](docs/XEP-COMPATIBILITY.md): XMPP RFCs and
+- [docs/XMPP-COMPATIBILITY.md](docs/XMPP-COMPATIBILITY.md): XMPP RFCs and
   XEPs. Also published as [`anemo.doap`](anemo.doap) (XEP-0453).
 
 Both lists are kept true to the code. A change in protocol behaviour updates

@@ -33,7 +33,7 @@ for the event types and endpoints below.
 | Secret storage (`m.secret_storage`) and recovery | 🟡 | 0.1.0 | Unlocks with a recovery key or passphrase, which imports the cross-signing and backup keys and verifies this device. Sets up recovery for accounts without it and shows the new key once. A verified device makes a new recovery key, and the old one stops working. A device that cannot unlock recovery resets the encryption identity, confirmed with the account password (user-interactive auth) or on the server's account page (MSC3861), then sets up recovery again. Not yet: choosing a passphrase. |
 | Server-side key backup (`m.megolm_backup.v1.curve25519-aes-sha2`) | ✅ | 0.1.0 | Turned on automatically when the account has no backup. Keys are downloaded for messages that fail to decrypt. |
 | Room key requests (`m.room_key_request`) | ✅ | 0.1.0 | SDK `automatic-room-key-forwarding`, between the account's own verified devices. |
-| Text messages (`m.text`, `m.notice`, `m.emote`) | ✅ | 0.1.0 | Displays all three types. The composer sends `m.text` and converts Markdown to HTML. |
+| Text messages (`m.text`, `m.notice`, `m.emote`) | ✅ | 0.1.0 | Displays all three types. The composer sends `m.text` and converts Markdown to HTML. Not yet: sending `m.emote`; a message starting with `/me` goes as plain text. |
 | Formatted messages (`org.matrix.custom.html`) | 🟡 | 0.1.0 | Renders headings, lists, quotes, code blocks, inline code, bold, italics, strikethrough and links. Inline images show their alt text or title. Spoiler text (`data-mx-spoiler`) is visible immediately. |
 | Location messages (`m.location`) | 🟡 | 0.1.0 | Shows the text fallback. A live location can appear in the room list as a notice that someone shared their location. No map, live tracking or sending locations. |
 | Redactions | ✅ | 0.1.0 | Redacted events show as "Message deleted". Anemo can delete (redact) the user's own messages, after a confirmation. It does not offer redacting other people's messages as a moderator. |
@@ -71,6 +71,12 @@ for the event types and endpoints below.
 | Room encryption (`m.room.encryption`) | ✅ | 0.1.0 | An unencrypted room's details offer to turn on end-to-end encryption, after a confirmation that says it cannot be undone. New private rooms are encrypted from the start. |
 | Room upgrades (`m.room.tombstone`) | ✅ | 0.1.0 | A replaced room shows a banner with the reason and **Go to the new room**, which joins it through the server of whoever upgraded it if needed. A room's details show its version and, where the power levels allow it, upgrade it to the server's default version (`/upgrade`, offered when the room is on another one) after a confirmation. Members of an invite-only room are invited to the new one. The new room links back to the old one. |
 | One-to-one calls (`m.call.invite`) | 📅 | | Start or answer a voice or video call. |
+| Forwarding messages | 📅 | | Send a copy of a message, text or attachment, to another room. Not offered yet. |
+| Room key export and import (`m.megolm.v1.aes-sha2` key files) | 📅 | | Save the room keys to a passphrase-protected file, or load one from another client. Server-side key backup is the only way keys move between devices. |
+| Server ACLs (`m.room.server_acl`) | 📅 | | Show and change which servers may take part in a room. Neither shown nor set. |
+| Password change (`/account/password`) | 📅 | | Change the account password on servers without OAuth (MSC3861). |
+| Email and phone addresses (`/account/3pid`) | 📅 | | List, add or remove the addresses linked to the account. |
+| Account deactivation (`/account/deactivate`) | 📅 | | Close the account on servers without OAuth (MSC3861). |
 
 ## MSCs
 
@@ -99,4 +105,5 @@ for the event types and endpoints below.
 | [MSC3381](https://github.com/matrix-org/matrix-spec-proposals/pull/3381) | Polls | 🟡 | 0.1.0 | Polls (`org.matrix.msc3381.poll.start`) show their question and answers in the timeline. Tapping an answer votes (`org.matrix.msc3381.poll.response`), replacing the user's earlier vote; in a poll that allows several answers, it adds or removes that answer, up to the limit. Disclosed polls show the votes once the user has voted, undisclosed ones when they end; the leading answers are marked. The user ends their own polls (`org.matrix.msc3381.poll.end`). Not yet: creating polls, or the stable `m.poll.*` events, which the SDK's timeline does not read. |
 | [MSC3401](https://github.com/matrix-org/matrix-spec-proposals/pull/3401) / [MSC4143](https://github.com/matrix-org/matrix-spec-proposals/pull/4143) | MatrixRTC group calls | 📅 | | A room preview can say that someone started a call. Anemo cannot start or join one. |
 | [MSC4306](https://github.com/matrix-org/matrix-spec-proposals/pull/4306) | Thread subscriptions | 📅 | | Follow or unfollow an individual thread to control its notifications. |
+| [MSC3266](https://github.com/matrix-org/matrix-spec-proposals/pull/3266) | Room summary API | 📅 | | Preview a room by address (name, topic, members, join rule) before joining it. Rooms show before joining only in a space's **All rooms** list (`/hierarchy`) and the public room directory. |
 | [MSC1767](https://github.com/matrix-org/matrix-spec-proposals/pull/1767) | Extensible events | ❌ | | Not until servers and other clients adopt it. |

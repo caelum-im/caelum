@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
   DOAP description of Anemo (XEP-0453). Keep the xmpp:SupportedXep list in
-  step with the status table in docs/XEP-COMPATIBILITY.md.
+  step with the status table in docs/XMPP-COMPATIBILITY.md.
 -->
 <rdf:RDF xmlns="http://usefulinc.com/ns/doap#"
          xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
@@ -21,7 +21,7 @@
     <os>Android</os>
 
     <implements rdf:resource="https://xmpp.org/rfcs/rfc6120.html"/>
-    <!-- RFC 6121 is partial: roster, initial presence, contact availability, adding contacts and answering subscription requests; see docs/XEP-COMPATIBILITY.md. -->
+    <!-- RFC 6121 is partial: roster, initial presence, contact availability, adding contacts and answering subscription requests; see docs/XMPP-COMPATIBILITY.md. -->
     <implements rdf:resource="https://xmpp.org/rfcs/rfc6121.html"/>
     <implements rdf:resource="https://xmpp.org/rfcs/rfc7395.html"/>
 
@@ -361,6 +361,18 @@
     </implements>
     <implements>
       <xmpp:SupportedXep>
+        <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0386.html"/>
+        <xmpp:status>planned</xmpp:status>
+      </xmpp:SupportedXep>
+    </implements>
+    <implements>
+      <xmpp:SupportedXep>
+        <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0484.html"/>
+        <xmpp:status>planned</xmpp:status>
+      </xmpp:SupportedXep>
+    </implements>
+    <implements>
+      <xmpp:SupportedXep>
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0402.html"/>
         <xmpp:status>complete</xmpp:status>
         <xmpp:since>0.1.0</xmpp:since>
@@ -437,6 +449,12 @@
     <implements>
       <xmpp:SupportedXep>
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0377.html"/>
+        <xmpp:status>planned</xmpp:status>
+      </xmpp:SupportedXep>
+    </implements>
+    <implements>
+      <xmpp:SupportedXep>
+        <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0245.html"/>
         <xmpp:status>planned</xmpp:status>
       </xmpp:SupportedXep>
     </implements>

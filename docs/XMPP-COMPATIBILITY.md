@@ -40,7 +40,7 @@ WebSocket or BOSH only, with an explicit URL or discovery through XEP-0156.
 | [XEP-0199](https://xmpp.org/extensions/xep-0199.html) | XMPP Ping | 🟡 | 0.1.0 | Answers pings. Does not send them, because XEP-0198 acks cover liveness. |
 | [XEP-0203](https://xmpp.org/extensions/xep-0203.html) | Delayed Delivery | ✅ | 0.1.0 | `<delay/>` sets the message time, including inside forwarded MAM results. |
 | [XEP-0280](https://xmpp.org/extensions/xep-0280.html) | Message Carbons | ✅ | 0.1.0 | Enabled on each new stream. Carbons are accepted only from the account's own bare JID. Sent carbons show as own messages in the peer's conversation. |
-| [XEP-0297](https://xmpp.org/extensions/xep-0297.html) | Stanza Forwarding | ✅ | 0.1.0 | Unwrapped for carbons and MAM. |
+| [XEP-0297](https://xmpp.org/extensions/xep-0297.html) | Stanza Forwarding | ✅ | 0.1.0 | Unwrapped for carbons and MAM. Messages cannot be forwarded to another chat yet. |
 | [XEP-0313](https://xmpp.org/extensions/xep-0313.html) | Message Archive Management | ✅ | 0.1.0 | When a conversation opens and on scroll-back: the user archive filtered by `with` for one-to-one chats, and the room archive for MUC. Stops at `complete`. Also searched (XEP-0431). |
 | [XEP-0431](https://xmpp.org/extensions/xep-0431.html) | Full Text Search in MAM | 🟡 | 0.1.0 | Searching a conversation first asks its archive for its query form, once per archive, and searches with the `{urn:xmpp:fulltext:0}fulltext` field, or the `withtext` field some servers have instead: the user archive filtered by `with` for one-to-one chats, the room archive for rooms. Up to 50 results, merged with the matching messages already loaded (decrypted OMEMO messages included, which the server cannot search) and shown newest first. An archive without either field leaves only the loaded messages, and Anemo says so. |
 | [XEP-0359](https://xmpp.org/extensions/xep-0359.html) | Unique and Stable Stanza IDs | ✅ | 0.1.0 | Sends `origin-id`. Deduplicates by `origin-id`, then by `stanza-id`, trusting the latter only when `by` names the archive. |
@@ -75,8 +75,10 @@ WebSocket or BOSH only, with an explicit URL or discovery through XEP-0156.
 | [XEP-0444](https://xmpp.org/extensions/xep-0444.html) | Message Reactions | 🟡 | 0.1.0 | Shows reactions with counts, each sender's latest set replacing their earlier one. Sends the full own set with a `<store/>` hint, referring to the stanza `id` in chats and to the room's stanza id in rooms. Does not read restricted-reaction limits (§2.2). |
 | [XEP-0461](https://xmpp.org/extensions/xep-0461.html) | Message Replies | ✅ | 0.1.0 | Shows the original's sender and text above a reply; before the original is loaded, shows the sender's quote. Sends replies with a `> ` quote marked as fallback (XEP-0428). In rooms, only messages with a room stanza id can be replied to, as the XEP requires. |
 | [XEP-0388](https://xmpp.org/extensions/xep-0388.html) | Extensible SASL Profile (SASL2) | 📅 | | Requires support in tokio-xmpp. |
+| [XEP-0386](https://xmpp.org/extensions/xep-0386.html) | Bind 2 | 📅 | | Bind the resource and enable carbons and stream management in the authentication round trip, for faster reconnects. Needs SASL2. |
+| [XEP-0484](https://xmpp.org/extensions/xep-0484.html) | Fast Authentication Streamlining Tokens | 📅 | | Reconnect with a token instead of the password. Needs SASL2. |
 | [XEP-0055](https://xmpp.org/extensions/xep-0055.html) | Jabber Search | 📅 | | Look up people in a directory before adding a contact. |
-| [XEP-0077](https://xmpp.org/extensions/xep-0077.html) | In-Band Registration | 📅 | | Register an account on a server that offers it. |
+| [XEP-0077](https://xmpp.org/extensions/xep-0077.html) | In-Band Registration | 📅 | | Register an account on a server that offers it, and change the account's password. |
 | [XEP-0080](https://xmpp.org/extensions/xep-0080.html) | User Location | 📅 | | Publish a location or view a contact's location updates. |
 | [XEP-0166](https://xmpp.org/extensions/xep-0166.html) | Jingle | 📅 | | Negotiate voice and video calls. |
 | [XEP-0167](https://xmpp.org/extensions/xep-0167.html) | Jingle RTP Sessions | 📅 | | Exchange voice and video during Jingle calls. |
@@ -86,6 +88,7 @@ WebSocket or BOSH only, with an explicit URL or discovery through XEP-0156.
 | [XEP-0319](https://xmpp.org/extensions/xep-0319.html) | Last User Interaction in Presence | 📅 | | Send or display the time a user became idle. |
 | [XEP-0372](https://xmpp.org/extensions/xep-0372.html) | References | 📅 | | Send and recognize explicit mention references. Group chat notifications currently match the nickname in the text. |
 | [XEP-0377](https://xmpp.org/extensions/xep-0377.html) | Blocking Command Reports | 📅 | | Report spam or abuse when blocking a sender. |
+| [XEP-0245](https://xmpp.org/extensions/xep-0245.html) | The /me Command | 📅 | | Show a body starting with `/me ` as an action by its sender. It shows as plain text, `/me` included. |
 | [XEP-0382](https://xmpp.org/extensions/xep-0382.html) | Spoiler messages | 📅 | | Mark a message as a spoiler or hide its text until revealed. |
 | [XEP-0421](https://xmpp.org/extensions/xep-0421.html) | Occupant identifiers | 📅 | | Recognize a participant across nickname changes using the ID assigned by a semi-anonymous room. |
 | [XEP-0425](https://xmpp.org/extensions/xep-0425.html) | Moderated Message Retraction | 📅 | | Retract another occupant's message as a moderator or apply a moderator's retraction. |
