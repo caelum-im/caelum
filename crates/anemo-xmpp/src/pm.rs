@@ -80,7 +80,9 @@ impl Session {
                 entry.name = name;
                 self.ctx
                     .events
-                    .send(anemo_core::BackendEvent::ConversationUpserted(entry.clone()));
+                    .send(anemo_core::BackendEvent::ConversationUpserted(
+                        entry.clone(),
+                    ));
             }
         }
     }
@@ -122,7 +124,10 @@ mod tests {
         assert_eq!(jid.domain().as_str(), "conference.example.org");
         assert_eq!(occupant(&jid).unwrap(), ann);
         // Contacts and rooms are not private chats.
-        assert_eq!(super::occupant(&BareJid::new("ann@example.org").unwrap()), None);
+        assert_eq!(
+            super::occupant(&BareJid::new("ann@example.org").unwrap()),
+            None
+        );
         assert_eq!(
             super::occupant(&BareJid::new("a\\2fb@example.org").unwrap()),
             None

@@ -260,7 +260,13 @@ pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
                     let own = own_nick.as_deref() == Some(nick.as_str());
                     (room, true, own, from.to_string(), nick)
                 }
-                None if moderation => (room.clone(), true, false, room.to_string(), room.to_string()),
+                None if moderation => (
+                    room.clone(),
+                    true,
+                    false,
+                    room.to_string(),
+                    room.to_string(),
+                ),
                 None => return None,
             }
         }

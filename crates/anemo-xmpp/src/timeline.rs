@@ -387,7 +387,11 @@ impl Conversation {
             }
             Action::Moderation { .. } => {
                 // The room speaks for itself only.
-                let room = record.message.sender_id.split_once('/').map(|(room, _)| room);
+                let room = record
+                    .message
+                    .sender_id
+                    .split_once('/')
+                    .map(|(room, _)| room);
                 if retracted || room != Some(action.sender.as_str()) {
                     return false;
                 }
@@ -718,7 +722,12 @@ mod tests {
         };
         let me = "room@muc.example.org/me";
         let mut t = Timelines::default();
-        let mut message = group("a1", "room@muc.example.org/alice", Some("occ-a"), Action::New);
+        let mut message = group(
+            "a1",
+            "room@muc.example.org/alice",
+            Some("occ-a"),
+            Action::New,
+        );
         message.message.body = "hi".into();
         t.apply(message, me);
         // Someone who took Alice's nickname is not Alice.

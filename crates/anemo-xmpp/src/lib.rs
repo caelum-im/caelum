@@ -1022,7 +1022,9 @@ impl Session {
         let private = from
             .try_as_full()
             .ok()
-            .filter(|o| message.type_ != MessageType::Groupchat && self.rooms.contains_key(&o.to_bare()))
+            .filter(|o| {
+                message.type_ != MessageType::Groupchat && self.rooms.contains_key(&o.to_bare())
+            })
             .and_then(pm::key);
         let peer = private.clone().unwrap_or_else(|| from.to_bare());
         let has_body = !message.bodies.is_empty();

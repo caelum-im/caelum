@@ -9,7 +9,9 @@ use anemo_core::{BackendEvent, ConversationId, SpaceChild};
 use anyhow::Result;
 use tokio_xmpp::jid::{BareJid, Jid};
 use tokio_xmpp::minidom::Element;
-use tokio_xmpp::parsers::disco::{DiscoInfoQuery, DiscoInfoResult, DiscoItemsQuery, DiscoItemsResult};
+use tokio_xmpp::parsers::disco::{
+    DiscoInfoQuery, DiscoInfoResult, DiscoItemsQuery, DiscoItemsResult,
+};
 use tokio_xmpp::parsers::rsm::SetQuery;
 use tokio_xmpp::parsers::stanza_error::StanzaError;
 
@@ -120,7 +122,12 @@ fn matches(room: &SpaceChild, query: &str) -> bool {
 }
 
 impl Session {
-    async fn send_directory_iq(&mut self, to: BareJid, payload: Element, kind: DirectoryIq) -> Result<()> {
+    async fn send_directory_iq(
+        &mut self,
+        to: BareJid,
+        payload: Element,
+        kind: DirectoryIq,
+    ) -> Result<()> {
         let id = self.next_id("directory");
         self.directory.iqs.insert(id.clone(), kind);
         self.send(crate::iq_get(id, Some(Jid::from(to)), payload).into())
@@ -136,9 +143,11 @@ impl Session {
         more: bool,
     ) -> Result<()> {
         if more {
-            let next = self.directory.listing.as_ref().and_then(|l| {
-                Some((l.generation, l.service.clone()?, l.after.clone()?))
-            });
+            let next = self
+                .directory
+                .listing
+                .as_ref()
+                .and_then(|l| Some((l.generation, l.service.clone()?, l.after.clone()?)));
             if let Some((generation, service, after)) = next {
                 if let Some(listing) = self.directory.listing.as_mut() {
                     listing.pages = 0;
@@ -181,8 +190,12 @@ impl Session {
             Some(server) => match BareJid::new(server.trim()) {
                 Ok(jid) => {
                     let query: Element = DiscoInfoQuery { node: None }.into();
-                    self.send_directory_iq(jid.clone(), query, DirectoryIq::Service(generation, jid))
-                        .await
+                    self.send_directory_iq(
+                        jid.clone(),
+                        query,
+                        DirectoryIq::Service(generation, jid),
+                    )
+                    .await
                 }
                 Err(_) => {
                     self.directory_failed(format!("{server} is not a server's address"));

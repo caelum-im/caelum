@@ -15,8 +15,8 @@ use tokio_xmpp::parsers::ns;
 use tokio_xmpp::parsers::roster::{Ask, Item as RosterItem, Roster, Subscription};
 use tokio_xmpp::parsers::stanza_error::StanzaError;
 
-use crate::{Session, reason};
 use crate::muc::{Creation, MucIq, Room, RoomChanges};
+use crate::{Session, reason};
 
 const NS_MUC_OWNER: &str = "http://jabber.org/protocol/muc#owner";
 const NS_MUC_ADMIN: &str = "http://jabber.org/protocol/muc#admin";

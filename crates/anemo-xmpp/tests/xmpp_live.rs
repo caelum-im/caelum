@@ -2601,9 +2601,16 @@ async fn browsing_public_rooms() {
     bob.online().await;
 
     // A word only these rooms have, as the server keeps earlier runs' rooms.
-    let tag = alice_jid.split('@').next().unwrap().trim_start_matches("alice");
+    let tag = alice_jid
+        .split('@')
+        .next()
+        .unwrap()
+        .trim_start_matches("alice");
     let mut rooms = Vec::new();
-    for (name, private) in [(format!("Chess {tag}"), false), (format!("Secret {tag}"), true)] {
+    for (name, private) in [
+        (format!("Chess {tag}"), false),
+        (format!("Secret {tag}"), true),
+    ] {
         alice.send(BackendCommand::CreateRoom {
             name: name.clone(),
             private,
@@ -2844,7 +2851,10 @@ async fn changing_nicknames() {
         nickname: alice_nick.clone(),
     });
     let refused = bob.error("taking Alice's nickname").await;
-    assert!(refused.contains("someone there has that nickname"), "{refused}");
+    assert!(
+        refused.contains("someone there has that nickname"),
+        "{refused}"
+    );
 
     bob.send(BackendCommand::SetNickname {
         conversation: conversation(&room),
@@ -2944,7 +2954,9 @@ async fn private_messages_in_a_room() {
         .await;
     // Named after the room once its name is known; not a contact to add.
     let named = bob
-        .contact("its name", &chat, |c| c.name == format!("{alice_nick} (Lobby)"))
+        .contact("its name", &chat, |c| {
+            c.name == format!("{alice_nick} (Lobby)")
+        })
         .await;
     assert_eq!(named.contact, None);
     bob.open(&chat);
