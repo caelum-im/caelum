@@ -348,9 +348,15 @@ impl AnemoApp {
 
         // Who is in it.
         let people = group.then(|| {
-            let title = match &members {
-                Some(list) if list.len() == 1 => "1 member".to_owned(),
-                Some(list) => format!("{} members", list.len()),
+            // Those asking to join are not members yet.
+            let count = members.as_ref().map(|list| {
+                list.iter()
+                    .filter(|m| m.membership != Membership::Knocking)
+                    .count()
+            });
+            let title = match count {
+                Some(1) => "1 member".to_owned(),
+                Some(n) => format!("{n} members"),
                 None => "Members".to_owned(),
             };
             let mut list = div().flex().flex_col().gap_1();
@@ -364,24 +370,35 @@ impl AnemoApp {
                     } else {
                         MEMBERS_SHOWN
                     };
-                    let mut banned_title = false;
+                    // Requests to join come first, then the members, then
+                    // those banned, each under its own heading but the
+                    // members when nothing comes before them.
+                    let mut heading = None;
                     for (ix, member) in all.iter().take(shown).enumerate() {
-                        if member.membership == Membership::Banned && !banned_title {
-                            banned_title = true;
-                            list = list.child(
-                                div()
-                                    .pt_2()
-                                    .t_meta()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(muted)
-                                    .child("Banned"),
-                            );
+                        let group = match member.membership {
+                            Membership::Knocking => "Requests to join",
+                            Membership::Banned => "Banned",
+                            _ => "Members",
+                        };
+                        if heading != Some(group) {
+                            if heading.is_some() || group != "Members" {
+                                list = list.child(
+                                    div()
+                                        .when(heading.is_some(), |d| d.pt_2())
+                                        .t_meta()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(muted)
+                                        .child(group),
+                                );
+                            }
+                            heading = Some(group);
                         }
                         // An XMPP occupant's address is just the room and nickname.
                         let address = (!member.id.ends_with(&format!("/{}", member.name)))
                             .then(|| member.id.clone());
                         let state = match member.membership {
                             Membership::Invited => Some("Invited"),
+                            Membership::Knocking => Some("Asks to join"),
                             _ => None,
                         };
                         let detail = [address.as_deref(), state]
@@ -612,7 +629,7 @@ impl AnemoApp {
         });
 
         // How the user files it, on Matrix.
-        let organize = (matrix && conversation.invite.is_none()).then(|| {
+        let organize = (matrix && !conversation.pending()).then(|| {
             section("Organize".into()).child(self.render_organize(
                 conversation,
                 palette,

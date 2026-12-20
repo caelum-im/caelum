@@ -91,7 +91,13 @@ impl Session {
         room.invite_user_by_id(&user)
             .await
             .into_anyhow()
-            .with_context(|| format!("inviting {user}"))
+            .with_context(|| format!("inviting {user}"))?;
+        // An invitation also answers a request to join, which the member
+        // list shows apart.
+        self.relist_members(room, conversation.clone(), user, |m| {
+            m.is_some_and(|m| *m.membership() == MembershipState::Invite)
+        });
+        Ok(())
     }
 
     pub(crate) async fn rename(&self, conversation: &ConversationId, name: &str) -> Result<()> {

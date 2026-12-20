@@ -62,6 +62,7 @@ use matrix_sdk::event_handler::EventHandlerHandle;
 use matrix_sdk::media::MediaRequestParameters;
 use matrix_sdk::room::edit::EditedContent;
 use matrix_sdk::ruma::api::client::receipt::create_receipt::v3::ReceiptType;
+use matrix_sdk::ruma::api::error::ErrorKind;
 use matrix_sdk::ruma::events::AnySyncMessageLikeEvent;
 use matrix_sdk::ruma::events::key::verification::request::ToDeviceKeyVerificationRequestEvent;
 use matrix_sdk::ruma::events::poll::unstable_end::UnstablePollEndEventContent;
@@ -827,6 +828,9 @@ impl Session {
         let mut presence: HashMap<OwnedUserId, (anemo_core::Presence, Option<String>)> =
             HashMap::new();
         let mut presence_poll = anemo_core::rt::time::interval(PRESENCE_POLL);
+        // Who asks to join each open room, to list its members again when
+        // someone new asks or a request is answered.
+        let mut knocks: HashMap<ConversationId, Vec<OwnedUserId>> = HashMap::new();
         let mut asked_presence: HashSet<OwnedUserId> = HashSet::new();
         loop {
             tokio::select! {
@@ -906,9 +910,25 @@ impl Session {
                     // A name, topic or power level of an open room may have
                     // changed.
                     let open: Vec<ConversationId> = self.timelines.keys().cloned().collect();
+                    knocks.retain(|id, _| open.contains(id));
                     for id in open {
                         if let Ok(room) = self.room(&id) {
                             self.send_details(&room).await;
+                            let asking: Vec<OwnedUserId> = room
+                                .members_no_sync(matrix_sdk::RoomMemberships::KNOCK)
+                                .await
+                                .map(|members| members.iter().map(|m| m.user_id().to_owned()).collect())
+                                .unwrap_or_default();
+                            let changed = match knocks.get(&id) {
+                                Some(known) => *known != asking,
+                                None => !asking.is_empty(),
+                            };
+                            if changed
+                                && let Err(e) = mention::send_members(&room, id.clone(), &events).await
+                            {
+                                log::warn!("listing members: {e:#}");
+                            }
+                            knocks.insert(id, asking);
                         }
                     }
                 }
@@ -1567,11 +1587,30 @@ impl Session {
                     .map(|listing| listing.via(target.as_str()))
                     .unwrap_or_default();
                 via.extend(self.directory_via(target.as_str()));
-                let room = self
-                    .client
-                    .join_room_by_id_or_alias(target, &via)
-                    .await
-                    .into_anyhow()?;
+                let room = match self.client.join_room_by_id_or_alias(target, &via).await {
+                    Ok(room) => room,
+                    // A room that takes requests to join refuses the join
+                    // itself: ask to join instead. A room that takes no
+                    // requests refuses that too, and the join's error says
+                    // why.
+                    Err(e) if e.client_api_error_kind() == Some(&ErrorKind::Forbidden) => {
+                        match self.client.knock(target.to_owned(), None, via).await {
+                            Ok(room) => {
+                                self.ctx.events.send(BackendEvent::Done(
+                                    "Asked to join. You can read and write there once a \
+                                     member lets you in."
+                                        .to_owned(),
+                                ));
+                                room
+                            }
+                            Err(knock) => {
+                                log::debug!("knocking on {target}: {knock}");
+                                return Err(e).into_anyhow();
+                            }
+                        }
+                    }
+                    Err(e) => return Err(e).into_anyhow(),
+                };
                 self.ctx
                     .events
                     .send(BackendEvent::ConversationReady(ConversationId(
@@ -2036,9 +2075,11 @@ impl Session {
         }
     }
 
+    /// Whether the user has yet to get in: invited, or waiting for an
+    /// answer to a request to join. Such a room has no timeline.
     fn is_invite(&self, id: &ConversationId) -> bool {
         self.room(id)
-            .is_ok_and(|room| room.state() == RoomState::Invited)
+            .is_ok_and(|room| matches!(room.state(), RoomState::Invited | RoomState::Knocked))
     }
 
     /// Joins a room the user was invited to, or declines the invitation.

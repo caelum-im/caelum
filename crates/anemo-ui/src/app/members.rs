@@ -17,7 +17,7 @@ const GROUPS: [&str; 4] = ["Admins", "Moderators", "Members", "Invited"];
 
 fn group_of(member: &Member) -> Option<usize> {
     match member.membership {
-        Membership::Banned => None,
+        Membership::Banned | Membership::Knocking => None,
         Membership::Invited => Some(3),
         Membership::Joined if member.power >= 100 => Some(0),
         Membership::Joined if member.power >= 50 => Some(1),

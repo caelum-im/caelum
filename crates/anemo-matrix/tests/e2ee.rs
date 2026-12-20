@@ -1,6 +1,7 @@
 //! Recovery, device verification, history, reactions, replies, threads,
-//! typing, read receipts, invitations, direct chats, room list previews,
-//! files and their thumbnails and notifications against a real homeserver.
+//! typing, read receipts, invitations, requests to join, direct chats, room
+//! list previews, files and their thumbnails and notifications against a
+//! real homeserver.
 //!
 //! These tests need a homeserver with open registration, so they are ignored
 //! by default. Run them against one with
@@ -2165,6 +2166,174 @@ async fn creating_and_managing_group_rooms() {
             _ => None,
         })
         .await;
+
+    for anemo in [alice_anemo, bob_anemo, carol_anemo] {
+        anemo.stop().await;
+    }
+}
+
+/// Waits for the room's member list with someone `want` accepts.
+async fn expect_member(
+    anemo: &Anemo,
+    what: &str,
+    room: &ConversationId,
+    user: &str,
+    want: impl Fn(Option<&anemo_core::Member>) -> bool,
+) {
+    anemo
+        .expect(what, |e| match e {
+            BackendEvent::Members {
+                conversation,
+                members,
+            } if conversation == room && want(members.iter().find(|m| m.id == user)) => Some(()),
+            _ => None,
+        })
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ANEMO_TEST_HOMESERVER"]
+async fn asking_to_join_a_room() {
+    use anemo_core::{JoinRule, Membership};
+    let hs = homeserver();
+    let alice = unique("alice");
+    let bob = unique("bob");
+    let carol = unique("carol");
+    for user in [&alice, &bob, &carol] {
+        register(&hs, user).await;
+    }
+    let server = hs_name(&hs).await;
+    let bob_id = format!("@{bob}:{server}");
+    let carol_id = format!("@{carol}:{server}");
+    let alice_anemo = Anemo::sign_in(&hs, &alice);
+    let bob_anemo = Anemo::sign_in(&hs, &bob);
+    let carol_anemo = Anemo::sign_in(&hs, &carol);
+
+    // Alice's room takes invitations only: joining it fails, and asks
+    // nothing of her.
+    alice_anemo.handle.send(BackendCommand::CreateRoom {
+        name: "Workshop".into(),
+        private: true,
+        invite: vec![],
+    });
+    let room = alice_anemo
+        .expect("the new room", |e| match e {
+            BackendEvent::ConversationReady(id) => Some(id.clone()),
+            _ => None,
+        })
+        .await;
+    alice_anemo
+        .handle
+        .send(BackendCommand::OpenConversation(room.clone()));
+    bob_anemo.handle.send(BackendCommand::Join(room.0.clone()));
+    bob_anemo
+        .expect("the join refused", |e| match e {
+            BackendEvent::Error(_) => Some(()),
+            BackendEvent::Done(done) => panic!("asked to join an invite-only room: {done}"),
+            _ => None,
+        })
+        .await;
+
+    // Once it takes requests, joining asks to join; the room is listed,
+    // waiting, and Alice sees the request.
+    alice_anemo.handle.send(BackendCommand::SetJoinRule {
+        conversation: room.clone(),
+        rule: JoinRule::Knock,
+    });
+    expect_details(&alice_anemo, "requests to join", &room, |d| {
+        d.room
+            .as_ref()
+            .is_some_and(|r| r.join_rule == JoinRule::Knock)
+    })
+    .await;
+    bob_anemo.handle.send(BackendCommand::Join(room.0.clone()));
+    bob_anemo
+        .expect("asked to join", |e| match e {
+            BackendEvent::Done(done) if done.starts_with("Asked to join") => Some(()),
+            BackendEvent::Error(e) => panic!("asking to join: {e}"),
+            _ => None,
+        })
+        .await;
+    expect_listed(
+        &bob_anemo,
+        "the room waiting",
+        &room,
+        Some(&|c| c.knocked && c.invite.is_none()),
+    )
+    .await;
+    alice_anemo
+        .handle
+        .send(BackendCommand::ListMembers(room.clone()));
+    expect_member(&alice_anemo, "Bob asking", &room, &bob_id, |m| {
+        m.is_some_and(|m| m.membership == Membership::Knocking)
+    })
+    .await;
+
+    // Alice lets him in: he is invited, and joins.
+    alice_anemo.handle.send(BackendCommand::Invite {
+        conversation: room.clone(),
+        address: bob_id.clone(),
+    });
+    expect_member(&alice_anemo, "Bob invited", &room, &bob_id, |m| {
+        m.is_some_and(|m| m.membership == Membership::Invited)
+    })
+    .await;
+    expect_listed(
+        &bob_anemo,
+        "Bob's invitation",
+        &room,
+        Some(&|c| !c.knocked && c.invite.is_some()),
+    )
+    .await;
+    bob_anemo.handle.send(BackendCommand::AnswerInvite {
+        conversation: room.clone(),
+        accept: true,
+    });
+    bob_anemo
+        .expect("Bob joined", |e| match e {
+            BackendEvent::ConversationReady(id) if *id == room => Some(()),
+            _ => None,
+        })
+        .await;
+
+    // Carol asks too, and Alice declines: the room leaves her list.
+    carol_anemo
+        .handle
+        .send(BackendCommand::Join(room.0.clone()));
+    expect_listed(&carol_anemo, "Carol waiting", &room, Some(&|c| c.knocked)).await;
+    alice_anemo
+        .handle
+        .send(BackendCommand::ListMembers(room.clone()));
+    expect_member(&alice_anemo, "Carol asking", &room, &carol_id, |m| {
+        m.is_some_and(|m| m.membership == Membership::Knocking)
+    })
+    .await;
+    alice_anemo.handle.send(BackendCommand::Kick {
+        conversation: room.clone(),
+        user: carol_id.clone(),
+        reason: None,
+    });
+    expect_member(&alice_anemo, "Carol declined", &room, &carol_id, |m| {
+        m.is_none()
+    })
+    .await;
+    expect_listed(&carol_anemo, "Carol's request gone", &room, None).await;
+
+    // Asking again, and taking the request back, leaves no room either.
+    carol_anemo
+        .handle
+        .send(BackendCommand::Join(room.0.clone()));
+    expect_listed(
+        &carol_anemo,
+        "Carol waiting again",
+        &room,
+        Some(&|c| c.knocked),
+    )
+    .await;
+    carol_anemo
+        .handle
+        .send(BackendCommand::LeaveConversation(room.clone()));
+    expect_listed(&carol_anemo, "Carol's request taken back", &room, None).await;
 
     for anemo in [alice_anemo, bob_anemo, carol_anemo] {
         anemo.stop().await;

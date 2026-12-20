@@ -128,6 +128,10 @@ pub fn conversation(
         });
     }
     c.last_message = preview.map(|p| p.line(c.kind));
+    if room.state() == RoomState::Knocked {
+        c.knocked = true;
+        c.last_message = Some("You asked to join".to_owned());
+    }
     c.favourite = room.is_favourite();
     c.low_priority = room.is_low_priority();
     c.marked_unread = room.is_marked_unread();

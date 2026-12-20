@@ -164,6 +164,9 @@ pub struct Conversation {
     pub marked_unread: bool,
     /// What the contact says about their availability, with `presence`.
     pub status: Option<String>,
+    /// The user asked to join this room and waits for a member to let
+    /// them in (Matrix knock).
+    pub knocked: bool,
 }
 
 /// What in a conversation notifies the user. Matrix keeps it in the
@@ -376,6 +379,9 @@ pub enum Membership {
     #[default]
     Joined,
     Invited,
+    /// Asked to join, and waits for a member to let them in (Matrix
+    /// knock).
+    Knocking,
     /// Banned: cannot join again until unbanned.
     Banned,
 }
@@ -413,7 +419,15 @@ impl Conversation {
             tags: Vec::new(),
             marked_unread: false,
             status: None,
+            knocked: false,
         }
+    }
+
+    /// Whether the user has yet to get in: invited, or waiting for an
+    /// answer to their request to join. Such a conversation has nothing to
+    /// read or write.
+    pub fn pending(&self) -> bool {
+        self.invite.is_some() || self.knocked
     }
 
     /// Whether the list shows it as having something to read: unread

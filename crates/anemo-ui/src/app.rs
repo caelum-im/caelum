@@ -953,7 +953,7 @@ impl AnemoApp {
             .active()
             .zip(chat.active_conversation.as_ref())
             .and_then(|(account, id)| account.conversations.get(id))
-            .is_some_and(|c| c.kind == ConversationKind::Group && c.invite.is_none());
+            .is_some_and(|c| c.kind == ConversationKind::Group && !c.pending());
         if group && self.show_members && chat.open_members().is_none() {
             self.chat.update(cx, |chat, _| chat.list_members());
         }
@@ -1677,7 +1677,7 @@ impl AnemoApp {
                 chat.active()
                     .zip(chat.active_conversation.as_ref())
                     .and_then(|(account, id)| account.conversations.get(id))
-                    .is_some_and(|c| c.kind == ConversationKind::Group && c.invite.is_none())
+                    .is_some_and(|c| c.kind == ConversationKind::Group && !c.pending())
             };
             if group {
                 self.chat.update(cx, |chat, _| chat.list_members());
@@ -1757,8 +1757,9 @@ impl AnemoApp {
         cx.notify();
     }
 
-    /// Under a one-to-one chat's header: the contact's request to add the
-    /// user, or an offer to add them (XMPP).
+    /// Under a conversation's header: an invitation to answer, the user's
+    /// own request to join, the contact's request to add the user, or an
+    /// offer to add them (XMPP).
     /// `own_verified` says whether this device may verify other people.
     fn render_contact_banner(
         &self,
@@ -1839,6 +1840,24 @@ impl AnemoApp {
                         answer(true),
                     ),
                 ],
+            )
+        } else if conversation.knocked {
+            (
+                Tone::Info,
+                Icon::DoorOpen,
+                format!(
+                    "You asked to join {}. You can read and write here once a member lets you in.",
+                    conversation.name
+                ),
+                vec![button(
+                    "knock-cancel",
+                    "Cancel request",
+                    ButtonKind::Outline,
+                    palette,
+                    cx.listener(|this, _, _, cx| {
+                        this.chat.update(cx, |chat, _| chat.leave_conversation());
+                    }),
+                )],
             )
         } else if conversation.contact_request {
             let answer = |accept: bool| {
@@ -2660,8 +2679,8 @@ impl AnemoApp {
         };
         let details = account.details.get(&conversation.id).cloned();
         let protocol = account.protocol;
-        let invited = conversation.invite.clone();
-        if self.show_details && invited.is_none() {
+        let pending = conversation.pending();
+        if self.show_details && !pending {
             let info = self.render_info(
                 &conversation,
                 details.as_ref(),
@@ -2774,7 +2793,7 @@ impl AnemoApp {
                 .active()
                 .zip(chat.active_conversation.as_ref())
                 .and_then(|(account, id)| account.conversations.get(id))
-                .is_some_and(|c| c.kind == ConversationKind::Group && c.invite.is_none())
+                .is_some_and(|c| c.kind == ConversationKind::Group && !c.pending())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2870,14 +2889,14 @@ impl AnemoApp {
         let contact_banner = self.render_contact_banner(&conversation, own_verified, palette, cx);
         let identity_banner =
             self.render_identity_changes(&conversation, own_verified, palette, cx);
-        let room_banners = if in_thread || conversation.invite.is_some() {
+        let room_banners = if in_thread || conversation.pending() {
             Vec::new()
         } else {
             self.render_room_banners(details.as_ref().and_then(|d| d.room.as_ref()), palette, cx)
         };
-        // Until the user answers an invitation there is nothing to show or
-        // send.
-        let invited = conversation.invite.clone();
+        // Until the user answers an invitation, or is let in, there is
+        // nothing to show or send.
+        let pending = conversation.pending();
         let choices = self.mention_choices(cx);
         let mention_list = (!choices.is_empty()).then(|| {
             div()
@@ -2927,7 +2946,7 @@ impl AnemoApp {
             .peer
             .as_ref()
             .is_some_and(|p| p.trust == IdentityTrust::Changed);
-        let clickable = invited.is_none() && !in_thread;
+        let clickable = !pending && !in_thread;
         let title = if in_thread {
             "Thread".to_owned()
         } else {
@@ -2968,7 +2987,7 @@ impl AnemoApp {
         };
         let members_toggle = group
             && !in_thread
-            && invited.is_none()
+            && !pending
             && !self.show_details
             && f32::from(window.viewport_size().width) >= MEMBERS_LAYOUT;
         let header = div()
@@ -3077,7 +3096,7 @@ impl AnemoApp {
                 ))
             })
             .when(
-                !narrow && protocol.features().threads && !in_thread && invited.is_none(),
+                !narrow && protocol.features().threads && !in_thread && !pending,
                 |d| {
                     d.child(icon_button_in(
                         "threads",
@@ -3137,7 +3156,7 @@ impl AnemoApp {
                     ),
                 )
             })
-            .when(!in_thread && invited.is_none(), |d| {
+            .when(!in_thread && !pending, |d| {
                 d.child(icon_button_in(
                     "search",
                     Icon::Search,
@@ -3148,7 +3167,7 @@ impl AnemoApp {
                     cx.listener(|this, _, window, cx| this.open_search(window, cx)),
                 ))
             })
-            .when(invited.is_none() && !in_thread, |d| {
+            .when(!pending && !in_thread, |d| {
                 d.child(icon_button_in(
                     "room-menu",
                     Icon::EllipsisVertical,
@@ -3175,7 +3194,7 @@ impl AnemoApp {
                 // Space between the newest message and the composer.
                 .pb_4(),
             )
-            .when(loading && invited.is_none(), |d| {
+            .when(loading && !pending, |d| {
                 d.child(
                     div()
                         .absolute()
@@ -3205,7 +3224,7 @@ impl AnemoApp {
                         ),
                 )
             })
-            .when(empty && !loading && invited.is_none(), |d| {
+            .when(empty && !loading && !pending, |d| {
                 let request = conversation.contact_request;
                 let (title, text) = if request {
                     (
@@ -3310,7 +3329,7 @@ impl AnemoApp {
 
         let typing_row = typing.map(|typing| self.render_typing(typing, palette, cx));
 
-        let composer = invited.is_none().then(|| {
+        let composer = (!pending).then(|| {
             let editable_last = self.last_editable(cx);
             let focused = self.composer.read(cx).focus_handle(cx).is_focused(window);
             let input_row = if self.media.recording() {
@@ -3526,7 +3545,7 @@ impl AnemoApp {
                 )
         });
 
-        let accepts_files = invited.is_none();
+        let accepts_files = !pending;
         let drop_wash = palette.brand_wash;
         div()
             .flex()
@@ -3546,7 +3565,7 @@ impl AnemoApp {
             .children(contact_banner)
             .children(identity_banner)
             .children(room_banners)
-            .when(self.show_notify && invited.is_none(), |d| {
+            .when(self.show_notify && !pending, |d| {
                 d.child(self.render_notify(&conversation, protocol, palette, cx))
             })
             .when_some(security.filter(|_| self.show_security), |d, security| {
@@ -5152,7 +5171,7 @@ impl Render for AnemoApp {
                 let open = chat.active_conversation.as_ref().is_some_and(|id| {
                     chat.active()
                         .and_then(|a| a.conversations.get(id))
-                        .is_some_and(|c| c.invite.is_none())
+                        .is_some_and(|c| !c.pending())
                 });
                 if open && chat.thread.is_none() {
                     this.open_search(window, cx);

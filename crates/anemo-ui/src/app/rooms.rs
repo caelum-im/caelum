@@ -771,6 +771,64 @@ impl AnemoApp {
                         ),
                 );
         }
+        // Someone asking to join is let in with an invitation, or
+        // declined by removing them, which they may ask again after.
+        if member.membership == Membership::Knocking {
+            let can_invite = self
+                .chat
+                .read(cx)
+                .open_details()
+                .is_some_and(|d| d.can_invite);
+            if can_invite {
+                let user = user.clone();
+                actions = actions.child(
+                    action_chip(
+                        format!("member-let-in-{user}"),
+                        "Let in",
+                        Some(icon(Icon::UserPlus, 14., palette.foreground)),
+                        palette,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let address = user.clone();
+                        this.command(cx, |conversation| anemo_core::BackendCommand::Invite {
+                            conversation,
+                            address,
+                        });
+                        this.rooms.member = None;
+                    })),
+                );
+            }
+            if settings.is_some_and(|s| s.can_kick(member.power)) {
+                let user = user.clone();
+                actions = actions.child(
+                    action_chip(
+                        format!("member-decline-{user}"),
+                        "Decline",
+                        Some(icon(Icon::UserMinus, 14., palette.destructive)),
+                        palette,
+                    )
+                    .text_color(palette.destructive)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let user = user.clone();
+                        this.command(cx, |conversation| anemo_core::BackendCommand::Kick {
+                            conversation,
+                            user,
+                            reason: None,
+                        });
+                        this.rooms.member = None;
+                    })),
+                );
+            }
+            if !can_invite && !settings.is_some_and(|s| s.can_kick(member.power)) {
+                actions = actions.child(
+                    div()
+                        .t_small()
+                        .text_color(palette.muted_foreground)
+                        .child("A member with the right to invite can let them in."),
+                );
+            }
+            return actions;
+        }
         if member.membership == Membership::Banned {
             if let Some(settings) = settings.filter(|s| s.own_power >= s.ban_power) {
                 let _ = settings;

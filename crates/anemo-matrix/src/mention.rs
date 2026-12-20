@@ -41,8 +41,9 @@ impl Session {
         Ok(())
     }
 
-    /// Answers `ListMembers` with the room's joined and invited members,
-    /// the user first, then by name, and then those banned.
+    /// Answers `ListMembers` with those asking to join, the room's joined
+    /// and invited members, the user first, then by name, and then those
+    /// banned.
     pub(crate) async fn list_members(&self, conversation: ConversationId) -> Result<()> {
         let room = self.room(&conversation)?;
         send_members(&room, conversation, &self.ctx.events).await
@@ -60,21 +61,27 @@ fn member(m: &matrix_sdk::room::RoomMember) -> Member {
         membership: match m.membership() {
             MembershipState::Ban => Membership::Banned,
             MembershipState::Invite => Membership::Invited,
+            MembershipState::Knock => Membership::Knocking,
             _ => Membership::Joined,
         },
     }
 }
 
-/// Sends the room's joined and invited members, the user first, then by
-/// name, and then those banned.
+/// Sends those asking to join, then the room's joined and invited members,
+/// the user first, then by name, and then those banned.
 pub(crate) async fn send_members(
     room: &matrix_sdk::Room,
     conversation: ConversationId,
     events: &anemo_core::EventSink,
 ) -> Result<()> {
     let own = room.own_user_id();
-    let mut members: Vec<(bool, bool, String, Member)> = room
-        .members(RoomMemberships::JOIN | RoomMemberships::INVITE | RoomMemberships::BAN)
+    let mut members: Vec<(u8, bool, String, Member)> = room
+        .members(
+            RoomMemberships::JOIN
+                | RoomMemberships::INVITE
+                | RoomMemberships::KNOCK
+                | RoomMemberships::BAN,
+        )
         .await
         .into_anyhow()
         .context("listing the room's members")?
@@ -82,7 +89,11 @@ pub(crate) async fn send_members(
         .map(|m| {
             let member = member(&m);
             (
-                member.membership == Membership::Banned,
+                match member.membership {
+                    Membership::Knocking => 0,
+                    Membership::Banned => 2,
+                    _ => 1,
+                },
                 m.user_id() != own,
                 member.name.to_lowercase(),
                 member,
