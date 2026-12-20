@@ -4144,15 +4144,21 @@ impl AnemoApp {
             link: palette.brand,
             code: palette.muted,
         };
+        // The loaded pictures of custom emoji.
+        let pictures: crate::rich::Pictures = {
+            let chat = self.chat.read(cx);
+            rich.emoticon_keys()
+                .filter_map(|key| {
+                    let picture = chat.active()?.avatar_image(Some(key))?;
+                    Some((key.clone(), picture))
+                })
+                .collect()
+        };
         // Custom emoji on their own show as their pictures, large.
         let emoticons = rich.only_emoticons().map(|found| {
-            let chat = self.chat.read(cx);
             found
                 .into_iter()
-                .map(|(key, text)| {
-                    let picture = chat.active().and_then(|a| a.avatar_image(Some(key)));
-                    (picture, text.to_owned())
-                })
+                .map(|(key, text)| (pictures.get(key).cloned(), text.to_owned()))
                 .collect::<Vec<_>>()
         });
         // Focus lets Copy reach the selection even when the composer has
@@ -4180,6 +4186,7 @@ impl AnemoApp {
                     gpui_base::Theme::global(cx).tokens.typography.mono.clone(),
                     italic,
                     on_link.clone(),
+                    &pictures,
                 )),
             });
         let content = div()

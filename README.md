@@ -83,8 +83,8 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     the recently used emoji; a custom emoji goes in a message as its
     `:shortcode:`, which is sent as its picture, or as a reaction. The
     sticker button in the picker switches to the stickers, sent with a
-    tap. A message of custom emoji alone shows their pictures; among
-    words they show as their shortcodes.
+    tap. A message of custom emoji alone shows their pictures large;
+    among words they show a line tall, and copy as their shortcodes.
   - Search through an encrypted index, on the device, of the messages it
     has loaded, encrypted rooms included.
   - Link previews come from your homeserver; in encrypted rooms only

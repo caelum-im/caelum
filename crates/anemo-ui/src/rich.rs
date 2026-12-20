@@ -1,23 +1,29 @@
 //! Message text with its formatting: paragraphs, quotes and code blocks,
-//! bold, italic, struck-through and code ranges, and links that open when
-//! clicked.
+//! bold, italic, struck-through and code ranges, links that open when
+//! clicked, and custom emoji among the words.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 
 use anemo_core::markup::{Block, BlockKind, Rich, Style};
 use gpui::{
-    App, Bounds, CursorStyle, Element, ElementId, FontStyle, FontWeight, GlobalElementId,
-    HighlightStyle, Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId, MouseButton,
-    MouseDownEvent, MouseUpEvent, ParentElement as _, Pixels, Point, SharedString,
-    StrikethroughStyle, Styled as _, StyledText, UnderlineStyle, Window, div, px,
+    AnyElement, App, AvailableSpace, Bounds, CursorStyle, Element, ElementId, FontStyle,
+    FontWeight, GlobalElementId, HighlightStyle, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
+    IntoElement as _, LayoutId, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement as _,
+    Pixels, Point, SharedString, StrikethroughStyle, Styled as _, StyledText, UnderlineStyle,
+    Window, div, point, px, size,
 };
 
-use crate::theme::Type as _;
+use crate::images::Picture;
+use crate::theme::{EMOTICON_FAMILY, Type as _};
 
 /// Opens a link's address.
 pub type LinkHandler = Rc<dyn Fn(&str, &mut Window, &mut App)>;
+
+/// The loaded pictures of custom emoji, by key.
+pub type Pictures = HashMap<String, Picture>;
 
 /// How formatted text looks inside a bubble.
 #[derive(Clone, Copy)]
@@ -33,13 +39,15 @@ pub struct RichColors {
 /// way of copying a message.
 const SELECTABLE: bool = cfg!(not(target_os = "android"));
 
-/// `rich` as blocks one under another.
+/// `rich` as blocks one under another. Custom emoji whose picture is in
+/// `pictures` show as that picture.
 pub fn render(
     rich: &Rich,
     colors: RichColors,
     mono: SharedString,
     italic: bool,
     on_link: LinkHandler,
+    pictures: &Pictures,
 ) -> gpui::Div {
     div()
         .flex()
@@ -47,7 +55,14 @@ pub fn render(
         .gap_1()
         .min_w_0()
         .children(rich.blocks.iter().enumerate().map(|(ix, block)| {
-            let text = LinkText::new(("block", ix), block, colors, italic, on_link.clone());
+            let text = LinkText::new(
+                ("block", ix),
+                block,
+                colors,
+                italic,
+                on_link.clone(),
+                pictures,
+            );
             let cell = div().min_w_0().cursor_text().child(text);
             match block.kind {
                 BlockKind::Paragraph => cell,
@@ -69,12 +84,49 @@ pub fn render(
         }))
 }
 
-/// One block's text, styled, selectable on desktops, with clickable links.
+/// The custom emoji of `block` to show as pictures: those whose picture has
+/// come and whose text is a `:shortcode:` that the emoticon font makes room
+/// for. The others stay words.
+fn emoticons(block: &Block, pictures: &Pictures) -> Vec<(Range<usize>, Picture)> {
+    if block.kind == BlockKind::Code {
+        return Vec::new();
+    }
+    let mut found: Vec<_> = block
+        .spans
+        .iter()
+        .filter_map(|span| {
+            let Style::Emoticon(key) = &span.style else {
+                return None;
+            };
+            let name = block
+                .text
+                .get(span.range.clone())?
+                .strip_prefix(':')?
+                .strip_suffix(':')?;
+            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_graphic() && b != b':') {
+                return None;
+            }
+            Some((span.range.clone(), pictures.get(key)?.clone()))
+        })
+        .collect();
+    found.sort_by_key(|(range, _)| range.start);
+    found.dedup_by(|later, kept| later.0.start < kept.0.end);
+    found
+}
+
+/// One block's text, styled, selectable on desktops, with clickable links
+/// and custom emoji among its words.
+///
+/// GPUI lays out text without pictures in it, so a custom emoji keeps its
+/// `:shortcode:` as text, drawn in a font of nothing that makes room for the
+/// picture, and the picture is painted there. Selecting and copying it gives
+/// the shortcode, as in other clients.
 pub struct LinkText {
     id: ElementId,
     text: SharedString,
     styled: StyledText,
     links: Vec<(Range<usize>, SharedString)>,
+    emoticons: Vec<(Range<usize>, Picture)>,
     on_link: LinkHandler,
 }
 
@@ -85,8 +137,10 @@ impl LinkText {
         colors: RichColors,
         italic: bool,
         on_link: LinkHandler,
+        pictures: &Pictures,
     ) -> Self {
         let text: SharedString = block.text.clone().into();
+        let emoticons = emoticons(block, pictures);
         let mut highlights = highlights(block, colors);
         if italic {
             if highlights.is_empty() {
@@ -96,6 +150,21 @@ impl LinkText {
                 style.font_style = Some(FontStyle::Italic);
             }
         }
+        // A custom emoji's span edges make it pieces of its own, so its
+        // color and font take in nothing else.
+        for (range, style) in &mut highlights {
+            if emoticons
+                .iter()
+                .any(|(emoticon, _)| emoticon.start <= range.start && range.end <= emoticon.end)
+            {
+                style.color = Some(gpui::transparent_black());
+            }
+        }
+        let family: SharedString = EMOTICON_FAMILY.into();
+        let fonts: Vec<_> = emoticons
+            .iter()
+            .map(|(range, _)| (range.clone(), family.clone()))
+            .collect();
         let links = block
             .spans
             .iter()
@@ -106,9 +175,12 @@ impl LinkText {
             .collect();
         Self {
             id: id.into(),
-            styled: StyledText::new(text.clone()).with_highlights(highlights),
+            styled: StyledText::new(text.clone())
+                .with_highlights(highlights)
+                .with_font_family_overrides(fonts),
             text,
             links,
+            emoticons,
             on_link,
         }
     }
@@ -147,8 +219,7 @@ fn highlights(block: &Block, colors: RichColors) -> Vec<(Range<usize>, Highlight
                     })
                 }
                 Style::Code => style.background_color = Some(colors.code),
-                // Among words a custom emoji shows as its `:shortcode:`, as
-                // GPUI lays out text without pictures in it.
+                // See `LinkText`.
                 Style::Emoticon(_) => {}
                 Style::Link(_) => {
                     style.color = Some(colors.link);
@@ -182,6 +253,7 @@ struct Retained {
 
 pub struct LinkPrepaint {
     links: Vec<(Hitbox, usize)>,
+    pictures: Vec<AnyElement>,
 }
 
 impl Element for LinkText {
@@ -266,7 +338,40 @@ impl Element for LinkText {
                 links.push((window.insert_hitbox(rect, HitboxBehavior::Normal), ix));
             }
         }
-        LinkPrepaint { links }
+        let line_height = layout.line_height();
+        let mut pictures = Vec::new();
+        for (range, picture) in &self.emoticons {
+            let (Some(start), Some(end)) = (
+                layout.position_for_index(range.start),
+                layout.position_for_index(range.end),
+            ) else {
+                continue;
+            };
+            // Nothing inside a shortcode lets the line break there.
+            if start.y != end.y {
+                continue;
+            }
+            let room = end.x - start.x;
+            let side = room.min(line_height);
+            if side <= Pixels::ZERO {
+                continue;
+            }
+            let origin = point(
+                start.x + (room - side) / 2.,
+                start.y + (line_height - side) / 2.,
+            );
+            let mut element = picture
+                .clone()
+                .contain(f32::from(side), f32::from(side))
+                .into_any_element();
+            let space = size(
+                AvailableSpace::Definite(side),
+                AvailableSpace::Definite(side),
+            );
+            element.prepaint_as_root(origin, space, window, cx);
+            pictures.push(element);
+        }
+        LinkPrepaint { links, pictures }
     }
 
     fn paint(
@@ -310,6 +415,9 @@ impl Element for LinkText {
             window,
             cx,
         );
+        for picture in &mut prepaint.pictures {
+            picture.paint(window, cx);
+        }
 
         if prepaint.links.is_empty() {
             return;
@@ -389,13 +497,24 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
 
+    use anemo_core::markup::Span;
     use gpui::{
         AppContext as _, Context, InteractiveElement as _, IntoElement, Modifiers, Render,
         StatefulInteractiveElement as _, TestAppContext, VisualTestContext, point,
     };
 
-    /// A message bubble whose text has a link in it.
+    fn colors() -> RichColors {
+        RichColors {
+            text: gpui::black(),
+            link: gpui::blue(),
+            code: gpui::black(),
+        }
+    }
+
+    /// A message bubble with `rich` in it.
     struct Bubble {
+        rich: Rich,
+        pictures: Pictures,
         clicked: Rc<Cell<bool>>,
         opened: Rc<RefCell<Option<String>>>,
     }
@@ -404,11 +523,6 @@ mod tests {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             let clicked = self.clicked.clone();
             let opened = self.opened.clone();
-            let colors = RichColors {
-                text: gpui::black(),
-                link: gpui::blue(),
-                code: gpui::black(),
-            };
             div()
                 .id("bubble")
                 .w(px(400.))
@@ -416,22 +530,30 @@ mod tests {
                     clicked.set(true)
                 }))
                 .child(render(
-                    &Rich::plain("go https://example.org/a/long/page now"),
-                    colors,
+                    &self.rich,
+                    colors(),
                     "Mono".into(),
                     false,
                     Rc::new(move |url, _, _| *opened.borrow_mut() = Some(url.to_owned())),
+                    &self.pictures,
                 ))
         }
     }
 
-    #[gpui::test]
-    fn a_link_opens_instead_of_the_bubble_actions(cx: &mut TestAppContext) {
+    struct Opened {
+        cx: VisualTestContext,
+        clicked: Rc<Cell<bool>>,
+        opened: Rc<RefCell<Option<String>>>,
+    }
+
+    fn open(rich: Rich, pictures: Pictures, cx: &mut TestAppContext) -> Opened {
         cx.update(gpui_base::init);
         let clicked = Rc::new(Cell::new(false));
         let opened = Rc::new(RefCell::new(None));
         let window = cx.add_window(|window, cx| {
             let bubble = Bubble {
+                rich,
+                pictures,
                 clicked: clicked.clone(),
                 opened: opened.clone(),
             };
@@ -441,6 +563,30 @@ mod tests {
         cx.update(|window, cx| {
             let _ = window.draw(cx);
         });
+        Opened {
+            cx,
+            clicked,
+            opened,
+        }
+    }
+
+    /// Drags from `from` to `to` and gives what copying would.
+    fn drag(cx: &mut VisualTestContext, from: (f32, f32), to: (f32, f32)) -> String {
+        let (from, to) = (point(px(from.0), px(from.1)), point(px(to.0), px(to.1)));
+        cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::default());
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+        cx.update(gpui_base::TextSelection::selected_text)
+    }
+
+    #[gpui::test]
+    fn a_link_opens_instead_of_the_bubble_actions(cx: &mut TestAppContext) {
+        let rich = Rich::plain("go https://example.org/a/long/page now");
+        let Opened {
+            mut cx,
+            clicked,
+            opened,
+        } = open(rich, Pictures::default(), cx);
         // Inside the link.
         cx.simulate_click(point(px(90.), px(8.)), Modifiers::default());
         assert_eq!(
@@ -455,7 +601,89 @@ mod tests {
         assert!(opened.borrow().is_none());
     }
 
-    use anemo_core::markup::Span;
+    const WAVE: &str = "mxc://example.org/wave";
+
+    fn picture() -> Picture {
+        let bytes = include_bytes!("../../anemo-image/tests/images/two.png");
+        Picture::new(
+            imagesize::ImageType::Png,
+            std::sync::Arc::new(bytes.to_vec()),
+        )
+    }
+
+    /// "hi :wave: https://example.org/a/long/page", its emoji pictured.
+    fn waving() -> (Rich, Pictures) {
+        let mut rich = Rich::plain("hi :wave: https://example.org/a/long/page");
+        rich.blocks[0].spans.push(Span {
+            range: 3..9,
+            style: Style::Emoticon(WAVE.into()),
+        });
+        (rich, Pictures::from([(WAVE.to_owned(), picture())]))
+    }
+
+    #[gpui::test]
+    fn a_link_beside_custom_emoji_opens_instead_of_the_bubble_actions(cx: &mut TestAppContext) {
+        let (rich, pictures) = waving();
+        let Opened {
+            mut cx,
+            clicked,
+            opened,
+        } = open(rich, pictures, cx);
+        cx.simulate_click(point(px(150.), px(8.)), Modifiers::default());
+        assert_eq!(
+            opened.borrow().as_deref(),
+            Some("https://example.org/a/long/page")
+        );
+        assert!(!clicked.get());
+    }
+
+    #[gpui::test]
+    fn copying_custom_emoji_gives_their_shortcode_in_place(cx: &mut TestAppContext) {
+        let (mut rich, pictures) = waving();
+        rich.blocks
+            .insert(0, Block::new(BlockKind::Paragraph, "first"));
+        rich.blocks.push(Block::new(BlockKind::Paragraph, "last"));
+        let Opened { mut cx, .. } = open(rich, pictures, cx);
+        let copied = drag(&mut cx, (1., 8.), (399., 200.));
+        let mut lines: Vec<_> = copied.lines().collect();
+        lines.sort_unstable();
+        assert_eq!(
+            lines,
+            ["first", "hi :wave: https://example.org/a/long/page", "last"]
+        );
+    }
+
+    #[test]
+    fn only_loaded_custom_emoji_with_a_shortcode_become_pictures() {
+        let text = ":ok: :wave: :gone: blob :a:b: :: :ünï: `:ok:`";
+        let mut block = Block::new(BlockKind::Paragraph, text);
+        for (name, key) in [
+            (":ok:", WAVE),
+            (":wave:", WAVE),
+            // Not loaded.
+            (":gone:", "mxc://example.org/gone"),
+            // Not a shortcode.
+            ("blob", WAVE),
+            (":a:b:", WAVE),
+            ("::", WAVE),
+            (":ünï:", WAVE),
+        ] {
+            let at = text.find(name).unwrap();
+            block.spans.push(Span {
+                range: at..at + name.len(),
+                style: Style::Emoticon(key.into()),
+            });
+        }
+        let pictures = Pictures::from([(WAVE.to_owned(), picture())]);
+        let found: Vec<_> = emoticons(&block, &pictures)
+            .into_iter()
+            .map(|(range, _)| &text[range])
+            .collect();
+        assert_eq!(found, [":ok:", ":wave:"]);
+        // Code shows its text as it is.
+        block.kind = BlockKind::Code;
+        assert!(emoticons(&block, &pictures).is_empty());
+    }
 
     #[test]
     fn overlapping_spans_become_pieces_with_both_styles() {
@@ -470,12 +698,7 @@ mod tests {
                 style: Style::Italic,
             },
         ];
-        let colors = RichColors {
-            text: gpui::black(),
-            link: gpui::black(),
-            code: gpui::black(),
-        };
-        let pieces: Vec<_> = highlights(&block, colors)
+        let pieces: Vec<_> = highlights(&block, colors())
             .into_iter()
             .map(|(r, s)| (r, s.font_weight.is_some(), s.font_style.is_some()))
             .collect();

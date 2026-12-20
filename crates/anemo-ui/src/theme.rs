@@ -268,9 +268,23 @@ const INTER: &[&[u8]] = &[
 #[used]
 static INTER_LICENSE: &str = include_str!("../assets/inter/LICENSE.txt");
 
+/// The family of [`EMOTICON_FONT`].
+pub const EMOTICON_FAMILY: &str = "Anemo Emoticon";
+
+/// Draws nothing: a custom emoji's `:shortcode:` takes the room of its
+/// picture in it (see `scripts/emoticon-font.py`). Small enough for every
+/// build, the web's too.
+pub const EMOTICON_FONT: &[u8] = include_bytes!("../assets/emoticon/AnemoEmoticon.ttf");
+
 /// Register the UI faces before opening any windows or choosing a fallback
 /// for systems without a monospace font.
 pub fn apply_ui_font(cx: &mut App) {
+    if let Err(error) = cx
+        .text_system()
+        .add_fonts(vec![std::borrow::Cow::Borrowed(EMOTICON_FONT)])
+    {
+        log::error!("cannot load the custom emoji font: {error:#}");
+    }
     #[cfg(not(target_family = "wasm"))]
     if let Err(error) = cx.text_system().add_fonts(
         INTER
@@ -503,6 +517,38 @@ impl Palette {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shortcode_makes_room_for_a_picture_a_line_tall() -> anyhow::Result<()> {
+        use gpui::{FontRun, HeadlessAppContext, PlatformTextSystem as _, px};
+        use std::sync::Arc;
+
+        let fonts = Arc::new(gpui_wgpu::CosmicTextSystem::new_without_system_fonts(
+            "IBM Plex Sans",
+        ));
+        let mut app =
+            HeadlessAppContext::with_platform(fonts.clone(), Arc::new(crate::Assets), || Ok(None));
+        app.update(crate::init);
+        let emoticon = fonts.font_id(&gpui::font(EMOTICON_FAMILY))?;
+        let inter = fonts.font_id(&gpui::font("Inter"))?;
+        let line = |text: &str, font_id| {
+            let runs = [FontRun {
+                len: text.len(),
+                font_id,
+            }];
+            fonts.layout_line(text, px(14.), &runs)
+        };
+        let words = line("Thanks", inter);
+        for shortcode in [":ok:", ":party_parrot:", ":a-b_c.d+1:"] {
+            let room = line(shortcode, emoticon);
+            assert!(
+                (f32::from(room.width) - 14. * 1.4).abs() < 0.05,
+                "{shortcode}"
+            );
+            assert_eq!((room.ascent, room.descent), (words.ascent, words.descent));
+        }
+        Ok(())
+    }
 
     #[test]
     fn inter_faces_resolve_without_system_fonts() -> anyhow::Result<()> {
