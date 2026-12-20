@@ -637,6 +637,11 @@ impl AnemoApp {
         cx: &Context<Self>,
     ) -> gpui::Div {
         let own = member.id == own_id;
+        let xmpp = self
+            .chat
+            .read(cx)
+            .active()
+            .is_some_and(|a| a.protocol == anemo_core::Protocol::Xmpp);
         let user = member.id.clone();
         let name = member.name.clone();
         let mut actions = div().flex().flex_wrap().gap_2();
@@ -778,7 +783,7 @@ impl AnemoApp {
             actions = actions.child(
                 action_chip(
                     format!("member-ignore-{id}"),
-                    if ignored { "Stop ignoring" } else { "Ignore" },
+                    ignore_label(xmpp, ignored),
                     Some(icon(
                         if ignored { Icon::Eye } else { Icon::EyeOff },
                         14.,
@@ -1354,23 +1359,38 @@ impl AnemoApp {
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
         let (target, what) = self.rooms.report.as_ref()?;
+        let xmpp = self
+            .chat
+            .read(cx)
+            .active()
+            .is_some_and(|a| a.protocol == anemo_core::Protocol::Xmpp);
         let title = match target {
             ReportTarget::Message { .. } => "Report message".to_owned(),
             ReportTarget::Room(_) => format!("Report {what}"),
             ReportTarget::User(_) => format!("Report {what}"),
         };
+        // XMPP servers take a report as part of blocking the sender.
         let text = match target {
-            ReportTarget::Message { .. } => format!(
-                "Tell your server's administrators about this message from {what}. They see \
-                 the message and your reason."
+            ReportTarget::Message { .. } if xmpp => format!(
+                "Tell your server about this message from {what}, and block them. Your \
+                 server sees your reason."
             ),
-            ReportTarget::Room(_) => {
-                "Tell your server's administrators about this room. They see your reason."
-                    .to_owned()
-            }
-            ReportTarget::User(_) => {
-                format!("Tell your server's administrators about {what}. They see your reason.")
-            }
+            ReportTarget::User(_) if xmpp => format!(
+                "Tell your server about {what}, and block them. Your server sees your reason."
+            ),
+            _ => match target {
+                ReportTarget::Message { .. } => format!(
+                    "Tell your server's administrators about this message from {what}. They see \
+                 the message and your reason."
+                ),
+                ReportTarget::Room(_) => {
+                    "Tell your server's administrators about this room. They see your reason."
+                        .to_owned()
+                }
+                ReportTarget::User(_) => {
+                    format!("Tell your server's administrators about {what}. They see your reason.")
+                }
+            },
         };
         let overlay = div()
             .id("report-overlay")
@@ -1758,6 +1778,17 @@ fn with_last_replaced(typed: &str, address: &str) -> String {
         format!("{kept} {address}")
     } else {
         format!("{kept}, {address}")
+    }
+}
+
+/// What stops someone's messages is called ignoring on Matrix and blocking
+/// on XMPP, where the server drops them.
+pub(super) fn ignore_label(xmpp: bool, ignored: bool) -> &'static str {
+    match (xmpp, ignored) {
+        (false, false) => "Ignore",
+        (false, true) => "Stop ignoring",
+        (true, false) => "Block",
+        (true, true) => "Unblock",
     }
 }
 

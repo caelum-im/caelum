@@ -1,10 +1,10 @@
-//! A Matrix account's settings: the name others see, the user's
+//! An account's settings. On Matrix: the name others see, the user's
 //! availability, whether read receipts are private, the account's
-//! sessions, and the people it ignores.
+//! sessions, and the people it ignores. On XMPP: the people it blocks.
 
 use std::time::Duration;
 
-use anemo_core::{AccountId, BackendCommand, Device, OwnPresence, Presence, ResetAuth};
+use anemo_core::{AccountId, BackendCommand, Device, OwnPresence, Presence, Protocol, ResetAuth};
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
@@ -693,13 +693,16 @@ impl SettingsPanel {
         cx: &Context<Self>,
     ) -> gpui::Div {
         let mut list = div().flex().flex_col().gap_1();
+        let xmpp = account.protocol == Protocol::Xmpp;
         if account.ignored.is_empty() {
-            return list.child(
-                div()
-                    .t_small()
-                    .text_color(palette.muted_foreground)
-                    .child("Nobody. Ignore someone from a room's member list."),
-            );
+            return list.child(div().t_small().text_color(palette.muted_foreground).child(
+                if xmpp {
+                    "Nobody. Block someone from a chat's details or a room's member list; \
+                         your server then drops what they send."
+                } else {
+                    "Nobody. Ignore someone from a room's member list."
+                },
+            ));
         }
         for user in &account.ignored {
             let id = user.clone();
@@ -724,7 +727,7 @@ impl SettingsPanel {
                     .child(
                         button(
                             gpui::ElementId::Name(format!("unignore-{user}").into()),
-                            "Stop ignoring",
+                            if xmpp { "Unblock" } else { "Stop ignoring" },
                             ButtonKind::Outline,
                             palette,
                             cx.listener(move |this, _, _, cx| {
@@ -770,18 +773,21 @@ impl Render for SettingsPanel {
             }
             return div().into_any_element();
         };
-        let sections = vec![
-            (
-                "Profile",
-                self.render_profile(account, &palette, window, cx),
-            ),
-            ("Read receipts", self.render_privacy(account, &palette, cx)),
-            (
-                "Sessions",
-                self.render_sessions(account, &palette, window, cx),
-            ),
-            ("Ignored people", self.render_ignored(account, &palette, cx)),
-        ];
+        let sections = match account.protocol {
+            Protocol::Matrix => vec![
+                (
+                    "Profile",
+                    self.render_profile(account, &palette, window, cx),
+                ),
+                ("Read receipts", self.render_privacy(account, &palette, cx)),
+                (
+                    "Sessions",
+                    self.render_sessions(account, &palette, window, cx),
+                ),
+                ("Ignored people", self.render_ignored(account, &palette, cx)),
+            ],
+            Protocol::Xmpp => vec![("Blocked people", self.render_ignored(account, &palette, cx))],
+        };
         let body = sections.into_iter().map(|(title, content)| {
             div()
                 .flex()

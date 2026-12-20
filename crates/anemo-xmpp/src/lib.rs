@@ -8,6 +8,7 @@
 //! retractions, reactions and replies.
 
 mod avatar;
+mod blocking;
 mod bosh;
 mod connection;
 mod connector;
@@ -247,6 +248,8 @@ struct Session {
     avatars: avatar::AvatarSession,
     /// Searches of the archive.
     search: search::SearchSession,
+    /// The people the user blocked (XEP-0191).
+    blocking: blocking::BlockSession,
 }
 
 impl Session {
@@ -330,6 +333,7 @@ impl Session {
             saved_session,
             avatars: avatar::AvatarSession::default(),
             search: search::SearchSession::default(),
+            blocking: blocking::BlockSession::default(),
         })
     }
 
@@ -538,6 +542,7 @@ impl Session {
         self.send(Iq::from_set("carbons", carbons::Enable).into())
             .await?;
         self.discover_services().await?;
+        self.blocking_stream_started().await?;
         self.rooms_stream_started().await?;
         self.omemo_stream_started().await
     }
@@ -557,6 +562,8 @@ impl Session {
         )
         .await?;
         self.discover_services().await?;
+        // Blocks made while this run was away came as pushes to no one.
+        self.blocking_stream_started().await?;
         // Joins only rooms the session is not in, such as new bookmarks.
         self.rooms_stream_started().await?;
         let joined: Vec<BareJid> = self
@@ -1146,6 +1153,8 @@ impl Session {
                     self.flush_answers().await;
                 } else if let Some(kind) = self.push.iqs.remove(&id) {
                     self.on_push_iq(kind, Ok(payload)).await?;
+                } else if let Some(kind) = self.blocking.iqs.remove(&id) {
+                    self.on_block_iq(kind, Ok(payload));
                 } else if id == "roster" {
                     if let Some(payload) = payload {
                         self.set_roster(Roster::try_from(payload)?, true);
@@ -1193,6 +1202,8 @@ impl Session {
                     self.flush_answers().await;
                 } else if let Some(kind) = self.push.iqs.remove(&id) {
                     self.on_push_iq(kind, Err(error)).await?;
+                } else if let Some(kind) = self.blocking.iqs.remove(&id) {
+                    self.on_block_iq(kind, Err(error));
                 } else if let Some(upload) = self.slots.remove(&id) {
                     let reason = error
                         .texts
@@ -1229,6 +1240,9 @@ impl Session {
                 if from_server && payload.is("query", ns::ROSTER) {
                     // Roster push (RFC 6121 §2.1.6).
                     self.set_roster(Roster::try_from(payload)?, false);
+                    self.send(result_to(from, id)).await?;
+                } else if from_server && self.on_block_push(&payload) {
+                    // Blocks made by any client of the account (XEP-0191 §3.3).
                     self.send(result_to(from, id)).await?;
                 } else {
                     self.send(error_reply(from, id)).await?;
@@ -2103,6 +2117,10 @@ impl Session {
                     });
                 });
             }
+            BackendCommand::SetIgnored { user, ignored } => {
+                self.set_blocked(&user, ignored).await?
+            }
+            BackendCommand::Report { target, reason } => self.report(target, &reason).await?,
             // Matrix polls and spaces.
             BackendCommand::VotePoll { .. }
             | BackendCommand::EndPoll { .. }
@@ -2114,8 +2132,6 @@ impl Session {
             | BackendCommand::ListDevices
             | BackendCommand::RenameDevice { .. }
             | BackendCommand::SignOutDevices { .. }
-            | BackendCommand::SetIgnored { .. }
-            | BackendCommand::Report { .. }
             | BackendCommand::SetPrivateReceipts(_)
             | BackendCommand::SetMarkedUnread { .. }
             | BackendCommand::SetTag { .. }
@@ -2501,6 +2517,26 @@ fn quote_fallback(original: &str) -> String {
 }
 
 /// A Message Processing Hint (XEP-0334) such as `store` or `no-store`.
+/// An IQ get with any payload, to the account's server unless `to`.
+fn iq_get(id: String, to: Option<Jid>, payload: Element) -> Iq {
+    Iq::Get {
+        from: None,
+        to,
+        id,
+        payload,
+    }
+}
+
+/// An IQ set with any payload, to the account's server unless `to`.
+fn iq_set(id: String, to: Option<Jid>, payload: Element) -> Iq {
+    Iq::Set {
+        from: None,
+        to,
+        id,
+        payload,
+    }
+}
+
 fn hint(name: &str) -> Element {
     Element::builder(name, NS_HINTS).build()
 }

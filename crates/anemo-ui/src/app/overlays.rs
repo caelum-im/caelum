@@ -141,17 +141,17 @@ impl AnemoApp {
                 }),
             ));
         }
+        let panel = self.settings.clone();
+        let id = account.id.clone();
+        items.push(MenuItem::action(
+            "menu-settings",
+            Icon::Settings,
+            "Account settings",
+            self.menu_action(cx, move |_, window, cx| {
+                panel.update(cx, |panel, cx| panel.open(&id, window, cx));
+            }),
+        ));
         if protocol == Protocol::Matrix {
-            let panel = self.settings.clone();
-            let id = account.id.clone();
-            items.push(MenuItem::action(
-                "menu-settings",
-                Icon::Settings,
-                "Account settings",
-                self.menu_action(cx, move |_, window, cx| {
-                    panel.update(cx, |panel, cx| panel.open(&id, window, cx));
-                }),
-            ));
             items.push(MenuItem::action(
                 "menu-directory",
                 Icon::BookOpen,

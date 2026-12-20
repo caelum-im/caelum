@@ -575,7 +575,10 @@ impl AnemoApp {
 
         // Leaving, or dropping the contact, asks first.
         let can_remove = details.is_some_and(|d| d.can_remove);
-        let reportable = matrix && (group || conversation.peer.is_some());
+        let reportable = match protocol {
+            Protocol::Matrix => group || conversation.peer.is_some(),
+            Protocol::Xmpp => !group && conversation.invite.is_none(),
+        };
         let danger = (group || can_remove || reportable).then(|| {
             let confirming = if group {
                 self.confirm_leave
@@ -662,13 +665,18 @@ impl AnemoApp {
             } else {
                 // Telling the server's administrators about the room or the
                 // person, and not hearing from the person any more.
-                let peer = conversation.peer.as_ref().map(|p| p.user_id.clone());
+                // The other person: on XMPP, the chat's own address.
+                let peer = match protocol {
+                    Protocol::Matrix => conversation.peer.as_ref().map(|p| p.user_id.clone()),
+                    Protocol::Xmpp => (!group).then(|| conversation.id.0.clone()),
+                };
                 let target = match (group, &peer) {
                     (true, _) => Some(ReportTarget::Room(conversation.id.clone())),
                     (false, Some(peer)) => Some(ReportTarget::User(peer.clone())),
                     (false, None) => None,
                 };
-                if let Some(target) = target.filter(|_| matrix) {
+                // XMPP servers take reports about people only.
+                if let Some(target) = target.filter(|_| matrix || !group) {
                     let name = conversation.name.clone();
                     let mut chips = div().flex().flex_wrap().gap_2().child(
                         action_chip(
@@ -689,11 +697,7 @@ impl AnemoApp {
                         chips = chips.child(
                             action_chip(
                                 "info-ignore".into(),
-                                if is_ignored {
-                                    "Stop ignoring"
-                                } else {
-                                    "Ignore"
-                                },
+                                super::rooms::ignore_label(!matrix, is_ignored),
                                 Some(icon(
                                     if is_ignored { Icon::Eye } else { Icon::EyeOff },
                                     14.,

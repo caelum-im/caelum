@@ -4821,9 +4821,16 @@ impl AnemoApp {
                 })),
             );
         }
-        if let (Some(event_id), Some(conversation), Some(Protocol::Matrix)) =
-            (message.event_id.clone(), room_id, protocol)
+        // A Matrix message by its event ID; an XMPP one by the id the
+        // backend knows it by, as XMPP reports block its sender too.
+        let report_id = match protocol {
+            Some(Protocol::Matrix) => message.event_id.clone(),
+            Some(Protocol::Xmpp) => Some(message.id.clone()),
+            None => None,
+        };
+        if let (Some(event_id), Some(conversation)) = (report_id, room_id)
             && !message.own
+            && message.state != MessageState::Sending
         {
             let sender = message.sender_name.clone();
             row = row.child(
