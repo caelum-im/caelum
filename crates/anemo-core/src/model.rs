@@ -868,6 +868,33 @@ pub enum GrantAction {
     Cancel,
 }
 
+/// Custom emoji and stickers that can be used in a conversation (Matrix
+/// image packs).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImagePack {
+    /// Tells the pack apart from the others of the conversation.
+    pub id: String,
+    pub name: String,
+    /// The pack's picture, by its key, as for avatars.
+    pub avatar: Option<String>,
+    pub images: Vec<PackImage>,
+}
+
+/// One custom emoji or sticker of an [`ImagePack`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackImage {
+    /// What it is written as between colons: `blobcat` for `:blobcat:`.
+    pub shortcode: String,
+    /// What it shows, in words.
+    pub body: String,
+    /// The picture, by its key, as for avatars.
+    pub key: String,
+    /// It can go in text and be reacted with.
+    pub emoticon: bool,
+    /// It can be sent as a sticker.
+    pub sticker: bool,
+}
+
 /// How to finish signing in on another device: open `url` there and
 /// enter `code`.
 #[derive(Clone, Debug, PartialEq, Eq)]

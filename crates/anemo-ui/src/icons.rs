@@ -59,6 +59,7 @@ mod tests {
             Icon::EyeOff,
             Icon::FaceSlightlySmiling,
             Icon::FaceSlightlySmilingPlus,
+            Icon::Sticker,
             Icon::File,
             Icon::Globe,
             Icon::Hash,

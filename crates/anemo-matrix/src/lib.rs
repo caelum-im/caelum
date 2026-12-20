@@ -20,6 +20,7 @@ mod manage;
 mod media;
 mod mention;
 mod notify;
+mod packs;
 mod preview;
 mod push;
 mod qr_login;
@@ -1137,7 +1138,10 @@ impl Session {
                 thread,
             } => {
                 let timeline = self.send_timeline(&conversation, thread).await?;
-                let content = mention::text_message(body, &mentions);
+                let emoticons =
+                    Box::pin(packs::emoticons_for(timeline.room(), &self.spaces, &body)).await;
+                let mut content = mention::text_message(body, &mentions);
+                packs::add_emoticons(&mut content.msgtype, &emoticons);
                 match reply_to {
                     None => {
                         timeline
@@ -1294,22 +1298,8 @@ impl Session {
                     });
                 });
             }
-            BackendCommand::FetchAvatar(key) => {
-                let client = self.client.clone();
-                let events = self.ctx.events.clone();
-                let fetches = self.avatar_fetches.clone();
-                anemo_core::rt::spawn(async move {
-                    let _permit = fetches.acquire().await;
-                    let result = match convert::avatar_request(&key) {
-                        Some(request) => media::content(&client, &request, None)
-                            .await
-                            .map(Arc::new)
-                            .map_err(|e| e.to_string()),
-                        None => Err("not a Matrix media address".into()),
-                    };
-                    events.send(BackendEvent::Avatar { key, result });
-                });
-            }
+            BackendCommand::FetchAvatar(key) => self.fetch_picture(key, convert::avatar_request),
+            BackendCommand::FetchImage(key) => self.fetch_picture(key, convert::image_request),
             BackendCommand::VotePoll {
                 conversation,
                 message_id,
@@ -1434,8 +1424,11 @@ impl Session {
                 body,
             } => {
                 let (timeline, event) = self.find_message(&conversation, &message_id).await?;
-                let content =
-                    RoomMessageEventContentWithoutRelation::new(mention::message_type(body));
+                let emoticons =
+                    Box::pin(packs::emoticons_for(timeline.room(), &self.spaces, &body)).await;
+                let mut message = mention::message_type(body);
+                packs::add_emoticons(&mut message, &emoticons);
+                let content = RoomMessageEventContentWithoutRelation::new(message);
                 timeline
                     .edit(&event.identifier(), EditedContent::RoomMessage(content))
                     .await
@@ -1811,6 +1804,8 @@ impl Session {
             | BackendCommand::ListDevices
             | BackendCommand::ListPublicRooms { .. }
             | BackendCommand::ListMutualRooms(_)
+            | BackendCommand::ListImagePacks(_)
+            | BackendCommand::SendSticker { .. }
             | BackendCommand::OpenSuccessor(_)
             | BackendCommand::RemoveAlias { .. }
             | BackendCommand::RenameDevice { .. }
@@ -1966,6 +1961,24 @@ impl Session {
                 self.open_successor(&conversation).await?
             }
             BackendCommand::ListMutualRooms(user) => self.list_mutual_rooms(user)?,
+            BackendCommand::ListImagePacks(conversation) => {
+                let room = self.room(&conversation)?;
+                let packs = packs::list(&room, &self.spaces).await?;
+                self.ctx.events.send(BackendEvent::ImagePacks {
+                    conversation,
+                    packs,
+                });
+            }
+            BackendCommand::SendSticker {
+                conversation,
+                pack,
+                shortcode,
+                thread,
+            } => {
+                let timeline = self.send_timeline(&conversation, thread).await?;
+                packs::send_sticker(&timeline, timeline.room(), &self.spaces, &pack, &shortcode)
+                    .await?;
+            }
             _ => {}
         }
         Ok(())
@@ -2144,6 +2157,25 @@ impl Session {
                 room.room_id().to_string(),
             )));
         Ok(())
+    }
+
+    /// Loads the picture `key` names, as `request` asks the server for it,
+    /// and answers with `Avatar`.
+    fn fetch_picture(&self, key: String, request: fn(&str) -> Option<MediaRequestParameters>) {
+        let client = self.client.clone();
+        let events = self.ctx.events.clone();
+        let fetches = self.avatar_fetches.clone();
+        anemo_core::rt::spawn(async move {
+            let _permit = fetches.acquire().await;
+            let result = match request(&key) {
+                Some(request) => media::content(&client, &request, None)
+                    .await
+                    .map(Arc::new)
+                    .map_err(|e| e.to_string()),
+                None => Err("not a Matrix media address".into()),
+            };
+            events.send(BackendEvent::Avatar { key, result });
+        });
     }
 
     fn room(&self, id: &ConversationId) -> Result<Room> {

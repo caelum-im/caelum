@@ -8,8 +8,8 @@ use std::sync::Arc;
 use anemo_core::{
     AccountHandle, AccountId, AttachmentKind, BackendCommand, BackendEvent, BackendTask,
     Conversation, ConversationDetails, ConversationId, ConversationList, ConversationSecurity,
-    Device, EncryptionStatus, IdentityChange, KeyTrust, LinkPreviewResult, LoginRequest, Member,
-    Message, MessageKind, MessageState, Notification, NotifyLevel, OwnPresence, Protocol,
+    Device, EncryptionStatus, IdentityChange, ImagePack, KeyTrust, LinkPreviewResult, LoginRequest,
+    Member, Message, MessageKind, MessageState, Notification, NotifyLevel, OwnPresence, Protocol,
     PushEndpoint, ResetAuth, Runtime, SignInCode, Space, SpaceChild, StartMode, Storage, Timeline,
     Timelines, VerificationPeer, VerificationStage, account_channels,
 };
@@ -97,6 +97,9 @@ pub struct Account {
     /// The rooms the user shares with people, by their user ID, once
     /// listed; `None` where the server can't tell (Matrix).
     pub mutual_rooms: HashMap<String, Option<Vec<ConversationId>>>,
+    /// The custom emoji and stickers each conversation can use, once
+    /// listed (Matrix).
+    pub image_packs: HashMap<ConversationId, Vec<ImagePack>>,
     /// The availability the user set, once known (Matrix).
     pub presence: Option<OwnPresence>,
     /// Read receipts go only to the user's own devices (Matrix).
@@ -153,6 +156,32 @@ impl Account {
                 self.handle.send(BackendCommand::FetchAvatar(key.clone()));
             }
         }
+    }
+
+    /// Asks for the custom emoji and stickers not asked for yet, whole
+    /// rather than cropped.
+    fn request_images<'a>(&mut self, keys: impl IntoIterator<Item = &'a String>) {
+        for key in keys {
+            if !self.avatars.contains_key(key) {
+                self.avatars.insert(key.clone(), Avatar::Loading);
+                self.handle.send(BackendCommand::FetchImage(key.clone()));
+            }
+        }
+    }
+
+    /// Asks for the pictures `messages` show: their senders', and the
+    /// custom emoji in their text and reactions.
+    fn request_pictures(&mut self, messages: &[Message]) {
+        self.request_avatars(messages.iter().filter_map(|m| m.sender_avatar.as_ref()));
+        self.request_images(messages.iter().flat_map(|m| {
+            let text = m.formatted.iter().flat_map(|rich| rich.emoticon_keys());
+            let reactions = m
+                .reactions
+                .iter()
+                .map(|r| &r.key)
+                .filter(|key| key.starts_with("mxc://"));
+            text.chain(reactions)
+        }));
     }
 }
 
@@ -616,6 +645,7 @@ impl ChatState {
             sign_out_needs: None,
             ignored: Vec::new(),
             mutual_rooms: HashMap::new(),
+            image_packs: HashMap::new(),
             account_page: None,
             open_page: None,
             password_changed: None,
@@ -1559,6 +1589,38 @@ impl ChatState {
         }
     }
 
+    /// Asks for the custom emoji and stickers the open conversation can
+    /// use (Matrix).
+    pub fn list_image_packs(&mut self) {
+        if self
+            .active()
+            .is_some_and(|a| a.protocol == Protocol::Matrix)
+        {
+            self.send_to_open(BackendCommand::ListImagePacks);
+        }
+    }
+
+    /// The custom emoji and stickers the open conversation can use, once
+    /// listed.
+    pub fn image_packs(&self) -> &[ImagePack] {
+        self.active_conversation
+            .as_ref()
+            .and_then(|conversation| self.active()?.image_packs.get(conversation))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Sends a sticker from one of the open conversation's packs, in the
+    /// open thread if there is one.
+    pub fn send_sticker(&mut self, pack: String, shortcode: String) {
+        let thread = self.thread_root();
+        self.send_to_open(|conversation| BackendCommand::SendSticker {
+            conversation,
+            pack,
+            shortcode,
+            thread,
+        });
+    }
+
     /// The rooms the user shares with a person, once listed, besides the
     /// open conversation; `None` until then, or where the server can't
     /// tell.
@@ -2150,6 +2212,7 @@ impl ChatState {
             sign_out_needs: None,
             ignored: Vec::new(),
             mutual_rooms: HashMap::new(),
+            image_packs: HashMap::new(),
             account_page: None,
             open_page: None,
             password_changed: None,
@@ -2286,7 +2349,7 @@ impl ChatState {
                 conversation,
                 messages,
             } => {
-                account.request_avatars(messages.iter().filter_map(|m| m.sender_avatar.as_ref()));
+                account.request_pictures(&messages);
                 account
                     .timelines
                     .entry(conversation.clone())
@@ -2299,7 +2362,7 @@ impl ChatState {
                 conversation,
                 messages,
             } => {
-                account.request_avatars(messages.iter().filter_map(|m| m.sender_avatar.as_ref()));
+                account.request_pictures(&messages);
                 account
                     .timelines
                     .entry(conversation.clone())
@@ -2375,7 +2438,7 @@ impl ChatState {
                 messages,
             } => {
                 let open = is_active && active_conversation.as_ref() == Some(&conversation);
-                account.request_avatars(messages.iter().filter_map(|m| m.sender_avatar.as_ref()));
+                account.request_pictures(&messages);
                 if let Some(thread) = self.thread.as_mut().filter(|t| open && t.root == root) {
                     thread.timeline.reset(messages);
                     self.mark_new_messages_read(&id, &conversation);
@@ -2617,6 +2680,17 @@ impl ChatState {
             BackendEvent::IgnoredUsers(users) => account.ignored = users,
             BackendEvent::MutualRooms { user, rooms } => {
                 account.mutual_rooms.insert(user, rooms);
+            }
+            BackendEvent::ImagePacks {
+                conversation,
+                packs,
+            } => {
+                account.request_images(packs.iter().flat_map(|pack| {
+                    pack.avatar
+                        .iter()
+                        .chain(pack.images.iter().map(|image| &image.key))
+                }));
+                account.image_packs.insert(conversation, packs);
             }
             BackendEvent::OwnPresence(presence) => account.presence = Some(presence),
             BackendEvent::PrivateReceipts(private) => account.private_receipts = private,
@@ -3388,6 +3462,115 @@ mod tests {
                 cx,
             );
             assert!(fetched(&commands).is_empty());
+        });
+    }
+
+    /// The pictures asked for whole, as custom emoji and stickers are.
+    fn fetched_images(commands: &async_channel::Receiver<BackendCommand>) -> Vec<String> {
+        std::iter::from_fn(|| commands.try_recv().ok())
+            .filter_map(|c| match c {
+                BackendCommand::FetchImage(key) => Some(key),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[gpui::test]
+    fn custom_emoji_are_fetched_for_the_picker_messages_and_reactions(cx: &mut TestAppContext) {
+        use anemo_core::markup::{Block, BlockKind, Rich, Span, Style};
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path(), false).unwrap();
+        let chat = cx.new(|cx| ChatState::new(storage, cx));
+        chat.update(cx, |chat, cx| {
+            let (id, commands) =
+                chat.add_offline_account(Protocol::Matrix, "@me:example.org", vec![], cx);
+            let room = ConversationId("!room:example.org".into());
+            chat.apply(
+                id.clone(),
+                BackendEvent::ConversationUpserted(Conversation::new(
+                    &room.0,
+                    "Room",
+                    anemo_core::ConversationKind::Group,
+                )),
+                cx,
+            );
+            chat.open_conversation(room.clone(), cx);
+            while commands.try_recv().is_ok() {}
+
+            chat.list_image_packs();
+            assert!(matches!(
+                commands.try_recv(),
+                Ok(BackendCommand::ListImagePacks(c)) if c == room
+            ));
+            let pack = ImagePack {
+                id: "!room:example.org/".into(),
+                name: "Blobs".into(),
+                avatar: Some("mxc://example.org/pack".into()),
+                images: vec![anemo_core::PackImage {
+                    shortcode: "blob".into(),
+                    body: "blob".into(),
+                    key: "mxc://example.org/blob".into(),
+                    emoticon: true,
+                    sticker: true,
+                }],
+            };
+            chat.apply(
+                id.clone(),
+                BackendEvent::ImagePacks {
+                    conversation: room.clone(),
+                    packs: vec![pack.clone()],
+                },
+                cx,
+            );
+            assert_eq!(chat.image_packs(), std::slice::from_ref(&pack));
+            assert_eq!(
+                fetched_images(&commands),
+                ["mxc://example.org/pack", "mxc://example.org/blob"]
+            );
+
+            let mut message = Message::text("1", "@ann:example.org", ":cat: :blob:", 1);
+            let mut block = Block::new(BlockKind::Paragraph, ":cat: :blob:");
+            for (range, key) in [(0..5, "cat"), (6..12, "blob")] {
+                block.spans.push(Span {
+                    range,
+                    style: Style::Emoticon(format!("mxc://example.org/{key}")),
+                });
+            }
+            message.formatted = Some(Rich {
+                blocks: vec![block],
+            });
+            message.reactions = vec![
+                anemo_core::Reaction {
+                    key: "mxc://example.org/party".into(),
+                    count: 1,
+                    own: false,
+                },
+                anemo_core::Reaction {
+                    key: "👍".into(),
+                    count: 1,
+                    own: false,
+                },
+            ];
+            chat.apply(
+                id.clone(),
+                BackendEvent::TimelineReset {
+                    conversation: room.clone(),
+                    messages: vec![message],
+                },
+                cx,
+            );
+            // The blob was asked for already.
+            assert_eq!(
+                fetched_images(&commands),
+                ["mxc://example.org/cat", "mxc://example.org/party"]
+            );
+
+            chat.send_sticker(pack.id.clone(), "blob".into());
+            assert!(matches!(
+                commands.try_recv(),
+                Ok(BackendCommand::SendSticker { conversation, pack, shortcode, thread: None })
+                    if conversation == room && pack == "!room:example.org/" && shortcode == "blob"
+            ));
         });
     }
 

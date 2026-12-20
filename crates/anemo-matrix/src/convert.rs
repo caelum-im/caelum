@@ -677,6 +677,8 @@ const THUMBNAIL_SIZE: u32 = 800;
 /// Side of the avatars Anemo asks the server for: twice the largest it
 /// shows, for sharp ones on dense screens.
 const AVATAR_SIZE: u32 = 96;
+/// Largest side of the custom emoji and stickers Anemo asks the server for.
+const PACK_IMAGE_SIZE: u32 = 256;
 
 /// A sender thumbnail or a server resize can flatten an animation. Use the
 /// original for likely animations within the usual automatic preview size.
@@ -725,6 +727,16 @@ pub fn avatar_request(key: &str) -> Option<MediaRequestParameters> {
     uri.is_valid().then(|| MediaRequestParameters {
         source: MediaSource::Plain(uri),
         format: thumbnail_format(Method::Crop, AVATAR_SIZE),
+    })
+}
+
+/// How to download a custom emoji or sticker by its `mxc://` URI: a
+/// thumbnail scaled to fit, uncropped.
+pub fn image_request(key: &str) -> Option<MediaRequestParameters> {
+    let uri: OwnedMxcUri = key.into();
+    uri.is_valid().then(|| MediaRequestParameters {
+        source: MediaSource::Plain(uri),
+        format: thumbnail_format(Method::Scale, PACK_IMAGE_SIZE),
     })
 }
 

@@ -78,6 +78,13 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
   - Polls (MSC3381): vote, change your vote, and end your own polls. The
     votes show once you have voted, or for some polls once they end.
   - Stickers, as small pictures.
+  - Custom emoji and stickers from image packs: the room's, its spaces',
+    and those you enabled everywhere. The emoji picker lists them after
+    the recently used emoji; a custom emoji goes in a message as its
+    `:shortcode:`, which is sent as its picture, or as a reaction. The
+    sticker button in the picker switches to the stickers, sent with a
+    tap. A message of custom emoji alone shows their pictures; among
+    words they show as their shortcodes.
   - Search through an encrypted index, on the device, of the messages it
     has loaded, encrypted rooms included.
   - Link previews come from your homeserver; in encrypted rooms only
@@ -571,8 +578,8 @@ that expects a refusal there.
   verifying Anemo on a computer with another device that has no camera
   means comparing emojis. A recovery passphrase cannot be chosen; Anemo
   makes a recovery key.
-- **Matrix:** polls cannot be created and stickers cannot be sent, and
-  spaces cannot be created or changed. Search finds only messages this
+- **Matrix:** polls cannot be created, image packs cannot be made or
+  changed, and spaces cannot be created or changed. Search finds only messages this
   device has received or loaded by scrolling back, not older history on
   the server.
 - **XMPP:** public rooms cannot be encrypted, as OMEMO needs to know every

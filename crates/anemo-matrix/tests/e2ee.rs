@@ -1272,6 +1272,225 @@ async fn rooms_shared_with_someone_are_listed() {
     anemo.stop().await;
 }
 
+/// The latest event of the friend's view of `room` that `find` accepts.
+async fn friend_sees<T>(
+    room: &matrix_sdk::Room,
+    what: &str,
+    mut find: impl FnMut(AnySyncMessageLikeEvent) -> Option<T>,
+) -> T {
+    tokio::time::timeout(STEP, async {
+        loop {
+            let chunk = room
+                .messages(MessagesOptions::backward())
+                .await
+                .unwrap()
+                .chunk;
+            let found = chunk
+                .iter()
+                .find_map(|event| match event.raw().deserialize() {
+                    Ok(AnySyncTimelineEvent::MessageLike(event)) => find(event),
+                    _ => None,
+                });
+            if let Some(found) = found {
+                return found;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the friend never saw {what}"))
+}
+
+/// A room's image pack offers its pictures as custom emoji, written as
+/// `:shortcode:`, reacted with and shown alone, and as stickers.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ANEMO_TEST_HOMESERVER"]
+async fn custom_emoji_and_stickers_from_the_rooms_pack() {
+    let hs = homeserver();
+    let me = unique("me");
+    let friend = unique("friend");
+    register(&hs, &me).await;
+    register(&hs, &friend).await;
+    let other = OtherDevice::sign_in(&hs, &friend).await;
+    let my_id = format!("@{me}:{}", other.client.user_id().unwrap().server_name());
+    let mut create = create_room::v3::Request::new();
+    create.invite = vec![my_id.as_str().try_into().unwrap()];
+    let room = other.client.create_room(create).await.unwrap();
+    let blob = other
+        .client
+        .media()
+        .upload(&mime::IMAGE_PNG, PNG.to_vec(), None)
+        .await
+        .unwrap()
+        .content_uri
+        .to_string();
+    room.send_state_event_raw(
+        "m.room.image_pack",
+        "",
+        serde_json::json!({
+            "pack": { "display_name": "Blobs" },
+            "images": {
+                "blob": {
+                    "url": blob,
+                    "body": "a blob",
+                    "info": { "w": 1, "h": 1, "mimetype": "image/png", "size": PNG.len() },
+                },
+            },
+        }),
+    )
+    .await
+    .unwrap();
+    let id = ConversationId(room.room_id().to_string());
+    let anemo = Anemo::sign_in(&hs, &me);
+    anemo.handle.send(BackendCommand::Join(id.0.clone()));
+    assert_eq!(anemo.ready("joined the room").await, id);
+    anemo
+        .handle
+        .send(BackendCommand::OpenConversation(id.clone()));
+
+    // The pack arrives with the room's state.
+    let mut packs = Vec::new();
+    for _ in 0..40 {
+        anemo
+            .handle
+            .send(BackendCommand::ListImagePacks(id.clone()));
+        packs = anemo
+            .expect("the room's packs", |e| match e {
+                BackendEvent::ImagePacks {
+                    conversation,
+                    packs,
+                } if *conversation == id => Some(packs.clone()),
+                _ => None,
+            })
+            .await;
+        if !packs.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let [pack] = packs.as_slice() else {
+        panic!("one pack: {packs:?}");
+    };
+    assert_eq!(pack.name, "Blobs");
+    assert_eq!(
+        pack.images,
+        [anemo_core::PackImage {
+            shortcode: "blob".into(),
+            body: "a blob".into(),
+            key: blob.clone(),
+            emoticon: true,
+            sticker: true,
+        }]
+    );
+    anemo.handle.send(BackendCommand::FetchImage(blob.clone()));
+    anemo
+        .expect("the blob's picture", |e| match e {
+            BackendEvent::Avatar { key, result } if *key == blob => {
+                assert!(
+                    result.as_ref().is_ok_and(|bytes| !bytes.is_empty()),
+                    "{result:?}"
+                );
+                Some(())
+            }
+            _ => None,
+        })
+        .await;
+
+    // Written as its shortcode, the emoji goes as its picture.
+    anemo.handle.send(BackendCommand::SendText {
+        conversation: id.clone(),
+        body: "nice :blob: at 10:30".into(),
+        reply_to: None,
+        mentions: Vec::new(),
+        thread: None,
+    });
+    let html = friend_sees(&room, "the custom emoji", |event| match event {
+        AnySyncMessageLikeEvent::RoomMessage(SyncMessageLikeEvent::Original(m))
+            if m.content.body() == "nice :blob: at 10:30" =>
+        {
+            match m.content.msgtype {
+                MessageType::Text(text) => Some(text.formatted.unwrap().body),
+                _ => None,
+            }
+        }
+        _ => None,
+    })
+    .await;
+    assert!(
+        html.contains(&format!(
+            "<img data-mx-emoticon src=\"{blob}\" alt=\":blob:\""
+        )),
+        "{html}"
+    );
+
+    // The friend's custom emoji alone shows as its picture.
+    room.send(RoomMessageEventContent::text_html(
+        ":blob:",
+        format!("<img data-mx-emoticon src=\"{blob}\" alt=\":blob:\" height=\"32\">"),
+    ))
+    .await
+    .unwrap();
+    let alone = expect_timeline(&anemo, "the friend's custom emoji", &id, |messages| {
+        let m = messages.iter().find(|m| !m.own && m.body == ":blob:")?;
+        let shown: Vec<(String, String)> = m
+            .formatted
+            .as_ref()?
+            .only_emoticons()?
+            .into_iter()
+            .map(|(key, text)| (key.to_owned(), text.to_owned()))
+            .collect();
+        Some((m.id.clone(), shown))
+    })
+    .await;
+    assert_eq!(alone.1, [(blob.clone(), ":blob:".to_owned())]);
+
+    // Reacting with it.
+    anemo.handle.send(BackendCommand::ToggleReaction {
+        conversation: id.clone(),
+        message_id: alone.0.clone(),
+        key: blob.clone(),
+    });
+    let reacted = friend_sees(&room, "the reaction", |event| match event {
+        AnySyncMessageLikeEvent::Reaction(SyncMessageLikeEvent::Original(r)) => {
+            Some(r.content.relates_to.key)
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(reacted, blob);
+
+    // And sending it as a sticker.
+    anemo.handle.send(BackendCommand::SendSticker {
+        conversation: id.clone(),
+        pack: pack.id.clone(),
+        shortcode: "blob".into(),
+        thread: None,
+    });
+    let (body, url, width) = friend_sees(&room, "the sticker", |event| match event {
+        AnySyncMessageLikeEvent::Sticker(SyncMessageLikeEvent::Original(sticker)) => {
+            let url = match sticker.content.source {
+                matrix_sdk::ruma::events::sticker::StickerMediaSource::Plain(url) => {
+                    url.to_string()
+                }
+                _ => String::new(),
+            };
+            Some((sticker.content.body, url, sticker.content.info.width))
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!((body.as_str(), url.as_str()), ("a blob", blob.as_str()));
+    assert_eq!(width, Some(1u32.into()));
+    expect_timeline(&anemo, "the sticker, sent", &id, |messages| {
+        messages
+            .iter()
+            .find(|m| m.own && m.attachment.as_ref().is_some_and(|a| a.sticker))
+            .map(|_| ())
+    })
+    .await;
+    anemo.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs ANEMO_TEST_HOMESERVER"]
 async fn send_and_fetch_files() {

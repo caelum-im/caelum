@@ -1,11 +1,14 @@
 //! The emoji picker: every emoji, by group or by name, to react to a
-//! message with or to write in the composer.
+//! message with or to write in the composer, and the custom emoji and
+//! stickers of the conversation's image packs (Matrix).
 
 use std::rc::Rc;
 
+use anemo_core::{ImagePack, PackImage};
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    ScrollStrategy, Styled as _, Window, div, px, size,
+    ScrollStrategy, SharedString, Styled as _, Window, div, px, size,
 };
 use gpui_base::input::{Input, InputBase};
 use gpui_base::v_virtual_list;
@@ -20,6 +23,12 @@ use crate::widgets::{icon_button_in, with_tooltip};
 pub(super) const MAX_COLUMNS: usize = 8;
 /// Height of a row of emojis.
 const CELL: f32 = 44.;
+/// Side of a custom emoji in its cell.
+const CUSTOM: f32 = 28.;
+/// Height of a row of stickers, which take two emojis' room.
+const STICKER_CELL: f32 = 2. * CELL;
+/// Side of a sticker in its cell.
+const STICKER: f32 = 76.;
 /// Height of a group's heading.
 const HEADING: f32 = 28.;
 // Two 8px gutters outside, then 8px of padding and a 1px border per side.
@@ -40,16 +49,30 @@ pub(super) enum EmojiTarget {
 }
 
 /// Where the picker's tabs jump to.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Section {
     Recent,
+    /// The pack at this place in the conversation's packs.
+    Pack(usize),
     Group(emojis::Group),
+}
+
+/// A custom emoji or sticker: its pack's place among the conversation's,
+/// and its own in the pack.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) struct Custom {
+    pack: usize,
+    image: usize,
 }
 
 /// A row of the picker.
 pub(super) enum EmojiRow {
     Heading(Section),
     Emojis(Vec<&'static str>),
+    /// Custom emoji, as large as emojis.
+    Custom(Vec<Custom>),
+    /// Stickers, larger.
+    Stickers(Vec<Custom>),
 }
 
 /// The emojis offered: those of Emoji 14.0 and before, which the fonts of
@@ -58,10 +81,13 @@ fn offered() -> impl Iterator<Item = &'static emojis::Emoji> {
     emojis::iter().filter(|e| e.emoji_version() <= emojis::EmojiVersion::new(14, 0))
 }
 
-fn section_name(section: Section) -> &'static str {
+fn section_name(section: Section, packs: &[ImagePack]) -> SharedString {
     use emojis::Group::*;
     match section {
-        Section::Recent => "Recently used",
+        Section::Recent => "Recently used".into(),
+        Section::Pack(ix) => packs
+            .get(ix)
+            .map_or_else(|| "Custom emoji".into(), |pack| pack.name.clone().into()),
         Section::Group(group) => match group {
             SmileysAndEmotion => "Smileys and emotion",
             PeopleAndBody => "People and body",
@@ -72,7 +98,8 @@ fn section_name(section: Section) -> &'static str {
             Objects => "Objects",
             Symbols => "Symbols",
             Flags => "Flags",
-        },
+        }
+        .into(),
     }
 }
 
@@ -106,16 +133,50 @@ fn toned(emoji: &'static emojis::Emoji, tone: Option<u8>) -> &'static str {
     emoji.with_skin_tone(tone).unwrap_or(emoji).as_str()
 }
 
-/// The rows for what the user typed: those used lately and every group,
-/// or what matches.
+/// The rows for what the user typed: those used lately, the custom emoji
+/// of each pack and every group, or what matches. With `stickers`, the
+/// stickers of each pack instead.
 pub(super) fn emoji_rows(
     query: &str,
     recent: &[String],
     tone: Option<u8>,
     columns: usize,
+    packs: &[ImagePack],
+    stickers: bool,
 ) -> Vec<EmojiRow> {
     let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
     let mut rows = Vec::new();
+    // The custom emoji or stickers of each pack that match.
+    let custom = packs.iter().enumerate().map(|(pack, found)| {
+        let images = found
+            .images
+            .iter()
+            .enumerate()
+            .filter(|(_, image)| {
+                (if stickers {
+                    image.sticker
+                } else {
+                    image.emoticon
+                }) && matches(image, &words)
+            })
+            .map(|(image, _)| Custom { pack, image })
+            .collect::<Vec<_>>();
+        (pack, images)
+    });
+    if stickers {
+        let columns = (columns / 2).max(1);
+        for (pack, found) in custom.filter(|(_, found)| !found.is_empty()) {
+            if words.is_empty() {
+                rows.push(EmojiRow::Heading(Section::Pack(pack)));
+            }
+            rows.extend(
+                found
+                    .chunks(columns)
+                    .map(|c| EmojiRow::Stickers(c.to_vec())),
+            );
+        }
+        return rows;
+    }
     if words.is_empty() {
         let recent: Vec<&'static str> = recent
             .iter()
@@ -126,6 +187,10 @@ pub(super) fn emoji_rows(
         if !recent.is_empty() {
             rows.push(EmojiRow::Heading(Section::Recent));
             rows.extend(recent.chunks(columns).map(|c| EmojiRow::Emojis(c.to_vec())));
+        }
+        for (pack, found) in custom.filter(|(_, found)| !found.is_empty()) {
+            rows.push(EmojiRow::Heading(Section::Pack(pack)));
+            rows.extend(found.chunks(columns).map(|c| EmojiRow::Custom(c.to_vec())));
         }
         for group in emojis::Group::iter() {
             let found: Vec<&'static str> = offered()
@@ -140,6 +205,8 @@ pub(super) fn emoji_rows(
         }
         return rows;
     }
+    let found: Vec<Custom> = custom.flat_map(|(_, found)| found).collect();
+    rows.extend(found.chunks(columns).map(|c| EmojiRow::Custom(c.to_vec())));
     let found: Vec<&'static str> = offered()
         .filter(|e| {
             let name = e.name().to_lowercase();
@@ -154,6 +221,15 @@ pub(super) fn emoji_rows(
     rows
 }
 
+/// Whether a custom emoji or sticker has every word in its shortcode or
+/// in what it shows.
+fn matches(image: &PackImage, words: &[String]) -> bool {
+    let (shortcode, body) = (image.shortcode.to_lowercase(), image.body.to_lowercase());
+    words
+        .iter()
+        .all(|word| shortcode.contains(word.as_str()) || body.contains(word.as_str()))
+}
+
 impl AnemoApp {
     /// Shows the picker for `target`, or hides it if it shows for that.
     pub(super) fn toggle_emoji(
@@ -166,8 +242,11 @@ impl AnemoApp {
             self.emoji = None;
         } else {
             self.emoji = Some(target);
+            self.stickers = false;
+            self.chat.update(cx, |chat, _| chat.list_image_packs());
             self.emoji_input.update(cx, |input, cx| {
                 input.set_value("", window, cx);
+                input.set_placeholder("Search emoji", window, cx);
                 // On a phone the keyboard would cover the emojis.
                 if !cfg!(target_os = "android") {
                     input.focus(window, cx);
@@ -191,12 +270,49 @@ impl AnemoApp {
     fn refresh_emoji(&mut self, cx: &mut Context<Self>) {
         let query = self.emoji_input.read(cx).value().to_string();
         let chat = self.chat.read(cx);
+        self.emoji_packs = Rc::new(chat.image_packs().to_vec());
         self.emoji_rows = Rc::new(emoji_rows(
             &query,
             chat.recent_emoji(),
             chat.skin_tone(),
             self.emoji_columns,
+            &self.emoji_packs,
+            self.stickers,
         ));
+    }
+
+    /// Takes in the conversation's packs, when they arrive or change while
+    /// the picker shows.
+    pub(super) fn follow_image_packs(&mut self, cx: &mut Context<Self>) {
+        if self.emoji.is_some() && self.chat.read(cx).image_packs() != self.emoji_packs.as_slice() {
+            self.refresh_emoji(cx);
+        }
+    }
+
+    /// Whether the picker can switch to stickers: it writes in the composer,
+    /// and a pack of the conversation has some.
+    fn offers_stickers(&self) -> bool {
+        self.emoji == Some(EmojiTarget::Composer)
+            && self
+                .emoji_packs
+                .iter()
+                .any(|pack| pack.images.iter().any(|image| image.sticker))
+    }
+
+    /// Switches between emoji and stickers.
+    fn toggle_stickers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stickers = !self.stickers;
+        let placeholder = if self.stickers {
+            "Search stickers"
+        } else {
+            "Search emoji"
+        };
+        self.emoji_input.update(cx, |input, cx| {
+            input.set_placeholder(placeholder, window, cx)
+        });
+        self.refresh_emoji(cx);
+        self.emoji_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        cx.notify();
     }
 
     /// The user typed in the picker's search field.
@@ -235,6 +351,36 @@ impl AnemoApp {
         cx.notify();
     }
 
+    /// Writes a custom emoji in the composer as its `:shortcode:`, reacts
+    /// with it, or sends a sticker.
+    fn pick_custom(&mut self, custom: Custom, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pack) = self.emoji_packs.get(custom.pack) else {
+            return;
+        };
+        let Some(image) = pack.images.get(custom.image) else {
+            return;
+        };
+        let (pack, image) = (pack.id.clone(), image.clone());
+        let target = self.emoji.take();
+        if self.stickers {
+            self.chat
+                .update(cx, |chat, _| chat.send_sticker(pack, image.shortcode));
+        } else {
+            match target {
+                Some(EmojiTarget::Reaction(id)) => self.react(id, image.key, cx),
+                Some(EmojiTarget::Composer) => {
+                    let text = format!(":{}:", image.shortcode);
+                    self.composer.update(cx, |composer, cx| {
+                        composer.replace(&text, window, cx);
+                        composer.focus(window, cx);
+                    });
+                }
+                None => {}
+            }
+        }
+        cx.notify();
+    }
+
     /// The picker, over the bottom of the timeline.
     /// `shown` runs from 0 to 1 as it opens, and back as it closes.
     pub(super) fn render_emoji_picker(
@@ -251,12 +397,14 @@ impl AnemoApp {
                 .iter()
                 .map(|row| match row {
                     EmojiRow::Heading(_) => size(px(grid_width), px(HEADING)),
-                    EmojiRow::Emojis(_) => size(px(grid_width), px(CELL)),
+                    EmojiRow::Emojis(_) | EmojiRow::Custom(_) => size(px(grid_width), px(CELL)),
+                    EmojiRow::Stickers(_) => size(px(grid_width), px(STICKER_CELL)),
                 })
                 .collect::<Vec<_>>(),
         );
         let empty = self.emoji_rows.is_empty();
         let label = match self.emoji {
+            _ if self.stickers => "Search stickers",
             Some(EmojiTarget::Reaction(_)) => "Search emoji to react with",
             _ => "Search emoji",
         };
@@ -275,9 +423,10 @@ impl AnemoApp {
             .enumerate()
             .filter_map(|(ix, row)| match row {
                 EmojiRow::Heading(section) => Some((*section, ix)),
-                EmojiRow::Emojis(_) => None,
+                _ => None,
             })
             .collect();
+        let pictures = self.chat.read(cx).active();
         let tabs = (!sections.is_empty()).then(|| {
             // Balance two rows on small phones instead of orphaning the last tab.
             let count = sections.len();
@@ -296,11 +445,11 @@ impl AnemoApp {
                 .border_b_1()
                 .border_color(palette.border)
                 .children(sections.into_iter().map(|(section, ix)| {
-                    let name = section_name(section);
+                    let name = section_name(section, &self.emoji_packs);
                     let tab = crate::widgets::Button::new(gpui::ElementId::Name(
-                        format!("emoji-tab-{name}").into(),
+                        format!("emoji-tab-{ix}").into(),
                     ))
-                    .accessibility_label(name)
+                    .accessibility_label(name.clone())
                     .flex()
                     .items_center()
                     .justify_center()
@@ -321,6 +470,23 @@ impl AnemoApp {
                             .text_base()
                             .child(group_glyph(group))
                             .into_any_element(),
+                        // The pack's picture, or its first image's.
+                        Section::Pack(pack) => self
+                            .emoji_packs
+                            .get(pack)
+                            .and_then(|pack| {
+                                pack.avatar
+                                    .as_deref()
+                                    .or(pack.images.first().map(|image| image.key.as_str()))
+                            })
+                            .and_then(|key| pictures?.avatar_image(Some(key)))
+                            .map_or_else(
+                                || {
+                                    icon(Icon::FaceSlightlySmiling, 16., palette.muted_foreground)
+                                        .into_any_element()
+                                },
+                                |picture| picture.contain(20., 20.).into_any_element(),
+                            ),
                     });
                     with_tooltip(tab, name)
                 }))
@@ -368,21 +534,39 @@ impl AnemoApp {
                                     .child(Input::new(&self.emoji_input)),
                             ),
                     )
-                    .child(with_tooltip(
-                        crate::widgets::Button::new("skin-tone")
-                            .accessibility_label("Skin tone")
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(36.))
-                            .rounded(px(10.))
-                            .text_lg()
-                            .cursor_pointer()
-                            .hover_fade(gpui::transparent_black(), hover)
-                            .on_click(cx.listener(|this, _, _, cx| this.cycle_skin_tone(cx)))
-                            .child(TONES[tone.min(5)]),
-                        "Skin tone",
-                    ))
+                    .when(self.offers_stickers(), |d| {
+                        let (glyph, tip) = if self.stickers {
+                            (Icon::FaceSlightlySmiling, "Emoji")
+                        } else {
+                            (Icon::Sticker, "Stickers")
+                        };
+                        d.child(icon_button_in(
+                            "emoji-stickers",
+                            glyph,
+                            18.,
+                            palette.muted_foreground,
+                            tip,
+                            palette,
+                            cx.listener(|this, _, window, cx| this.toggle_stickers(window, cx)),
+                        ))
+                    })
+                    .when(!self.stickers, |d| {
+                        d.child(with_tooltip(
+                            crate::widgets::Button::new("skin-tone")
+                                .accessibility_label("Skin tone")
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(36.))
+                                .rounded(px(10.))
+                                .text_lg()
+                                .cursor_pointer()
+                                .hover_fade(gpui::transparent_black(), hover)
+                                .on_click(cx.listener(|this, _, _, cx| this.cycle_skin_tone(cx)))
+                                .child(TONES[tone.min(5)]),
+                            "Skin tone",
+                        ))
+                    })
                     .child(icon_button_in(
                         "emoji-close",
                         Icon::X,
@@ -407,12 +591,13 @@ impl AnemoApp {
                     .gap_2()
                     .p_4()
                     .child(icon(Icon::SearchX, 22., palette.muted_foreground))
-                    .child(
-                        div()
-                            .t_small()
-                            .text_color(palette.muted_foreground)
-                            .child("No emoji has that name."),
-                    )
+                    .child(div().t_small().text_color(palette.muted_foreground).child(
+                        if self.stickers {
+                            "No sticker has that name."
+                        } else {
+                            "No emoji has that name."
+                        },
+                    ))
                     .into_any_element()
             } else {
                 v_virtual_list(
@@ -467,7 +652,8 @@ impl AnemoApp {
                 .t_meta()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette.muted_foreground)
-                .child(section_name(*section))
+                .truncate()
+                .child(section_name(*section, &self.emoji_packs))
                 .into_any_element(),
             Some(EmojiRow::Emojis(emojis)) => div()
                 .h(px(CELL))
@@ -492,8 +678,66 @@ impl AnemoApp {
                     .child(emoji)
                 }))
                 .into_any_element(),
+            Some(EmojiRow::Custom(cells)) => self.render_custom_row(ix, cells, false, palette, cx),
+            Some(EmojiRow::Stickers(cells)) => self.render_custom_row(ix, cells, true, palette, cx),
             None => div().into_any_element(),
         }
+    }
+
+    /// A row of custom emoji, or of stickers, larger.
+    fn render_custom_row(
+        &self,
+        ix: usize,
+        cells: &[Custom],
+        stickers: bool,
+        palette: &Palette,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let hover = palette.accent;
+        let (cell, side) = if stickers {
+            (STICKER_CELL, STICKER)
+        } else {
+            (CELL, CUSTOM)
+        };
+        let account = self.chat.read(cx).active();
+        div()
+            .h(px(cell))
+            .flex()
+            .children(cells.iter().filter_map(|&custom| {
+                let image = self
+                    .emoji_packs
+                    .get(custom.pack)?
+                    .images
+                    .get(custom.image)?;
+                let name = format!(":{}:", image.shortcode);
+                let shown = match account.and_then(|a| a.avatar_image(Some(&image.key))) {
+                    Some(picture) => picture.contain(side, side).into_any_element(),
+                    None => div()
+                        .t_meta()
+                        .text_color(palette.muted_foreground)
+                        .truncate()
+                        .child(name.clone())
+                        .into_any_element(),
+                };
+                let button = crate::widgets::Button::new(gpui::ElementId::Name(
+                    format!("custom-{ix}-{}-{}", custom.pack, custom.image).into(),
+                ))
+                .accessibility_label(name.clone())
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(cell))
+                .overflow_hidden()
+                .rounded(px(8.))
+                .cursor_pointer()
+                .hover_fade(gpui::transparent_black(), hover)
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.pick_custom(custom, window, cx)),
+                )
+                .child(shown);
+                Some(with_tooltip(button, name).into_any_element())
+            }))
+            .into_any_element()
     }
 }
 
@@ -505,31 +749,133 @@ mod tests {
         rows.into_iter()
             .flat_map(|row| match row {
                 EmojiRow::Emojis(e) => e,
-                EmojiRow::Heading(_) => Vec::new(),
+                _ => Vec::new(),
             })
             .collect()
     }
 
+    /// The custom emoji, or with `stickers` the stickers, in `rows`, by
+    /// shortcode, each row's apart.
+    fn custom_in(rows: &[EmojiRow], packs: &[ImagePack], stickers: bool) -> Vec<Vec<String>> {
+        rows.iter()
+            .filter_map(|row| match row {
+                EmojiRow::Custom(cells) if !stickers => Some(cells),
+                EmojiRow::Stickers(cells) if stickers => Some(cells),
+                _ => None,
+            })
+            .map(|cells| {
+                cells
+                    .iter()
+                    .map(|c| packs[c.pack].images[c.image].shortcode.clone())
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn image(shortcode: &str, emoticon: bool, sticker: bool) -> PackImage {
+        PackImage {
+            shortcode: shortcode.into(),
+            body: format!("{shortcode} picture"),
+            key: format!("mxc://example.org/{shortcode}"),
+            emoticon,
+            sticker,
+        }
+    }
+
+    fn packs() -> Vec<ImagePack> {
+        vec![
+            ImagePack {
+                id: "!a:example.org/".into(),
+                name: "Blobs".into(),
+                avatar: None,
+                images: vec![
+                    image("blob", true, true),
+                    image("blobcat", true, true),
+                    image("blobwave", true, true),
+                ],
+            },
+            ImagePack {
+                id: "!b:example.org/stickers".into(),
+                name: "Cats".into(),
+                avatar: None,
+                images: vec![image("catjam", false, true)],
+            },
+        ]
+    }
+
+    #[test]
+    fn packs_come_after_recent_emoji_and_stickers_apart() {
+        let packs = packs();
+        let rows = emoji_rows("", &["🎉".to_owned()], None, 2, &packs, false);
+        let headings: Vec<Section> = rows
+            .iter()
+            .filter_map(|r| match r {
+                EmojiRow::Heading(section) => Some(*section),
+                _ => None,
+            })
+            .take(3)
+            .collect();
+        // The sticker-only pack has no custom emoji to offer.
+        assert_eq!(
+            headings,
+            [
+                Section::Recent,
+                Section::Pack(0),
+                Section::Group(emojis::Group::SmileysAndEmotion)
+            ]
+        );
+        assert_eq!(
+            custom_in(&rows, &packs, false),
+            [vec!["blob", "blobcat"], vec!["blobwave"]]
+        );
+        assert_eq!(section_name(Section::Pack(0), &packs), "Blobs");
+
+        // Stickers take two emojis' room.
+        let stickers = emoji_rows("", &[], None, 4, &packs, true);
+        assert!(matches!(
+            stickers.first(),
+            Some(EmojiRow::Heading(Section::Pack(0)))
+        ));
+        assert_eq!(
+            custom_in(&stickers, &packs, true),
+            [vec!["blob", "blobcat"], vec!["blobwave"], vec!["catjam"]]
+        );
+        assert!(custom_in(&stickers, &packs, false).is_empty());
+    }
+
+    #[test]
+    fn searching_finds_custom_emoji_by_shortcode_or_picture() {
+        let packs = packs();
+        let rows = emoji_rows("cat", &[], None, MAX_COLUMNS, &packs, false);
+        assert_eq!(custom_in(&rows, &packs, false), [vec!["blobcat"]]);
+        assert!(
+            emojis_in(emoji_rows("cat", &[], None, MAX_COLUMNS, &packs, false)).contains(&"🐱")
+        );
+        let rows = emoji_rows("wave picture", &[], None, MAX_COLUMNS, &packs, true);
+        assert_eq!(custom_in(&rows, &packs, true), [vec!["blobwave"]]);
+        assert!(!rows.iter().any(|r| matches!(r, EmojiRow::Heading(_))));
+    }
+
     #[test]
     fn every_group_shows_and_names_find_emojis() {
-        let all = emoji_rows("", &[], None, MAX_COLUMNS);
+        let all = emoji_rows("", &[], None, MAX_COLUMNS, &[], false);
         let headings = all
             .iter()
             .filter(|r| matches!(r, EmojiRow::Heading(_)))
             .count();
         assert_eq!(headings, emojis::Group::iter().count());
-        let found = emojis_in(emoji_rows("thumbs up", &[], None, MAX_COLUMNS));
+        let found = emojis_in(emoji_rows("thumbs up", &[], None, MAX_COLUMNS, &[], false));
         assert!(found.contains(&"👍"), "{found:?}");
-        assert!(emoji_rows("no such emoji at all", &[], None, MAX_COLUMNS).is_empty());
+        assert!(emoji_rows("no such emoji at all", &[], None, MAX_COLUMNS, &[], false).is_empty());
     }
 
     #[test]
     fn resizing_keeps_all_emojis_and_every_cell_inside_the_sheet() {
-        let all = emojis_in(emoji_rows("", &[], None, MAX_COLUMNS));
+        let all = emojis_in(emoji_rows("", &[], None, MAX_COLUMNS, &[], false));
         for pane in [320., 356., 390., 700.] {
             let columns = columns_for(pane);
             assert!(columns as f32 * CELL + GRID_INSET + 16. <= pane);
-            let rows = emoji_rows("", &[], None, columns);
+            let rows = emoji_rows("", &[], None, columns, &[], false);
             assert!(
                 rows.iter()
                     .all(|row| !matches!(row, EmojiRow::Emojis(cells) if cells.len() > columns))
@@ -540,13 +886,20 @@ mod tests {
 
     #[test]
     fn recent_emoji_come_first_and_tones_apply() {
-        let rows = emoji_rows("", &["🎉".to_owned()], None, MAX_COLUMNS);
+        let rows = emoji_rows("", &["🎉".to_owned()], None, MAX_COLUMNS, &[], false);
         assert!(matches!(
             rows.first(),
             Some(EmojiRow::Heading(Section::Recent))
         ));
         assert!(matches!(rows.get(1), Some(EmojiRow::Emojis(e)) if e == &["🎉"]));
-        let found = emojis_in(emoji_rows("thumbs up", &[], Some(5), MAX_COLUMNS));
+        let found = emojis_in(emoji_rows(
+            "thumbs up",
+            &[],
+            Some(5),
+            MAX_COLUMNS,
+            &[],
+            false,
+        ));
         assert!(found.contains(&"👍🏿"), "{found:?}");
     }
 }

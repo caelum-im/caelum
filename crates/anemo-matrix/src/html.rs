@@ -1,8 +1,8 @@
 //! The HTML of a formatted Matrix message as [`Rich`] text.
 //!
 //! Only what the Matrix spec suggests clients send is kept: paragraphs,
-//! headings, quotes, lists, code, bold, italic, strike-through and links.
-//! Anything else shows as its text. The reply fallback (`<mx-reply>`) is
+//! headings, quotes, lists, code, bold, italic, strike-through, links and
+//! custom emoji. Anything else shows as its text. The reply fallback (`<mx-reply>`) is
 //! dropped, as replies show their original separately.
 
 use anemo_core::markup::{Block, BlockKind, Rich, Span, Style};
@@ -217,8 +217,16 @@ impl Builder {
                 None => self.children(node),
             },
             "img" => {
-                if let Some(alt) = attr("alt").or_else(|| attr("title")) {
-                    self.push_text(&alt);
+                let Some(alt) = attr("alt").or_else(|| attr("title")) else {
+                    return;
+                };
+                // A custom emoji shows as its picture where it can, else as
+                // its text.
+                match attr("src").filter(|src| src.starts_with("mxc://")) {
+                    Some(src) if attr("data-mx-emoticon").is_some() => {
+                        self.inline(Style::Emoticon(src), |b| b.push_text(&alt))
+                    }
+                    _ => self.push_text(&alt),
                 }
             }
             _ => self.children(node),
@@ -255,6 +263,33 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn custom_emoji_keep_their_picture_and_text() {
+        let rich = rich(
+            "Hi <img data-mx-emoticon src=\"mxc://example.org/blob\" alt=\":blob:\" height=\"32\"> \
+             <img src=\"mxc://example.org/photo\" alt=\"a photo\">",
+        )
+        .unwrap();
+        assert_eq!(
+            summary(&rich),
+            vec![(
+                BlockKind::Paragraph,
+                "Hi :blob: a photo".to_owned(),
+                vec![(
+                    ":blob:".to_owned(),
+                    Style::Emoticon("mxc://example.org/blob".into())
+                )]
+            )]
+        );
+        let alone =
+            super::rich("<img data-mx-emoticon src=\"mxc://example.org/blob\" alt=\":blob:\">")
+                .unwrap();
+        assert_eq!(
+            alone.only_emoticons(),
+            Some(vec![("mxc://example.org/blob", ":blob:")])
+        );
     }
 
     #[test]

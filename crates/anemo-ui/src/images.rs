@@ -36,6 +36,14 @@ impl Picture {
             .object_fit(gpui::ObjectFit::Cover)
     }
 
+    /// The whole picture, as large as fits `width` × `height`.
+    pub fn contain(self, width: f32, height: f32) -> gpui::Img {
+        gpui::img(self.source(width, height))
+            .w(px(width))
+            .h(px(height))
+            .object_fit(gpui::ObjectFit::Contain)
+    }
+
     /// Scope decoded frames to the visible element. Include the physical size
     /// so moving a window between screens picks up the new pixel density.
     fn source(self, width: f32, height: f32) -> ImageSource {

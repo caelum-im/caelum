@@ -46,6 +46,9 @@ pub enum Style {
     Code,
     /// A link to this address.
     Link(String),
+    /// A custom emoji: the picture by this key, which the text (its
+    /// `:shortcode:`) stands for.
+    Emoticon(String),
 }
 
 impl Block {
@@ -81,6 +84,49 @@ impl Block {
 }
 
 impl Rich {
+    /// The custom emoji of a message that holds nothing else, as their
+    /// picture's key and their text, in order; `None` for any other
+    /// message.
+    pub fn only_emoticons(&self) -> Option<Vec<(&str, &str)>> {
+        let [block] = self.blocks.as_slice() else {
+            return None;
+        };
+        if block.kind != BlockKind::Paragraph {
+            return None;
+        }
+        let mut emoticons: Vec<_> = block
+            .spans
+            .iter()
+            .filter_map(|span| match &span.style {
+                Style::Emoticon(key) => Some((span.range.clone(), key.as_str())),
+                _ => None,
+            })
+            .collect();
+        emoticons.sort_by_key(|(range, _)| range.start);
+        let mut at = 0;
+        let mut found = Vec::new();
+        for (range, key) in emoticons {
+            let text = block.text.get(range.clone())?;
+            if range.start < at || !block.text[at..range.start].trim().is_empty() {
+                return None;
+            }
+            found.push((key, text));
+            at = range.end;
+        }
+        (!found.is_empty() && block.text[at..].trim().is_empty()).then_some(found)
+    }
+
+    /// The keys of the custom emoji pictures in the text.
+    pub fn emoticon_keys(&self) -> impl Iterator<Item = &String> {
+        self.blocks
+            .iter()
+            .flat_map(|block| &block.spans)
+            .filter_map(|span| match &span.style {
+                Style::Emoticon(key) => Some(key),
+                _ => None,
+            })
+    }
+
     /// Text without formatting, with its links marked.
     pub fn plain(text: &str) -> Self {
         let mut block = Block::new(BlockKind::Paragraph, text);
@@ -196,6 +242,46 @@ fn styled_spans(line: &str, base: usize, out: &mut Vec<Span>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `text` with the emoticons named in it, each by its text.
+    fn with_emoticons(text: &str, emoticons: &[&str]) -> Rich {
+        let mut block = Block::new(BlockKind::Paragraph, text);
+        for name in emoticons {
+            let start = text.find(name).unwrap();
+            block.spans.push(Span {
+                range: start..start + name.len(),
+                style: Style::Emoticon(format!("mxc://example.org/{}", name.trim_matches(':'))),
+            });
+        }
+        Rich {
+            blocks: vec![block],
+        }
+    }
+
+    #[test]
+    fn messages_of_custom_emoji_alone_are_told_apart() {
+        let rich = with_emoticons(" :blob: :cat:", &[":cat:", ":blob:"]);
+        assert_eq!(
+            rich.only_emoticons(),
+            Some(vec![
+                ("mxc://example.org/blob", ":blob:"),
+                ("mxc://example.org/cat", ":cat:")
+            ])
+        );
+        assert_eq!(rich.emoticon_keys().count(), 2);
+        assert_eq!(
+            with_emoticons("hi :blob:", &[":blob:"]).only_emoticons(),
+            None
+        );
+        assert_eq!(
+            with_emoticons(":blob: hi", &[":blob:"]).only_emoticons(),
+            None
+        );
+        assert_eq!(Rich::plain("just text").only_emoticons(), None);
+        let mut quoted = with_emoticons(":blob:", &[":blob:"]);
+        quoted.blocks[0].kind = BlockKind::Quote;
+        assert_eq!(quoted.only_emoticons(), None);
+    }
 
     fn spans(rich: &Rich) -> Vec<(&str, Style)> {
         let block = &rich.blocks[0];

@@ -115,6 +115,10 @@ const MEMBERS_LAYOUT: f32 = 1040.;
 const ENTER_SENDS: bool = !cfg!(target_os = "android");
 /// Consecutive messages from one sender within this window share a header.
 const GROUP_WINDOW_MS: i64 = 5 * 60 * 1000;
+/// Side of a custom emoji in a message of custom emoji alone.
+const EMOTICON_ALONE: f32 = 40.;
+/// Side of a custom emoji on a reaction.
+const EMOTICON_REACTION: f32 = 18.;
 /// After this long without a keystroke the user counts as no longer typing.
 const TYPING_IDLE: Duration = Duration::from_secs(5);
 /// The reactions offered on a selected message.
@@ -243,6 +247,11 @@ pub struct AnemoApp {
     /// The emoji picker's search field, and the rows it shows.
     emoji_input: Entity<InputState>,
     emoji_rows: Rc<Vec<emoji::EmojiRow>>,
+    /// The conversation's custom emoji and stickers, as the picker's rows
+    /// were laid out from them.
+    emoji_packs: Rc<Vec<anemo_core::ImagePack>>,
+    /// The picker shows stickers rather than emoji.
+    stickers: bool,
     emoji_columns: usize,
     decryption_help: Option<String>,
     compact: bool,
@@ -465,6 +474,7 @@ impl AnemoApp {
                     this.hooks.keep_alive(signed_in);
                 }
                 this.update_push(cx);
+                this.follow_image_packs(cx);
                 cx.notify()
             }),
             // Each conversation and thread keeps its own unsent text.
@@ -753,6 +763,8 @@ impl AnemoApp {
             emoji: None,
             emoji_input,
             emoji_rows: Rc::new(Vec::new()),
+            emoji_packs: Rc::new(Vec::new()),
+            stickers: false,
             emoji_columns: emoji::MAX_COLUMNS,
             decryption_help: None,
             compact: false,
@@ -4132,6 +4144,17 @@ impl AnemoApp {
             link: palette.brand,
             code: palette.muted,
         };
+        // Custom emoji on their own show as their pictures, large.
+        let emoticons = rich.only_emoticons().map(|found| {
+            let chat = self.chat.read(cx);
+            found
+                .into_iter()
+                .map(|(key, text)| {
+                    let picture = chat.active().and_then(|a| a.avatar_image(Some(key)));
+                    (picture, text.to_owned())
+                })
+                .collect::<Vec<_>>()
+        });
         // Focus lets Copy reach the selection even when the composer has
         // its own (see `selectable`).
         let text = div()
@@ -4140,13 +4163,25 @@ impl AnemoApp {
             .min_w_0()
             .t_body()
             .when(message.state == MessageState::Sending, |d| d.opacity(0.6))
-            .child(crate::rich::render(
-                &rich,
-                colors,
-                gpui_base::Theme::global(cx).tokens.typography.mono.clone(),
-                italic,
-                on_link.clone(),
-            ));
+            .map(|d| match emoticons {
+                Some(emoticons) => d.child(
+                    div().flex().flex_wrap().items_center().gap_1().children(
+                        emoticons.into_iter().map(|(picture, text)| match picture {
+                            Some(picture) => picture
+                                .contain(EMOTICON_ALONE, EMOTICON_ALONE)
+                                .into_any_element(),
+                            None => div().child(text).into_any_element(),
+                        }),
+                    ),
+                ),
+                None => d.child(crate::rich::render(
+                    &rich,
+                    colors,
+                    gpui_base::Theme::global(cx).tokens.typography.mono.clone(),
+                    italic,
+                    on_link.clone(),
+                )),
+            });
         let content = div()
             .flex()
             .flex_col()
@@ -4576,14 +4611,45 @@ impl AnemoApp {
             return None;
         }
         let mut row = div().flex().flex_wrap().gap_1().pt_1().w_full();
-        for reaction in &message.reactions {
+        let chat = self.chat.read(cx);
+        let account = chat.active();
+        // What custom emoji are called, from the packs of the conversation.
+        let shortcode = |key: &str| {
+            chat.image_packs()
+                .iter()
+                .flat_map(|pack| &pack.images)
+                .find(|image| image.key == key)
+                .map(|image| format!(":{}:", image.shortcode))
+        };
+        let shown: Vec<(AnyElement, String)> = message
+            .reactions
+            .iter()
+            .map(|reaction| {
+                if !reaction.key.starts_with("mxc://") {
+                    return (
+                        reaction.key.clone().into_any_element(),
+                        reaction.key.clone(),
+                    );
+                }
+                let name = shortcode(&reaction.key).unwrap_or_else(|| "Custom emoji".into());
+                let label = name.clone();
+                let shown = match account.and_then(|a| a.avatar_image(Some(&reaction.key))) {
+                    Some(picture) => picture
+                        .contain(EMOTICON_REACTION, EMOTICON_REACTION)
+                        .into_any_element(),
+                    None => name.into_any_element(),
+                };
+                (shown, label)
+            })
+            .collect();
+        for (reaction, (shown, label)) in message.reactions.iter().zip(shown) {
             let id = message.id.clone();
             let key = reaction.key.clone();
             row = row.child(
                 Button::new(gpui::ElementId::Name(
                     format!("reaction-{}-{}", message.id, reaction.key).into(),
                 ))
-                .accessibility_label(format!("{} {}", reaction.key, reaction.count))
+                .accessibility_label(format!("{label} {}", reaction.count))
                 .flex()
                 .items_center()
                 .gap_1()
@@ -4620,7 +4686,7 @@ impl AnemoApp {
                         cx.listener(move |this, _, _, cx| this.react(id.clone(), key.clone(), cx)),
                     )
                 })
-                .child(reaction.key.clone())
+                .child(shown)
                 .child(reaction.count.to_string()),
             );
         }

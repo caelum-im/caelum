@@ -12,8 +12,9 @@ use async_channel::{Receiver, Sender};
 
 use crate::model::{
     AccountId, Conversation, ConversationDetails, ConversationId, ConversationSecurity,
-    EncryptionStatus, IdentityChange, KeyTrust, Member, Message, MessageState, Notification,
-    NotifyLevel, PushEndpoint, ResetAuth, SignInCode, VerificationPeer, VerificationStage,
+    EncryptionStatus, IdentityChange, ImagePack, KeyTrust, Member, Message, MessageState,
+    Notification, NotifyLevel, PushEndpoint, ResetAuth, SignInCode, VerificationPeer,
+    VerificationStage,
 };
 use crate::storage::Storage;
 
@@ -172,7 +173,8 @@ pub enum BackendEvent {
     /// or `None` if it signs none. Only XMPP accounts have one: Matrix push
     /// gateways do not sign.
     PushKey(Option<String>),
-    /// The content of a picture `FetchAvatar` asked for, by its key.
+    /// The content of a picture `FetchAvatar` or `FetchImage` asked for,
+    /// by its key.
     Avatar {
         key: String,
         result: Result<std::sync::Arc<Vec<u8>>, String>,
@@ -244,6 +246,11 @@ pub enum BackendEvent {
     MutualRooms {
         user: String,
         rooms: Option<Vec<ConversationId>>,
+    },
+    /// The answer to `ListImagePacks`.
+    ImagePacks {
+        conversation: ConversationId,
+        packs: Vec<ImagePack>,
     },
     /// The availability the user set, once known.
     OwnPresence(crate::model::OwnPresence),
@@ -328,6 +335,9 @@ pub enum BackendCommand {
     /// Load a picture: a conversation's, a sender's or the account's own,
     /// by its key; answered by `Avatar`.
     FetchAvatar(String),
+    /// Load a custom emoji or sticker by its key, whole rather than cropped
+    /// to a square; answered by `Avatar`.
+    FetchImage(String),
     /// Vote in a poll, replacing the user's earlier vote (Matrix).
     VotePoll {
         conversation: ConversationId,
@@ -625,6 +635,18 @@ pub enum BackendCommand {
     /// The rooms the user shares with a person (Matrix user ID); answered
     /// by `MutualRooms`.
     ListMutualRooms(String),
+    /// The custom emoji and stickers that can be used in a conversation;
+    /// answered by `ImagePacks`.
+    ListImagePacks(ConversationId),
+    /// Send a sticker from one of the conversation's image packs.
+    SendSticker {
+        conversation: ConversationId,
+        /// The pack's id and the sticker's shortcode in it.
+        pack: String,
+        shortcode: String,
+        /// As for `SendText`.
+        thread: Option<String>,
+    },
     /// Remove someone from a room. They may join again.
     Kick {
         conversation: ConversationId,

@@ -2407,6 +2407,9 @@ impl Session {
             | BackendCommand::SetPinned { .. }
             | BackendCommand::SearchUsers(_)
             | BackendCommand::ListMutualRooms(_)
+            | BackendCommand::ListImagePacks(_)
+            | BackendCommand::FetchImage(_)
+            | BackendCommand::SendSticker { .. }
             | BackendCommand::SetJoinRule { .. }
             | BackendCommand::SetHistoryVisibility { .. }
             | BackendCommand::SetPublished { .. }

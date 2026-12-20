@@ -147,6 +147,9 @@ fn highlights(block: &Block, colors: RichColors) -> Vec<(Range<usize>, Highlight
                     })
                 }
                 Style::Code => style.background_color = Some(colors.code),
+                // Among words a custom emoji shows as its `:shortcode:`, as
+                // GPUI lays out text without pictures in it.
+                Style::Emoticon(_) => {}
                 Style::Link(_) => {
                     style.color = Some(colors.link);
                     style.underline = Some(UnderlineStyle {
