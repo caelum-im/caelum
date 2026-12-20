@@ -234,6 +234,17 @@ pub enum BackendEvent {
     PrivateReceipts(bool),
     /// Something the user asked for was done, worth a short notice.
     Done(String),
+    /// How the account's password and the account itself are managed:
+    /// `Some(url)` for an account managed on its server's web page (Matrix
+    /// OAuth 2.0), where Anemo opens it; `None` when Anemo does it.
+    AccountPage(Option<String>),
+    /// Open this page of the account's server for the user, which finishes
+    /// what they asked for there.
+    OpenPage(String),
+    /// The answer to `ChangePassword`.
+    PasswordChanged(Result<(), String>),
+    /// `DeleteAccount` failed; on success the account logs out instead.
+    DeleteFailed(String),
     /// The account logged out; the backend task has ended.
     LoggedOut,
 }
@@ -502,6 +513,26 @@ pub enum BackendCommand {
     Pushed(Vec<u8>),
     /// Change the name the account shows to others; answered by `OwnName`.
     SetDisplayName(String),
+    /// Set the account's picture from an image file, or remove it with
+    /// `None`; answered by `OwnAvatar`.
+    SetOwnAvatar(Option<std::path::PathBuf>),
+    /// Set a room's picture from an image file, or remove it with `None`.
+    SetRoomAvatar {
+        conversation: ConversationId,
+        path: Option<std::path::PathBuf>,
+    },
+    /// Change the account's password; answered by `PasswordChanged`, or
+    /// by `OpenPage` for an account managed on its server's page.
+    ChangePassword {
+        current: String,
+        new: String,
+    },
+    /// Close the account on its server for good, which then logs out;
+    /// answered by `DeleteFailed` if it could not, or by `OpenPage` for an
+    /// account managed on its server's page.
+    DeleteAccount {
+        password: String,
+    },
     /// Set the user's availability and status message.
     SetPresence(crate::model::OwnPresence),
     /// List the account's sessions; answered by `Devices`.

@@ -622,6 +622,38 @@ impl AnemoApp {
         cx.notify();
     }
 
+    /// Lets the user pick a picture for the open room.
+    pub(super) fn pick_room_picture(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.chat.read(cx).active_conversation.clone() else {
+            return;
+        };
+        let picked = crate::pick_file(&self.hooks, "Use as picture", cx);
+        cx.spawn(async move |this, cx| {
+            let path = match picked.await {
+                Ok(Some(path)) => path,
+                Ok(None) => return,
+                Err(e) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.chat.update(cx, |chat, cx| {
+                            chat.error = Some(format!("Could not open the picture: {e:#}"));
+                            cx.notify();
+                        })
+                    });
+                    return;
+                }
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.chat.update(cx, |chat, _| {
+                    chat.send_active(anemo_core::BackendCommand::SetRoomAvatar {
+                        conversation: target,
+                        path: Some(path),
+                    })
+                })
+            });
+        })
+        .detach();
+    }
+
     /// What the user may do about a member of the room: write to them,
     /// ignore or report them, and, as a moderator, change their role,
     /// remove or ban them.

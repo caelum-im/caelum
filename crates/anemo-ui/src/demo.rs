@@ -249,6 +249,7 @@ pub fn design_details() -> Vec<BackendEvent> {
             topic: Some("Screens before they ship".into()),
             can_rename: true,
             can_set_topic: true,
+            can_set_avatar: true,
             can_invite: true,
             can_remove: false,
             room: None,

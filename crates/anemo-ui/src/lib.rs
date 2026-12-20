@@ -176,6 +176,44 @@ pub struct PlatformHooks {
     pub pick_file: Option<FilePicker>,
 }
 
+/// Lets the user pick one file, through the platform's picker or GPUI's
+/// prompt; resolves to the file, `None` if they picked none, or an error
+/// for the user.
+pub(crate) fn pick_file<T>(
+    hooks: &PlatformHooks,
+    prompt: &str,
+    cx: &mut gpui::Context<T>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<Option<std::path::PathBuf>>>>>
+{
+    match &hooks.pick_file {
+        Some(pick) => {
+            let picked = pick();
+            Box::pin(async move {
+                match picked.recv().await {
+                    Ok(Ok(path)) => Ok(Some(path)),
+                    Ok(Err(e)) => Err(anyhow::anyhow!(e)),
+                    Err(_) => Ok(None),
+                }
+            })
+        }
+        None => {
+            let picked = cx.prompt_for_paths(gpui::PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: Some(prompt.to_owned().into()),
+            });
+            Box::pin(async move {
+                match picked.await {
+                    Ok(Ok(Some(mut paths))) if !paths.is_empty() => Ok(Some(paths.remove(0))),
+                    Ok(Ok(_)) | Err(_) => Ok(None),
+                    Ok(Err(e)) => Err(e),
+                }
+            })
+        }
+    }
+}
+
 /// See [`PlatformHooks::pick_file`]. The receiver gets the picked file,
 /// copied where [`anemo_core::fs`] reads it, or an error for the user. It
 /// closes without either when the user picks nothing.

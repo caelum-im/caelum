@@ -179,7 +179,7 @@
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0054.html"/>
         <xmpp:status>partial</xmpp:status>
         <xmpp:since>0.1.0</xmpp:since>
-        <xmpp:note xml:lang="en">Fetched only for pictures (XEP-0153, XEP-0486)</xmpp:note>
+        <xmpp:note xml:lang="en">Fetched only for pictures (XEP-0153, XEP-0486); room vCards are set for their pictures</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>
@@ -187,7 +187,7 @@
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0084.html"/>
         <xmpp:status>partial</xmpp:status>
         <xmpp:since>0.1.0</xmpp:since>
-        <xmpp:note xml:lang="en">Contacts' and own pictures from +notify metadata, checked against their hash; does not publish</xmpp:note>
+        <xmpp:note xml:lang="en">Contacts' and own pictures from +notify metadata, checked against their hash; publishes and removes the user's picture (256×256 PNG, open access model)</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>
@@ -209,9 +209,9 @@
     <implements>
       <xmpp:SupportedXep>
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0486.html"/>
-        <xmpp:status>partial</xmpp:status>
+        <xmpp:status>complete</xmpp:status>
         <xmpp:since>0.1.0</xmpp:since>
-        <xmpp:note xml:lang="en">Room pictures from muc#roominfo_avatarhash and the room vCard; does not set them</xmpp:note>
+        <xmpp:note xml:lang="en">Room pictures from muc#roominfo_avatarhash and the room vCard; owners set and remove them</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>
@@ -395,7 +395,9 @@
     <implements>
       <xmpp:SupportedXep>
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0077.html"/>
-        <xmpp:status>planned</xmpp:status>
+        <xmpp:status>partial</xmpp:status>
+        <xmpp:since>0.1.0</xmpp:since>
+        <xmpp:note xml:lang="en">Changes the password and closes the account; does not register accounts</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>

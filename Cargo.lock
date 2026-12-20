@@ -396,6 +396,7 @@ name = "anemo-matrix"
 version = "0.1.0"
 dependencies = [
  "anemo-core",
+ "anemo-image",
  "anyhow",
  "async-channel",
  "env_logger",
@@ -498,6 +499,7 @@ name = "anemo-xmpp"
 version = "0.1.0"
 dependencies = [
  "anemo-core",
+ "anemo-image",
  "anemo-omemo",
  "anyhow",
  "async-channel",

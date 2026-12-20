@@ -103,6 +103,15 @@ pub struct Account {
     /// The last people found in the user directory: for what, who, and any
     /// error.
     pub user_matches: Option<(String, Vec<Member>, Option<String>)>,
+    /// How the password and the account are managed, once known:
+    /// `Some(url)` on the server's page, `None` in Anemo.
+    pub account_page: Option<Option<String>>,
+    /// A page of the server to open for the user, once.
+    pub open_page: Option<String>,
+    /// How the last password change went.
+    pub password_changed: Option<Result<(), String>>,
+    /// Why the account could not be closed.
+    pub delete_failed: Option<String>,
     handle: AccountHandle,
     /// The backend task; `None` for demo accounts, or once shutdown took it.
     task: Option<BackendTask>,
@@ -579,6 +588,10 @@ impl ChatState {
             devices: None,
             sign_out_needs: None,
             ignored: Vec::new(),
+            account_page: None,
+            open_page: None,
+            password_changed: None,
+            delete_failed: None,
             presence: None,
             private_receipts: false,
             pinned: HashMap::new(),
@@ -1460,6 +1473,19 @@ impl ChatState {
         cx.notify();
     }
 
+    /// The page the backend asked to open for the account, once.
+    pub fn take_open_page(&mut self, account: &AccountId) -> Option<String> {
+        self.account_mut(account)?.open_page.take()
+    }
+
+    /// Forgets how the last password change and account deletion went.
+    pub fn clear_account_results(&mut self, account: &AccountId) {
+        if let Some(account) = self.account_mut(account) {
+            account.password_changed = None;
+            account.delete_failed = None;
+        }
+    }
+
     /// Forgets that signing sessions out waits for the password or the
     /// browser.
     pub fn cancel_sign_out(&mut self, account: &AccountId, cx: &mut Context<Self>) {
@@ -2042,6 +2068,10 @@ impl ChatState {
             devices: None,
             sign_out_needs: None,
             ignored: Vec::new(),
+            account_page: None,
+            open_page: None,
+            password_changed: None,
+            delete_failed: None,
             presence: None,
             private_receipts: false,
             pinned: HashMap::new(),
@@ -2484,6 +2514,10 @@ impl ChatState {
             BackendEvent::OwnPresence(presence) => account.presence = Some(presence),
             BackendEvent::PrivateReceipts(private) => account.private_receipts = private,
             BackendEvent::Done(text) => self.set_notice(text, cx),
+            BackendEvent::AccountPage(page) => account.account_page = Some(page),
+            BackendEvent::OpenPage(url) => account.open_page = Some(url),
+            BackendEvent::PasswordChanged(result) => account.password_changed = Some(result),
+            BackendEvent::DeleteFailed(reason) => account.delete_failed = Some(reason),
         }
     }
 }
@@ -3068,6 +3102,7 @@ mod tests {
                 topic: Some("Beans".into()),
                 can_rename: true,
                 can_set_topic: true,
+                can_set_avatar: true,
                 can_invite: true,
                 can_remove: false,
                 room: None,

@@ -756,6 +756,7 @@ impl Session {
         if self.client.oauth().full_session().is_some() {
             events.send(BackendEvent::CanGrantLogin);
         }
+        self.send_account_page().await;
         events.send(BackendEvent::Status("Syncing…".into()));
         events.send(BackendEvent::PrivateReceipts(
             self.settings.private_receipts,
@@ -1019,6 +1020,13 @@ impl Session {
                         BackendCommand::Logout => {
                             self.logout().await;
                             return Ok(());
+                        }
+                        // A closed account can only be signed out of.
+                        BackendCommand::DeleteAccount { password } => {
+                            if self.deactivate(&password).await {
+                                self.logout().await;
+                                return Ok(());
+                            }
                         }
                         BackendCommand::Shutdown => break,
                         other => {
@@ -1737,6 +1745,9 @@ impl Session {
             | BackendCommand::Report { .. }
             | BackendCommand::SearchUsers(_)
             | BackendCommand::SetDisplayName(_)
+            | BackendCommand::SetOwnAvatar(_)
+            | BackendCommand::SetRoomAvatar { .. }
+            | BackendCommand::ChangePassword { .. }
             | BackendCommand::SetEncryption { .. }
             | BackendCommand::SetHistoryVisibility { .. }
             | BackendCommand::SetIgnored { .. }
@@ -1757,7 +1768,9 @@ impl Session {
             BackendCommand::SetKeyTrust { .. }
             | BackendCommand::AnswerContactRequest { .. }
             | BackendCommand::RemoveContact(_) => {}
-            BackendCommand::Logout | BackendCommand::Shutdown => unreachable!(),
+            BackendCommand::Logout
+            | BackendCommand::Shutdown
+            | BackendCommand::DeleteAccount { .. } => unreachable!(),
         }
         Ok(())
     }
@@ -1775,6 +1788,13 @@ impl Session {
                 }
             }
             BackendCommand::SetDisplayName(name) => self.set_display_name(&name).await?,
+            BackendCommand::SetOwnAvatar(path) => self.set_own_avatar(path).await?,
+            BackendCommand::SetRoomAvatar { conversation, path } => {
+                self.set_room_avatar(&conversation, path).await?
+            }
+            BackendCommand::ChangePassword { current, new } => {
+                self.change_password(&current, &new).await?
+            }
             BackendCommand::SetPresence(own) => self.set_presence(own).await?,
             BackendCommand::ListDevices => self.list_devices(),
             BackendCommand::RenameDevice { device, name } => {

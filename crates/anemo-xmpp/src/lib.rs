@@ -7,6 +7,7 @@
 //! states, delivery receipts and displayed markers, corrections,
 //! retractions, reactions and replies.
 
+mod account;
 mod avatar;
 mod blocking;
 mod bosh;
@@ -250,6 +251,8 @@ struct Session {
     search: search::SearchSession,
     /// The people the user blocked (XEP-0191).
     blocking: blocking::BlockSession,
+    /// Changes to the account and its picture.
+    account: account::AccountSession,
 }
 
 impl Session {
@@ -334,6 +337,7 @@ impl Session {
             avatars: avatar::AvatarSession::default(),
             search: search::SearchSession::default(),
             blocking: blocking::BlockSession::default(),
+            account: account::AccountSession::default(),
         })
     }
 
@@ -358,6 +362,11 @@ impl Session {
                         Ok(true) => {}
                         Ok(false) => return,
                         Err(e) => log::warn!("xmpp: {e:#}"),
+                    }
+                    // The server closed the account: nothing is left to sign in to.
+                    if self.account.removed {
+                        self.logout().await;
+                        return;
                     }
                 }
                 Some(internal) = self.internal.recv() => {
@@ -461,6 +470,12 @@ impl Session {
             // come from the connection attempts instead. The stream may
             // still resume, so its state is kept until a new one starts.
             Event::Disconnected(_) => {
+                // A server may close the stream of an account it closed
+                // instead of answering (XEP-0077 §3.2).
+                if self.account.removing() {
+                    self.account.removed = true;
+                    return Ok(true);
+                }
                 if self.ever_online {
                     self.ctx.events.send(BackendEvent::Disconnected(
                         "connection lost; reconnecting".into(),
@@ -515,6 +530,25 @@ impl Session {
         self.ctx.events.send(BackendEvent::LoggedIn {
             user_id: self.own.to_string(),
         });
+        // Anemo changes the password and closes the account itself.
+        self.ctx.events.send(BackendEvent::AccountPage(None));
+        Ok(())
+    }
+
+    /// Takes up the stream again with the password just changed, so that
+    /// later reconnections sign in with it: the current stream is left to
+    /// the server and resumed by a connection that knows the new password,
+    /// or replaced by a new one where it cannot be resumed.
+    fn reconnect_with_password(&mut self) -> Result<()> {
+        let saved = self.client.resumption();
+        let resource = hibernate::resource(&self.ctx.account);
+        let (client, attempts) =
+            connect(&self.own, &resource, &self.server, &self.password, saved)?;
+        let old = std::mem::replace(&mut self.client, client);
+        self.attempts = attempts;
+        self.attempts_since_online = 0;
+        self.last_attempt_failed = false;
+        anemo_core::rt::spawn(old.hibernate());
         Ok(())
     }
 
@@ -1155,6 +1189,8 @@ impl Session {
                     self.on_push_iq(kind, Ok(payload)).await?;
                 } else if let Some(kind) = self.blocking.iqs.remove(&id) {
                     self.on_block_iq(kind, Ok(payload));
+                } else if let Some(kind) = self.account.iqs.remove(&id) {
+                    self.on_account_iq(kind, Ok(payload)).await?;
                 } else if id == "roster" {
                     if let Some(payload) = payload {
                         self.set_roster(Roster::try_from(payload)?, true);
@@ -1204,6 +1240,8 @@ impl Session {
                     self.on_push_iq(kind, Err(error)).await?;
                 } else if let Some(kind) = self.blocking.iqs.remove(&id) {
                     self.on_block_iq(kind, Err(error));
+                } else if let Some(kind) = self.account.iqs.remove(&id) {
+                    self.on_account_iq(kind, Err(error)).await?;
                 } else if let Some(upload) = self.slots.remove(&id) {
                     let reason = error
                         .texts
@@ -2121,6 +2159,14 @@ impl Session {
                 self.set_blocked(&user, ignored).await?
             }
             BackendCommand::Report { target, reason } => self.report(target, &reason).await?,
+            BackendCommand::ChangePassword { current, new } => {
+                self.change_password(&current, &new).await?
+            }
+            BackendCommand::DeleteAccount { password } => self.delete_account(&password).await?,
+            BackendCommand::SetOwnAvatar(path) => self.set_own_avatar(path).await?,
+            BackendCommand::SetRoomAvatar { conversation, path } => {
+                self.publish_room_avatar(&conversation, path).await?
+            }
             // Matrix polls and spaces.
             BackendCommand::VotePoll { .. }
             | BackendCommand::EndPoll { .. }
@@ -2414,7 +2460,11 @@ impl Session {
     }
 
     async fn logout(self) {
-        self.client.send_end().await;
+        // A closed account's stream is gone already, and a clean close
+        // would wait for reconnections that cannot sign in.
+        if !self.account.removed {
+            self.client.send_end().await;
+        }
         if let Err(e) = self.ctx.storage.remove_account(&self.ctx.account) {
             log::error!("removing account data: {e:#}");
         }

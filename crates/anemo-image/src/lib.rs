@@ -39,6 +39,29 @@ pub async fn decode(kind: ImageType, bytes: &[u8], target: (u32, u32)) -> Result
     Ok(frames)
 }
 
+/// A profile picture from an image file's content: its first frame, cut to
+/// the middle square and scaled to `size` pixels, as PNG.
+pub async fn avatar_png(bytes: &[u8], size: u32) -> Result<Vec<u8>> {
+    let kind = imagesize::image_type(bytes).context("Not a picture Anemo can read")?;
+    // Outside the browser in one go, so the future holds no decoder (which
+    // is not `Send`) across an await.
+    #[cfg(not(target_family = "wasm"))]
+    let frames = decode_now(kind, bytes, (size, size))?;
+    #[cfg(target_family = "wasm")]
+    let frames = decode(kind, bytes, (size, size)).await?;
+    let frame = frames.into_iter().next().context("No image frames")?;
+    let mut image = frame.into_buffer();
+    // Back from GPUI's BGRA.
+    for pixel in image.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    let mut png = Vec::new();
+    DynamicImage::ImageRgba8(image)
+        .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+        .context("Could not write the picture")?;
+    Ok(png)
+}
+
 /// [`decode`] in one go, for a background thread. Only the browser build
 /// pauses, so the future is done the first time it is polled.
 #[cfg(not(target_family = "wasm"))]
@@ -292,6 +315,42 @@ mod tests {
 
     fn decode(bytes: &[u8], target: (u32, u32)) -> Vec<Frame> {
         decode_now(imagesize::image_type(bytes).unwrap(), bytes, target).unwrap()
+    }
+
+    #[test]
+    fn profile_pictures_are_square_pngs_in_rgba() {
+        // Red in the middle, blue at the sides that the crop cuts.
+        let wide = RgbaImage::from_fn(300, 100, |x, _| {
+            if (100..200).contains(&x) {
+                Rgba([255, 0, 0, 255])
+            } else {
+                Rgba([0, 0, 255, 255])
+            }
+        });
+        let mut bytes = Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(wide)
+            .to_rgb8()
+            .write_to(&mut bytes, image::ImageFormat::Jpeg)
+            .unwrap();
+        let png = decode_now_png(&bytes.into_inner());
+        let out = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
+            .unwrap()
+            .to_rgba8();
+        assert_eq!(out.dimensions(), (64, 64));
+        let pixel = out.get_pixel(32, 32).0;
+        assert!(pixel[0] > 200 && pixel[2] < 60, "{pixel:?}");
+    }
+
+    fn decode_now_png(bytes: &[u8]) -> Vec<u8> {
+        use std::task::{Context, Poll, Waker};
+        let mut future = std::pin::pin!(avatar_png(bytes, 64));
+        match future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
+            Poll::Ready(result) => result.unwrap(),
+            Poll::Pending => unreachable!(),
+        }
     }
 
     #[test]

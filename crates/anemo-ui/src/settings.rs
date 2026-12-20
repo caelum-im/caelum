@@ -1,6 +1,7 @@
 //! An account's settings. On Matrix: the name others see, the user's
 //! availability, whether read receipts are private, the account's
 //! sessions, and the people it ignores. On XMPP: the people it blocks.
+//! On both: the account's picture, its password, and closing it.
 
 use std::time::Duration;
 
@@ -37,6 +38,15 @@ pub struct SettingsPanel {
     presence: Option<Presence>,
     /// The account page last opened to sign a session out, so it opens once.
     approval_opened: Option<String>,
+    current_password: Entity<InputState>,
+    new_password: Entity<InputState>,
+    repeat_password: Entity<InputState>,
+    /// The password that confirms closing the account.
+    delete_password: Entity<InputState>,
+    /// The user asked to close the account: confirm with the password.
+    deleting: bool,
+    /// What is wrong with the new password as typed.
+    password_problem: Option<&'static str>,
     _subscriptions: Vec<gpui::Subscription>,
 }
 
@@ -52,10 +62,22 @@ impl SettingsPanel {
             cx.new(|cx| InputState::new(window, cx).placeholder("In a meeting, on holiday…"));
         let device_name = cx.new(|cx| InputState::new(window, cx));
         let password = cx.new(|cx| InputState::new(window, cx).masked(true));
+        let current_password = cx.new(|cx| InputState::new(window, cx).masked(true));
+        let new_password = cx.new(|cx| InputState::new(window, cx).masked(true));
+        let repeat_password = cx.new(|cx| InputState::new(window, cx).masked(true));
+        let delete_password = cx.new(|cx| InputState::new(window, cx).masked(true));
         for input in [&name, &status, &device_name] {
             hooks.bind_input(input, crate::ime::Field::Prose, window, cx);
         }
-        hooks.bind_input(&password, crate::ime::Field::Secret, window, cx);
+        for input in [
+            &password,
+            &current_password,
+            &new_password,
+            &repeat_password,
+            &delete_password,
+        ] {
+            hooks.bind_input(input, crate::ime::Field::Secret, window, cx);
+        }
         let subscriptions = vec![
             cx.subscribe(&name, |this, _, event: &InputEvent, cx| {
                 if let InputEvent::PressEnter { .. } = event {
@@ -77,6 +99,16 @@ impl SettingsPanel {
                     this.sign_out_with_password(cx);
                 }
             }),
+            cx.subscribe(&repeat_password, |this, _, event: &InputEvent, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    this.change_password(cx);
+                }
+            }),
+            cx.subscribe(&delete_password, |this, _, event: &InputEvent, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    this.delete_account(cx);
+                }
+            }),
             cx.observe(&chat, |this, chat, cx| {
                 // Signing out on the server's page opens it once.
                 let url = this
@@ -93,6 +125,13 @@ impl SettingsPanel {
                     this.hooks.open_url(&url, cx);
                     this.approval_opened = Some(url);
                 }
+                // Pages the backend asks to open, such as where the server
+                // closes the account.
+                if let Some(id) = this.open.clone()
+                    && let Some(url) = chat.update(cx, |chat, _| chat.take_open_page(&id))
+                {
+                    this.hooks.open_url(&url, cx);
+                }
                 cx.notify();
             }),
         ];
@@ -108,6 +147,12 @@ impl SettingsPanel {
             signing_out: None,
             presence: None,
             approval_opened: None,
+            current_password,
+            new_password,
+            repeat_password,
+            delete_password,
+            deleting: false,
+            password_problem: None,
             _subscriptions: subscriptions,
         }
     }
@@ -137,6 +182,19 @@ impl SettingsPanel {
         self.signing_out = None;
         self.presence = None;
         self.approval_opened = None;
+        self.deleting = false;
+        self.password_problem = None;
+        for input in [
+            &self.current_password,
+            &self.new_password,
+            &self.repeat_password,
+            &self.delete_password,
+        ] {
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        let id = account.clone();
+        self.chat
+            .update(cx, |chat, _| chat.clear_account_results(&id));
         self.name
             .update(cx, |input, cx| input.set_value(name, window, cx));
         self.status
@@ -148,9 +206,11 @@ impl SettingsPanel {
         cx.notify();
     }
 
-    /// One step back: out of a rename or sign-out, else closed.
+    /// One step back: out of a rename, sign-out or closing the account,
+    /// else closed.
     pub fn back(&mut self, cx: &mut Context<Self>) {
-        if self.renaming.take().is_some() || self.signing_out.take().is_some() {
+        if std::mem::take(&mut self.deleting) {
+        } else if self.renaming.take().is_some() || self.signing_out.take().is_some() {
             if let Some(id) = &self.open {
                 let id = id.clone();
                 self.chat
@@ -225,6 +285,290 @@ impl SettingsPanel {
         }
     }
 
+    fn change_password(&mut self, cx: &mut Context<Self>) {
+        let current = self.current_password.read(cx).value().to_string();
+        let new = self.new_password.read(cx).value().to_string();
+        let repeat = self.repeat_password.read(cx).value().to_string();
+        self.password_problem = if current.is_empty() {
+            Some("Enter your current password.")
+        } else if new.chars().count() < 8 {
+            Some("Choose a new password of at least 8 characters.")
+        } else if new != repeat {
+            Some("The new passwords do not match.")
+        } else if new == current {
+            Some("The new password is the one you have.")
+        } else {
+            None
+        };
+        if self.password_problem.is_none() {
+            if let Some(id) = self.open.clone() {
+                self.chat
+                    .update(cx, |chat, _| chat.clear_account_results(&id));
+            }
+            self.send(BackendCommand::ChangePassword { current, new }, cx);
+        }
+        cx.notify();
+    }
+
+    fn delete_account(&mut self, cx: &mut Context<Self>) {
+        let password = self.delete_password.read(cx).value().to_string();
+        if password.is_empty() {
+            return;
+        }
+        if let Some(id) = self.open.clone() {
+            self.chat
+                .update(cx, |chat, _| chat.clear_account_results(&id));
+        }
+        self.send(BackendCommand::DeleteAccount { password }, cx);
+        cx.notify();
+    }
+
+    /// Lets the user pick a picture for the account.
+    fn pick_picture(&mut self, cx: &mut Context<Self>) {
+        let picked = crate::pick_file(&self.hooks, "Use as picture", cx);
+        cx.spawn(async move |this, cx| {
+            let path = match picked.await {
+                Ok(Some(path)) => path,
+                Ok(None) => return,
+                Err(e) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.chat.update(cx, |chat, cx| {
+                            chat.error = Some(format!("Could not open the picture: {e:#}"));
+                            cx.notify();
+                        })
+                    });
+                    return;
+                }
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.send(BackendCommand::SetOwnAvatar(Some(path)), cx)
+            });
+        })
+        .detach();
+    }
+
+    fn render_picture(
+        &self,
+        account: &Account,
+        palette: &Palette,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let image = account.avatar_image(account.avatar.as_deref());
+        let name = account
+            .display_name
+            .clone()
+            .unwrap_or_else(|| account.user_id.clone());
+        let has = account.avatar.is_some();
+        div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(crate::widgets::avatar_or_image(
+                image,
+                &account.user_id,
+                &name,
+                56.,
+                palette,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(button(
+                        "settings-picture",
+                        if has {
+                            "Change picture"
+                        } else {
+                            "Add a picture"
+                        },
+                        ButtonKind::Secondary,
+                        palette,
+                        cx.listener(|this, _, _, cx| this.pick_picture(cx)),
+                    ))
+                    .when(has, |d| {
+                        d.child(button(
+                            "settings-picture-remove",
+                            "Remove",
+                            ButtonKind::Outline,
+                            palette,
+                            cx.listener(|this, _, _, cx| {
+                                this.send(BackendCommand::SetOwnAvatar(None), cx)
+                            }),
+                        ))
+                    }),
+            )
+    }
+
+    fn render_password(
+        &self,
+        account: &Account,
+        palette: &Palette,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let muted = palette.muted_foreground;
+        let mut column = div().flex().flex_col().gap_3();
+        match &account.account_page {
+            None => return column.child(div().t_small().text_color(muted).child("Loading…")),
+            Some(Some(url)) => {
+                let url = url.clone();
+                return column
+                    .child(div().t_small().text_color(muted).child(
+                        "Your server manages your password on its own page, where you \
+                         change it.",
+                    ))
+                    .child(buttons(vec![
+                        button(
+                            "settings-password-page",
+                            "Open your server's page",
+                            ButtonKind::Secondary,
+                            palette,
+                            cx.listener(move |this, _, _, cx| this.hooks.open_url(&url, cx)),
+                        )
+                        .into_any_element(),
+                    ]));
+            }
+            Some(None) => {}
+        }
+        let others = match account.protocol {
+            Protocol::Matrix => "Your other sessions will be signed out.",
+            _ => "Your other devices will need the new password to connect again.",
+        };
+        column = column.child(div().t_small().text_color(muted).child(others));
+        for (id, label, input) in [
+            (
+                "settings-password-current",
+                "Current password",
+                &self.current_password,
+            ),
+            ("settings-password-new", "New password", &self.new_password),
+            (
+                "settings-password-repeat",
+                "New password again",
+                &self.repeat_password,
+            ),
+        ] {
+            column = column.child(text_field(id, label, input, palette, window, cx));
+        }
+        let outcome = match (&self.password_problem, &account.password_changed) {
+            (Some(problem), _) => Some((problem.to_string(), palette.destructive)),
+            (None, Some(Err(e))) => Some((e.clone(), palette.destructive)),
+            (None, Some(Ok(()))) => Some(("Your password is changed.".to_owned(), palette.brand)),
+            (None, None) => None,
+        };
+        if let Some((text, color)) = outcome {
+            column = column.child(div().t_small().text_color(color).child(text));
+        }
+        column.child(buttons(vec![
+            button(
+                "settings-password-change",
+                "Change password",
+                ButtonKind::Secondary,
+                palette,
+                cx.listener(|this, _, _, cx| this.change_password(cx)),
+            )
+            .into_any_element(),
+        ]))
+    }
+
+    fn render_close_account(
+        &self,
+        account: &Account,
+        palette: &Palette,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let muted = palette.muted_foreground;
+        let column = div().flex().flex_col().gap_3();
+        let server_page = account.account_page.clone().flatten();
+        if !self.deleting {
+            let explain = if server_page.is_some() {
+                "Close the account on your server's page. Nobody can sign in to it again."
+            } else {
+                "Close the account on its server for good. Nobody can sign in to it again, \
+                 and Anemo signs out of it."
+            };
+            return column
+                .child(div().t_small().text_color(muted).child(explain))
+                .child(div().flex().child(button(
+                    "settings-delete",
+                    "Delete account…",
+                    ButtonKind::Danger,
+                    palette,
+                    cx.listener(move |this, _, window, cx| {
+                        if server_page.is_some() {
+                            // The backend opens the page for it.
+                            this.send(
+                                BackendCommand::DeleteAccount {
+                                    password: String::new(),
+                                },
+                                cx,
+                            );
+                        } else {
+                            this.deleting = true;
+                            this.delete_password.update(cx, |input, cx| {
+                                input.set_value("", window, cx);
+                                input.focus(window, cx);
+                            });
+                        }
+                        cx.notify();
+                    }),
+                )));
+        }
+        let mut column = column
+            .p_3()
+            .rounded(px(10.))
+            .bg(palette.destructive.opacity(0.1))
+            .child(
+                div()
+                    .t_small()
+                    .text_color(palette.foreground)
+                    .child(format!(
+                        "Delete {} for good? Your messages and contacts on the server go with it, \
+                 and the address may never work again. Enter your password to confirm.",
+                        account.user_id
+                    )),
+            )
+            .child(text_field(
+                "settings-delete-password",
+                "Password",
+                &self.delete_password,
+                palette,
+                window,
+                cx,
+            ));
+        if let Some(reason) = &account.delete_failed {
+            column = column.child(
+                div()
+                    .t_small()
+                    .text_color(palette.destructive)
+                    .child(reason.clone()),
+            );
+        }
+        column.child(buttons(vec![
+            button(
+                "settings-delete-cancel",
+                "Cancel",
+                ButtonKind::Outline,
+                palette,
+                cx.listener(|this, _, _, cx| {
+                    this.deleting = false;
+                    cx.notify();
+                }),
+            )
+            .into_any_element(),
+            button(
+                "settings-delete-confirm",
+                "Delete for good",
+                ButtonKind::Danger,
+                palette,
+                cx.listener(|this, _, _, cx| this.delete_account(cx)),
+            )
+            .into_any_element(),
+        ]))
+    }
+
     fn render_profile(
         &self,
         account: &Account,
@@ -285,6 +629,7 @@ impl SettingsPanel {
             .flex()
             .flex_col()
             .gap_3()
+            .child(self.render_picture(account, palette, cx))
             .child(field_with_button(
                 "settings-name",
                 "Name others see",
@@ -785,8 +1130,27 @@ impl Render for SettingsPanel {
                     self.render_sessions(account, &palette, window, cx),
                 ),
                 ("Ignored people", self.render_ignored(account, &palette, cx)),
+                (
+                    "Password",
+                    self.render_password(account, &palette, window, cx),
+                ),
+                (
+                    "Delete account",
+                    self.render_close_account(account, &palette, window, cx),
+                ),
             ],
-            Protocol::Xmpp => vec![("Blocked people", self.render_ignored(account, &palette, cx))],
+            Protocol::Xmpp => vec![
+                ("Picture", self.render_picture(account, &palette, cx)),
+                ("Blocked people", self.render_ignored(account, &palette, cx)),
+                (
+                    "Password",
+                    self.render_password(account, &palette, window, cx),
+                ),
+                (
+                    "Delete account",
+                    self.render_close_account(account, &palette, window, cx),
+                ),
+            ],
         };
         let body = sections.into_iter().map(|(title, content)| {
             div()

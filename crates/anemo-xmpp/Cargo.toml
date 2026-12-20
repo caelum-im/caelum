@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 anemo-core.workspace = true
+anemo-image.workspace = true
 anemo-omemo.workspace = true
 anyhow.workspace = true
 async-channel.workspace = true

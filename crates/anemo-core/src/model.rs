@@ -950,6 +950,8 @@ pub struct ConversationDetails {
     /// The user may rename it: a room, or a contact in the roster (XMPP).
     pub can_rename: bool,
     pub can_set_topic: bool,
+    /// The user may change the room's picture.
+    pub can_set_avatar: bool,
     /// The user may invite people to it.
     pub can_invite: bool,
     /// A contact the user may remove from the roster (XMPP).

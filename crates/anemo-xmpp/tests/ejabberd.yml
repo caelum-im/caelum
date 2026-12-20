@@ -76,6 +76,8 @@ api_permissions:
       - get_roster
 modules:
   mod_admin_extra: {}
+  # Blocking people (XEP-0191), which needs privacy lists.
+  mod_blocking: {}
   mod_bosh: {}
   mod_caps: {}
   mod_carboncopy: {}
@@ -106,9 +108,16 @@ modules:
       mam: true
   mod_offline: {}
   mod_ping: {}
+  mod_privacy: {}
   mod_private: {}
   mod_push: {}
   mod_push_keepalive: {}
+  # In-band registration (XEP-0077): new accounts, password changes and
+  # closing accounts, from anywhere, as the tests run on loopback.
+  mod_register:
+    access: all
+    ip_access: all
+    password_strength: 0
   mod_pubsub:
     access_createnode: pubsub_createnode
     plugins:

@@ -138,6 +138,7 @@ impl Session {
                 topic: room.topic().filter(|t| !t.trim().is_empty()),
                 can_rename: group && levels.user_can_send_state(own, StateEventType::RoomName),
                 can_set_topic: levels.user_can_send_state(own, StateEventType::RoomTopic),
+                can_set_avatar: levels.user_can_send_state(own, StateEventType::RoomAvatar),
                 can_invite: group && levels.user_can_invite(own),
                 can_remove: false,
                 room: (room.state() == RoomState::Joined)

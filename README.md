@@ -85,17 +85,18 @@ Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     (`m.read.private`), and typing notifications.
   - Create an account from the sign-in form, and sign in through a
     server's legacy single sign-on page.
-  - **Account settings** in the account menu: your name, availability
-    and status message, private read receipts, your sessions (rename or
-    sign out), and the people you ignore.
+  - **Account settings** in the account menu: your name, picture,
+    availability and status message, private read receipts, your sessions
+    (rename or sign out), the people you ignore, changing your password,
+    and closing the account.
   - Organize rooms: favourites, low priority and your own groups, with
     chips over the list to show only some, and **Mark as unread**.
   - Pinned messages, over the timeline and in a room's details.
   - **Browse public rooms** on your server or another one, and find
     people in the user directory as you type an address.
   - Room management from a room's details, where your power level
-    allows: addresses, the room directory, who can join and read the
-    history, turning on encryption, upgrading the room, and members'
+    allows: the picture, addresses, the room directory, who can join and
+    read the history, turning on encryption, upgrading the room, and members'
     roles, removing and banning. Report messages, rooms and people to
     your server.
   - End-to-end encrypted rooms through matrix-sdk, with an encrypted SQLite
@@ -146,6 +147,12 @@ Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     the server supports full-text search (XEP-0431).
   - Pictures of contacts and of yourself (XEP-0084, or the vCard picture
     of XEP-0153) and of rooms (XEP-0486), each checked against its hash.
+    Set your own picture in **Account settings**, and, as a room's owner,
+    the room's in its details.
+  - **Account settings** in the account menu: your picture, the people
+    you block (XEP-0191), changing your password and closing the account
+    (XEP-0077). Report and block someone from their chat's details or
+    one of their messages (XEP-0377).
   - Link previews are loaded by Anemo itself, and only once you tap
     them, as the site learns your IP address.
   - Stream Management.
@@ -446,7 +453,8 @@ cargo run -p anemo-ui --features demo --example screenshots -- docs/screenshots
 requests, presence after a reconnect, private group chats (invitations,
 bookmarks across devices, leaving, encrypted messages and their archive),
 creating and managing rooms and contacts (configuration, topic, renaming,
-invitations, removing a contact), push through a stand-in app server
+pictures, invitations, removing a contact), blocking and reporting, the
+user's picture, changing the password and closing the account, push through a stand-in app server
 (registering, enabling, the server's push while away, notifying when woken,
 and disabling),
 and OMEMO, between Anemo sessions (several devices, carbons, corrections,
@@ -455,7 +463,9 @@ encrypted files, trust) and with
 `tests/omemo_echo_bot.py`, in a chat and in a room, in OMEMO 2 and in
 legacy OMEMO. slixmpp-omemo does not do Stanza Content Encryption, which
 OMEMO 2 needs, so the bot builds and opens the envelopes itself. They need a local
-ejabberd that lets them register throwaway users and set up rooms. With Podman, and a test CA whose `server.pem`
+ejabberd that lets them register throwaway users and set up rooms
+(`tests/ejabberd.yml` turns on the modules they use, such as blocking and
+in-band registration). With Podman, and a test CA whose `server.pem`
 (certificate and key) is valid for `localhost`:
 
 ```sh

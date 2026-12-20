@@ -520,7 +520,7 @@ impl AnemoApp {
 
         // What the user may change.
         let settings = details.and_then(|details| {
-            if !details.can_rename && !details.can_set_topic {
+            if !details.can_rename && !details.can_set_topic && !details.can_set_avatar {
                 return group.then(|| {
                     section("Settings".into()).child(
                         div()
@@ -552,6 +552,50 @@ impl AnemoApp {
                     "Set",
                     Detail::Topic,
                 ));
+            }
+            if details.can_set_avatar && group {
+                let has = conversation.avatar.is_some();
+                settings = settings.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            action_chip(
+                                "info-picture".into(),
+                                if has {
+                                    "Change picture"
+                                } else {
+                                    "Add a picture"
+                                },
+                                Some(icon(Icon::Image, 14., palette.foreground)),
+                                palette,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.pick_room_picture(cx))),
+                        )
+                        .when(has, |d| {
+                            d.child(
+                                action_chip(
+                                    "info-picture-remove".into(),
+                                    "Remove picture",
+                                    Some(icon(Icon::X, 14., palette.foreground)),
+                                    palette,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.chat.update(cx, |chat, _| {
+                                            chat.send_open(|conversation| {
+                                                anemo_core::BackendCommand::SetRoomAvatar {
+                                                    conversation,
+                                                    path: None,
+                                                }
+                                            })
+                                        });
+                                    },
+                                )),
+                            )
+                        }),
+                );
             }
             Some(settings)
         });

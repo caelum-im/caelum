@@ -282,6 +282,203 @@ impl Session {
     }
 }
 
+impl Session {
+    /// The password the server asks for to confirm who the user is, as
+    /// user-interactive authentication (UIA) wants it.
+    fn password_auth(&self, password: &str) -> AuthData {
+        let user = self
+            .client
+            .user_id()
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        AuthData::Password(Password::new(
+            UserIdentifier::Matrix(MatrixUserIdentifier::new(user)),
+            password.to_owned(),
+        ))
+    }
+
+    /// The account page of a server that manages the account through
+    /// OAuth 2.0 (MSC3861), at `action`; `None` when Anemo manages it.
+    async fn managed_page(
+        &self,
+        action: AccountManagementActionData<'_>,
+    ) -> Result<Option<String>> {
+        if self.client.oauth().full_session().is_none() {
+            return Ok(None);
+        }
+        let metadata = self
+            .client
+            .oauth()
+            .server_metadata()
+            .await
+            .into_anyhow()
+            .context("asking the server for its account page")?;
+        let url = metadata
+            .account_management_url_with_action(action)
+            .or(metadata.account_management_uri)
+            .ok_or_else(|| anyhow!("your server has no account page"))?;
+        Ok(Some(url.to_string()))
+    }
+
+    /// Tells the UI whether the account is managed on its server's page.
+    pub(crate) async fn send_account_page(&self) {
+        let page = self
+            .managed_page(AccountManagementActionData::Profile)
+            .await
+            .unwrap_or_else(|e| {
+                log::debug!("account page: {e:#}");
+                None
+            });
+        self.ctx.events.send(BackendEvent::AccountPage(page));
+    }
+
+    /// Sets the account's picture from an image file, or removes it.
+    pub(crate) async fn set_own_avatar(&self, path: Option<PathBuf>) -> Result<()> {
+        let account = self.client.account();
+        let url = match path {
+            Some(path) => {
+                let png = avatar_png(&path).await?;
+                let url = account
+                    .upload_avatar(&mime::IMAGE_PNG, png)
+                    .await
+                    .into_anyhow()
+                    .context("setting your picture")?;
+                Some(url.to_string())
+            }
+            None => {
+                account
+                    .set_avatar_url(None)
+                    .await
+                    .into_anyhow()
+                    .context("removing your picture")?;
+                None
+            }
+        };
+        self.ctx.events.send(BackendEvent::OwnAvatar(url));
+        Ok(())
+    }
+
+    /// Sets a room's picture from an image file, or removes it. The room
+    /// list shows it once the change syncs.
+    pub(crate) async fn set_room_avatar(
+        &self,
+        conversation: &anemo_core::ConversationId,
+        path: Option<PathBuf>,
+    ) -> Result<()> {
+        let room = self.room(conversation)?;
+        match path {
+            Some(path) => {
+                let png = avatar_png(&path).await?;
+                room.upload_avatar(&mime::IMAGE_PNG, png, None)
+                    .await
+                    .into_anyhow()
+                    .context("setting the room's picture")?;
+            }
+            None => {
+                room.remove_avatar()
+                    .await
+                    .into_anyhow()
+                    .context("removing the room's picture")?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Changes the password, confirmed with the current one.
+    pub(crate) async fn change_password(&self, current: &str, new: &str) -> Result<()> {
+        if let Some(url) = self
+            .managed_page(AccountManagementActionData::Profile)
+            .await?
+        {
+            self.ctx.events.send(BackendEvent::OpenPage(url));
+            return Ok(());
+        }
+        let result = match self
+            .client
+            .account()
+            .change_password(new, Some(self.password_auth(current)))
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(e) => Err(account_error(&e, "change the password")),
+        };
+        self.ctx.events.send(BackendEvent::PasswordChanged(result));
+        Ok(())
+    }
+
+    /// Deactivates the account for good. Returns whether it is gone, so
+    /// the session ends; otherwise the UI was told why not, or sent to the
+    /// server's page.
+    pub(crate) async fn deactivate(&self, password: &str) -> bool {
+        match self
+            .managed_page(AccountManagementActionData::AccountDeactivate)
+            .await
+        {
+            Ok(Some(url)) => {
+                self.ctx.events.send(BackendEvent::OpenPage(url));
+                return false;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                self.ctx
+                    .events
+                    .send(BackendEvent::DeleteFailed(format!("{e:#}")));
+                return false;
+            }
+        }
+        match self
+            .client
+            .account()
+            .deactivate(None, Some(self.password_auth(password)), false)
+            .await
+        {
+            Ok(_) => true,
+            Err(e) => {
+                let reason = account_error(&e, "close the account");
+                self.ctx.events.send(BackendEvent::DeleteFailed(reason));
+                false
+            }
+        }
+    }
+}
+
+/// The side of a profile picture, in pixels.
+const AVATAR_SIZE: u32 = 512;
+
+/// A picture file made into a square PNG for a profile or a room.
+pub(crate) async fn avatar_png(path: &Path) -> Result<Vec<u8>> {
+    let bytes =
+        anemo_core::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
+    anemo_image::avatar_png(&bytes, AVATAR_SIZE).await
+}
+
+/// What went wrong confirming an account change, for the user.
+fn account_error(error: &matrix_sdk::Error, what: &str) -> String {
+    use matrix_sdk::ruma::api::error::ErrorKind;
+    if let Some(uiaa) = error.as_uiaa_response() {
+        let password = uiaa
+            .flows
+            .iter()
+            .any(|flow| flow.stages.iter().any(|s| s.as_str() == "m.login.password"));
+        if !password {
+            return format!(
+                "Your server wants you to confirm this in a way Anemo cannot offer; {what} \
+                 from another client."
+            );
+        }
+        if uiaa.auth_error.is_some() {
+            return "That is not your current password.".to_owned();
+        }
+    }
+    match error.client_api_error_kind() {
+        Some(ErrorKind::Forbidden) => "That is not your current password.".to_owned(),
+        Some(ErrorKind::WeakPassword) => {
+            "The server finds the new password too weak; choose a longer one.".to_owned()
+        }
+        _ => format!("Could not {what}: {error}"),
+    }
+}
+
 /// The page of an OAuth 2.0 server where the user ends `device`'s session.
 async fn account_page(client: &Client, device: &OwnedDeviceId) -> Result<String> {
     let metadata = client

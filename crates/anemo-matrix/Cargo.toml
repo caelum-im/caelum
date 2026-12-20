@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 anemo-core.workspace = true
+anemo-image.workspace = true
 anyhow.workspace = true
 async-channel.workspace = true
 futures-util.workspace = true

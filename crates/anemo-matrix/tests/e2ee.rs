@@ -3569,3 +3569,140 @@ async fn account_settings_sessions_presence_and_ignoring() {
     anemo.stop().await;
     bob_anemo.stop().await;
 }
+
+/// A 1×1 PNG.
+const PIXEL_PNG: [u8; 70] = [
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0,
+    0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 218, 99, 100, 248, 207, 80, 15, 0, 3,
+    134, 1, 128, 90, 52, 125, 107, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+];
+
+async fn password_works(hs: &str, user: &str, password: &str) -> bool {
+    let client = Client::builder().homeserver_url(hs).build().await.unwrap();
+    client
+        .matrix_auth()
+        .login_username(user, password)
+        .await
+        .is_ok()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ANEMO_TEST_HOMESERVER"]
+async fn pictures_password_and_closing_the_account() {
+    let hs = homeserver();
+    let alice = unique("alice");
+    register(&hs, &alice).await;
+    let anemo = Anemo::sign_in(&hs, &alice);
+    // A server without OAuth has no account page: Anemo asks itself.
+    anemo
+        .expect("no account page", |e| match e {
+            BackendEvent::AccountPage(None) => Some(()),
+            BackendEvent::AccountPage(Some(url)) => panic!("an account page: {url}"),
+            _ => None,
+        })
+        .await;
+    let png = anemo._dir.path().join("picture.png");
+    std::fs::write(&png, PIXEL_PNG).unwrap();
+
+    // The account's picture.
+    anemo
+        .handle
+        .send(BackendCommand::SetOwnAvatar(Some(png.clone())));
+    anemo
+        .expect("the picture", |e| match e {
+            BackendEvent::OwnAvatar(Some(url)) if url.starts_with("mxc://") => Some(()),
+            _ => None,
+        })
+        .await;
+    anemo.handle.send(BackendCommand::SetOwnAvatar(None));
+    anemo
+        .expect("no picture", |e| match e {
+            BackendEvent::OwnAvatar(None) => Some(()),
+            _ => None,
+        })
+        .await;
+
+    // A room's picture, set by its creator.
+    anemo.handle.send(BackendCommand::CreateRoom {
+        name: "Picture club".into(),
+        private: true,
+        invite: vec![],
+    });
+    let room = anemo.ready("the room").await;
+    anemo
+        .handle
+        .send(BackendCommand::OpenConversation(room.clone()));
+    expect_details(&anemo, "the right to change it", &room, |d| {
+        d.can_set_avatar
+    })
+    .await;
+    anemo.handle.send(BackendCommand::SetRoomAvatar {
+        conversation: room.clone(),
+        path: Some(png.clone()),
+    });
+    expect_listed(
+        &anemo,
+        "the room's picture",
+        &room,
+        Some(&|c| c.avatar.is_some()),
+    )
+    .await;
+    anemo.handle.send(BackendCommand::SetRoomAvatar {
+        conversation: room.clone(),
+        path: None,
+    });
+    expect_listed(
+        &anemo,
+        "the picture removed",
+        &room,
+        Some(&|c| c.avatar.is_none()),
+    )
+    .await;
+
+    // The password, confirmed with the current one.
+    let new = "a-new-test-password";
+    anemo.handle.send(BackendCommand::ChangePassword {
+        current: "not the password".into(),
+        new: new.into(),
+    });
+    let reason = anemo
+        .expect("the wrong password refused", |e| match e {
+            BackendEvent::PasswordChanged(Err(reason)) => Some(reason.clone()),
+            BackendEvent::PasswordChanged(Ok(())) => panic!("changed with a wrong password"),
+            _ => None,
+        })
+        .await;
+    assert!(reason.to_lowercase().contains("password"), "{reason}");
+    anemo.handle.send(BackendCommand::ChangePassword {
+        current: PASSWORD.into(),
+        new: new.into(),
+    });
+    anemo
+        .expect("the password changed", |e| match e {
+            BackendEvent::PasswordChanged(Ok(())) => Some(()),
+            BackendEvent::PasswordChanged(Err(e)) => panic!("{e}"),
+            _ => None,
+        })
+        .await;
+    assert!(password_works(&hs, &alice, new).await);
+    assert!(!password_works(&hs, &alice, PASSWORD).await);
+
+    // Closing the account, confirmed with the password.
+    anemo.handle.send(BackendCommand::DeleteAccount {
+        password: PASSWORD.into(),
+    });
+    anemo
+        .expect("the old password refused", |e| match e {
+            BackendEvent::DeleteFailed(_) => Some(()),
+            _ => None,
+        })
+        .await;
+    anemo.handle.send(BackendCommand::DeleteAccount {
+        password: new.into(),
+    });
+    tokio::time::timeout(STEP, anemo.task)
+        .await
+        .expect("the session did not end")
+        .unwrap();
+    assert!(!password_works(&hs, &alice, new).await);
+}

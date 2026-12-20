@@ -1421,6 +1421,27 @@ async fn managing_rooms_and_contacts() {
         .contact("the new name", &room, |c| c.name == "Allotment")
         .await;
 
+    // Alice, its owner, gives it a picture, which Bob sees, then removes it.
+    alice
+        .details("the right to set its picture", &room, |d| d.can_set_avatar)
+        .await;
+    bob.details("no right to set its picture", &room, |d| !d.can_set_avatar)
+        .await;
+    let png = alice.dir.path().join("room.png");
+    std::fs::write(&png, pixel_png()).unwrap();
+    alice.send(BackendCommand::SetRoomAvatar {
+        conversation: conversation(&room),
+        path: Some(png),
+    });
+    bob.contact("the room's picture", &room, |c| c.avatar.is_some())
+        .await;
+    alice.send(BackendCommand::SetRoomAvatar {
+        conversation: conversation(&room),
+        path: None,
+    });
+    bob.contact("the picture removed", &room, |c| c.avatar.is_none())
+        .await;
+
     // Alice invites Carol, who joins; messages to the room are encrypted
     // for her too.
     alice.send(BackendCommand::Invite {
@@ -1858,4 +1879,208 @@ async fn sessions_left_to_the_server_push_for_group_chats() {
     let more = tokio::time::timeout(Duration::from_secs(5), app_server.published.recv()).await;
     assert!(more.is_err(), "pushed after push was disabled");
     bob.shutdown().await;
+}
+
+/// A one-pixel PNG, as a picture to publish.
+const PIXEL_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+fn pixel_png() -> Vec<u8> {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD
+        .decode(PIXEL_PNG)
+        .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "needs a test XMPP server"]
+async fn blocking_pictures_password_and_closing_the_account() {
+    let server = server();
+    let alice_jid = server.register("alice").await;
+    let bob_jid = server.register("bob").await;
+    server.befriend(&alice_jid, &bob_jid).await;
+    let alice = Anemo::sign_in(&server, &alice_jid);
+    alice.online().await;
+    let bob = Anemo::sign_in(&server, &bob_jid);
+    bob.online().await;
+    // Nobody is blocked to begin with.
+    alice
+        .expect("the block list", |e| match e {
+            BackendEvent::IgnoredUsers(list) => list.is_empty().then_some(()),
+            _ => None,
+        })
+        .await;
+
+    // Alice blocks Bob, and the server drops what he sends.
+    alice.send(BackendCommand::SetIgnored {
+        user: bob_jid.clone(),
+        ignored: true,
+    });
+    alice
+        .expect("Bob blocked", |e| match e {
+            BackendEvent::IgnoredUsers(list) => {
+                (list == std::slice::from_ref(&bob_jid)).then_some(())
+            }
+            _ => None,
+        })
+        .await;
+    bob.say(&alice_jid, "can you hear me?");
+    bob.message("Bob's message taken by the server", &alice_jid, |m| {
+        m.own && m.body == "can you hear me?" && m.state != MessageState::Sending
+    })
+    .await;
+    // Past the server's routing of it.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    // Unblocked, his next message arrives, and the blocked one never did.
+    alice.send(BackendCommand::SetIgnored {
+        user: bob_jid.clone(),
+        ignored: false,
+    });
+    alice
+        .expect("Bob unblocked", |e| match e {
+            BackendEvent::IgnoredUsers(list) => list.is_empty().then_some(()),
+            _ => None,
+        })
+        .await;
+    bob.say(&alice_jid, "and now?");
+    let received = alice
+        .message("Bob's message after unblocking", &bob_jid, |m| !m.own)
+        .await;
+    assert_eq!(received.body, "and now?");
+
+    // Reporting Bob blocks him too.
+    alice.send(BackendCommand::Report {
+        target: anemo_core::ReportTarget::User(bob_jid.clone()),
+        reason: "testing reports".into(),
+    });
+    // The server's push of the block may come before its answer.
+    let (mut reported, mut blocked) = (false, false);
+    alice
+        .expect("the report taken, and Bob blocked", |e| {
+            match e {
+                BackendEvent::Done(text) => reported |= text.contains("Reported"),
+                BackendEvent::IgnoredUsers(list) => blocked |= list.contains(&bob_jid),
+                _ => {}
+            }
+            (reported && blocked).then_some(())
+        })
+        .await;
+    alice.send(BackendCommand::SetIgnored {
+        user: bob_jid.clone(),
+        ignored: false,
+    });
+
+    // Alice publishes a picture, which she and Bob see.
+    let png = alice.dir.path().join("me.png");
+    std::fs::write(&png, pixel_png()).unwrap();
+    alice.send(BackendCommand::SetOwnAvatar(Some(png)));
+    let hash = alice
+        .expect("her own picture", |e| match e {
+            BackendEvent::OwnAvatar(Some(hash)) => Some(hash.clone()),
+            _ => None,
+        })
+        .await;
+    bob.contact("Alice's picture", &alice_jid, |c| {
+        c.avatar.as_ref() == Some(&hash)
+    })
+    .await;
+    bob.send(BackendCommand::FetchAvatar(hash.clone()));
+    let content = bob
+        .expect("the picture's content", |e| match e {
+            BackendEvent::Avatar { key, result } if key == &hash => Some(result.clone()),
+            _ => None,
+        })
+        .await;
+    assert!(content.is_ok_and(|b| b.starts_with(b"\x89PNG")));
+    // Removed, it goes for both.
+    alice.send(BackendCommand::SetOwnAvatar(None));
+    alice
+        .expect("no picture", |e| {
+            matches!(e, BackendEvent::OwnAvatar(None)).then_some(())
+        })
+        .await;
+    bob.contact("Alice without a picture", &alice_jid, |c| {
+        c.avatar.is_none()
+    })
+    .await;
+
+    // A wrong current password changes nothing.
+    alice.send(BackendCommand::ChangePassword {
+        current: "not it".into(),
+        new: "a-new-password".into(),
+    });
+    alice
+        .expect("the wrong password refused", |e| match e {
+            BackendEvent::PasswordChanged(Err(_)) => Some(()),
+            _ => None,
+        })
+        .await;
+    alice.send(BackendCommand::ChangePassword {
+        current: PASSWORD.into(),
+        new: "a-new-password".into(),
+    });
+    alice
+        .expect("the password changed", |e| match e {
+            BackendEvent::PasswordChanged(result) => Some(result.clone()),
+            _ => None,
+        })
+        .await
+        .unwrap();
+    // After the server ends her session, Alice signs in again with the
+    // new password, and can still write to Bob.
+    server.kick(&alice_jid).await;
+    alice.say(&bob_jid, "still here");
+    let received = bob
+        .message("Alice's message after the kick", &alice_jid, |m| {
+            !m.own && m.body == "still here"
+        })
+        .await;
+    assert!(!received.own);
+    // The new password is stored for the next start.
+    let alice = alice.restart().await;
+
+    // Closing the account asks for the password, then logs out for good.
+    alice.send(BackendCommand::DeleteAccount {
+        password: PASSWORD.into(),
+    });
+    alice
+        .expect("the old password refused", |e| match e {
+            BackendEvent::DeleteFailed(_) => Some(()),
+            _ => None,
+        })
+        .await;
+    alice.send(BackendCommand::DeleteAccount {
+        password: "a-new-password".into(),
+    });
+    alice
+        .expect("logged out", |e| {
+            matches!(e, BackendEvent::LoggedOut).then_some(())
+        })
+        .await;
+    // Nobody can sign in to it any more.
+    let again = Anemo::start(
+        &alice_jid,
+        AccountId::generate(Protocol::Xmpp),
+        StartMode::Login(LoginRequest {
+            protocol: Protocol::Xmpp,
+            user: alice_jid.clone(),
+            server: server.address.clone(),
+            password: "a-new-password".into(),
+            browser: false,
+            register: false,
+            token: None,
+        }),
+        tempfile::tempdir().unwrap(),
+    );
+    let failed = tokio::time::timeout(STEP, async {
+        loop {
+            match again.events.recv().await.unwrap().1 {
+                BackendEvent::LoginFailed(_) => return true,
+                BackendEvent::LoggedIn { .. } => return false,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(failed, "signed in to a closed account");
 }

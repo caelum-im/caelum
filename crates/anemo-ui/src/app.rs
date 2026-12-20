@@ -18,9 +18,9 @@ use chrono::{Datelike as _, Local, TimeZone as _};
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, FocusHandle, Focusable as _, FollowMode,
     FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyBinding, ListAlignment, ListState,
-    ParentElement as _, PathPromptOptions, Pixels, Point, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription, Task, Window,
-    div, list, prelude::FluentBuilder as _, px, relative,
+    ParentElement as _, Pixels, Point, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, StyledImage as _, Subscription, Task, Window, div, list,
+    prelude::FluentBuilder as _, px, relative,
 };
 use gpui_base::input::{InputEvent, InputState, TextareaState};
 
@@ -1193,36 +1193,7 @@ impl AnemoApp {
         let Some(target) = self.chat.read(cx).draft_key() else {
             return;
         };
-        // The picked file, or none if the user picked none.
-        let picked: std::pin::Pin<
-            Box<dyn std::future::Future<Output = anyhow::Result<Option<PathBuf>>>>,
-        > = match &self.hooks.pick_file {
-            Some(pick) => {
-                let picked = pick();
-                Box::pin(async move {
-                    match picked.recv().await {
-                        Ok(Ok(path)) => Ok(Some(path)),
-                        Ok(Err(e)) => Err(anyhow::anyhow!(e)),
-                        Err(_) => Ok(None),
-                    }
-                })
-            }
-            None => {
-                let picked = cx.prompt_for_paths(PathPromptOptions {
-                    files: true,
-                    directories: false,
-                    multiple: false,
-                    prompt: Some("Send".into()),
-                });
-                Box::pin(async move {
-                    match picked.await {
-                        Ok(Ok(Some(mut paths))) if !paths.is_empty() => Ok(Some(paths.remove(0))),
-                        Ok(Ok(_)) | Err(_) => Ok(None),
-                        Ok(Err(e)) => Err(e),
-                    }
-                })
-            }
-        };
+        let picked = crate::pick_file(&self.hooks, "Send", cx);
         cx.spawn(async move |this, cx| {
             let path = match picked.await {
                 Ok(Some(path)) => path,
