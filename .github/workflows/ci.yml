@@ -53,6 +53,15 @@ jobs:
           -p anemo-web -p anemo-ui -p anemo-matrix -p anemo-xmpp -p anemo-core -p anemo-omemo
           -- -D warnings
 
+  macos:
+    name: macOS (app bundle)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: scripts/build-macos.sh --debug
+
   windows:
     name: Windows (build)
     runs-on: windows-latest

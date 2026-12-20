@@ -49,7 +49,7 @@ pub struct Insets {
 pub type UrlOpener = Arc<dyn Fn(&str)>;
 
 /// The application's identity towards the operating system: its desktop
-/// entry, Windows AppUserModelID and notification source.
+/// entry, macOS bundle identifier, Windows AppUserModelID and notification source.
 pub const APP_ID: &str = "im.anemo.Anemo";
 
 /// What the user did with a message notification.
@@ -84,8 +84,8 @@ pub trait Notifier {
     fn dismiss(&self, tag: &str, cx: &mut App);
 }
 
-/// GPUI's own notifications (Windows toasts), for platforms whose hooks
-/// bring no notifier.
+/// GPUI handles Windows toasts and macOS Notification Center when the
+/// platform hooks supply no notifier.
 struct GpuiNotifier;
 
 impl Notifier for GpuiNotifier {

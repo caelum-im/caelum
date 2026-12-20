@@ -1,6 +1,6 @@
 [package]
 name = "anemo-audio"
-description = "Audio playback and voice recording for Anemo on Linux and Windows"
+description = "Audio playback and voice recording for Anemo on Linux, macOS and Windows"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

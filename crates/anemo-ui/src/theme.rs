@@ -307,6 +307,7 @@ fn mono_font_family(cx: &App) -> Option<SharedString> {
                 "Liberation Mono",
                 "Cascadia Mono",
                 "Consolas",
+                "Menlo",
             ]
             .map(String::from),
         )

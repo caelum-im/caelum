@@ -1,4 +1,4 @@
-//! Anemo for Linux and Windows.
+//! Anemo for Linux, macOS and Windows.
 
 // No console window for release builds on Windows.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
@@ -21,9 +21,13 @@ fn main() -> anyhow::Result<()> {
     log::info!("data directory: {}", root.display());
 
     gpui_platform::application()
+        .with_quit_mode(gpui::QuitMode::LastWindowClosed)
         .with_assets(anemo_ui::Assets)
         .run(move |cx| {
             anemo_ui::init(cx);
+            if cfg!(target_os = "macos") {
+                macos_menu(cx);
+            }
             follow_reduced_motion(cx);
             if let Err(e) = anemo_ui::open_main_window(storage, hooks(), false, cx) {
                 log::error!("cannot open window: {e:#}");
@@ -33,8 +37,27 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Linux shows notifications through its own D-Bus notifier; Windows
-/// through GPUI's toasts, which the UI sets up when no notifier is given.
+gpui::actions!(anemo, [Hide, Quit]);
+
+fn macos_menu(cx: &mut gpui::App) {
+    use gpui::{KeyBinding, Menu, MenuItem};
+
+    cx.on_action(|_: &Hide, cx| cx.hide());
+    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.bind_keys([
+        KeyBinding::new("cmd-h", Hide, None),
+        KeyBinding::new("cmd-q", Quit, None),
+        // Closing the sole window also ends the session.
+        KeyBinding::new("cmd-w", Quit, None),
+    ]);
+    cx.set_menus([Menu::new("Anemo").items([
+        MenuItem::action("Hide Anemo", Hide),
+        MenuItem::Separator,
+        MenuItem::action("Quit Anemo", Quit),
+    ])]);
+}
+
+/// Linux uses D-Bus. The UI uses GPUI notifications on Windows and macOS.
 fn hooks() -> anemo_ui::PlatformHooks {
     #[allow(unused_mut)]
     let mut hooks = anemo_ui::PlatformHooks {
@@ -50,19 +73,28 @@ fn hooks() -> anemo_ui::PlatformHooks {
     hooks
 }
 
-/// Keeps animations still when the desktop turns them off: GNOME's
-/// `enable-animations`, which other desktops built on GTK follow too.
+/// Read the desktop's reduced-motion preference once at startup.
 fn follow_reduced_motion(cx: &mut gpui::App) {
-    if !cfg!(any(target_os = "linux", target_os = "freebsd")) {
-        return;
-    }
-    let asked = cx.background_executor().spawn(async {
-        std::process::Command::new("gsettings")
-            .args(["get", "org.gnome.desktop.interface", "enable-animations"])
+    let (program, args, enabled) = match std::env::consts::OS {
+        "linux" | "freebsd" => (
+            "gsettings",
+            ["get", "org.gnome.desktop.interface", "enable-animations"],
+            "false",
+        ),
+        "macos" => (
+            "/usr/bin/defaults",
+            ["read", "com.apple.universalaccess", "reduceMotion"],
+            "1",
+        ),
+        _ => return,
+    };
+    let asked = cx.background_executor().spawn(async move {
+        std::process::Command::new(program)
+            .args(args)
             .output()
             .ok()
             .filter(|out| out.status.success())
-            .is_some_and(|out| String::from_utf8_lossy(&out.stdout).trim() == "false")
+            .is_some_and(|out| String::from_utf8_lossy(&out.stdout).trim() == enabled)
     });
     cx.spawn(async move |cx| {
         if asked.await {

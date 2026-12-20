@@ -1,7 +1,7 @@
 # Anemo
 
-A chat client for **Matrix** and **XMPP**, in one window, on Linux, Windows,
-Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
+A chat client for **Matrix** and **XMPP**, in one window, on Linux, macOS,
+Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
 [gpui-base](https://crates.io/crates/gpui-base) and
 [gpui-mobile](https://github.com/itsbalamurali/gpui-mobile).
 
@@ -191,7 +191,8 @@ Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     push too: closing Anemo leaves the session
     on the server, still in its rooms, and the next run resumes it.
 - Sessions persist. Passwords, tokens and store keys go in the OS keyring:
-  Secret Service on Linux, Credential Manager on Windows. On Android they are
+  Secret Service on Linux, Keychain on macOS and Credential Manager on
+  Windows. On Android they are
   encrypted with a key held in the Android Keystore. In the browser they
   are kept in the site's storage, as other web clients keep theirs (see
   Known limitations).
@@ -239,6 +240,23 @@ after its app id, `im.anemo.Anemo`, so without one the window shows a
 generic icon. `scripts/install-linux.sh` installs the entry and icons into
 `~/.local/share`; with `--bin` it also installs `anemo` into `~/.local/bin`.
 X11 shows the icon the window sets either way.
+
+### macOS
+
+Install the Xcode Command Line Tools (`xcode-select --install`), then build
+and open the app bundle. With Homebrew, run
+
+```sh
+brew install cmake pkgconf
+scripts/build-macos.sh
+open target/release/Anemo.app
+```
+
+The script builds for the host Mac and signs the app locally with an ad hoc
+signature. For a development build, use `scripts/build-macos.sh --debug`
+and open `target/debug/Anemo.app`. Launch the bundle so macOS can identify
+Anemo for notifications and microphone access. Closing the window quits
+Anemo. Press Command-H to hide it and keep receiving messages.
 
 ### Windows
 
@@ -361,6 +379,7 @@ host-meta, and for uploads with `custom_headers` under `mod_http_upload`
 
 - Data lives in the platform data directory:
   - Linux: `~/.local/share/anemo`
+  - macOS: `~/Library/Application Support/anemo`
   - Windows: `%APPDATA%\anemo`
   - Android: app-private storage
   - Browser: the site's IndexedDB (`anemo-files` for Anemo's own
@@ -414,7 +433,7 @@ crates/
   anemo-matrix/   Matrix backend (matrix-sdk + matrix-sdk-ui)
   anemo-xmpp/     XMPP backend (tokio-xmpp + xmpp-parsers)
   anemo-ui/       GPUI views and app state; `--features demo` adds sample data
-  anemo-desktop/  the `anemo` binary for Linux and Windows
+  anemo-desktop/  the `anemo` binary for Linux, macOS and Windows
   anemo-android/  the Android cdylib (android_main)
   anemo-web/      the browser build (wasm32-unknown-unknown) and its index.html
 android/            Gradle project that packages the APK

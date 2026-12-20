@@ -10,13 +10,14 @@
          xmlns:schema="https://schema.org/">
   <Project>
     <name>Anemo</name>
-    <shortdesc xml:lang="en">A Matrix and XMPP chat client for Linux, Windows and Android</shortdesc>
+    <shortdesc xml:lang="en">A Matrix and XMPP chat client for Linux, macOS, Windows and Android</shortdesc>
     <description xml:lang="en">Anemo is a chat client that speaks both Matrix and XMPP, built in Rust with GPUI, gpui-base and gpui-mobile.</description>
     <license rdf:resource="https://www.gnu.org/licenses/agpl-3.0.html"/>
     <programming-language>Rust</programming-language>
     <category rdf:resource="https://linkmauve.fr/ns/xmpp-doap#category-client"/>
     <category rdf:resource="https://linkmauve.fr/ns/xmpp-doap#category-jabber"/>
     <os>Linux</os>
+    <os>macOS</os>
     <os>Windows</os>
     <os>Android</os>
 

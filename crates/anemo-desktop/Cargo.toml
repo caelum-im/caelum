@@ -1,6 +1,6 @@
 [package]
 name = "anemo-desktop"
-description = "Anemo for Linux and Windows"
+description = "Anemo for Linux, macOS and Windows"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -25,9 +25,16 @@ gpui.workspace = true
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 anemo-audio.workspace = true
-# The platform crate's default features include no Linux display backend: without
-# these the app starts headless and never opens a window. They are no-ops on Windows.
+gpui_platform.workspace = true
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+# Without a display backend GPUI starts headless and never opens a window.
 gpui_platform = { workspace = true, features = ["wayland", "x11"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# GPUI renders no text without font-kit. Compile Metal shaders at launch
+# so builds only need Command Line Tools.
+gpui_platform = { workspace = true, features = ["font-kit", "runtime_shaders"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Desktop notifications over D-Bus, with the zbus and async-io GPUI's Linux

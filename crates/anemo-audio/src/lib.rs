@@ -1,4 +1,4 @@
-//! Audio playback and voice recording for Anemo on Linux and Windows:
+//! Audio playback and voice recording for Anemo on Linux, macOS and Windows:
 //! rodio for the sound devices and the formats it decodes, libopus for Ogg
 //! Opus, which voice messages use. Android plays and records through its
 //! own media APIs instead.
