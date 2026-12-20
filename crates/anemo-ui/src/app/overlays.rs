@@ -19,6 +19,15 @@ use crate::widgets::{MenuItem, avatar_or_image, menu};
 /// The most matches the quick switcher lists.
 const SWITCHER_MATCHES: usize = 8;
 
+/// A message the switcher picks a conversation to forward to: another
+/// one of the same account, as only it can send there.
+#[derive(Clone)]
+pub(super) struct Forwarding {
+    account: AccountId,
+    conversation: ConversationId,
+    message_id: String,
+}
+
 /// A conversation the quick switcher offers.
 #[derive(Clone)]
 struct Match {
@@ -476,17 +485,46 @@ impl AnemoApp {
     pub(super) fn open_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
         self.emoji = None;
+        self.forwarding = None;
         self.switcher = true;
         self.switcher_ix = 0;
         self.switcher_input.update(cx, |input, cx| {
             input.set_value("", window, cx);
+            input.set_placeholder("Go to a conversation", window, cx);
             input.focus(window, cx);
         });
         cx.notify();
     }
 
+    /// Opens the switcher to choose where to forward a message of the open
+    /// conversation.
+    pub(super) fn start_forward(
+        &mut self,
+        message_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let chat = self.chat.read(cx);
+        let (Some(account), Some(conversation)) = (
+            chat.active_account.clone(),
+            chat.active_conversation.clone(),
+        ) else {
+            return;
+        };
+        self.open_switcher(window, cx);
+        self.switcher_input.update(cx, |input, cx| {
+            input.set_placeholder("Choose a conversation", window, cx);
+        });
+        self.forwarding = Some(Forwarding {
+            account,
+            conversation,
+            message_id,
+        });
+    }
+
     pub(super) fn close_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.switcher = false;
+        self.forwarding = None;
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -497,8 +535,17 @@ impl AnemoApp {
         let query = self.switcher_input.read(cx).value().trim().to_lowercase();
         let chat = self.chat.read(cx);
         let mut found: Vec<(u8, i64, Match)> = Vec::new();
+        let forwarding = self.forwarding.as_ref();
         for account in chat.signed_in() {
+            if forwarding.is_some_and(|f| f.account != account.id) {
+                continue;
+            }
             for c in account.conversations.items() {
+                // A message goes to a conversation the user is in, other
+                // than its own.
+                if forwarding.is_some_and(|f| f.conversation == c.id || c.pending()) {
+                    continue;
+                }
                 let name = c.name.to_lowercase();
                 let rank = if query.is_empty() {
                     u8::from(c.unread == 0)
@@ -536,6 +583,15 @@ impl AnemoApp {
 
     fn switcher_open(&mut self, m: &Match, window: &mut Window, cx: &mut Context<Self>) {
         self.switcher = false;
+        if let Some(forwarding) = self.forwarding.take()
+            && let Some(account) = self.chat.read(cx).account(&forwarding.account)
+        {
+            account.send(anemo_core::BackendCommand::Forward {
+                conversation: forwarding.conversation,
+                message_id: forwarding.message_id,
+                to: m.conversation.clone(),
+            });
+        }
         if self.chat.read(cx).active_account.as_ref() != Some(&m.account) {
             self.clear_conversation_ui();
             let account = m.account.clone();
@@ -576,9 +632,10 @@ impl AnemoApp {
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
         let closing = !self.switcher;
+        let forwarding = self.forwarding.is_some();
         let matches = self.switcher_matches(cx);
         let chosen = self.switcher_ix.min(matches.len().saturating_sub(1));
-        let several_accounts = self.chat.read(cx).signed_in().nth(1).is_some();
+        let several_accounts = !forwarding && self.chat.read(cx).signed_in().nth(1).is_some();
         let focused = self
             .switcher_input
             .read(cx)
@@ -666,9 +723,24 @@ impl AnemoApp {
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.switcher_key(event, window, cx)
             }))
+            .when(forwarding, |d| {
+                d.child(
+                    div()
+                        .px_2()
+                        .pt_1()
+                        .t_small()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.foreground)
+                        .child("Forward to"),
+                )
+            })
             .child(
                 gpui_base::InputBase::new("switcher-field")
-                    .accessibility_label("Go to a conversation")
+                    .accessibility_label(if forwarding {
+                        "Forward to a conversation"
+                    } else {
+                        "Go to a conversation"
+                    })
                     .focused(focused)
                     .flex()
                     .items_center()
@@ -682,7 +754,15 @@ impl AnemoApp {
                     .t_body()
                     .text_color(palette.foreground)
                     .styles(move |s| s.focused(move |f| f.border_color(ring)))
-                    .child(icon(Icon::Search, 16., palette.muted_foreground))
+                    .child(icon(
+                        if forwarding {
+                            Icon::Forward
+                        } else {
+                            Icon::Search
+                        },
+                        16.,
+                        palette.muted_foreground,
+                    ))
                     .child(
                         div()
                             .flex_1()
@@ -713,7 +793,11 @@ impl AnemoApp {
                     .t_meta()
                     .text_color(palette.muted_foreground)
                     .child("↑↓ to choose")
-                    .child("Enter to open")
+                    .child(if forwarding {
+                        "Enter to forward there"
+                    } else {
+                        "Enter to open"
+                    })
                     .child("Esc to close"),
             );
         Some(

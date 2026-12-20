@@ -1,7 +1,7 @@
 //! Recovery, device verification, history, reactions, replies, threads,
 //! typing, read receipts, invitations, requests to join, direct chats, room
-//! list previews, files and their thumbnails and notifications against a
-//! real homeserver.
+//! list previews, files and their thumbnails, forwarding and notifications
+//! against a real homeserver.
 //!
 //! These tests need a homeserver with open registration, so they are ignored
 //! by default. Run them against one with
@@ -1364,6 +1364,107 @@ async fn send_and_fetch_files() {
         (Some(800u32.into()), Some(600u32.into()))
     );
     assert_eq!(thumbnail.mimetype.as_deref(), Some("image/jpeg"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ANEMO_TEST_HOMESERVER"]
+async fn forwarding_messages() {
+    let hs = homeserver();
+    let me = unique("me");
+    register(&hs, &me).await;
+    let anemo = Anemo::sign_in(&hs, &me);
+    let mut rooms = Vec::new();
+    for name in ["From here", "To there"] {
+        anemo.handle.send(BackendCommand::CreateRoom {
+            name: name.into(),
+            private: true,
+            invite: vec![],
+        });
+        rooms.push(
+            anemo
+                .expect("a new room", |e| match e {
+                    BackendEvent::ConversationReady(id) => Some(id.clone()),
+                    _ => None,
+                })
+                .await,
+        );
+    }
+    let (from, to) = (rooms[0].clone(), rooms[1].clone());
+    anemo
+        .handle
+        .send(BackendCommand::OpenConversation(from.clone()));
+    anemo.handle.send(BackendCommand::SendText {
+        conversation: from.clone(),
+        body: "**Seeds** are in".into(),
+        reply_to: None,
+        mentions: vec![],
+        thread: None,
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let notes = dir.path().join("notes.txt");
+    std::fs::write(&notes, "hello file").unwrap();
+    anemo.handle.send(BackendCommand::SendFile {
+        conversation: from.clone(),
+        path: notes.clone(),
+        thread: None,
+    });
+    let (text, file) = expect_timeline(&anemo, "both sent", &from, |messages| {
+        let sent = |m: &&Message| m.state == MessageState::Sent;
+        Some((
+            messages
+                .iter()
+                .filter(sent)
+                .find(|m| m.body == "**Seeds** are in")?
+                .clone(),
+            messages
+                .iter()
+                .filter(sent)
+                .find(|m| m.attachment.as_ref().is_some_and(|a| a.name == "notes.txt"))?
+                .clone(),
+        ))
+    })
+    .await;
+    for message in [&text, &file] {
+        anemo.handle.send(BackendCommand::Forward {
+            conversation: from.clone(),
+            message_id: message.id.clone(),
+            to: to.clone(),
+        });
+    }
+    anemo
+        .handle
+        .send(BackendCommand::OpenConversation(to.clone()));
+    let copy = expect_timeline(&anemo, "both forwarded", &to, |messages| {
+        let sent = |m: &&Message| m.own && m.state == MessageState::Sent && m.encrypted;
+        messages
+            .iter()
+            .filter(sent)
+            .find(|m| m.body == "**Seeds** are in")?;
+        Some(
+            messages
+                .iter()
+                .filter(sent)
+                .find(|m| m.attachment.as_ref().is_some_and(|a| a.name == "notes.txt"))?
+                .clone(),
+        )
+    })
+    .await;
+    anemo.handle.send(BackendCommand::FetchMedia {
+        conversation: to.clone(),
+        message_id: copy.id.clone(),
+        thumbnail: false,
+    });
+    let bytes = anemo
+        .expect("the forwarded file", |e| match e {
+            BackendEvent::Media {
+                message_id, result, ..
+            } if *message_id == copy.id => Some(result.clone()),
+            _ => None,
+        })
+        .await
+        .expect("download");
+    assert_eq!(bytes.as_slice(), b"hello file");
+    anemo.stop().await;
 }
 
 const PNG: &[u8] = &[

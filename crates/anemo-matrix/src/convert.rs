@@ -482,6 +482,23 @@ fn send_state(event: &EventTimelineItem) -> MessageState {
 
 type Content = (MessageKind, String, bool, Option<Attachment>);
 
+/// What a copy of a message sends: its latest text, or its file, which
+/// keeps pointing at the same media (and, in encrypted rooms, carries the
+/// key to it). Only messages have one; stickers, polls and the like do
+/// not.
+pub fn forwardable(content: &TimelineItemContent) -> Option<MessageType> {
+    let TimelineItemContent::MsgLike(msg_like) = content else {
+        return None;
+    };
+    match &msg_like.kind {
+        MsgLikeKind::Message(message) => match message.msgtype() {
+            MessageType::VerificationRequest(_) => None,
+            other => Some(other.clone()),
+        },
+        _ => None,
+    }
+}
+
 fn content(content: &TimelineItemContent) -> Option<Content> {
     let TimelineItemContent::MsgLike(msg_like) = content else {
         return None;

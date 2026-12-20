@@ -378,6 +378,14 @@ pub enum BackendCommand {
         conversation: ConversationId,
         message_id: String,
     },
+    /// Send a copy of a message, its text or its attachment, to another
+    /// conversation of the same account. It goes as the user's own new
+    /// message, without the reply, thread or mentions of the original.
+    Forward {
+        conversation: ConversationId,
+        message_id: String,
+        to: ConversationId,
+    },
     /// Tell the conversation the user started or stopped typing.
     SetTyping {
         conversation: ConversationId,

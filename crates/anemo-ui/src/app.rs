@@ -262,6 +262,9 @@ pub struct AnemoApp {
     switcher: bool,
     switcher_input: Entity<InputState>,
     switcher_ix: usize,
+    /// The switcher picks where to forward this message to, instead of a
+    /// conversation to open.
+    forwarding: Option<overlays::Forwarding>,
     /// The encryption panel asks to confirm turning encryption off.
     confirm_encryption_off: bool,
     /// The encryption panel lists every device.
@@ -760,6 +763,7 @@ impl AnemoApp {
             switcher: false,
             switcher_input,
             switcher_ix: 0,
+            forwarding: None,
             confirm_encryption_off: false,
             show_devices: false,
             all_members: false,
@@ -4768,6 +4772,28 @@ impl AnemoApp {
                     palette,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| this.save(&message, cx))),
+            );
+        }
+        // A copy of a sent message, text or file, to another conversation.
+        let forwardable = matches!(
+            message.kind,
+            MessageKind::Text | MessageKind::Notice | MessageKind::Emote
+        ) && message.poll.is_none()
+            && !message.attachment.as_ref().is_some_and(|a| a.sticker)
+            && (message.attachment.is_some() || !message.body.trim().is_empty())
+            && !matches!(message.state, MessageState::Sending | MessageState::Failed);
+        if forwardable {
+            let id = message.id.clone();
+            row = row.child(
+                action_chip(
+                    format!("forward-{}", message.id),
+                    "Forward",
+                    Some(icon(Icon::Forward, 14., palette.foreground)),
+                    palette,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.start_forward(id.clone(), window, cx)
+                })),
             );
         }
         let editable = matches!(message.kind, MessageKind::Text | MessageKind::Emote)

@@ -33,6 +33,8 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
   with their picture and name; the time of the others shows on hover.
 - Text you write and do not send stays with its conversation, or thread,
   as a draft, also across restarts.
+- **Forward** a message, its text or its file, to another conversation of
+  the same account from the message's actions.
 - Search the open conversation from the magnifier in its header, and tap
   a result to see it in the timeline when it is loaded.
 - An emoji picker, by group or searched by name: the smiley after a
@@ -479,7 +481,8 @@ cargo run -p anemo-ui --features demo --example screenshots -- docs/screenshots
 ### Live XMPP tests
 
 `crates/anemo-xmpp/tests/xmpp_live.rs` runs against a real server: contact
-requests, presence after a reconnect, private group chats (invitations,
+requests, presence after a reconnect, forwarding messages and files,
+private group chats (invitations,
 bookmarks across devices, leaving, encrypted messages and their archive),
 creating and managing rooms and contacts (configuration, topic, renaming,
 pictures, invitations, removing a contact), moderating a room (ranks,

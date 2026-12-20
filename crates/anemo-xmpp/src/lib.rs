@@ -42,7 +42,7 @@ use web_time::Instant;
 use anemo_core::media::PREVIEW_LIMIT;
 use anemo_core::{
     Attachment, BackendCommand, BackendContext, BackendEvent, ContactStatus, Conversation,
-    ConversationId, ConversationKind, LocalFile, Message, MessageState, NotifyLevel,
+    ConversationId, ConversationKind, LocalFile, Message, MessageKind, MessageState, NotifyLevel,
     Presence as Availability, Protocol, StartMode, StoredAccount, format_size, now_ms, secret_keys,
 };
 use anyhow::{Context as _, Result, anyhow};
@@ -188,6 +188,8 @@ enum Internal {
         id: String,
         error: String,
     },
+    /// A file to forward was downloaded to `path`: send it.
+    Forward { to: BareJid, path: PathBuf },
 }
 
 struct Session {
@@ -1502,6 +1504,7 @@ impl Session {
 
     async fn on_internal(&mut self, internal: Internal) -> Result<()> {
         match internal {
+            Internal::Forward { to, path } => self.send_file(to, path, None).await?,
             Internal::Uploaded {
                 conversation,
                 id,
@@ -1776,6 +1779,76 @@ impl Session {
                 }),
             }
         });
+    }
+
+    /// Sends a copy of a message to another conversation: its text again,
+    /// or its file uploaded again. A file is downloaded first (and
+    /// decrypted, if it came encrypted), so the copy is encrypted for the
+    /// conversation it goes to, and an encrypted file's key never goes out
+    /// where the original was not encrypted.
+    async fn forward(
+        &mut self,
+        from: ConversationId,
+        message_id: String,
+        to: BareJid,
+    ) -> Result<()> {
+        let jid = BareJid::new(&from.0)?;
+        let message = self
+            .timelines
+            .get(&jid, &message_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("that message is no longer loaded"))?;
+        if matches!(
+            message.kind,
+            MessageKind::Redacted | MessageKind::Undecryptable | MessageKind::Unsupported
+        ) {
+            anyhow::bail!("that message cannot be forwarded");
+        }
+        let Some(attachment) = message.attachment else {
+            let body = match message.kind {
+                MessageKind::Emote => format!("/me {}", message.body),
+                _ => message.body,
+            };
+            return self.send_text(to, body, None).await;
+        };
+        let url = match self.media_source(&from, &message_id)? {
+            MediaSource::Local(path) => return self.send_file(to, path, None).await,
+            MediaSource::Url(url) => url,
+        };
+        // Kept with the account, as the copy's own upload is shown from it.
+        let name = std::path::Path::new(&attachment.name)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or("file")
+            .to_owned();
+        let dir = self
+            .ctx
+            .storage
+            .account_dir(&self.ctx.account)?
+            .join("forwarded")
+            .join(self.next_id("fwd"));
+        let http = self.http.clone();
+        let internal = self.internal_tx.clone();
+        let events = self.ctx.events.clone();
+        anemo_core::rt::spawn(async move {
+            let downloaded = async {
+                let bytes = media::download(&http, &url, None).await?;
+                let path = dir.join(&name);
+                anemo_core::fs::create_dir_all(&dir)?;
+                anemo_core::fs::write(&path, bytes)?;
+                anyhow::Ok(path)
+            };
+            match downloaded.await {
+                Ok(path) => {
+                    let _ = internal.send(Internal::Forward { to, path });
+                }
+                Err(e) => {
+                    events.error(format!("Could not forward {name}: {e:#}"));
+                }
+            }
+        });
+        Ok(())
     }
 
     fn media_source(&self, conversation: &ConversationId, message_id: &str) -> Result<MediaSource> {
@@ -2095,6 +2168,14 @@ impl Session {
                 message_id,
             } => {
                 self.delete_message(BareJid::new(&conversation.0)?, message_id)
+                    .await?
+            }
+            BackendCommand::Forward {
+                conversation,
+                message_id,
+                to,
+            } => {
+                self.forward(conversation, message_id, BareJid::new(&to.0)?)
                     .await?
             }
             BackendCommand::SetTyping {

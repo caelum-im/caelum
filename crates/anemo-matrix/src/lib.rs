@@ -1431,6 +1431,11 @@ impl Session {
                     .await
                     .into_anyhow()?;
             }
+            BackendCommand::Forward {
+                conversation,
+                message_id,
+                to,
+            } => Box::pin(self.forward(conversation, message_id, to)).await?,
             BackendCommand::DeleteMessage {
                 conversation,
                 message_id,
@@ -2406,6 +2411,31 @@ impl Session {
                 .await
                 .into_anyhow()?,
         ))
+    }
+
+    /// Sends a copy of a message to another room: its latest text, or its
+    /// file, as a new message of the user's.
+    async fn forward(
+        &mut self,
+        conversation: ConversationId,
+        message_id: String,
+        to: ConversationId,
+    ) -> Result<()> {
+        let (_, event) = self.find_message(&conversation, &message_id).await?;
+        let message = convert::forwardable(event.content())
+            .ok_or_else(|| anyhow!("that message cannot be forwarded"))?;
+        // A copy mentions nobody: the people it named were in the
+        // original's conversation.
+        let content = RoomMessageEventContentWithoutRelation::new(message)
+            .add_mentions(matrix_sdk::ruma::events::Mentions::new())
+            .with_relation(None);
+        let timeline = self.notified_timeline(&to, None).await?;
+        timeline
+            .send(content.into())
+            .await
+            .into_anyhow()
+            .context("forwarding the message")?;
+        Ok(())
     }
 
     /// A message of the room's timeline or of its open thread, with the

@@ -86,6 +86,7 @@ mod tests {
             Icon::Plus,
             Icon::QrCode,
             Icon::Reply,
+            Icon::Forward,
             Icon::Search,
             Icon::SearchX,
             Icon::Send,

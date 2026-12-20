@@ -664,6 +664,89 @@ async fn presence_after_a_reconnect() {
     alice.shutdown().await;
 }
 
+/// A message and a file someone sent go on to another contact as the
+/// user's own: the file downloaded, decrypted and uploaded again.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a test XMPP server; see the module docs"]
+async fn forwarding_messages() {
+    let server = server();
+    let alice_jid = server.register("alice").await;
+    let bob_jid = server.register("bob").await;
+    let carol_jid = server.register("carol").await;
+    server.befriend(&alice_jid, &bob_jid).await;
+    server.befriend(&alice_jid, &carol_jid).await;
+    let alice = Anemo::sign_in(&server, &alice_jid);
+    let bob = Anemo::sign_in(&server, &bob_jid);
+    let carol = Anemo::sign_in(&server, &carol_jid);
+    for session in [&alice, &bob, &carol] {
+        session.online().await;
+    }
+    alice.open(&bob_jid);
+
+    bob.say(&alice_jid, "the beans are up");
+    let text = alice
+        .message("Bob's message", &bob_jid, |m| {
+            !m.own && m.body == "the beans are up"
+        })
+        .await;
+    let file = bob.dir.path().join("plan.txt");
+    let contents = b"row 1: beans\n".repeat(50);
+    std::fs::write(&file, &contents).unwrap();
+    bob.send(BackendCommand::SendFile {
+        conversation: conversation(&alice_jid),
+        path: file,
+        thread: None,
+    });
+    let shared = alice
+        .message("Bob's file", &bob_jid, |m| {
+            !m.own
+                && m.attachment
+                    .as_ref()
+                    .is_some_and(|a| a.name.ends_with(".txt"))
+        })
+        .await;
+
+    for message in [&text, &shared] {
+        alice.send(BackendCommand::Forward {
+            conversation: conversation(&bob_jid),
+            message_id: message.id.clone(),
+            to: conversation(&carol_jid),
+        });
+    }
+    carol
+        .message("the forwarded text", &alice_jid, |m| {
+            !m.own && m.body == "the beans are up"
+        })
+        .await;
+    let copy = carol
+        .message("the forwarded file", &alice_jid, |m| {
+            !m.own
+                && m.attachment
+                    .as_ref()
+                    .is_some_and(|a| a.name.ends_with(".txt"))
+        })
+        .await;
+    carol.send(BackendCommand::FetchMedia {
+        conversation: conversation(&alice_jid),
+        message_id: copy.id.clone(),
+        thumbnail: false,
+    });
+    let bytes = carol
+        .expect("the forwarded file's contents", |e| match e {
+            BackendEvent::Media {
+                message_id, result, ..
+            } if *message_id == copy.id => Some(result.clone()),
+            _ => None,
+        })
+        .await
+        .expect("download");
+    assert_eq!(*bytes, contents);
+
+    for session in [alice, bob, carol] {
+        session.shutdown().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a test XMPP server; see the module docs"]
 async fn omemo_between_anemo_users() {
