@@ -519,6 +519,11 @@ pub enum BackendCommand {
     Logout,
     /// Stop the task but keep the session for the next start.
     Shutdown,
+    /// The app came to the front, or went to the background (on desktop,
+    /// its window lost focus). Meanwhile the server may hold back what is
+    /// not urgent, such as presence and typing (XMPP Client State
+    /// Indication); messages still come at once.
+    SetInForeground(bool),
     /// Have the server wake this device through this UnifiedPush endpoint
     /// when something notifies, or stop with `None`.
     SetPush(Option<PushEndpoint>),

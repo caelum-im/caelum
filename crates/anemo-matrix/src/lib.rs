@@ -1830,6 +1830,9 @@ impl Session {
             | BackendCommand::AnswerContactRequest { .. }
             | BackendCommand::RemoveContact(_)
             | BackendCommand::SetNickname { .. } => {}
+            // Sliding sync has nothing to hold back: the app syncs only
+            // while it runs, and push wakes it otherwise.
+            BackendCommand::SetInForeground(_) => {}
             BackendCommand::Logout
             | BackendCommand::Shutdown
             | BackendCommand::DeleteAccount { .. } => unreachable!(),

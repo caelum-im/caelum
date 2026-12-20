@@ -483,7 +483,8 @@ cargo run -p anemo-ui --features demo --example screenshots -- docs/screenshots
 
 `crates/anemo-xmpp/tests/xmpp_live.rs` runs against a real server: contact
 requests, presence after a reconnect, setting the availability and a status
-message, forwarding messages and files, private group chats (invitations,
+message, the server holding back typing while the app is in the background,
+forwarding messages and files, private group chats (invitations,
 bookmarks across devices, leaving, encrypted messages and their archive),
 creating and managing rooms and contacts (configuration, topic, renaming,
 pictures, invitations, removing a contact), moderating a room (ranks,

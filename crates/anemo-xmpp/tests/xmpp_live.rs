@@ -747,6 +747,73 @@ async fn forwarding_messages() {
     }
 }
 
+/// In the background the server holds back typing and presence (XEP-0352)
+/// but not messages, and hands over what it held once the app is back (or a
+/// message comes, which it keeps in order).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a test XMPP server; see the module docs"]
+async fn the_server_holds_back_chatter_in_the_background() {
+    let server = server();
+    let alice_jid = server.register("alice").await;
+    let bob_jid = server.register("bob").await;
+    server.befriend(&alice_jid, &bob_jid).await;
+    let alice = Anemo::sign_in(&server, &alice_jid);
+    let bob = Anemo::sign_in(&server, &bob_jid);
+    alice.online().await;
+    bob.online().await;
+    alice
+        .contact("Bob online", &bob_jid, |c| {
+            c.presence == Some(Presence::Online)
+        })
+        .await;
+
+    alice.send(BackendCommand::SetInForeground(false));
+    // Wait until the server has it: a ping through the same stream.
+    alice.send(BackendCommand::SetPresence(anemo_core::OwnPresence {
+        presence: Presence::Online,
+        status: None,
+    }));
+    bob.contact("Alice still online", &alice_jid, |c| {
+        c.presence == Some(Presence::Online)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // Bob's typing waits for Alice to come back.
+    bob.send(BackendCommand::SetTyping {
+        conversation: conversation(&alice_jid),
+        typing: true,
+    });
+    let quiet = tokio::time::timeout(
+        Duration::from_secs(2),
+        alice.expect("held back", |e| match e {
+            BackendEvent::Typing { users, .. } if !users.is_empty() => Some(()),
+            _ => None,
+        }),
+    )
+    .await;
+    assert!(quiet.is_err(), "Bob's typing came while Alice was away");
+    alice.send(BackendCommand::SetInForeground(true));
+    alice
+        .expect("Bob's typing, once back", |e| match e {
+            BackendEvent::Typing { users, .. } if !users.is_empty() => Some(()),
+            _ => None,
+        })
+        .await;
+
+    // Messages come at once in the background too.
+    alice.send(BackendCommand::SetInForeground(false));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    bob.say(&alice_jid, "are you there?");
+    alice
+        .message("Bob's message", &bob_jid, |m| m.body == "are you there?")
+        .await;
+
+    for session in [alice, bob] {
+        session.shutdown().await;
+    }
+}
+
 /// The user's availability and status message reach their contacts, and
 /// stay chosen in the next run.
 #[tokio::test(flavor = "multi_thread")]

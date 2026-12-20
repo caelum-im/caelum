@@ -310,9 +310,9 @@
     <implements>
       <xmpp:SupportedXep>
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0352.html"/>
-        <xmpp:status>partial</xmpp:status>
+        <xmpp:status>complete</xmpp:status>
         <xmpp:since>0.1.0</xmpp:since>
-        <xmpp:note xml:lang="en">Inactive while the stream is left to the server and in runs a push woke</xmpp:note>
+        <xmpp:note xml:lang="en">Inactive while the app is in the background or its window unfocused, while the stream is left to the server, and in runs a push woke</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>

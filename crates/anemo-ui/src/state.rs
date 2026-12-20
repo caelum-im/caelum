@@ -574,6 +574,9 @@ impl ChatState {
             Protocol::Matrix => self.runtime.spawn(anemo_matrix::run(ctx)),
             Protocol::Xmpp => self.runtime.spawn(anemo_xmpp::run(ctx)),
         };
+        if !self.window_active {
+            handle.send(BackendCommand::SetInForeground(false));
+        }
         self.accounts.push(Account {
             id,
             protocol,
@@ -1642,6 +1645,9 @@ impl ChatState {
             return;
         }
         self.window_active = active;
+        for account in &self.accounts {
+            account.send(BackendCommand::SetInForeground(active));
+        }
         if let (Some(account), Some(conversation)) = (
             self.active_account.clone(),
             self.active_conversation.clone(),

@@ -247,6 +247,9 @@ struct Session {
     statuses: HashMap<BareJid, HashMap<String, String>>,
     /// The availability and status message the user chose.
     own_presence: anemo_core::OwnPresence,
+    /// The app is in the background, so the server may hold back presence
+    /// and chat states (XEP-0352).
+    in_background: bool,
     /// Who is typing in each conversation, and since when.
     typing: HashMap<BareJid, Vec<(String, Instant)>>,
     /// The id of the latest markable message per conversation that has not
@@ -356,6 +359,7 @@ impl Session {
                 presence: Availability::Online,
                 status: None,
             },
+            in_background: false,
             typing: HashMap::new(),
             unmarked: HashMap::new(),
             sent_states: HashMap::new(),
@@ -583,6 +587,8 @@ impl Session {
         let (client, attempts) =
             connect(&self.own, &resource, &self.server, &self.password, saved)?;
         let old = std::mem::replace(&mut self.client, client);
+        self.client
+            .set_inactive(self.in_background || self.push.woken);
         self.attempts = attempts;
         self.attempts_since_online = 0;
         self.last_attempt_failed = false;
@@ -2427,6 +2433,12 @@ impl Session {
                 user,
                 level,
             } => self.set_rank(conversation, user, level).await?,
+            BackendCommand::SetInForeground(foreground) => {
+                self.in_background = !foreground;
+                // The tokio-xmpp stream tells the server again on every new
+                // stream, where the server supports it.
+                self.client.set_inactive(!foreground);
+            }
             BackendCommand::Pushed(_) => {
                 self.push.woken = true;
                 // Run for a push: what is not urgent may wait.
