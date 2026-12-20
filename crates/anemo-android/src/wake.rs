@@ -7,15 +7,15 @@
 //! time, so when the activity opens meanwhile, the background run stops
 //! before the UI starts its accounts.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anemo_core::{
-    AccountHandle, AccountId, BackendCommand, BackendEvent, BackendTask, Protocol, PushEndpoint,
-    Runtime, StartMode, Storage, account_channels,
+    AccountHandle, AccountId, BackendCommand, BackendEvent, BackendTask, Conversation,
+    ConversationId, Protocol, PushEndpoint, Runtime, StartMode, Storage, account_channels,
 };
 use anemo_ui::NotificationAction;
 
@@ -52,6 +52,8 @@ struct Background {
     accounts: HashMap<AccountId, (AccountHandle, BackendTask)>,
     until: Arc<Mutex<Instant>>,
     stop: async_channel::Sender<()>,
+    /// The Matrix accounts running, whose room counts say what was read.
+    matrix: Arc<Mutex<HashSet<AccountId>>>,
 }
 
 impl Background {
@@ -74,6 +76,12 @@ impl Background {
                 self.events.clone(),
                 self.storage.clone(),
             );
+            if stored.protocol == Protocol::Matrix {
+                self.matrix
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(id.clone());
+            }
             let task = match stored.protocol {
                 Protocol::Matrix => self.runtime.spawn(anemo_matrix::run(ctx)),
                 Protocol::Xmpp => self.runtime.spawn(anemo_xmpp::run(ctx)),
@@ -199,11 +207,13 @@ fn start(files_dir: PathBuf) -> anyhow::Result<(Background, JoinHandle<()>)> {
     let (events, received) = async_channel::unbounded();
     let (stop, stopped) = async_channel::bounded(1);
     let until = Arc::new(Mutex::new(Instant::now() + LINGER));
+    let matrix = Arc::new(Mutex::new(HashSet::new()));
     let handle = runtime.handle();
     let thread_until = until.clone();
+    let thread_matrix = matrix.clone();
     let thread = std::thread::Builder::new()
         .name("anemo-wake".into())
-        .spawn(move || run(handle, received, stopped, thread_until))?;
+        .spawn(move || run(handle, received, stopped, thread_until, thread_matrix))?;
     Ok((
         Background {
             storage,
@@ -212,6 +222,7 @@ fn start(files_dir: PathBuf) -> anyhow::Result<(Background, JoinHandle<()>)> {
             accounts: HashMap::new(),
             until,
             stop,
+            matrix,
         },
         thread,
     ))
@@ -224,7 +235,15 @@ fn run(
     events: async_channel::Receiver<(AccountId, BackendEvent)>,
     stop: async_channel::Receiver<()>,
     until: Arc<Mutex<Instant>>,
+    matrix: Arc<Mutex<HashSet<AccountId>>>,
 ) {
+    let mut rooms: HashMap<AccountId, HashMap<ConversationId, Conversation>> = HashMap::new();
+    let is_matrix = |account: &AccountId| {
+        matrix
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(account)
+    };
     let left = || {
         until
             .lock()
@@ -254,6 +273,17 @@ fn run(
                         Ok((account, BackendEvent::PushKey(key))) => {
                             crate::android::set_push_key(&account.0, key.as_deref());
                         }
+                        // Rooms read elsewhere since: the server pushed
+                        // the new unread count, and the sync brings it.
+                        Ok((account, BackendEvent::ConversationsReset(list))) if is_matrix(&account) => {
+                            let known = rooms.entry(account.clone()).or_default();
+                            for room in list {
+                                dismiss_read(&account, known, room);
+                            }
+                        }
+                        Ok((account, BackendEvent::ConversationUpserted(room))) if is_matrix(&account) => {
+                            dismiss_read(&account, rooms.entry(account.clone()).or_default(), room);
+                        }
                         Ok(_) => {}
                         Err(_) => return true,
                     },
@@ -278,6 +308,23 @@ fn run(
             crate::android::keep_alive(false);
         }
     }
+}
+
+/// Takes away the notifications of what was read in `room` since the
+/// background run last heard of it. Only changes count: the first state of a
+/// room may be the one stored when Anemo last ran.
+fn dismiss_read(
+    account: &AccountId,
+    known: &mut HashMap<ConversationId, Conversation>,
+    room: Conversation,
+) {
+    if let Some(old) = known.get(&room.id) {
+        for thread in anemo_ui::read_between(old, &room) {
+            let tag = anemo_ui::notification_tag(account, &room.id, thread.as_deref());
+            crate::android::dismiss_notification(&tag);
+        }
+    }
+    known.insert(room.id.clone(), room);
 }
 
 /// The UI is starting: stops a background run, and keeps pushes from

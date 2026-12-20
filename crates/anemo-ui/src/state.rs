@@ -2544,15 +2544,8 @@ fn read_since(
         let Some(old) = account.conversations.get(&c.id) else {
             continue;
         };
-        if c.unread == c.thread_unread.values().sum::<u64>()
-            && old.unread > old.thread_unread.values().sum::<u64>()
-        {
-            read.push((c.id.clone(), None));
-        }
-        for root in old.thread_unread.keys() {
-            if !c.thread_unread.contains_key(root) {
-                read.push((c.id.clone(), Some(root.clone())));
-            }
+        for thread in crate::read_between(old, c) {
+            read.push((c.id.clone(), thread));
         }
     }
     read

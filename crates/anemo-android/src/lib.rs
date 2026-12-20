@@ -312,15 +312,19 @@ mod android {
         }
 
         fn dismiss(&self, tag: &str, _: &mut App) {
-            let result = call_static(
-                "im.anemo.app.Notifications",
-                ::jni::jni_str!("dismiss"),
-                ::jni::jni_sig!("(Ljava/lang/String;)V"),
-                &[tag],
-            );
-            if let Err(e) = result {
-                log::warn!("removing a notification: {e}");
-            }
+            dismiss_notification(tag);
+        }
+    }
+
+    pub(crate) fn dismiss_notification(tag: &str) {
+        let result = call_static(
+            "im.anemo.app.Notifications",
+            ::jni::jni_str!("dismiss"),
+            ::jni::jni_sig!("(Ljava/lang/String;)V"),
+            &[tag],
+        );
+        if let Err(e) = result {
+            log::warn!("removing a notification: {e}");
         }
     }
 

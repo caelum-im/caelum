@@ -28,12 +28,18 @@ public class PushReceiver extends PushService {
         if (matrix != null) {
             // The Matrix server also pushes when the unread count changes,
             // as when the user reads elsewhere: then there is no event to
-            // fetch, and at 0 nothing left to notify about.
+            // fetch, and at 0 nothing left to notify about. Above 0, the
+            // account wakes to learn which rooms were read, if it shows
+            // notifications that may be for them.
             JSONObject counts = matrix.optJSONObject("counts");
             if (counts != null && counts.optInt("unread", -1) == 0) {
                 Notifications.dismissAccount(this, account);
             }
-            if (matrix.optString("event_id").isEmpty()) return;
+            if (matrix.optString("event_id").isEmpty()
+                    && (counts == null || counts.optInt("unread", 0) == 0
+                        || !Notifications.showsAccount(this, account))) {
+                return;
+            }
         }
         if (AnemoActivity.current() != null) return;
         ConnectionService.wake(this, account, content);

@@ -163,6 +163,17 @@ public final class Notifications {
         cancel(context, tag);
     }
 
+    /** Whether a message notification of the account is showing. */
+    static boolean showsAccount(Context context, String account) {
+        String prefix = account + "\n";
+        for (StatusBarNotification shown :
+                context.getSystemService(NotificationManager.class).getActiveNotifications()) {
+            String tag = shown.getTag();
+            if (shown.getId() == MESSAGE_ID && tag != null && tag.startsWith(prefix)) return true;
+        }
+        return false;
+    }
+
     /**
      * Removes every message notification of the account. Takes a context,
      * as pushes arrive without the app running.

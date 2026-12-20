@@ -132,6 +132,27 @@ pub fn notification_tag(
     tag
 }
 
+/// What of a conversation was read between two of its states, whose
+/// notifications can go: `None` for its own timeline, the root of each
+/// thread read. Reading one thread elsewhere can leave the rest unread.
+pub fn read_between(
+    old: &anemo_core::Conversation,
+    new: &anemo_core::Conversation,
+) -> Vec<Option<String>> {
+    let main_unread =
+        |c: &anemo_core::Conversation| c.unread > c.thread_unread.values().sum::<u64>();
+    let mut read = Vec::new();
+    if main_unread(old) && !main_unread(new) {
+        read.push(None);
+    }
+    for root in old.thread_unread.keys() {
+        if !new.thread_unread.contains_key(root) {
+            read.push(Some(root.clone()));
+        }
+    }
+    read
+}
+
 pub fn parse_notification_tag(tag: &str) -> Option<(AccountId, ConversationId, Option<String>)> {
     let mut fields = tag.splitn(3, '\n');
     let account = AccountId(fields.next()?.to_owned());
