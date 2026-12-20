@@ -26,6 +26,7 @@ mod notify;
 mod omemo;
 mod parse;
 mod pm;
+mod presence;
 mod preview;
 mod push;
 mod search;
@@ -51,7 +52,6 @@ use tokio::sync::mpsc;
 use tokio_xmpp::jid::{BareJid, FullJid, Jid};
 use tokio_xmpp::minidom::Element;
 use tokio_xmpp::minidom::rxml::xml_ncname;
-use tokio_xmpp::parsers::caps::{self, Caps};
 use tokio_xmpp::parsers::carbons;
 use tokio_xmpp::parsers::chatstates::ChatState;
 use tokio_xmpp::parsers::data_forms::{DataForm, DataFormType, Field};
@@ -59,7 +59,6 @@ use tokio_xmpp::parsers::disco::{
     DiscoInfoQuery, DiscoInfoResult, DiscoItemsQuery, DiscoItemsResult, Identity,
 };
 use tokio_xmpp::parsers::displayed_markers::{Displayed, Markable};
-use tokio_xmpp::parsers::hashes::Algo;
 use tokio_xmpp::parsers::http_upload::{SlotRequest, SlotResult};
 use tokio_xmpp::parsers::iq::Iq;
 use tokio_xmpp::parsers::mam;
@@ -244,6 +243,10 @@ struct Session {
     requests: HashSet<BareJid>,
     /// The available resources of each contact, with their availability.
     resources: HashMap<BareJid, HashMap<String, Availability>>,
+    /// The status messages of contacts' resources that give one.
+    statuses: HashMap<BareJid, HashMap<String, String>>,
+    /// The availability and status message the user chose.
+    own_presence: anemo_core::OwnPresence,
     /// Who is typing in each conversation, and since when.
     typing: HashMap<BareJid, Vec<(String, Instant)>>,
     /// The id of the latest markable message per conversation that has not
@@ -348,6 +351,11 @@ impl Session {
             asking: HashSet::new(),
             requests: HashSet::new(),
             resources: HashMap::new(),
+            statuses: HashMap::new(),
+            own_presence: anemo_core::OwnPresence {
+                presence: Availability::Online,
+                status: None,
+            },
             typing: HashMap::new(),
             unmarked: HashMap::new(),
             sent_states: HashMap::new(),
@@ -370,6 +378,7 @@ impl Session {
 
     async fn run(mut self) {
         self.load_notify_levels();
+        self.load_own_presence();
         self.load_answers();
         self.load_rooms();
         self.load_avatars();
@@ -529,6 +538,7 @@ impl Session {
         }
         self.answers.roster_ready = false;
         self.resources.clear();
+        self.statuses.clear();
         let contacts: Vec<BareJid> = self.roster.keys().cloned().collect();
         for jid in contacts {
             self.update_contact(&jid);
@@ -583,12 +593,7 @@ impl Session {
     /// Session setup after a fresh (not resumed) stream: presence, roster,
     /// carbons, and rejoining rooms.
     async fn on_new_stream(&mut self) -> Result<()> {
-        // Entity capabilities (XEP-0115), so the server pushes the PEP
-        // nodes we ask for with "+notify", such as OMEMO device lists.
-        let presence = match caps::hash_caps(&caps::compute_disco(&disco_info(None)), Algo::Sha_1) {
-            Ok(hash) => Presence::available().with_payload(Caps::new(CAPS_NODE, hash)),
-            Err(_) => Presence::available(),
-        };
+        let presence = self.own_available();
         self.send(presence.into()).await?;
         self.send(
             Iq::from_get(
@@ -1172,6 +1177,7 @@ impl Session {
         }
         let mut conversation = Conversation::new(jid.as_str(), name, ConversationKind::Direct);
         conversation.presence = self.availability(jid);
+        conversation.status = self.contact_status_text(jid);
         conversation.contact = Some(self.contact_status(jid));
         conversation.contact_request = self.requests.contains(jid);
         conversation.encrypted = self.encryption_enabled(jid);
@@ -1187,13 +1193,19 @@ impl Session {
             return;
         }
         let presence = self.availability(jid);
+        let status = self.contact_status_text(jid);
         let contact = Some(self.contact_status(jid));
         let request = self.requests.contains(jid);
         if let Some(entry) = self.roster.get_mut(jid)
-            && (entry.presence, entry.contact, entry.contact_request)
-                != (presence, contact, request)
+            && (
+                entry.presence,
+                &entry.status,
+                entry.contact,
+                entry.contact_request,
+            ) != (presence, &status, contact, request)
         {
             entry.presence = presence;
+            entry.status = status;
             entry.contact = contact;
             entry.contact_request = request;
             self.ctx
@@ -1939,15 +1951,25 @@ impl Session {
         }
         let resource = from.resource().map(|r| r.to_string());
         let resources = self.resources.entry(bare.clone()).or_default();
+        let statuses = self.statuses.entry(bare.clone()).or_default();
+        let status = presence::status_of(&presence);
         match (presence.type_, resource) {
             (PresenceType::None, Some(resource)) => {
-                resources.insert(resource, availability(presence.show.as_ref()));
+                resources.insert(resource.clone(), availability(presence.show.as_ref()));
+                match status {
+                    Some(status) => statuses.insert(resource, status),
+                    None => statuses.remove(&resource),
+                };
             }
             (PresenceType::Unavailable, Some(resource)) => {
                 resources.remove(&resource);
+                statuses.remove(&resource);
             }
             // Unavailable from the bare JID: every resource is gone.
-            (PresenceType::Unavailable, None) => resources.clear(),
+            (PresenceType::Unavailable, None) => {
+                resources.clear();
+                statuses.clear();
+            }
             // Subscription answers change the roster, which the server
             // pushes.
             _ => return Ok(()),
@@ -2366,8 +2388,8 @@ impl Session {
             | BackendCommand::ListSpaceRooms { .. } => {}
             // Matrix account and room management, which the UI offers only
             // for Matrix accounts.
+            BackendCommand::SetPresence(own) => self.set_presence(own).await?,
             BackendCommand::SetDisplayName(_)
-            | BackendCommand::SetPresence(_)
             | BackendCommand::ListDevices
             | BackendCommand::RenameDevice { .. }
             | BackendCommand::SignOutDevices { .. }

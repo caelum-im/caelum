@@ -647,7 +647,8 @@ impl Session {
         if let Some(password) = &room.password {
             muc = muc.with_password(password.clone());
         }
-        let presence = Presence::available().with_to(occupant).with_payload(muc);
+        let mut presence = Presence::available().with_to(occupant).with_payload(muc);
+        self.dress(&mut presence);
         self.send(presence.into()).await
     }
 
@@ -666,8 +667,9 @@ impl Session {
             .with_resource_str(&nick)
             .map_err(|_| anyhow!("“{nick}” cannot be a nickname"))?;
         room.renaming = Some(nick);
-        self.send(Presence::available().with_to(occupant).into())
-            .await
+        let mut presence = Presence::available().with_to(occupant);
+        self.dress(&mut presence);
+        self.send(presence.into()).await
     }
 
     /// Joins a room; `asked` opens it once joined.

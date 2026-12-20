@@ -747,6 +747,87 @@ async fn forwarding_messages() {
     }
 }
 
+/// The user's availability and status message reach their contacts, and
+/// stay chosen in the next run.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a test XMPP server; see the module docs"]
+async fn setting_availability_and_status() {
+    use anemo_core::OwnPresence;
+    let server = server();
+    let alice_jid = server.register("alice").await;
+    let bob_jid = server.register("bob").await;
+    server.befriend(&alice_jid, &bob_jid).await;
+    let alice = Anemo::sign_in(&server, &alice_jid);
+    let bob = Anemo::sign_in(&server, &bob_jid);
+    alice.online().await;
+    bob.online().await;
+    bob.contact("Alice online", &alice_jid, |c| {
+        c.presence == Some(Presence::Online) && c.status.is_none()
+    })
+    .await;
+
+    alice.send(BackendCommand::SetPresence(OwnPresence {
+        presence: Presence::Busy,
+        status: Some("  In a meeting ".into()),
+    }));
+    alice
+        .expect("Alice's own availability", |e| match e {
+            BackendEvent::OwnPresence(p)
+                if p.presence == Presence::Busy && p.status.as_deref() == Some("In a meeting") =>
+            {
+                Some(())
+            }
+            _ => None,
+        })
+        .await;
+    bob.contact("Alice busy", &alice_jid, |c| {
+        c.presence == Some(Presence::Busy) && c.status.as_deref() == Some("In a meeting")
+    })
+    .await;
+
+    // XMPP has no invisibility to offer.
+    alice.send(BackendCommand::SetPresence(OwnPresence {
+        presence: Presence::Offline,
+        status: None,
+    }));
+    alice.error("going invisible").await;
+
+    // Away, without a message.
+    alice.send(BackendCommand::SetPresence(OwnPresence {
+        presence: Presence::Away,
+        status: None,
+    }));
+    bob.contact("Alice away", &alice_jid, |c| {
+        c.presence == Some(Presence::Away) && c.status.is_none()
+    })
+    .await;
+
+    // The next run starts with what she chose, also on a new stream when
+    // the server no longer has the one she left it.
+    let (jid, id, dir) = alice.shutdown().await;
+    server.kick(&alice_jid).await;
+    bob.contact("Alice gone", &alice_jid, |c| {
+        c.presence == Some(Presence::Offline)
+    })
+    .await;
+    let alice = Anemo::start(&jid, id, StartMode::Restore, dir);
+    alice
+        .expect("Alice's availability kept", |e| match e {
+            BackendEvent::OwnPresence(p) if p.presence == Presence::Away => Some(()),
+            _ => None,
+        })
+        .await;
+    alice.online().await;
+    bob.contact("Alice away again", &alice_jid, |c| {
+        c.presence == Some(Presence::Away)
+    })
+    .await;
+
+    for session in [alice, bob] {
+        session.shutdown().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a test XMPP server; see the module docs"]
 async fn omemo_between_anemo_users() {

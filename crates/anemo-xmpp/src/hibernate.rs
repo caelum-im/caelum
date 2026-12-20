@@ -60,6 +60,9 @@ struct SavedOccupancy {
 struct SavedContact {
     jid: String,
     resources: Vec<(String, String)>,
+    /// Status messages, by resource.
+    #[serde(default)]
+    statuses: Vec<(String, String)>,
 }
 
 fn session_path(storage: &Storage, account: &AccountId) -> Option<PathBuf> {
@@ -176,6 +179,11 @@ impl Session {
                     .iter()
                     .map(|(r, a)| (r.clone(), availability_name(*a).to_owned()))
                     .collect(),
+                statuses: self
+                    .statuses
+                    .get(jid)
+                    .map(|s| s.iter().map(|(r, t)| (r.clone(), t.clone())).collect())
+                    .unwrap_or_default(),
             })
             .collect();
         self.write_session(&SavedSession {
@@ -242,6 +250,8 @@ impl Session {
                 .into_iter()
                 .map(|(r, a)| (r, availability_from(&a)))
                 .collect();
+            self.statuses
+                .insert(jid.clone(), contact.statuses.into_iter().collect());
             self.resources.insert(jid, resources);
         }
     }

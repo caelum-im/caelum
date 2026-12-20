@@ -579,11 +579,23 @@ impl SettingsPanel {
         let current = account.presence.as_ref().map(|p| p.presence);
         let chosen = self.presence.or(current);
         let mut presences = div().flex().flex_wrap().gap_2();
-        for (presence, label) in [
-            (Presence::Online, "Online"),
-            (Presence::Away, "Away"),
-            (Presence::Offline, "Invisible"),
-        ] {
+        let matrix = account.protocol == Protocol::Matrix;
+        // XMPP has busy but no invisibility: unavailable presence would stop
+        // the server delivering messages. Matrix has it the other way round.
+        let choices: &[(Presence, &str)] = if matrix {
+            &[
+                (Presence::Online, "Online"),
+                (Presence::Away, "Away"),
+                (Presence::Offline, "Invisible"),
+            ]
+        } else {
+            &[
+                (Presence::Online, "Online"),
+                (Presence::Away, "Away"),
+                (Presence::Busy, "Busy"),
+            ]
+        };
+        for &(presence, label) in choices {
             let on = chosen == Some(presence);
             presences = presences.child(
                 crate::widgets::Button::new(gpui::ElementId::Name(
@@ -630,16 +642,18 @@ impl SettingsPanel {
             .flex_col()
             .gap_3()
             .child(self.render_picture(account, palette, cx))
-            .child(field_with_button(
-                "settings-name",
-                "Name others see",
-                &self.name,
-                "Save",
-                palette,
-                window,
-                cx,
-                |this, cx| this.save_name(cx),
-            ))
+            .when(matrix, |d| {
+                d.child(field_with_button(
+                    "settings-name",
+                    "Name others see",
+                    &self.name,
+                    "Save",
+                    palette,
+                    window,
+                    cx,
+                    |this, cx| this.save_name(cx),
+                ))
+            })
             .child(
                 div()
                     .t_meta()
@@ -658,10 +672,17 @@ impl SettingsPanel {
                 cx,
                 |this, cx| this.save_presence(cx),
             ))
-            .child(div().t_meta().text_color(palette.muted_foreground).child(
-                "Not every server keeps the availability Anemo sets; where it does, the \
-                 people you chat with see it.",
-            ))
+            .child(
+                div()
+                    .t_meta()
+                    .text_color(palette.muted_foreground)
+                    .child(if matrix {
+                        "Not every server keeps the availability Anemo sets; where it does, the \
+                 people you chat with see it."
+                    } else {
+                        "Your contacts and the group chats you are in see it."
+                    }),
+            )
     }
 
     fn render_privacy(
@@ -1140,7 +1161,10 @@ impl Render for SettingsPanel {
                 ),
             ],
             Protocol::Xmpp => vec![
-                ("Picture", self.render_picture(account, &palette, cx)),
+                (
+                    "Profile",
+                    self.render_profile(account, &palette, window, cx),
+                ),
                 ("Blocked people", self.render_ignored(account, &palette, cx)),
                 (
                     "Password",

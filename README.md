@@ -124,8 +124,8 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     networks that only let HTTPS through: enter the service's `wss://` or
     `https://` URL as Server. With Server blank, Anemo tries the services
     the domain announces (XEP-0156) when no TCP connection succeeds.
-  - Roster, with each contact's availability. Add contacts with the
-    person icon, and accept or decline requests from others in their chat.
+  - Roster, with each contact's availability and status message. Add
+    contacts with the person icon, and accept or decline requests from others in their chat.
     Rename or remove a contact from the details in their chat's header.
   - One-to-one chat, with typing notifications (XEP-0085), delivery
     receipts (XEP-0184) and read markers (XEP-0333). What you read on one
@@ -161,7 +161,8 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     of XEP-0153) and of rooms (XEP-0486), each checked against its hash.
     Set your own picture in **Account settings**, and, as a room's owner,
     the room's in its details.
-  - **Account settings** in the account menu: your picture, the people
+  - **Account settings** in the account menu: your picture, your
+    availability (online, away or busy) and status message, the people
     you block (XEP-0191), changing your password and closing the account
     (XEP-0077). Report and block someone from their chat's details or
     one of their messages (XEP-0377).
@@ -481,8 +482,8 @@ cargo run -p anemo-ui --features demo --example screenshots -- docs/screenshots
 ### Live XMPP tests
 
 `crates/anemo-xmpp/tests/xmpp_live.rs` runs against a real server: contact
-requests, presence after a reconnect, forwarding messages and files,
-private group chats (invitations,
+requests, presence after a reconnect, setting the availability and a status
+message, forwarding messages and files, private group chats (invitations,
 bookmarks across devices, leaving, encrypted messages and their archive),
 creating and managing rooms and contacts (configuration, topic, renaming,
 pictures, invitations, removing a contact), moderating a room (ranks,

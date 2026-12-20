@@ -22,7 +22,7 @@
     <os>Android</os>
 
     <implements rdf:resource="https://xmpp.org/rfcs/rfc6120.html"/>
-    <!-- RFC 6121 is partial: roster, initial presence, contact availability, adding contacts and answering subscription requests; see docs/XMPP-COMPATIBILITY.md. -->
+    <!-- RFC 6121 is partial: roster, presence with the user's availability and status message, contacts' availability and status messages, adding contacts and answering subscription requests; no roster group editing. See docs/XMPP-COMPATIBILITY.md. -->
     <implements rdf:resource="https://xmpp.org/rfcs/rfc6121.html"/>
     <implements rdf:resource="https://xmpp.org/rfcs/rfc7395.html"/>
 
