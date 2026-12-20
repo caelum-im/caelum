@@ -2357,3 +2357,97 @@ async fn moderating_a_room() {
     carol.send(BackendCommand::Join(room.clone()));
     carol.expect("back again", ready(&room)).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a test XMPP server; see the module docs"]
+async fn browsing_public_rooms() {
+    let server = server();
+    let alice_jid = server.register("alice").await;
+    let bob_jid = server.register("bob").await;
+    let alice = Anemo::sign_in(&server, &alice_jid);
+    alice.online().await;
+    let bob = Anemo::sign_in(&server, &bob_jid);
+    bob.online().await;
+
+    // A word only these rooms have, as the server keeps earlier runs' rooms.
+    let tag = alice_jid.split('@').next().unwrap().trim_start_matches("alice");
+    let mut rooms = Vec::new();
+    for (name, private) in [(format!("Chess {tag}"), false), (format!("Secret {tag}"), true)] {
+        alice.send(BackendCommand::CreateRoom {
+            name: name.clone(),
+            private,
+            invite: Vec::new(),
+        });
+        let slug = name.to_lowercase().replace(' ', "-");
+        let room = alice
+            .expect("the room created", |e| match e {
+                BackendEvent::ConversationReady(c) if c.0.starts_with(&slug) => Some(c.0.clone()),
+                _ => None,
+            })
+            .await;
+        rooms.push(room);
+    }
+    let public = rooms[0].clone();
+
+    let listed = |server_name: Option<String>, query: &str| {
+        let query = query.to_owned();
+        bob.send(BackendCommand::ListPublicRooms {
+            server: server_name.clone(),
+            query: query.clone(),
+            more: false,
+        });
+        let bob = &bob;
+        async move {
+            bob.expect("the public rooms", |e| match e {
+                BackendEvent::PublicRooms {
+                    server: s,
+                    query: q,
+                    rooms,
+                    error,
+                    ..
+                } if *s == server_name && *q == query => {
+                    assert_eq!(*error, None);
+                    Some(rooms.clone())
+                }
+                _ => None,
+            })
+            .await
+        }
+    };
+
+    // The account's own service, searched by a word of the name.
+    let found = listed(None, tag).await;
+    assert_eq!(found.len(), 1, "{found:?}");
+    let chess = &found[0];
+    assert_eq!(chess.id.0, public);
+    assert_eq!(chess.name, format!("Chess {tag}"));
+    assert_eq!(chess.members, 1);
+    assert!(!chess.joined);
+    // ejabberd shows no subject, and the room has no description.
+    assert_eq!(chess.topic, None);
+    // Through the server's domain rather than the service's address, and
+    // by part of the room's address; the private room is not listed.
+    let found = listed(Some(server.domain.clone()), &format!("secret-{tag}")).await;
+    assert!(found.is_empty(), "{found:?}");
+    let found = listed(Some(server.domain.clone()), &format!("chess-{tag}")).await;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].id.0, public);
+    // A server without a group chat service.
+    bob.send(BackendCommand::ListPublicRooms {
+        server: Some("nowhere.invalid".into()),
+        query: String::new(),
+        more: false,
+    });
+    bob.expect("no service", |e| match e {
+        BackendEvent::PublicRooms { error: Some(_), .. } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // A room found joins.
+    bob.send(BackendCommand::Join(public.clone()));
+    bob.expect("the room joined", ready(&public)).await;
+    let found = listed(None, tag).await;
+    assert!(found[0].joined);
+    assert_eq!(found[0].members, 2);
+}

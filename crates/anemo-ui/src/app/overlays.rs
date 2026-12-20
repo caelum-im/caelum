@@ -151,14 +151,12 @@ impl AnemoApp {
                 panel.update(cx, |panel, cx| panel.open(&id, window, cx));
             }),
         ));
-        if protocol == Protocol::Matrix {
-            items.push(MenuItem::action(
-                "menu-directory",
-                Icon::BookOpen,
-                "Browse public rooms",
-                self.menu_action(cx, |this, window, cx| this.open_directory(window, cx)),
-            ));
-        }
+        items.push(MenuItem::action(
+            "menu-directory",
+            Icon::BookOpen,
+            "Browse public rooms",
+            self.menu_action(cx, |this, window, cx| this.open_directory(window, cx)),
+        ));
         items.push(MenuItem::Separator);
         if !narrow {
             items.push(MenuItem::action(

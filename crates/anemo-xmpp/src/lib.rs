@@ -13,6 +13,7 @@ mod blocking;
 mod bosh;
 mod connection;
 mod connector;
+mod directory;
 mod framing;
 mod hibernate;
 mod hostmeta;
@@ -271,6 +272,8 @@ struct Session {
     blocking: blocking::BlockSession,
     /// Changes to the account and its picture.
     account: account::AccountSession,
+    /// The public rooms the user is browsing.
+    directory: directory::DirectorySession,
 }
 
 impl Session {
@@ -355,6 +358,7 @@ impl Session {
             avatars: avatar::AvatarSession::default(),
             mds: mds::MdsSession::default(),
             moderation: moderation::ModerationSession::default(),
+            directory: directory::DirectorySession::default(),
             search: search::SearchSession::default(),
             blocking: blocking::BlockSession::default(),
             account: account::AccountSession::default(),
@@ -1209,6 +1213,8 @@ impl Session {
                     self.on_mds_iq(kind, Ok(payload));
                 } else if let Some(kind) = self.moderation.iqs.remove(&id) {
                     self.on_moderation_iq(kind, Ok(payload)).await?;
+                } else if let Some(kind) = self.directory.iqs.remove(&id) {
+                    self.on_directory_iq(kind, Ok(payload)).await?;
                 } else if let Some(kind) = self.search.iqs.remove(&id) {
                     self.on_search_iq(kind, Ok(payload)).await?;
                 } else if let Some(kind) = self.muc.iqs.remove(&id) {
@@ -1259,6 +1265,8 @@ impl Session {
                     self.on_mds_iq(kind, Err(error));
                 } else if let Some(kind) = self.moderation.iqs.remove(&id) {
                     self.on_moderation_iq(kind, Err(error)).await?;
+                } else if let Some(kind) = self.directory.iqs.remove(&id) {
+                    self.on_directory_iq(kind, Err(error)).await?;
                 } else if let Some(kind) = self.search.iqs.remove(&id) {
                     self.on_search_iq(kind, Err(error)).await?;
                 } else if let Some(kind) = self.muc.iqs.remove(&id) {
@@ -1276,12 +1284,7 @@ impl Session {
                 } else if let Some(kind) = self.account.iqs.remove(&id) {
                     self.on_account_iq(kind, Err(error)).await?;
                 } else if let Some(upload) = self.slots.remove(&id) {
-                    let reason = error
-                        .texts
-                        .values()
-                        .next()
-                        .cloned()
-                        .unwrap_or_else(|| format!("{:?}", error.defined_condition));
+                    let reason = reason(&error);
                     self.upload_failed(
                         &upload.conversation,
                         &upload.id,
@@ -2217,7 +2220,6 @@ impl Session {
             | BackendCommand::SetMarkedUnread { .. }
             | BackendCommand::SetTag { .. }
             | BackendCommand::SetPinned { .. }
-            | BackendCommand::ListPublicRooms { .. }
             | BackendCommand::SearchUsers(_)
             | BackendCommand::SetJoinRule { .. }
             | BackendCommand::SetHistoryVisibility { .. }
@@ -2227,6 +2229,11 @@ impl Session {
             | BackendCommand::SetMainAlias { .. }
             | BackendCommand::UpgradeRoom(_)
             | BackendCommand::OpenSuccessor(_) => {}
+            BackendCommand::ListPublicRooms {
+                server,
+                query,
+                more,
+            } => self.list_public_rooms(server, query, more).await?,
             BackendCommand::Kick {
                 conversation,
                 user,
@@ -2616,6 +2623,16 @@ fn quote_fallback(original: &str) -> String {
 
 /// A Message Processing Hint (XEP-0334) such as `store` or `no-store`.
 /// An IQ get with any payload, to the account's server unless `to`.
+/// What an error says, for the user.
+pub(crate) fn reason(error: &StanzaError) -> String {
+    error
+        .texts
+        .values()
+        .next()
+        .cloned()
+        .unwrap_or_else(|| format!("{:?}", error.defined_condition))
+}
+
 fn iq_get(id: String, to: Option<Jid>, payload: Element) -> Iq {
     Iq::Get {
         from: None,

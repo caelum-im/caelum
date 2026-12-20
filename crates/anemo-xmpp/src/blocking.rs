@@ -15,7 +15,7 @@ use tokio_xmpp::minidom::rxml::xml_ncname;
 use tokio_xmpp::parsers::ns;
 use tokio_xmpp::parsers::stanza_error::StanzaError;
 
-use crate::Session;
+use crate::{Session, reason};
 
 /// Spam and abuse reports (XEP-0377).
 const NS_REPORTING: &str = "urn:xmpp:reporting:1";
@@ -119,15 +119,6 @@ pub fn items(element: &Element) -> Vec<String> {
         .filter_map(|jid| Jid::new(jid).ok())
         .map(|jid| jid.to_string())
         .collect()
-}
-
-fn reason(error: &StanzaError) -> String {
-    error
-        .texts
-        .values()
-        .next()
-        .cloned()
-        .unwrap_or_else(|| format!("{:?}", error.defined_condition))
 }
 
 impl Session {

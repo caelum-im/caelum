@@ -16,7 +16,7 @@ use tokio_xmpp::minidom::rxml::xml_ncname;
 use tokio_xmpp::parsers::ns;
 use tokio_xmpp::parsers::stanza_error::{DefinedCondition, StanzaError};
 
-use crate::Session;
+use crate::{Session, reason};
 
 /// The side of a published picture, in pixels. Small, as every contact
 /// downloads it and some servers limit PEP items.
@@ -155,16 +155,6 @@ pub fn room_vcard(png: Option<&[u8]>) -> Element {
         );
     }
     vcard.build()
-}
-
-/// What an error says, for the user.
-fn reason(error: &StanzaError) -> String {
-    error
-        .texts
-        .values()
-        .next()
-        .cloned()
-        .unwrap_or_else(|| format!("{:?}", error.defined_condition))
 }
 
 /// Whether a refused publish may work without publish options, which

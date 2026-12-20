@@ -1,5 +1,6 @@
-//! A homeserver's public room directory in the sidebar: rooms to find by
-//! name or topic, on the account's server or another, and join.
+//! A server's public rooms in the sidebar: a Matrix homeserver's room
+//! directory or an XMPP group chat service's rooms, to find by name or
+//! topic, on the account's server or another, and join.
 
 use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -21,7 +22,7 @@ impl AnemoApp {
             .chat
             .read(cx)
             .active()
-            .and_then(|a| a.user_id.split_once(':').map(|(_, s)| s.to_owned()))
+            .map(|a| a.server().to_owned())
             .unwrap_or_default();
         for input in [&self.rooms.directory_query, &self.rooms.directory_server] {
             input.update(cx, |input, cx| input.set_value("", window, cx));
@@ -157,8 +158,7 @@ impl AnemoApp {
         let whose = directory
             .server
             .clone()
-            .or_else(|| account.user_id.split_once(':').map(|(_, s)| s.to_owned()))
-            .unwrap_or_default();
+            .unwrap_or_else(|| account.server().to_owned());
         div()
             .flex()
             .flex_col()

@@ -362,15 +362,13 @@ impl AnemoApp {
                 this.toggle_menu(MenuKind::NewChat, event.position(), cx)
             }),
         ));
-        if account.protocol == Protocol::Matrix {
-            rail = rail.child(rail_action(
-                "rail-directory",
-                Icon::Globe,
-                "Browse public rooms",
-                palette,
-                cx.listener(|this, _, window, cx| this.open_directory(window, cx)),
-            ));
-        }
+        rail = rail.child(rail_action(
+            "rail-directory",
+            Icon::Globe,
+            "Browse public rooms",
+            palette,
+            cx.listener(|this, _, window, cx| this.open_directory(window, cx)),
+        ));
         rail.into_any_element()
     }
 
@@ -793,7 +791,7 @@ impl AnemoApp {
         };
         let matrix = protocol == Protocol::Matrix;
         let extra = match kind {
-            AddBox::Room if matrix => Some(
+            AddBox::Room => Some(
                 div()
                     .flex()
                     .child(

@@ -118,6 +118,18 @@ pub struct Account {
 }
 
 impl Account {
+    /// The server the account is on: what follows the `:` of an MXID or
+    /// the `@` of a JID.
+    pub fn server(&self) -> &str {
+        match self.protocol {
+            Protocol::Matrix => self.user_id.split_once(':').map_or("", |(_, s)| s),
+            Protocol::Xmpp => {
+                let bare = self.user_id.split('/').next().unwrap_or_default();
+                bare.split_once('@').map_or(bare, |(_, s)| s)
+            }
+        }
+    }
+
     pub fn send(&self, command: BackendCommand) {
         self.handle.send(command);
     }

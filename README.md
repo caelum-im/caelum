@@ -132,7 +132,9 @@ Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     chat service, private (members only, encrypted) or public, and invite
     people; owners rename them and moderators set their topic. From a
     room's details, moderators remove people, and admins ban and unban
-    them and make them admins, moderators or members. Rooms are kept as bookmarks on the
+    them and make them admins, moderators or members. **Browse public
+    rooms** on your server's group chat service or another server's, and
+    search them by name or description. Rooms are kept as bookmarks on the
     server (XEP-0402), so your other clients join and leave them too.
   - Reactions (XEP-0444), replies (XEP-0461), corrections (XEP-0308) and
     retractions (XEP-0424), from a message's actions.
@@ -459,7 +461,7 @@ requests, presence after a reconnect, private group chats (invitations,
 bookmarks across devices, leaving, encrypted messages and their archive),
 creating and managing rooms and contacts (configuration, topic, renaming,
 pictures, invitations, removing a contact), moderating a room (ranks,
-removing, banning and unbanning), blocking and reporting, the
+removing, banning and unbanning), browsing public rooms, blocking and reporting, the
 user's picture, creating an account at sign-in, changing the password and
 closing the account, reading on one device clearing the others, push through a stand-in app server
 (registering, enabling, the server's push while away, notifying when woken,
@@ -536,12 +538,12 @@ that expects a refusal there.
   spaces cannot be created or changed. Search finds only messages this
   device has received or loaded by scrolling back, not older history on
   the server.
-- **Pictures:** your own picture cannot be changed from Anemo, on
-  either network.
 - **XMPP:** public rooms cannot be encrypted, as OMEMO needs to know every
-  member. A room's configuration beyond its name and privacy, and who
-  is a moderator or banned, cannot be changed from Anemo. Contacts'
-  roster groups cannot be edited.
+  member. A room's configuration beyond its name, privacy and picture
+  cannot be changed from Anemo. Searching public rooms reads the
+  service's list a page at a time, as XMPP has no search for them, so
+  on a service with thousands of rooms a search may stop short.
+  Contacts' roster groups cannot be edited.
 - **Notifications:** without a UnifiedPush distributor there is no push:
   notifications come only while Anemo runs. XMPP pushes need a server
   with XEP-0357, and for group chats one that lets streams be resumed
