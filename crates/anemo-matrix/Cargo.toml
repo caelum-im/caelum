@@ -19,14 +19,14 @@ tokio.workspace = true
 matrix-sdk = { workspace = true, features = ["e2e-encryption", "qrcode", "automatic-room-key-forwarding", "markdown"] }
 matrix-sdk-ui.workspace = true
 # For `IdentityState`, which matrix-sdk does not re-export.
-matrix-sdk-common = { version = "0.20", default-features = false }
-matrix-sdk-crypto = { version = "0.20", default-features = false }
+matrix-sdk-common = { version = "0.21", default-features = false }
+matrix-sdk-crypto = { version = "0.21", default-features = false }
 # Reads the HTML of formatted messages; matrix-sdk already depends on it.
 ruma-html = "0.10"
 eyeball-im = "0.9.1"
 getrandom = "0.3"
 mime = "0.3"
-qrcode = { version = "0.14", default-features = false }
+qrcode = { version = "0.15", default-features = false }
 web-time.workspace = true
 
 # Stores in SQLite, a search index on disk, and a loopback server for the
@@ -41,7 +41,7 @@ tokio = { workspace = true, features = ["rt-multi-thread", "time", "fs"] }
 [target.'cfg(target_family = "wasm")'.dependencies]
 matrix-sdk = { workspace = true, features = ["js", "indexeddb"] }
 matrix-sdk-ui = { workspace = true, features = ["js"] }
-matrix-sdk-crypto = { version = "0.20", default-features = false, features = ["js"] }
+matrix-sdk-crypto = { version = "0.21", default-features = false, features = ["js"] }
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
 js-sys.workspace = true

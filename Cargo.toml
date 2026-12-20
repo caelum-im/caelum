@@ -26,8 +26,8 @@ gpui-base = { version = "=1.0.0" }
 gpui-mobile = { git = "https://github.com/itsbalamurali/gpui-mobile", rev = "fc9bd578b6e8966955b5888e8544bb3822b90701" }
 
 # Protocols
-matrix-sdk = { version = "0.20", default-features = false }
-matrix-sdk-ui = { version = "0.20", default-features = false }
+matrix-sdk = { version = "0.21", default-features = false }
+matrix-sdk-ui = { version = "0.21", default-features = false }
 tokio-xmpp = { version = "6", default-features = false }
 
 anyhow = "1"

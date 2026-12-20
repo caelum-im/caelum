@@ -639,10 +639,9 @@ impl Session {
                     .context("reporting the room")?;
             }
             ReportTarget::User(user) => {
-                use matrix_sdk::ruma::api::client::reporting::report_user::v3::Request;
                 let user = user_id(&user)?;
                 self.client
-                    .send(Request::new(user.clone(), reason))
+                    .report_user(&user, reason)
                     .await
                     .into_anyhow()
                     .with_context(|| format!("reporting {user}"))?;

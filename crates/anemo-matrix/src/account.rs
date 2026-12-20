@@ -69,8 +69,7 @@ pub(crate) async fn fetch_presence(
     client: &Client,
     user: &UserId,
 ) -> Option<(Presence, Option<String>)> {
-    use matrix_sdk::ruma::api::client::presence::get_presence::v3::Request;
-    match client.send(Request::new(user.to_owned())).await {
+    match client.fetch_presence(user).await {
         Ok(response) => Some((
             presence(&response.presence),
             response.status_msg.filter(|s| !s.trim().is_empty()),
