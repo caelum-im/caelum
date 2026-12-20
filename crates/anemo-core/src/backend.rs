@@ -372,7 +372,8 @@ pub enum BackendCommand {
         message_id: String,
         body: String,
     },
-    /// Delete an own message for everyone.
+    /// Delete a message for everyone: an own one, or someone else's where
+    /// `RoomSettings::can_delete_others` lets the user.
     DeleteMessage {
         conversation: ConversationId,
         message_id: String,

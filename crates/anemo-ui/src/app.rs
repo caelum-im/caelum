@@ -4747,9 +4747,9 @@ impl AnemoApp {
                     })),
                 );
         }
-        // Pinning, for those the room lets, and reporting others' messages
-        // (Matrix).
-        let (can_pin, pinned, room_id, protocol) = {
+        // Pinning, for those the room lets, reporting others' messages
+        // (Matrix), and deleting them for moderators.
+        let (can_pin, pinned, room_id, protocol, moderates) = {
             let chat = self.chat.read(cx);
             let details = chat
                 .active_conversation
@@ -4766,6 +4766,7 @@ impl AnemoApp {
                 }),
                 chat.active_conversation.clone(),
                 chat.active().map(|a| a.protocol),
+                room.is_some_and(|r| r.can_delete_others()),
             )
         };
         if let Some(event_id) = message.event_id.clone().filter(|_| can_pin && sent) {
@@ -4824,7 +4825,12 @@ impl AnemoApp {
                 })),
             );
         }
-        if message.own && features.deletes && message.state != MessageState::Sending {
+        // Moderators delete others' messages too.
+        if (message.own || moderates)
+            && features.deletes
+            && message.state != MessageState::Sending
+            && message.kind != MessageKind::Redacted
+        {
             let id = message.id.clone();
             row = row.child(
                 action_chip(

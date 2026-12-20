@@ -96,9 +96,9 @@ Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     people in the user directory as you type an address.
   - Room management from a room's details, where your power level
     allows: the picture, addresses, the room directory, who can join and
-    read the history, turning on encryption, upgrading the room, and members'
-    roles, removing and banning. Report messages, rooms and people to
-    your server.
+    read the history, turning on encryption, upgrading the room, members'
+    roles, removing and banning, and deleting others' messages. Report
+    messages, rooms and people to your server.
   - End-to-end encrypted rooms through matrix-sdk, with an encrypted SQLite
     store.
   - Device verification with another of your devices by QR code, which
@@ -131,8 +131,9 @@ Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     and leave from the room's header. Create rooms on your server's group
     chat service, private (members only, encrypted) or public, and invite
     people; owners rename them and moderators set their topic. From a
-    room's details, moderators remove people, and admins ban and unban
-    them and make them admins, moderators or members. **Browse public
+    room's details, moderators remove people and delete their messages
+    (XEP-0425), and admins ban and unban them and make them admins,
+    moderators or members. **Browse public
     rooms** on your server's group chat service or another server's, and
     search them by name or description. Rooms are kept as bookmarks on the
     server (XEP-0402), so your other clients join and leave them too.
@@ -461,7 +462,8 @@ requests, presence after a reconnect, private group chats (invitations,
 bookmarks across devices, leaving, encrypted messages and their archive),
 creating and managing rooms and contacts (configuration, topic, renaming,
 pictures, invitations, removing a contact), moderating a room (ranks,
-removing, banning and unbanning), browsing public rooms, blocking and reporting, the
+removing, banning and unbanning), deleting others' messages as a
+moderator, browsing public rooms, blocking and reporting, the
 user's picture, creating an account at sign-in, changing the password and
 closing the account, reading on one device clearing the others, push through a stand-in app server
 (registering, enabling, the server's push while away, notifying when woken,

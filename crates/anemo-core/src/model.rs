@@ -997,6 +997,9 @@ pub struct RoomSettings {
     pub kick_power: i64,
     pub ban_power: i64,
     pub change_power: i64,
+    /// The power level needed to delete other people's messages; `None`
+    /// where nobody can.
+    pub redact_power: Option<i64>,
 }
 
 impl RoomSettings {
@@ -1004,6 +1007,11 @@ impl RoomSettings {
     /// and more power than them.
     pub fn can_kick(&self, power: i64) -> bool {
         self.own_power >= self.kick_power && power < self.own_power
+    }
+
+    /// Whether the user may delete other people's messages.
+    pub fn can_delete_others(&self) -> bool {
+        self.redact_power.is_some_and(|p| self.own_power >= p)
     }
 
     pub fn can_ban(&self, power: i64) -> bool {

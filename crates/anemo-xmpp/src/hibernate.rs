@@ -46,6 +46,11 @@ struct SavedOccupancy {
     private: bool,
     #[serde(default)]
     members_only: bool,
+    #[serde(default)]
+    occupant_ids: bool,
+    /// The Message Moderation namespace the room takes.
+    #[serde(default)]
+    moderate: Option<String>,
 }
 
 /// A contact's available resources.
@@ -155,6 +160,8 @@ impl Session {
                 subject: room.subject.clone(),
                 private: room.private,
                 members_only: room.members_only,
+                occupant_ids: room.occupant_ids,
+                moderate: room.moderate.map(str::to_owned),
             })
             .collect();
         let contacts = self
@@ -216,6 +223,10 @@ impl Session {
             room.subject = occupancy.subject;
             room.private = occupancy.private;
             room.members_only = occupancy.members_only;
+            room.occupant_ids = occupancy.occupant_ids;
+            room.moderate = [crate::parse::NS_MODERATE, crate::parse::NS_MODERATE_0]
+                .into_iter()
+                .find(|ns| occupancy.moderate.as_deref() == Some(*ns));
             self.update_room(&jid);
         }
         for contact in saved.contacts {

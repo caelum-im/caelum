@@ -1,6 +1,7 @@
 //! Moderating a group chat (XEP-0045 §8–§10): removing (kicking) and
 //! banning occupants, letting banned people back, and changing who is an
-//! admin, a moderator or a plain member.
+//! admin, a moderator or a plain member; and deleting others' messages
+//! (XEP-0425).
 //!
 //! The UI moderates Matrix rooms by power level, so a room's ranks map to
 //! levels: owners are owners, admins 100, moderators (by role) 50, and
@@ -19,6 +20,7 @@ use tokio_xmpp::parsers::ns;
 use tokio_xmpp::parsers::stanza_error::{DefinedCondition, StanzaError};
 
 use crate::Session;
+use crate::parse::{NS_FASTEN, NS_MODERATE, NS_MODERATE_0, NS_RETRACT, NS_RETRACT_0};
 
 const NS_MUC_ADMIN: &str = "http://jabber.org/protocol/muc#admin";
 
@@ -37,6 +39,8 @@ pub enum ModerationIq {
     Banned(BareJid),
     /// A change to an occupant's role or affiliation.
     Change { room: BareJid, what: &'static str },
+    /// Deleting someone's message.
+    Delete,
 }
 
 /// The power level of a rank in a room.
@@ -136,6 +140,7 @@ impl Session {
             kick_power: MODERATOR,
             ban_power: ADMIN,
             change_power: ADMIN,
+            redact_power: room.moderate.map(|_| MODERATOR),
             ..Default::default()
         })
     }
@@ -296,8 +301,52 @@ impl Session {
             (ModerationIq::Change { what, .. }, Err(error)) => {
                 self.ctx.events.error(refusal(&error, what));
             }
+            // The room tells everyone, the user too.
+            (ModerationIq::Delete, Ok(_)) => {}
+            (ModerationIq::Delete, Err(error)) => {
+                let message = match error.defined_condition {
+                    DefinedCondition::ItemNotFound => {
+                        "The room no longer has that message".to_owned()
+                    }
+                    _ => refusal(&error, "delete that message"),
+                };
+                self.ctx.events.error(message);
+            }
         }
         Ok(())
+    }
+
+    /// Asks a room to delete someone's message for everyone, as its
+    /// moderator (XEP-0425).
+    pub(crate) async fn moderate_message(&mut self, room: BareJid, id: &str) -> Result<()> {
+        let target = self.reference(&room, id)?;
+        let joined = self.rooms.get(&room).filter(|r| r.joined);
+        let Some(ns) = joined.and_then(|r| r.moderate) else {
+            bail!("this room does not let moderators delete messages");
+        };
+        if !joined.is_some_and(|r| r.moderator) {
+            bail!("only the room's moderators can delete other people's messages");
+        }
+        let retract = |ns| Element::builder("retract", ns).build();
+        let payload = if ns == NS_MODERATE {
+            Element::builder("moderate", NS_MODERATE)
+                .attr(xml_ncname!("id").into(), target.as_str())
+                .append(retract(NS_RETRACT))
+                .build()
+        } else {
+            Element::builder("apply-to", NS_FASTEN)
+                .attr(xml_ncname!("id").into(), target.as_str())
+                .append(
+                    Element::builder("moderate", NS_MODERATE_0)
+                        .append(retract(NS_RETRACT_0))
+                        .build(),
+                )
+                .build()
+        };
+        let id = self.next_id("moderate");
+        self.moderation.iqs.insert(id.clone(), ModerationIq::Delete);
+        self.send(crate::iq_set(id, Some(Jid::from(room)), payload).into())
+            .await
     }
 
     /// The people banned from a room, as members to list after the rest.

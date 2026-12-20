@@ -145,9 +145,9 @@
     <implements>
       <xmpp:SupportedXep>
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0424.html"/>
-        <xmpp:status>partial</xmpp:status>
+        <xmpp:status>complete</xmpp:status>
         <xmpp:since>0.1.0</xmpp:since>
-        <xmpp:note xml:lang="en">Own retractions and the sender's; no tombstones or moderation</xmpp:note>
+        <xmpp:note xml:lang="en">Own retractions, the sender's, the older apply-to form and archive tombstones</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>
@@ -257,7 +257,7 @@
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0422.html"/>
         <xmpp:status>partial</xmpp:status>
         <xmpp:since>0.1.0</xmpp:since>
-        <xmpp:note xml:lang="en">Receives apply-to only for legacy XEP-0424 retractions</xmpp:note>
+        <xmpp:note xml:lang="en">Receives apply-to only for legacy XEP-0424 retractions and XEP-0425 moderation</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>
@@ -475,13 +475,17 @@
     <implements>
       <xmpp:SupportedXep>
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0421.html"/>
-        <xmpp:status>planned</xmpp:status>
+        <xmpp:status>partial</xmpp:status>
+        <xmpp:since>0.1.0</xmpp:since>
+        <xmpp:note xml:lang="en">Corrections and retractions are matched to their author by occupant id where the room sets it</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>
       <xmpp:SupportedXep>
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0425.html"/>
-        <xmpp:status>planned</xmpp:status>
+        <xmpp:status>complete</xmpp:status>
+        <xmpp:since>0.1.0</xmpp:since>
+        <xmpp:note xml:lang="en">Moderators delete others' messages, in the :1 or :0 form the room takes; the room's retractions are applied with their reason</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>

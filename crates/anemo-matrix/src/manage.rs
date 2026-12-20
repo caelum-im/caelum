@@ -876,5 +876,6 @@ fn settings(
         kick_power: levels.kick.into(),
         ban_power: levels.ban.into(),
         change_power: change_power.into(),
+        redact_power: Some(levels.redact.into()),
     }
 }

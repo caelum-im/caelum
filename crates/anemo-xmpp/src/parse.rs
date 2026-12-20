@@ -100,8 +100,14 @@ fn forwarded(envelope: Envelope, forwarded: Forwarded) -> Unwrapped {
 pub const NS_RETRACT: &str = "urn:xmpp:message-retract:1";
 /// The retraction namespace before version 0.4 of XEP-0424, wrapped in a
 /// Message Fastening `<apply-to/>`.
-const NS_RETRACT_0: &str = "urn:xmpp:message-retract:0";
-const NS_FASTEN: &str = "urn:xmpp:fasten:0";
+pub const NS_RETRACT_0: &str = "urn:xmpp:message-retract:0";
+pub const NS_FASTEN: &str = "urn:xmpp:fasten:0";
+/// Message Moderation (XEP-0425): a moderator's retraction, and before
+/// version 0.3, its Message Fastening form.
+pub const NS_MODERATE: &str = "urn:xmpp:message-moderate:1";
+pub const NS_MODERATE_0: &str = "urn:xmpp:message-moderate:0";
+/// Anonymous unique occupant identifiers (XEP-0421).
+pub const NS_OCCUPANT_ID: &str = "urn:xmpp:occupant-id:0";
 /// Message Replies (XEP-0461).
 pub const NS_REPLY: &str = "urn:xmpp:reply:0";
 /// Fallback Indication (XEP-0428).
@@ -127,6 +133,9 @@ pub struct Parsed {
     /// the room's in group chats, the account's otherwise. Displayed
     /// markers synced between the user's clients name it (XEP-0490).
     pub archive_id: Option<String>,
+    /// The id the room gives the sender, the same whatever their nickname
+    /// (XEP-0421). Only to be trusted where the room says it sets it.
+    pub occupant_id: Option<String>,
     pub reply: Option<ReplyRef>,
     /// Where the attachment can be downloaded (XEP-0066).
     pub media_url: Option<String>,
@@ -141,6 +150,9 @@ pub enum Action {
     Correction { target: String },
     /// Deletes the sender's message `target` (XEP-0424).
     Retraction { target: String },
+    /// The room deletes message `target`, by its room id, as a moderator
+    /// asked (XEP-0425). The stanza's body is the reason, if one was given.
+    Moderation { target: String },
     /// The sender's complete set of reactions to `target` (XEP-0444).
     Reactions { target: String, keys: Vec<String> },
 }
@@ -174,8 +186,15 @@ pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
     } = unwrapped;
     let body = message.get_best_body_cloned(vec![]).map(|(_, b)| b);
     let action = action(&message.payloads);
+    // What an archive keeps of a deleted message (XEP-0424 §6).
+    let tombstone = message
+        .payloads
+        .iter()
+        .any(|p| p.is("retracted", NS_RETRACT));
     let body = match (&action, body) {
+        (Action::Moderation { .. }, _) => moderation_reason(&message.payloads).unwrap_or_default(),
         (Action::Retraction { .. } | Action::Reactions { .. }, _) => String::new(),
+        _ if tombstone => String::new(),
         (_, Some(body)) => body,
         (_, None) => return None,
     };
@@ -197,6 +216,7 @@ pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
     // An action, "/me waves" (XEP-0245), shows as one. A correction keeps
     // the command, for the message it changes to tell.
     let (kind, body) = match action {
+        Action::New if tombstone => (MessageKind::Redacted, "Message deleted".to_owned()),
         Action::New => text_kind(body),
         _ => (MessageKind::Text, body),
     };
@@ -230,10 +250,19 @@ pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
         MessageType::Groupchat => {
             let from = from?;
             let room = from.to_bare();
-            let nick = from.resource()?.to_string();
-            let own_nick = (cx.room_nick)(&room);
-            let own = own_nick.as_deref() == Some(nick.as_str());
-            (room, true, own, from.to_string(), nick)
+            let moderation = matches!(action, Action::Moderation { .. });
+            match from.resource() {
+                // Only the room itself moderates.
+                Some(_) if moderation => return None,
+                Some(nick) => {
+                    let nick = nick.to_string();
+                    let own_nick = (cx.room_nick)(&room);
+                    let own = own_nick.as_deref() == Some(nick.as_str());
+                    (room, true, own, from.to_string(), nick)
+                }
+                None if moderation => (room.clone(), true, false, room.to_string(), room.to_string()),
+                None => return None,
+            }
         }
         MessageType::Chat | MessageType::Normal => {
             let from_bare = from.as_ref().map(|j| j.to_bare());
@@ -264,6 +293,16 @@ pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
         .map(|sid| sid.id);
     let archive_id = stanza_id.clone().or(archive_result_id.clone());
     let room_id = if group { archive_id.clone() } else { None };
+    let occupant_id = if group {
+        message
+            .payloads
+            .iter()
+            .find(|p| p.is("occupant-id", NS_OCCUPANT_ID))
+            .and_then(|p| p.attr("id"))
+            .map(str::to_owned)
+    } else {
+        None
+    };
     let attribute_id = message.id.as_ref().map(|i| i.0.clone());
     let id = origin_id
         .or(stanza_id)
@@ -278,6 +317,7 @@ pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
         stanza_id: attribute_id,
         room_id,
         archive_id,
+        occupant_id,
         reply,
         media_url: media.as_ref().map(|(url, _)| url.clone()),
         message: Message {
@@ -373,7 +413,38 @@ fn percent_decode(segment: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// The element of a moderated retraction that holds its reason: the
+/// `<retract/>` (XEP-0425 0.3) or the older `<moderated/>`.
+fn moderation(payloads: &[Element]) -> Option<(&Element, String)> {
+    payloads.iter().find_map(|payload| {
+        let id = payload.attr("id")?.to_owned();
+        if payload.is("retract", NS_RETRACT) && payload.has_child("moderated", NS_MODERATE) {
+            return Some((payload, id));
+        }
+        if payload.is("apply-to", NS_FASTEN) {
+            let moderated = payload.get_child("moderated", NS_MODERATE_0)?;
+            return moderated
+                .has_child("retract", NS_RETRACT_0)
+                .then_some((moderated, id));
+        }
+        None
+    })
+}
+
+/// Why a moderator deleted a message, if they said.
+fn moderation_reason(payloads: &[Element]) -> Option<String> {
+    let (element, _) = moderation(payloads)?;
+    element
+        .children()
+        .find(|c| c.name() == "reason")
+        .map(|r| r.text().trim().to_owned())
+        .filter(|r| !r.is_empty())
+}
+
 fn action(payloads: &[Element]) -> Action {
+    if let Some((_, target)) = moderation(payloads) {
+        return Action::Moderation { target };
+    }
     let mut action = Action::New;
     for payload in payloads {
         if payload.is("retract", NS_RETRACT)
@@ -799,6 +870,81 @@ mod tests {
         assert_eq!(parsed.room_id.as_deref(), Some("sid-7"));
         assert_eq!(parsed.stanza_id.as_deref(), Some("a1"));
         assert_eq!(parsed.message.id, "sid-7");
+    }
+
+    #[test]
+    fn rooms_moderate_and_occupants_have_ids() {
+        let parsed = run(
+            "<message xmlns='jabber:client' type='groupchat' from='room@muc.example.org/alice' id='a1'>
+               <body>hi</body>
+               <occupant-id xmlns='urn:xmpp:occupant-id:0' id='occ-alice'/>
+             </message>",
+        )
+        .unwrap();
+        assert_eq!(parsed.occupant_id.as_deref(), Some("occ-alice"));
+
+        // XEP-0425 0.3, from the room itself.
+        let moderated = run(
+            "<message xmlns='jabber:client' type='groupchat' from='room@muc.example.org' id='m2'>
+               <retract xmlns='urn:xmpp:message-retract:1' id='sid-7'>
+                 <moderated xmlns='urn:xmpp:message-moderate:1' by='room@muc.example.org/mod'/>
+                 <reason>Spam</reason>
+               </retract>
+               <body>This message was removed by a moderator</body>
+             </message>",
+        )
+        .unwrap();
+        assert_eq!(
+            moderated.action,
+            Action::Moderation {
+                target: "sid-7".into()
+            }
+        );
+        assert_eq!(moderated.message.body, "Spam");
+        assert_eq!(moderated.message.sender_id, "room@muc.example.org");
+        assert!(!moderated.message.own);
+
+        // The older Message Fastening form, without a reason.
+        let fastened = run(
+            "<message xmlns='jabber:client' type='groupchat' from='room@muc.example.org' id='m3'>
+               <apply-to xmlns='urn:xmpp:fasten:0' id='sid-8'>
+                 <moderated xmlns='urn:xmpp:message-moderate:0' by='room@muc.example.org/mod'>
+                   <retract xmlns='urn:xmpp:message-retract:0'/>
+                 </moderated>
+               </apply-to>
+             </message>",
+        )
+        .unwrap();
+        assert_eq!(
+            fastened.action,
+            Action::Moderation {
+                target: "sid-8".into()
+            }
+        );
+        assert_eq!(fastened.message.body, "");
+
+        // An occupant cannot speak for the room.
+        assert_eq!(
+            run(
+                "<message xmlns='jabber:client' type='groupchat' from='room@muc.example.org/mallory' id='m4'>
+                   <retract xmlns='urn:xmpp:message-retract:1' id='sid-7'>
+                     <moderated xmlns='urn:xmpp:message-moderate:1' by='room@muc.example.org/mallory'/>
+                   </retract>
+                 </message>",
+            ),
+            None
+        );
+
+        // What an archive keeps of a deleted message.
+        let tombstone = run(
+            "<message xmlns='jabber:client' type='groupchat' from='room@muc.example.org/alice' id='a5'>
+               <retracted xmlns='urn:xmpp:message-retract:1' stamp='2024-01-02T03:04:05Z'/>
+               <stanza-id xmlns='urn:xmpp:sid:0' id='sid-9' by='room@muc.example.org'/>
+             </message>",
+        )
+        .unwrap();
+        assert_eq!(tombstone.action, Action::New);
+        assert_eq!(tombstone.message.kind, MessageKind::Redacted);
     }
 
     #[test]

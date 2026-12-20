@@ -2451,3 +2451,110 @@ async fn browsing_public_rooms() {
     assert!(found[0].joined);
     assert_eq!(found[0].members, 2);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a test XMPP server; see the module docs"]
+async fn moderating_messages() {
+    let server = server();
+    let alice_jid = server.register("alice").await;
+    let bob_jid = server.register("bob").await;
+    let alice = Anemo::sign_in(&server, &alice_jid);
+    alice.online().await;
+    let bob = Anemo::sign_in(&server, &bob_jid);
+    bob.online().await;
+
+    alice.send(BackendCommand::CreateRoom {
+        name: "Market".into(),
+        private: false,
+        invite: vec![bob_jid.clone()],
+    });
+    let room = alice
+        .expect("the room created", |e| match e {
+            BackendEvent::ConversationReady(c) if c.0.starts_with("market-") => Some(c.0.clone()),
+            _ => None,
+        })
+        .await;
+    bob.contact("the invitation", &room, |c| c.invite.is_some())
+        .await;
+    bob.send(BackendCommand::AnswerInvite {
+        conversation: conversation(&room),
+        accept: true,
+    });
+    bob.expect("the room joined", ready(&room)).await;
+    alice.open(&room);
+    bob.open(&room);
+    // The owner may delete others' messages, and Bob may not.
+    alice
+        .details("Alice's rights", &room, |d| {
+            d.room.as_ref().is_some_and(|r| r.can_delete_others())
+        })
+        .await;
+    bob.details("Bob's rights", &room, |d| {
+        d.room.as_ref().is_some_and(|r| !r.can_delete_others())
+    })
+    .await;
+
+    bob.say(&room, "Cheap watches!");
+    let spam = alice
+        .message("Bob's message", &room, |m| m.body == "Cheap watches!")
+        .await;
+    alice.say(&room, "Welcome");
+    let welcome = bob
+        .message("Alice's message", &room, |m| m.body == "Welcome")
+        .await;
+
+    bob.send(BackendCommand::DeleteMessage {
+        conversation: conversation(&room),
+        message_id: welcome.id.clone(),
+    });
+    let refused = bob.error("deleting Alice's message").await;
+    assert!(refused.contains("moderators"), "{refused}");
+
+    alice.send(BackendCommand::DeleteMessage {
+        conversation: conversation(&room),
+        message_id: spam.id.clone(),
+    });
+    for who in [&alice, &bob] {
+        let removed = who
+            .message("the message removed", &room, |m| {
+                m.kind == anemo_core::MessageKind::Redacted
+            })
+            .await;
+        assert_eq!(removed.body, "Removed by a moderator");
+        assert_ne!(removed.id, welcome.id);
+        if who.jid == alice_jid {
+            assert_eq!(removed.id, spam.id);
+        }
+    }
+    // The room's archive has it removed too.
+    let laptop = Anemo::sign_in(&server, &alice_jid);
+    laptop.online().await;
+    laptop.send(BackendCommand::Join(room.clone()));
+    laptop.expect("the room joined", ready(&room)).await;
+    laptop.open(&room);
+    // ejabberd drops it from the archive; others keep a tombstone, shown
+    // as a removed message.
+    let mut welcomed = false;
+    laptop
+        .expect("the room's history", |e| match e {
+            BackendEvent::MessagesUpserted {
+                conversation,
+                messages,
+            }
+            | BackendEvent::TimelineReset {
+                conversation,
+                messages,
+            } if conversation.0 == room => {
+                assert!(
+                    !messages.iter().any(|m| m.body.contains("watches")),
+                    "{messages:?}"
+                );
+                welcomed |= messages.iter().any(|m| m.body == "Welcome");
+                None
+            }
+            BackendEvent::HistoryExhausted(c) if c.0 == room => Some(()),
+            _ => None,
+        })
+        .await;
+    assert!(welcomed);
+}

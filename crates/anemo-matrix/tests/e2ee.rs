@@ -3057,6 +3057,7 @@ async fn moderators_manage_members_addresses_and_access() {
                 && r.can_encrypt
                 && r.can_kick(0)
                 && r.can_ban(0)
+                && r.can_delete_others()
         }),
     )
     .await;
@@ -3270,7 +3271,11 @@ async fn moderators_manage_members_addresses_and_access() {
         "a member's settings",
         &room,
         room_settings(|r| {
-            !r.can_change_aliases && !r.can_change_join_rule && !r.can_kick(0) && !r.can_pin
+            !r.can_change_aliases
+                && !r.can_change_join_rule
+                && !r.can_kick(0)
+                && !r.can_pin
+                && !r.can_delete_others()
         }),
     )
     .await;
@@ -3308,6 +3313,34 @@ async fn moderators_manage_members_addresses_and_access() {
         reason: String::new(),
     });
     bob_anemo.done("the message reported").await;
+
+    // Bob says something Alice, a moderator, deletes.
+    bob_anemo.handle.send(BackendCommand::SendText {
+        conversation: room.clone(),
+        body: "delete me".into(),
+        reply_to: None,
+        mentions: Vec::new(),
+        thread: None,
+    });
+    let bobs = expect_timeline(&alice_anemo, "Bob's message", &room, |messages| {
+        messages
+            .iter()
+            .find(|m| m.body == "delete me" && m.event_id.is_some())
+            .map(|m| m.id.clone())
+    })
+    .await;
+    alice_anemo.handle.send(BackendCommand::DeleteMessage {
+        conversation: room.clone(),
+        message_id: bobs,
+    });
+    expect_timeline(&bob_anemo, "his message deleted", &room, |messages| {
+        let deleted = messages
+            .iter()
+            .any(|m| m.own && m.kind == MessageKind::Redacted);
+        let left = messages.iter().any(|m| m.body == "delete me");
+        (deleted && !left).then_some(())
+    })
+    .await;
 
     alice_anemo.stop().await;
     bob_anemo.stop().await;

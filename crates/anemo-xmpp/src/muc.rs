@@ -64,6 +64,10 @@ pub struct Room {
     pub moderator: bool,
     /// Only members may join.
     pub members_only: bool,
+    /// The room gives each occupant a stable id (XEP-0421).
+    pub occupant_ids: bool,
+    /// The Message Moderation namespace the room takes, if any (XEP-0425).
+    pub moderate: Option<&'static str>,
     /// The room's subject: its topic.
     pub subject: Option<String>,
     /// The user is creating the room: set it up once the service made it.
@@ -106,6 +110,8 @@ impl Room {
             affiliation: Affiliation::None,
             moderator: false,
             members_only: false,
+            occupant_ids: false,
+            moderate: None,
             subject: None,
             creating: None,
         }
@@ -1037,6 +1043,10 @@ impl Session {
                 };
                 let has = |feature: &str| info.features.iter().any(|f| f == feature);
                 room.members_only = has("muc_membersonly");
+                room.occupant_ids = has(crate::parse::NS_OCCUPANT_ID);
+                room.moderate = [crate::parse::NS_MODERATE, crate::parse::NS_MODERATE_0]
+                    .into_iter()
+                    .find(|ns| has(ns));
                 room.private = has("muc_nonanonymous") && room.members_only;
                 room.info_ready = true;
                 let name = info

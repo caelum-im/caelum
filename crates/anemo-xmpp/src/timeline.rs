@@ -39,6 +39,8 @@ struct Record {
     room_id: Option<String>,
     /// The id the conversation's archive knows it by (XEP-0359).
     archive_id: Option<String>,
+    /// The sender's id in the room (XEP-0421), where the room sets it.
+    occupant_id: Option<String>,
     reply: Option<ReplyRef>,
     /// Where the attachment can be downloaded.
     media_url: Option<String>,
@@ -51,6 +53,7 @@ struct Record {
 
 struct Waiting {
     sender: String,
+    occupant_id: Option<String>,
     at: i64,
     action: Action,
     body: String,
@@ -72,11 +75,13 @@ impl Timelines {
                 let target = match &action {
                     Action::Correction { target }
                     | Action::Retraction { target }
+                    | Action::Moderation { target }
                     | Action::Reactions { target, .. } => target.clone(),
                     Action::New => unreachable!(),
                 };
                 let waiting = Waiting {
                     sender,
+                    occupant_id: parsed.occupant_id,
                     at,
                     action,
                     body: parsed.message.body,
@@ -277,6 +282,7 @@ impl Conversation {
             record.stanza_id = record.stanza_id.take().or(parsed.stanza_id);
             record.room_id = record.room_id.take().or(parsed.room_id);
             record.archive_id = record.archive_id.take().or(parsed.archive_id);
+            record.occupant_id = record.occupant_id.take().or(parsed.occupant_id);
             if record.message.kind != MessageKind::Redacted {
                 record.media_url = record.media_url.take().or(parsed.media_url);
             }
@@ -311,6 +317,7 @@ impl Conversation {
                 stanza_id: parsed.stanza_id,
                 room_id: parsed.room_id,
                 archive_id: parsed.archive_id,
+                occupant_id: parsed.occupant_id,
                 reply: parsed.reply,
                 media_url: parsed.media_url,
                 corrected_at: i64::MIN,
@@ -350,7 +357,12 @@ impl Conversation {
         let Some(record) = self.records.get_mut(id) else {
             return false;
         };
-        let by_sender = record.message.sender_id == action.sender;
+        // The same person: by their id in the room where it sets one, as
+        // a nickname may change hands (XEP-0421), else by their address.
+        let by_sender = match (&record.occupant_id, &action.occupant_id) {
+            (Some(theirs), Some(sender)) => theirs == sender,
+            _ => record.message.sender_id == action.sender,
+        };
         let retracted = record.message.kind == MessageKind::Redacted;
         match action.action {
             Action::Correction { .. } => {
@@ -367,6 +379,23 @@ impl Conversation {
                 }
                 record.message.kind = MessageKind::Redacted;
                 record.message.body = "Message deleted".to_owned();
+                record.message.edited = false;
+                record.message.attachment = None;
+                record.media_url = None;
+                record.reply = None;
+                record.reactions.clear();
+            }
+            Action::Moderation { .. } => {
+                // The room speaks for itself only.
+                let room = record.message.sender_id.split_once('/').map(|(room, _)| room);
+                if retracted || room != Some(action.sender.as_str()) {
+                    return false;
+                }
+                record.message.kind = MessageKind::Redacted;
+                record.message.body = match action.body.trim() {
+                    "" => "Removed by a moderator".to_owned(),
+                    reason => format!("Removed by a moderator: {reason}"),
+                };
                 record.message.edited = false;
                 record.message.attachment = None;
                 record.media_url = None;
@@ -472,6 +501,7 @@ mod tests {
             stanza_id: Some(id.to_owned()),
             room_id: None,
             archive_id: None,
+            occupant_id: None,
             reply: None,
             media_url: None,
         }
@@ -673,5 +703,71 @@ mod tests {
         assert_eq!(t.media_url(&room(), "m1"), None);
         t.set_media_url(&room(), "m1", "https://example.org/late.jpg".into());
         assert_eq!(t.media_url(&room(), "m1"), None);
+    }
+
+    #[test]
+    fn rooms_moderate_and_occupant_ids_name_senders() {
+        const ROOM: &str = "room@muc.example.org";
+        let group = |id: &str, sender: &str, occupant: Option<&str>, action: Action| {
+            let mut p = parsed(id, sender, "", 1, action);
+            p.conversation = BareJid::new(ROOM).unwrap();
+            p.group = true;
+            p.room_id = Some(format!("sid-{id}"));
+            p.occupant_id = occupant.map(str::to_owned);
+            p
+        };
+        let me = "room@muc.example.org/me";
+        let mut t = Timelines::default();
+        let mut message = group("a1", "room@muc.example.org/alice", Some("occ-a"), Action::New);
+        message.message.body = "hi".into();
+        t.apply(message, me);
+        // Someone who took Alice's nickname is not Alice.
+        let out = t.apply(
+            group(
+                "x1",
+                "room@muc.example.org/alice",
+                Some("occ-m"),
+                Action::Retraction {
+                    target: "sid-a1".into(),
+                },
+            ),
+            me,
+        );
+        assert!(out.is_empty());
+        // Alice under another nickname is.
+        let mut correction = group(
+            "c1",
+            "room@muc.example.org/alice2",
+            Some("occ-a"),
+            Action::Correction {
+                target: "a1".into(),
+            },
+        );
+        correction.message.body = "hello".into();
+        correction.message.timestamp_ms = 2;
+        assert_eq!(t.apply(correction, me)[0].body, "hello");
+        // Only the room moderates.
+        let mut fake = group(
+            "f1",
+            "elsewhere@muc.example.org",
+            None,
+            Action::Moderation {
+                target: "sid-a1".into(),
+            },
+        );
+        fake.message.body = "no".into();
+        assert!(t.apply(fake, me).is_empty());
+        let mut moderation = group(
+            "m1",
+            ROOM,
+            None,
+            Action::Moderation {
+                target: "sid-a1".into(),
+            },
+        );
+        moderation.message.body = "Spam".into();
+        let out = t.apply(moderation, me);
+        assert_eq!(out[0].kind, MessageKind::Redacted);
+        assert_eq!(out[0].body, "Removed by a moderator: Spam");
     }
 }

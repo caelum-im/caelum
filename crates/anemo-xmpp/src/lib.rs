@@ -739,6 +739,15 @@ impl Session {
         {
             return Ok(());
         }
+        // Anyone may write an occupant id: only rooms that set it replace
+        // what the sender wrote (XEP-0421 §4).
+        if !self
+            .rooms
+            .get(&parsed.conversation)
+            .is_some_and(|r| r.occupant_ids)
+        {
+            parsed.occupant_id = None;
+        }
         if parsed.message.sender_avatar.is_none() {
             parsed.message.sender_avatar = sender.as_ref().and_then(|j| self.avatar_of(j));
         }
@@ -823,6 +832,7 @@ impl Session {
             stanza_id: None,
             room_id: None,
             archive_id: None,
+            occupant_id: None,
             reply: None,
             media_url: None,
         });
@@ -937,6 +947,13 @@ impl Session {
     }
 
     async fn delete_message(&mut self, to: BareJid, id: String) -> Result<()> {
+        let theirs = self
+            .timelines
+            .get(&to, &id)
+            .is_some_and(|m| m.sender_id != self.own_sender(&to));
+        if theirs && self.rooms.contains_key(&to) {
+            return self.moderate_message(to, &id).await;
+        }
         self.own_message(&to, &id)?;
         let target = self.reference(&to, &id)?;
         let (_, mut stanza) = self.stanza_to(&to);
@@ -1591,6 +1608,7 @@ impl Session {
             stanza_id: Some(id.clone()),
             room_id: None,
             archive_id: None,
+            occupant_id: None,
             reply: None,
             media_url: None,
         });
@@ -2363,6 +2381,7 @@ impl Session {
             stanza_id: Some(id.clone()),
             room_id: None,
             archive_id: None,
+            occupant_id: None,
             reply: reply.map(|(target, quoted)| ReplyRef {
                 id: target,
                 quote: Some(quoted.preview()),
@@ -2914,6 +2933,7 @@ mod tests {
             stanza_id: Some("msg-1".into()),
             room_id: None,
             archive_id: None,
+            occupant_id: None,
             reply: None,
             media_url: None,
         });
