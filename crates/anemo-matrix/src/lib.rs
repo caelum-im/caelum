@@ -1798,6 +1798,7 @@ impl Session {
             | BackendCommand::Kick { .. }
             | BackendCommand::ListDevices
             | BackendCommand::ListPublicRooms { .. }
+            | BackendCommand::ListMutualRooms(_)
             | BackendCommand::OpenSuccessor(_)
             | BackendCommand::RemoveAlias { .. }
             | BackendCommand::RenameDevice { .. }
@@ -1952,6 +1953,7 @@ impl Session {
             BackendCommand::OpenSuccessor(conversation) => {
                 self.open_successor(&conversation).await?
             }
+            BackendCommand::ListMutualRooms(user) => self.list_mutual_rooms(user)?,
             _ => {}
         }
         Ok(())

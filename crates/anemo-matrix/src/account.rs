@@ -5,7 +5,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::error::SdkResult as _;
-use anemo_core::{BackendEvent, Device, EventSink, OwnPresence, Presence, ResetAuth};
+use anemo_core::{
+    BackendEvent, ConversationId, Device, EventSink, OwnPresence, Presence, ResetAuth,
+};
 use anyhow::{Context as _, Result, anyhow, bail};
 use matrix_sdk::Client;
 use matrix_sdk::ruma::api::client::discovery::get_authorization_server_metadata::v1::{
@@ -62,6 +64,9 @@ fn presence_state(presence: Presence) -> PresenceState {
         Presence::Offline => PresenceState::Offline,
     }
 }
+
+/// How many batches of rooms shared with someone are asked for at most.
+const MUTUAL_ROOM_BATCHES: usize = 20;
 
 /// A person's availability and status message, or `None` where the
 /// server does not share it.
@@ -151,6 +156,45 @@ impl Session {
                 events.send(BackendEvent::OwnPresence(OwnPresence { presence, status }));
             }
         });
+    }
+
+    /// Answers `ListMutualRooms` with the rooms the user shares with
+    /// `user`, as the homeserver knows them (Matrix 1.19, MSC2666).
+    pub(crate) fn list_mutual_rooms(&self, user: String) -> Result<()> {
+        let id = crate::manage::user_id(&user)?;
+        let client = self.client.clone();
+        let events = self.ctx.events.clone();
+        anemo_core::rt::spawn(async move {
+            let mut rooms = Vec::new();
+            let mut from: Option<String> = None;
+            // The server hands them out in batches.
+            for _ in 0..MUTUAL_ROOM_BATCHES {
+                match client.get_mutual_rooms(&id, from.as_deref()).await {
+                    Ok(batch) => {
+                        rooms.extend(
+                            batch
+                                .joined
+                                .into_iter()
+                                .map(|room| ConversationId(room.to_string())),
+                        );
+                        from = batch.next_batch;
+                        if from.is_none() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        log::info!("rooms shared with {id}: {e}");
+                        events.send(BackendEvent::MutualRooms { user, rooms: None });
+                        return;
+                    }
+                }
+            }
+            events.send(BackendEvent::MutualRooms {
+                user,
+                rooms: Some(rooms),
+            });
+        });
+        Ok(())
     }
 
     pub(crate) fn set_private_receipts(&mut self, private: bool) -> Result<()> {

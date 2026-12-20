@@ -94,6 +94,9 @@ pub struct Account {
     pub sign_out_needs: Option<ResetAuth>,
     /// The people whose messages the user does not see (Matrix).
     pub ignored: Vec<String>,
+    /// The rooms the user shares with people, by their user ID, once
+    /// listed; `None` where the server can't tell (Matrix).
+    pub mutual_rooms: HashMap<String, Option<Vec<ConversationId>>>,
     /// The availability the user set, once known (Matrix).
     pub presence: Option<OwnPresence>,
     /// Read receipts go only to the user's own devices (Matrix).
@@ -610,6 +613,7 @@ impl ChatState {
             devices: None,
             sign_out_needs: None,
             ignored: Vec::new(),
+            mutual_rooms: HashMap::new(),
             account_page: None,
             open_page: None,
             password_changed: None,
@@ -1543,6 +1547,31 @@ impl ChatState {
     }
 
     /// Looks people up in the active account's user directory.
+    /// Asks which rooms the user shares with a person (Matrix user ID),
+    /// to show with the direct chat's details.
+    pub fn list_mutual_rooms(&mut self, user: String) {
+        if let Some(account) = self.active()
+            && account.protocol == Protocol::Matrix
+        {
+            account.send(BackendCommand::ListMutualRooms(user));
+        }
+    }
+
+    /// The rooms the user shares with a person, once listed, besides the
+    /// open conversation; `None` until then, or where the server can't
+    /// tell.
+    pub fn mutual_rooms(&self, user: &str) -> Option<Vec<&Conversation>> {
+        let account = self.active()?;
+        let rooms = account.mutual_rooms.get(user)?.as_ref()?;
+        Some(
+            rooms
+                .iter()
+                .filter(|id| Some(*id) != self.active_conversation.as_ref())
+                .filter_map(|id| account.conversations.get(id))
+                .collect(),
+        )
+    }
+
     pub fn search_users(&mut self, query: String) {
         let query = query.trim().to_owned();
         let Some(account) = self.active_account.clone() else {
@@ -2118,6 +2147,7 @@ impl ChatState {
             devices: None,
             sign_out_needs: None,
             ignored: Vec::new(),
+            mutual_rooms: HashMap::new(),
             account_page: None,
             open_page: None,
             password_changed: None,
@@ -2578,6 +2608,9 @@ impl ChatState {
             }
             BackendEvent::SignOutNeeds(auth) => account.sign_out_needs = Some(auth),
             BackendEvent::IgnoredUsers(users) => account.ignored = users,
+            BackendEvent::MutualRooms { user, rooms } => {
+                account.mutual_rooms.insert(user, rooms);
+            }
             BackendEvent::OwnPresence(presence) => account.presence = Some(presence),
             BackendEvent::PrivateReceipts(private) => account.private_receipts = private,
             BackendEvent::Done(text) => self.set_notice(text, cx),
@@ -3453,6 +3486,59 @@ mod tests {
             assert_eq!(search.note.as_deref(), Some("Only loaded messages."));
             chat.close_conversation(cx);
             assert!(chat.search.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn rooms_in_common_leave_out_the_open_chat(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path(), false).unwrap();
+        let chat = cx.new(|cx| ChatState::new(storage, cx));
+        chat.update(cx, |chat, cx| {
+            let direct = ConversationId("!direct:example.org".into());
+            let garden = ConversationId("!garden:example.org".into());
+            let (id, commands) = chat.add_offline_account(
+                Protocol::Matrix,
+                "@me:example.org",
+                vec![listed(&direct.0), listed(&garden.0)],
+                cx,
+            );
+            chat.open_conversation(direct.clone(), cx);
+            while commands.try_recv().is_ok() {}
+            let ann = "@ann:example.org";
+            chat.list_mutual_rooms(ann.into());
+            assert!(matches!(
+                commands.try_recv(),
+                Ok(BackendCommand::ListMutualRooms(user)) if user == ann
+            ));
+            assert!(chat.mutual_rooms(ann).is_none());
+            // A room not in the list, such as one the user left, is not shown.
+            let gone = ConversationId("!gone:example.org".into());
+            chat.apply(
+                id.clone(),
+                BackendEvent::MutualRooms {
+                    user: ann.into(),
+                    rooms: Some(vec![direct.clone(), garden.clone(), gone]),
+                },
+                cx,
+            );
+            let shown: Vec<ConversationId> = chat
+                .mutual_rooms(ann)
+                .unwrap()
+                .into_iter()
+                .map(|c| c.id.clone())
+                .collect();
+            assert_eq!(shown, [garden]);
+            // Where the server can't tell, nothing shows.
+            chat.apply(
+                id,
+                BackendEvent::MutualRooms {
+                    user: ann.into(),
+                    rooms: None,
+                },
+                cx,
+            );
+            assert!(chat.mutual_rooms(ann).is_none());
         });
     }
 

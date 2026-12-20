@@ -346,6 +346,64 @@ impl AnemoApp {
             )
         });
 
+        // The rooms shared with the person in a direct chat, where the
+        // server tells.
+        let common = conversation
+            .peer
+            .as_ref()
+            .filter(|_| matrix)
+            .and_then(|peer| chat.mutual_rooms(&peer.user_id))
+            .map(|rooms| {
+                let mut list = div().flex().flex_col().gap_1();
+                if rooms.is_empty() {
+                    list = list.child(
+                        div()
+                            .t_small()
+                            .text_color(muted)
+                            .child("No other rooms in common."),
+                    );
+                }
+                for (ix, room) in rooms.into_iter().enumerate() {
+                    let id = room.id.clone();
+                    list = list.child(
+                        crate::widgets::Button::new(("info-common", ix))
+                            .accessibility_label(format!("Open {}", room.name))
+                            .flex()
+                            .items_center()
+                            .justify_start()
+                            .gap_3()
+                            .w_full()
+                            .py_1()
+                            .px_1()
+                            .rounded(px(8.))
+                            .cursor_pointer()
+                            .hover_fade(gpui::transparent_black(), palette.accent)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.show_details = false;
+                                this.open_conversation(id.clone(), cx);
+                                cx.notify();
+                            }))
+                            .child(avatar_or_image(
+                                account.and_then(|a| a.avatar_image(room.avatar.as_deref())),
+                                &room.id.0,
+                                &room.name,
+                                32.,
+                                palette,
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .t_small()
+                                    .text_color(palette.foreground)
+                                    .child(room.name.clone()),
+                            ),
+                    );
+                }
+                section("Rooms in common".into()).child(list)
+            });
+
         // Who is in it.
         let people = group.then(|| {
             // Those asking to join are not members yet.
@@ -892,6 +950,7 @@ impl AnemoApp {
                     .child(identity)
                     .child(quick)
                     .children(encryption)
+                    .children(common)
                     .children(organize)
                     .child(notifications)
                     .children(pinned)

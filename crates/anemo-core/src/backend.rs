@@ -236,6 +236,12 @@ pub enum BackendEvent {
     SignOutNeeds(ResetAuth),
     /// People whose messages and invitations the user does not see.
     IgnoredUsers(Vec<String>),
+    /// The answer to `ListMutualRooms`: the rooms the user shares with
+    /// this person, or `None` where the server can't tell.
+    MutualRooms {
+        user: String,
+        rooms: Option<Vec<ConversationId>>,
+    },
     /// The availability the user set, once known.
     OwnPresence(crate::model::OwnPresence),
     /// Whether read receipts are private (`m.read.private`): others do not
@@ -613,6 +619,9 @@ pub enum BackendCommand {
     },
     /// Look people up in the user directory; answered by `UserMatches`.
     SearchUsers(String),
+    /// The rooms the user shares with a person (Matrix user ID); answered
+    /// by `MutualRooms`.
+    ListMutualRooms(String),
     /// Remove someone from a room. They may join again.
     Kick {
         conversation: ConversationId,

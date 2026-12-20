@@ -1226,6 +1226,53 @@ async fn find_in_room(
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs ANEMO_TEST_HOMESERVER"]
+async fn rooms_shared_with_someone_are_listed() {
+    let hs = homeserver();
+    let me = unique("me");
+    let friend = unique("friend");
+    register(&hs, &me).await;
+    register(&hs, &friend).await;
+    let other = OtherDevice::sign_in(&hs, &friend).await;
+    let server = other.client.user_id().unwrap().server_name().to_owned();
+    let my_id = format!("@{me}:{server}");
+    let friend_id = format!("@{friend}:{server}");
+    let anemo = Anemo::sign_in(&hs, &me);
+
+    // Nothing shared yet.
+    anemo
+        .handle
+        .send(BackendCommand::ListMutualRooms(friend_id.clone()));
+    let rooms = anemo
+        .expect("no rooms in common", |e| match e {
+            BackendEvent::MutualRooms { user, rooms } if *user == friend_id => Some(rooms.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(rooms, Some(Vec::new()));
+
+    let mut create = create_room::v3::Request::new();
+    create.name = Some("Garden".into());
+    create.invite = vec![my_id.as_str().try_into().unwrap()];
+    let room = other.client.create_room(create).await.unwrap();
+    let room_id = ConversationId(room.room_id().to_string());
+    anemo.handle.send(BackendCommand::Join(room_id.0.clone()));
+    assert_eq!(anemo.ready("joined the garden").await, room_id);
+
+    anemo
+        .handle
+        .send(BackendCommand::ListMutualRooms(friend_id.clone()));
+    let rooms = anemo
+        .expect("the garden in common", |e| match e {
+            BackendEvent::MutualRooms { user, rooms } if *user == friend_id => Some(rooms.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(rooms, Some(vec![room_id]));
+    anemo.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ANEMO_TEST_HOMESERVER"]
 async fn send_and_fetch_files() {
     let hs = homeserver();
     let me = unique("me");

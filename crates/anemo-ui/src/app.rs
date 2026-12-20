@@ -1676,15 +1676,22 @@ impl AnemoApp {
             self.show_security = false;
             self.show_notify = false;
             self.emoji = None;
-            let group = {
+            let (group, peer) = {
                 let chat = self.chat.read(cx);
-                chat.active()
+                let conversation = chat
+                    .active()
                     .zip(chat.active_conversation.as_ref())
-                    .and_then(|(account, id)| account.conversations.get(id))
-                    .is_some_and(|c| c.kind == ConversationKind::Group && !c.pending())
+                    .and_then(|(account, id)| account.conversations.get(id));
+                (
+                    conversation.is_some_and(|c| c.kind == ConversationKind::Group && !c.pending()),
+                    conversation.and_then(|c| c.peer.as_ref().map(|p| p.user_id.clone())),
+                )
             };
             if group {
                 self.chat.update(cx, |chat, _| chat.list_members());
+            } else if let Some(peer) = peer {
+                // A person's details show the rooms shared with them.
+                self.chat.update(cx, |chat, _| chat.list_mutual_rooms(peer));
             }
             let chat = self.chat.read(cx);
             let name = chat
