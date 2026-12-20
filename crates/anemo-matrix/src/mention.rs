@@ -1,6 +1,9 @@
 //! Mentioning room members: finding them by name, and marking them in a
 //! message so their clients notify them.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::error::SdkResult as _;
 use anemo_core::{BackendEvent, ConversationId, Member, Membership, best_members};
 use anyhow::{Context as _, Result};
@@ -46,8 +49,60 @@ impl Session {
     /// banned.
     pub(crate) async fn list_members(&self, conversation: ConversationId) -> Result<()> {
         let room = self.room(&conversation)?;
+        if let Some(open) = self.timelines.get(&conversation) {
+            open.members_listed.store(true, Ordering::Relaxed);
+        }
         send_members(&room, conversation, &self.ctx.events).await
     }
+}
+
+/// Lists an open room's members again whenever sync changes them: someone
+/// joins, leaves, is invited, asks to join or is banned, a power level
+/// changes, or a member changes their name or picture. Until the UI asks
+/// for the list (`listed`), only a change in who asks to join is sent,
+/// which the room shows without the list.
+pub(crate) fn follow_members(
+    room: matrix_sdk::Room,
+    conversation: ConversationId,
+    events: anemo_core::EventSink,
+    listed: Arc<AtomicBool>,
+) -> anemo_core::rt::JoinHandle<()> {
+    use tokio::sync::broadcast::error::{RecvError, TryRecvError};
+    anemo_core::rt::spawn(async move {
+        let mut updates = room.room_member_updates_sender.subscribe();
+        let mut asking = knocking(&room).await;
+        loop {
+            if let Err(RecvError::Closed) = updates.recv().await {
+                return;
+            }
+            // A sync brings changes to many members at once, as when
+            // someone with many rooms changes their name.
+            anemo_core::rt::time::sleep(MEMBER_UPDATES_SETTLE).await;
+            while !matches!(
+                updates.try_recv(),
+                Err(TryRecvError::Empty | TryRecvError::Closed)
+            ) {}
+            let now_asking = knocking(&room).await;
+            let changed = now_asking != asking;
+            asking = now_asking;
+            if (changed || listed.load(Ordering::Relaxed))
+                && let Err(e) = send_members(&room, conversation.clone(), &events).await
+            {
+                log::warn!("listing members: {e:#}");
+            }
+        }
+    })
+}
+
+/// How long member updates are gathered before the list is sent again.
+const MEMBER_UPDATES_SETTLE: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Who asks to join a room.
+async fn knocking(room: &matrix_sdk::Room) -> Vec<OwnedUserId> {
+    room.members_no_sync(RoomMemberships::KNOCK)
+        .await
+        .map(|members| members.iter().map(|m| m.user_id().to_owned()).collect())
+        .unwrap_or_default()
 }
 
 /// A room member as the UI lists them.

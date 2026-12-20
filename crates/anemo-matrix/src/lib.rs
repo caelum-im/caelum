@@ -517,12 +517,17 @@ struct OpenTimeline {
     task: JoinHandle<()>,
     /// Streams the room's pinned messages.
     pinned: JoinHandle<()>,
+    /// Lists the room's members again when they change.
+    members: JoinHandle<()>,
+    /// The UI asked for the member list, so it gets every change to it.
+    members_listed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl OpenTimeline {
     fn abort(&self) {
         self.task.abort();
         self.pinned.abort();
+        self.members.abort();
     }
 }
 
@@ -828,9 +833,6 @@ impl Session {
         let mut presence: HashMap<OwnedUserId, (anemo_core::Presence, Option<String>)> =
             HashMap::new();
         let mut presence_poll = anemo_core::rt::time::interval(PRESENCE_POLL);
-        // Who asks to join each open room, to list its members again when
-        // someone new asks or a request is answered.
-        let mut knocks: HashMap<ConversationId, Vec<OwnedUserId>> = HashMap::new();
         let mut asked_presence: HashSet<OwnedUserId> = HashSet::new();
         loop {
             tokio::select! {
@@ -910,25 +912,9 @@ impl Session {
                     // A name, topic or power level of an open room may have
                     // changed.
                     let open: Vec<ConversationId> = self.timelines.keys().cloned().collect();
-                    knocks.retain(|id, _| open.contains(id));
                     for id in open {
                         if let Ok(room) = self.room(&id) {
                             self.send_details(&room).await;
-                            let asking: Vec<OwnedUserId> = room
-                                .members_no_sync(matrix_sdk::RoomMemberships::KNOCK)
-                                .await
-                                .map(|members| members.iter().map(|m| m.user_id().to_owned()).collect())
-                                .unwrap_or_default();
-                            let changed = match knocks.get(&id) {
-                                Some(known) => *known != asking,
-                                None => !asking.is_empty(),
-                            };
-                            if changed
-                                && let Err(e) = mention::send_members(&room, id.clone(), &events).await
-                            {
-                                log::warn!("listing members: {e:#}");
-                            }
-                            knocks.insert(id, asking);
                         }
                     }
                 }
@@ -2237,12 +2223,21 @@ impl Session {
             }
         });
         let pinned = self.follow_pinned(&id).await;
+        let members_listed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let members = mention::follow_members(
+            self.room(&id)?,
+            id.clone(),
+            self.ctx.events.clone(),
+            members_listed.clone(),
+        );
         self.timelines.insert(
             id.clone(),
             OpenTimeline {
                 timeline,
                 task,
                 pinned,
+                members,
+                members_listed,
                 history: Default::default(),
             },
         );

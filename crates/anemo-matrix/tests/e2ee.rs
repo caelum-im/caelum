@@ -3475,7 +3475,15 @@ async fn moderators_manage_members_addresses_and_access() {
         })
         .await;
 
-    // Roles.
+    // Roles, set from the member list, which then follows every change.
+    alice_anemo
+        .handle
+        .send(BackendCommand::ListMembers(room.clone()));
+    alice_anemo
+        .members("the member list", &room, |m| {
+            m.iter().any(|m| m.id == bob_id)
+        })
+        .await;
     alice_anemo.handle.send(BackendCommand::SetPowerLevel {
         conversation: room.clone(),
         user: bob_id.clone(),
@@ -3495,6 +3503,16 @@ async fn moderators_manage_members_addresses_and_access() {
     alice_anemo
         .members("Bob a member again", &room, |m| {
             m.iter().any(|m| m.id == bob_id && m.power == 0)
+        })
+        .await;
+
+    // A new name shows in the open member list without asking again.
+    bob_anemo
+        .handle
+        .send(BackendCommand::SetDisplayName("Robert".into()));
+    alice_anemo
+        .members("Bob renamed", &room, |m| {
+            m.iter().any(|m| m.id == bob_id && m.name == "Robert")
         })
         .await;
 

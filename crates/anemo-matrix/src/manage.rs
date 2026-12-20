@@ -11,14 +11,12 @@ use anemo_core::{
 use anyhow::{Context as _, Result, anyhow, bail};
 use matrix_sdk::Room;
 use matrix_sdk::RoomState;
-use matrix_sdk::room::RoomMember;
 use matrix_sdk::ruma::api::client::directory::get_public_rooms_filtered::v3 as public_rooms;
 use matrix_sdk::ruma::api::client::room::{Visibility, create_room, upgrade_room};
 use matrix_sdk::ruma::directory::Filter;
 use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
 use matrix_sdk::ruma::events::room::history_visibility::HistoryVisibility as MxHistory;
 use matrix_sdk::ruma::events::room::join_rules::JoinRule as MxJoinRule;
-use matrix_sdk::ruma::events::room::member::MembershipState;
 use matrix_sdk::ruma::events::room::power_levels::{RoomPowerLevels, UserPowerLevel};
 use matrix_sdk::ruma::events::room::tombstone::RoomTombstoneEventContent;
 use matrix_sdk::ruma::events::tag::{TagInfo, TagName, UserTagName};
@@ -92,11 +90,6 @@ impl Session {
             .await
             .into_anyhow()
             .with_context(|| format!("inviting {user}"))?;
-        // An invitation also answers a request to join, which the member
-        // list shows apart.
-        self.relist_members(room, conversation.clone(), user, |m| {
-            m.is_some_and(|m| *m.membership() == MembershipState::Invite)
-        });
         Ok(())
     }
 
@@ -214,47 +207,7 @@ impl Session {
             Moderation::Unban => format!("unbanning {user}"),
         })?;
         // The member list shows the change once sync brings it.
-        let banned = matches!(action, Moderation::Ban(_));
-        self.relist_members(room, conversation.clone(), user, move |m| match m {
-            None => !banned,
-            Some(m) if banned => *m.membership() == MembershipState::Ban,
-            Some(m) => !matches!(
-                *m.membership(),
-                MembershipState::Join | MembershipState::Ban
-            ),
-        });
         Ok(())
-    }
-
-    /// Lists the room's members again once sync brought in the change made
-    /// to `user`, which `landed` recognises, or after a while regardless.
-    fn relist_members(
-        &self,
-        room: Room,
-        conversation: ConversationId,
-        user: OwnedUserId,
-        landed: impl Fn(Option<&RoomMember>) -> bool + Send + 'static,
-    ) {
-        let events = self.ctx.events.clone();
-        anemo_core::rt::spawn(async move {
-            let mut info = room.subscribe_info();
-            for _ in 0..10 {
-                let member = room.get_member_no_sync(&user).await.ok().flatten();
-                if landed(member.as_ref()) {
-                    break;
-                }
-                let wait = std::time::Duration::from_secs(3);
-                if anemo_core::rt::time::timeout(wait, info.next())
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
-            if let Err(e) = crate::mention::send_members(&room, conversation, &events).await {
-                log::warn!("listing members: {e:#}");
-            }
-        });
     }
 
     pub(crate) async fn set_power_level(
@@ -270,10 +223,6 @@ impl Session {
             .await
             .into_anyhow()
             .with_context(|| format!("changing the power level of {user}"))?;
-        let level = i64::from(level);
-        self.relist_members(room, conversation.clone(), user, move |m| {
-            m.is_some_and(|m| power(m.power_level()) == level)
-        });
         Ok(())
     }
 
