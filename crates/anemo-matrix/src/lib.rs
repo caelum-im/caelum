@@ -759,9 +759,7 @@ impl Session {
             .map(|u| u.to_string())
             .unwrap_or_default();
         events.send(BackendEvent::LoggedIn { user_id });
-        if self.client.oauth().full_session().is_some() {
-            events.send(BackendEvent::CanGrantLogin);
-        }
+        qr_login::check_grant_support(&self.client, &events);
         self.send_account_page().await;
         events.send(BackendEvent::Status("Syncing…".into()));
         events.send(BackendEvent::PrivateReceipts(

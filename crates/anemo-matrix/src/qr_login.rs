@@ -20,6 +20,31 @@ use tokio::sync::mpsc;
 
 use crate::{CLIENT_URI, DEVICE_NAME, build_client};
 
+/// Offers to sign in another device with a QR code where the account's
+/// servers can: the account uses OAuth 2.0, its authorization server
+/// lets a device sign in with a code, and the homeserver keeps the secure
+/// channel this device's code opens. If the servers can't be asked now,
+/// it is offered anyway, and an attempt tells what failed.
+pub(crate) fn check_grant_support(client: &Client, events: &EventSink) {
+    if client.oauth().full_session().is_none() {
+        return;
+    }
+    let client = client.clone();
+    let events = events.clone();
+    anemo_core::rt::spawn(async move {
+        let offer = match client.oauth().check_qr_grant_login_support().await {
+            Ok(support) => support.can_generate(),
+            Err(e) => {
+                log::info!("QR sign-in support: {e}");
+                true
+            }
+        };
+        if offer {
+            events.send(BackendEvent::CanGrantLogin);
+        }
+    });
+}
+
 fn decode(bytes: &[u8]) -> Result<(String, QrCodeData)> {
     let Ok(code) = QrCodeData::from_bytes(bytes) else {
         bail!("Scan a Matrix sign-in code from a device where you’re already signed in.");
