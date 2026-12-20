@@ -868,6 +868,17 @@ pub enum GrantAction {
     Cancel,
 }
 
+/// How to finish signing in on another device: open `url` there and
+/// enter `code`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignInCode {
+    pub url: String,
+    pub code: String,
+    /// A QR code of the page with the code filled in, when the server
+    /// gives one: its width in modules, then the dark modules row by row.
+    pub qr: Option<(usize, Vec<bool>)>,
+}
+
 /// What the user typed into the login form.
 #[derive(Clone, Debug)]
 pub struct LoginRequest {
@@ -881,6 +892,10 @@ pub struct LoginRequest {
     /// Matrix: sign in on the homeserver's web page (OAuth 2.0, MSC3861,
     /// or the older single sign-on) instead of with the password.
     pub browser: bool,
+    /// Matrix: sign in by entering a code on a device that can open a web
+    /// page (the OAuth 2.0 device authorization grant), for when the
+    /// browser is elsewhere.
+    pub code: bool,
     /// Matrix: create the account rather than sign in to it.
     pub register: bool,
     /// Matrix: the registration token a server that asks for one gave the

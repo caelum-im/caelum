@@ -2939,6 +2939,7 @@ mod tests {
             server: format!("127.0.0.1:{port}"),
             password: "secret".into(),
             browser: false,
+            code: false,
             register: false,
             token: None,
         });

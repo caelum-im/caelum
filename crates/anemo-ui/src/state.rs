@@ -10,8 +10,8 @@ use anemo_core::{
     Conversation, ConversationDetails, ConversationId, ConversationList, ConversationSecurity,
     Device, EncryptionStatus, IdentityChange, KeyTrust, LinkPreviewResult, LoginRequest, Member,
     Message, MessageKind, MessageState, Notification, NotifyLevel, OwnPresence, Protocol,
-    PushEndpoint, ResetAuth, Runtime, Space, SpaceChild, StartMode, Storage, Timeline, Timelines,
-    VerificationPeer, VerificationStage, account_channels,
+    PushEndpoint, ResetAuth, Runtime, SignInCode, Space, SpaceChild, StartMode, Storage, Timeline,
+    Timelines, VerificationPeer, VerificationStage, account_channels,
 };
 use async_channel::Sender;
 use gpui::{Context, EventEmitter, Task};
@@ -241,6 +241,8 @@ pub enum ChatEvent {
     LoginFailed(String),
     /// Sign-in continues on this web page.
     ContinueInBrowser(String),
+    /// Sign-in continues on another device, with this code.
+    SignInCode(SignInCode),
     /// Show a system notification for this conversation, replacing the one
     /// it has.
     Notify(AccountId, Notification),
@@ -2236,6 +2238,11 @@ impl ChatState {
             BackendEvent::ContinueInBrowser(url) => {
                 if account.signing_in {
                     cx.emit(ChatEvent::ContinueInBrowser(url));
+                }
+            }
+            BackendEvent::SignInCode(code) => {
+                if account.signing_in {
+                    cx.emit(ChatEvent::SignInCode(code));
                 }
             }
             BackendEvent::Disconnected(reason) => account.connection = Connection::Offline(reason),

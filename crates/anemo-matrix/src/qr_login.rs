@@ -10,15 +10,13 @@ use matrix_sdk::authentication::oauth::qrcode::{
 };
 use matrix_sdk::{
     Client,
-    authentication::oauth::{
-        qrcode::{LoginProgress, Msc4108IntentData, QrCodeData, QrCodeIntentData, QrProgress},
-        registration::{ApplicationType, ClientMetadata, Localized, OAuthGrantType},
+    authentication::oauth::qrcode::{
+        LoginProgress, Msc4108IntentData, QrCodeData, QrCodeIntentData, QrProgress,
     },
-    ruma::serde::Raw,
 };
 use tokio::sync::mpsc;
 
-use crate::{CLIENT_URI, DEVICE_NAME, build_client};
+use crate::{DEVICE_NAME, build_client, code_login};
 
 /// Offers to sign in another device with a QR code where the account's
 /// servers can: the account uses OAuth 2.0, its authorization server
@@ -74,20 +72,7 @@ pub async fn sign_in(
     let (server, code) = decode(bytes)?;
     let client = build_client(&server, dir, passphrase).await?;
     let oauth = client.oauth();
-    // Tuwunel refuses a client without redirect URIs and the authorization
-    // code grant, even one that only uses the device code grant.
-    let mut metadata = ClientMetadata::new(
-        ApplicationType::Native,
-        vec![
-            OAuthGrantType::AuthorizationCode {
-                redirect_uris: vec!["http://127.0.0.1/".parse()?],
-            },
-            OAuthGrantType::DeviceCode,
-        ],
-        Localized::new(CLIENT_URI.parse()?, []),
-    );
-    metadata.client_name = Some(Localized::new(DEVICE_NAME.to_owned(), []));
-    let registration = Raw::new(&metadata)?.into();
+    let registration = code_login::registration()?;
     let login = oauth.login_with_qr_code(Some(&registration)).scan(&code);
     let mut progress = pin!(login.subscribe_to_progress());
     let mut login = login.into_future();

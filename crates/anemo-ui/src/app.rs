@@ -529,7 +529,9 @@ impl AnemoApp {
                     this.adding_account = false;
                     this.sync_timeline(cx);
                 }
-                ChatEvent::LoginFailed(_) | ChatEvent::ContinueInBrowser(_) => {}
+                ChatEvent::LoginFailed(_)
+                | ChatEvent::ContinueInBrowser(_)
+                | ChatEvent::SignInCode(_) => {}
                 ChatEvent::Notify(account, notification) => {
                     if let Some(notifier) = this.hooks.notifier.clone() {
                         let tag = crate::notification_tag(

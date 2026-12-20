@@ -219,6 +219,7 @@ impl Anemo {
             server: hs.into(),
             password: PASSWORD.into(),
             browser: false,
+            code: false,
             register: false,
             token: None,
         });
@@ -3228,6 +3229,7 @@ impl Anemo {
             server: hs.into(),
             password: PASSWORD.into(),
             browser: false,
+            code: false,
             register: true,
             token: None,
         });

@@ -13,7 +13,7 @@ use async_channel::{Receiver, Sender};
 use crate::model::{
     AccountId, Conversation, ConversationDetails, ConversationId, ConversationSecurity,
     EncryptionStatus, IdentityChange, KeyTrust, Member, Message, MessageState, Notification,
-    NotifyLevel, PushEndpoint, ResetAuth, VerificationPeer, VerificationStage,
+    NotifyLevel, PushEndpoint, ResetAuth, SignInCode, VerificationPeer, VerificationStage,
 };
 use crate::storage::Storage;
 
@@ -31,6 +31,9 @@ pub enum BackendEvent {
     /// Sign-in continues on this web page, which the UI opens in the
     /// browser. The backend waits until the browser returns.
     ContinueInBrowser(String),
+    /// Sign-in continues on another device, where the user enters this
+    /// code. The backend waits until they approve or decline.
+    SignInCode(SignInCode),
     /// Who the verification whose stages follow is with.
     VerificationWith(VerificationPeer),
     /// The connection dropped; the backend keeps retrying.

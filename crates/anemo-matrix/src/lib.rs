@@ -10,6 +10,7 @@
 #![cfg_attr(target_family = "wasm", allow(clippy::arc_with_non_send_sync))]
 
 mod account;
+mod code_login;
 mod convert;
 mod crypto;
 mod error;
@@ -192,7 +193,9 @@ async fn connect(ctx: &BackendContext) -> Result<Client> {
             let oauth_signup = request.register
                 && !request.browser
                 && client.oauth().server_metadata().await.is_ok();
-            if request.browser || oauth_signup {
+            if request.code {
+                code_login::sign_in(&client, ctx).await?;
+            } else if request.browser || oauth_signup {
                 sign_in_with_browser(&client, ctx, request).await?;
             } else if request.register {
                 register::register(&client, request).await?;
@@ -2939,6 +2942,7 @@ mod tests {
             server: server.into(),
             password: String::new(),
             browser: false,
+            code: false,
             register: false,
             token: None,
         }

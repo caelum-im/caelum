@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use anemo_core::{LoginRequest, Protocol};
+use anemo_core::{LoginRequest, Protocol, SignInCode};
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, FontWeight, Image, ImageFormat,
     InteractiveElement as _, IntoElement, ParentElement as _, Render,
@@ -51,6 +51,17 @@ mod browser_sign_in {
                                  on once you are done.";
 }
 
+/// How the user signs in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Way {
+    /// With the password typed into the form.
+    Password,
+    /// On the homeserver's page, in this device's browser.
+    Browser,
+    /// With a code entered on another device.
+    Code,
+}
+
 /// Anemo's mark: a Matrix and an XMPP speech bubble.
 const LOGO: &[u8] = include_bytes!("../assets/logo.svg");
 
@@ -68,6 +79,8 @@ pub struct LoginView {
     qr_login: bool,
     /// The sign-in page open in the browser, while the backend waits for it.
     browser_url: Option<String>,
+    /// The code to enter on another device, while the backend waits for it.
+    code: Option<SignInCode>,
     hooks: PlatformHooks,
     error: Option<String>,
     /// Whether the server field shows when it is not needed.
@@ -106,6 +119,7 @@ impl LoginView {
                         this.pending = false;
                         this.qr_login = false;
                         this.browser_url = None;
+                        this.code = None;
                         this.error = Some(reason.clone());
                         cx.notify();
                     }
@@ -113,6 +127,7 @@ impl LoginView {
                         this.pending = false;
                         this.qr_login = false;
                         this.browser_url = None;
+                        this.code = None;
                         this.error = None;
                         cx.notify();
                     }
@@ -120,6 +135,12 @@ impl LoginView {
                         if this.pending {
                             this.hooks.open_url(url, cx);
                             this.browser_url = Some(url.clone());
+                            cx.notify();
+                        }
+                    }
+                    ChatEvent::SignInCode(code) => {
+                        if this.pending {
+                            this.code = Some(code.clone());
                             cx.notify();
                         }
                     }
@@ -163,6 +184,7 @@ impl LoginView {
             pending: false,
             qr_login: false,
             browser_url: None,
+            code: None,
             hooks,
             error: None,
             show_server: false,
@@ -186,6 +208,7 @@ impl LoginView {
         self.pending = false;
         self.qr_login = false;
         self.browser_url = None;
+        self.code = None;
         self.cancelled = false;
         self.password_shown = false;
         self.password
@@ -201,6 +224,7 @@ impl LoginView {
         self.pending = false;
         self.qr_login = false;
         self.browser_url = None;
+        self.code = None;
         cx.notify();
     }
 
@@ -256,17 +280,20 @@ impl LoginView {
     }
 
     fn submit(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        self.sign_in(false, cx);
+        self.sign_in(Way::Password, cx);
     }
 
-    /// Signs in with the password, or on the homeserver's web page.
-    fn sign_in(&mut self, browser: bool, cx: &mut Context<Self>) {
+    /// Signs in with the password, on the homeserver's web page, or with a
+    /// code entered on another device.
+    fn sign_in(&mut self, way: Way, cx: &mut Context<Self>) {
         if self.pending {
             return;
         }
         let user = self.user.read(cx).value().trim().to_string();
         let server = self.server.read(cx).value().trim().to_string();
         let password = self.password.read(cx).value().to_string();
+        // Away from the form, the server's page asks who the user is.
+        let browser = way != Way::Password;
         if browser && user.is_empty() && server.is_empty() {
             self.error = Some("Enter your full user ID, or your homeserver.".into());
             self.show_server = true;
@@ -299,7 +326,8 @@ impl LoginView {
             user,
             server,
             password: if browser { String::new() } else { password },
-            browser,
+            browser: way == Way::Browser,
+            code: way == Way::Code,
             register: self.register,
             token: (self.register && self.protocol == Protocol::Matrix && !token.is_empty())
                 .then_some(token),
@@ -347,6 +375,9 @@ impl Render for LoginView {
         }
         if let Some(url) = self.browser_url.clone() {
             return self.render_browser_wait(url, &palette, cx);
+        }
+        if let Some(code) = self.code.clone() {
+            return self.render_code_wait(code, &palette, cx);
         }
         let protocol = self.protocol;
         let tab = |id: &'static str, p: Protocol, cx: &mut Context<Self>| {
@@ -640,11 +671,30 @@ impl Render for LoginView {
                                             },
                                             ButtonKind::Outline,
                                             &palette,
-                                            cx.listener(|this, _, _, cx| this.sign_in(true, cx)),
+                                            cx.listener(|this, _, _, cx| {
+                                                this.sign_in(Way::Browser, cx)
+                                            }),
                                         )
                                         .h(px(40.))
                                         .disabled(self.pending),
                                     )
+                                    // A web page is a browser already.
+                                    .when(!register && !cfg!(target_family = "wasm"), |d| {
+                                        d.child(
+                                            icon_label_button(
+                                                "login-code",
+                                                Icon::MonitorSmartphone,
+                                                "Use a browser on another device",
+                                                ButtonKind::Outline,
+                                                &palette,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.sign_in(Way::Code, cx)
+                                                }),
+                                            )
+                                            .h(px(40.))
+                                            .disabled(self.pending),
+                                        )
+                                    })
                                     .when(self.hooks.qr_scanner.is_some() && !register, |d| {
                                         d.child(
                                             icon_label_button(
@@ -767,6 +817,110 @@ impl LoginView {
                                             "login-browser-open",
                                             "Open the page again",
                                             ButtonKind::Primary,
+                                            palette,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.hooks.open_url(&open_url, cx)
+                                            }),
+                                        )
+                                        .flex_1(),
+                                    ),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// While the user approves this device on another one: the page to
+    /// open there, the code to enter, and a QR code that leads to both.
+    fn render_code_wait(
+        &self,
+        code: SignInCode,
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let open_url = code.url.clone();
+        let mono = gpui_base::Theme::global(cx).tokens.typography.mono.clone();
+        div()
+            .id("login-code-wait")
+            .size_full()
+            .overflow_y_scroll()
+            .bg(palette.background)
+            .child(
+                div()
+                    .min_h_full()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p_4()
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(400.))
+                            .flex()
+                            .flex_col()
+                            .gap_4()
+                            .p_6()
+                            .rounded(px(16.))
+                            .border_1()
+                            .border_color(palette.border)
+                            .bg(palette.surface)
+                            .text_color(palette.foreground)
+                            .child(
+                                div()
+                                    .text_xl()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child("Sign in on another device"),
+                            )
+                            .child(div().text_sm().child(
+                                "On a phone or computer, open this page, sign in there and \
+                                 enter the code. Anemo carries on once you approve it.",
+                            ))
+                            .child(
+                                selectable("login-code-url", code.url)
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(palette.brand),
+                            )
+                            .child(
+                                selectable("login-code", code.code)
+                                    .py_3()
+                                    .rounded(px(8.))
+                                    .bg(palette.muted)
+                                    .flex()
+                                    .justify_center()
+                                    .font_family(mono)
+                                    .text_2xl()
+                                    .font_weight(FontWeight::SEMIBOLD),
+                            )
+                            .when_some(code.qr, |d, (width, modules)| {
+                                d.child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(palette.muted_foreground)
+                                        .child("Or scan this with the other device’s camera."),
+                                )
+                                .child(crate::security::qr_code(width, modules))
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .child(
+                                        button(
+                                            "login-code-cancel",
+                                            "Cancel",
+                                            ButtonKind::Secondary,
+                                            palette,
+                                            cx.listener(|this, _, _, cx| this.cancel_pending(cx)),
+                                        )
+                                        .flex_1(),
+                                    )
+                                    .child(
+                                        button(
+                                            "login-code-open",
+                                            "Open it here",
+                                            ButtonKind::Outline,
                                             palette,
                                             cx.listener(move |this, _, _, cx| {
                                                 this.hooks.open_url(&open_url, cx)

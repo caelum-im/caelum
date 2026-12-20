@@ -7,6 +7,8 @@
 //! (default `oidcuser` and `anemo-test-password`). The refresh test waits
 //! for the access token to expire, so give MAS a short
 //! `experimental.access_token_ttl`, such as 60 seconds.
+//! Synapse needs `experimental_features: {msc4108_enabled: true}` for
+//! signing in other devices with a QR code.
 //! The tests sign in several times within seconds, more than MAS's default
 //! `rate_limiting.login` allows from one address: raise its `burst`.
 //!
@@ -61,12 +63,21 @@ impl Anemo {
     }
 
     fn sign_in_with_browser(dir: &Path, server: &str, user: &str) -> Self {
+        Self::sign_in(dir, server, user, true, false)
+    }
+
+    fn sign_in_with_code(dir: &Path, server: &str) -> Self {
+        Self::sign_in(dir, server, "", false, true)
+    }
+
+    fn sign_in(dir: &Path, server: &str, user: &str, browser: bool, code: bool) -> Self {
         let mode = StartMode::Login(LoginRequest {
             protocol: Protocol::Matrix,
             user: user.into(),
             server: server.into(),
             password: String::new(),
-            browser: true,
+            browser,
+            code,
             register: false,
             token: None,
         });
@@ -158,35 +169,49 @@ fn attribute(tag: &str, name: &str) -> Option<String> {
     )
 }
 
+/// A form to submit: its action and the names and values of its hidden
+/// inputs, then its named submit buttons.
+type Form = (String, Vec<(String, String)>, Vec<(String, String)>);
+
+/// The POST forms in `html`.
+fn post_forms(html: &str) -> Vec<Form> {
+    let mut forms = Vec::new();
+    for (start, _) in html.match_indices("<form") {
+        let open = html[start..].split('>').next().unwrap_or_default();
+        if !open.to_ascii_lowercase().contains("post") {
+            continue;
+        }
+        let Some(end) = html[start..].find("</form>").map(|end| end + start) else {
+            continue;
+        };
+        let form = &html[start..end];
+        let action = attribute(open, "action").unwrap_or_default();
+        let (mut fields, mut buttons) = (Vec::new(), Vec::new());
+        for (i, _) in form.match_indices('<') {
+            let tag = form[i..].split('>').next().unwrap_or_default();
+            let (Some(name), value) = (attribute(tag, "name"), attribute(tag, "value")) else {
+                continue;
+            };
+            if name.is_empty() {
+                continue;
+            }
+            let value = value.unwrap_or_default();
+            if tag.starts_with("<input") && attribute(tag, "type").as_deref() == Some("hidden") {
+                fields.push((name, value));
+            } else if tag.starts_with("<button") {
+                buttons.push((name, value));
+            }
+        }
+        forms.push((action, fields, buttons));
+    }
+    forms
+}
+
 /// The first POST form in `html`: its action and the names and values of
 /// its hidden inputs and of its first submit button.
 fn post_form(html: &str) -> Option<(String, Vec<(String, String)>)> {
-    let start = html.match_indices("<form").map(|(i, _)| i).find(|&i| {
-        html[i..]
-            .split('>')
-            .next()
-            .is_some_and(|t| t.to_ascii_lowercase().contains("post"))
-    })?;
-    let end = html[start..].find("</form>")? + start;
-    let form = &html[start..end];
-    let action = attribute(form.split('>').next()?, "action").unwrap_or_default();
-    let mut fields = Vec::new();
-    let mut button = None;
-    for (i, _) in form.match_indices('<') {
-        let tag = form[i..].split('>').next().unwrap_or_default();
-        let (Some(name), value) = (attribute(tag, "name"), attribute(tag, "value")) else {
-            continue;
-        };
-        if name.is_empty() {
-            continue;
-        }
-        if tag.starts_with("<input") && attribute(tag, "type").as_deref() == Some("hidden") {
-            fields.push((name, value.unwrap_or_default()));
-        } else if tag.starts_with("<button") && button.is_none() {
-            button = Some((name, value.unwrap_or_default()));
-        }
-    }
-    fields.extend(button);
+    let (action, mut fields, buttons) = post_forms(html).into_iter().next()?;
+    fields.extend(buttons.into_iter().next());
     Some((action, fields))
 }
 
@@ -217,6 +242,70 @@ async fn sign_in_on_the_web(url: &str, user: &str, password: &str) {
         response = browser.post(target).form(&fields).send().await.unwrap();
     }
     panic!("the sign-in did not get back to Anemo");
+}
+
+/// Enters `code` on the sign-in service's page at `url`, as the user does
+/// on another device, signs in on the way, and allows the new device or
+/// declines it.
+async fn enter_code_on_the_web(url: &str, code: &str, user: &str, password: &str, allow: bool) {
+    let browser = reqwest::Client::builder()
+        .cookie_store(true)
+        .build()
+        .unwrap();
+    let mut response = browser.get(url).send().await.unwrap();
+    let answer = if allow { "consent" } else { "reject" };
+    let (mut entered, mut signed_in) = (false, false);
+    for _ in 0..4 {
+        let at = response.url().clone();
+        let html = response.text().await.unwrap();
+        let mut fields;
+        let action;
+        if !entered && html.contains("name=\"code\"") {
+            (action, fields) = post_form(&html).expect("the code form");
+            fields.push(("code".into(), code.into()));
+            entered = true;
+        } else if !signed_in && html.contains("name=\"password\"") {
+            (action, fields) = post_form(&html).expect("the sign-in form");
+            fields.push(("username".into(), user.into()));
+            fields.push(("password".into(), password.into()));
+            signed_in = true;
+        } else if let Some((to, hidden, buttons)) = post_forms(&html)
+            .into_iter()
+            .find(|(_, _, buttons)| buttons.iter().any(|(_, value)| value == answer))
+        {
+            (action, fields) = (to, hidden);
+            fields.extend(buttons.into_iter().filter(|(_, value)| value == answer));
+            // MAS asks to confirm that the device is the user's own.
+            if allow && html.contains("name=\"confirm_device\"") {
+                fields.push(("confirm_device".into(), "on".into()));
+            }
+            let response = browser
+                .post(at.join(&action).unwrap())
+                .form(&fields)
+                .send()
+                .await
+                .unwrap();
+            assert!(
+                response.status().is_success(),
+                "{} at {}",
+                response.status(),
+                response.url()
+            );
+            return;
+        } else {
+            panic!(
+                "no {answer} form at {at}:\n{}",
+                &html[..html.len().min(4000)]
+            );
+        }
+        response = browser
+            .post(at.join(&action).unwrap())
+            .form(&fields)
+            .send()
+            .await
+            .unwrap();
+    }
+    panic!("the code was not taken");
 }
 
 /// The page Anemo asks the UI to open.
@@ -290,6 +379,79 @@ async fn sign_in_with_the_browser_refresh_restore_and_log_out() {
         })
         .await;
     assert!(storage.load_accounts().is_empty());
+}
+
+/// Another device approves this one: the user opens the page there,
+/// enters the code shown here, signs in and allows the sign-in, or declines
+/// it, or gives up here.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ANEMO_TEST_OAUTH_HOMESERVER"]
+async fn sign_in_with_a_code_entered_on_another_device() {
+    let hs = homeserver();
+    let (user, password) = user();
+    for outcome in ["declined", "cancelled", "allowed"] {
+        let dir = tempfile::tempdir().unwrap();
+        let anemo = Anemo::sign_in_with_code(dir.path(), &hs);
+        let code = anemo
+            .expect("the code", |e| match e {
+                BackendEvent::SignInCode(code) => Some(code.clone()),
+                _ => None,
+            })
+            .await;
+        assert!(
+            !code.code.is_empty() && code.url.starts_with("http"),
+            "{code:?}"
+        );
+        match outcome {
+            "cancelled" => anemo.handle.send(BackendCommand::Shutdown),
+            _ => {
+                enter_code_on_the_web(
+                    &code.url,
+                    &code.code,
+                    &user,
+                    &password,
+                    outcome == "allowed",
+                )
+                .await
+            }
+        }
+        let storage = Storage::new(dir.path(), false).unwrap();
+        if outcome != "allowed" {
+            let reason = anemo
+                .expect("the refusal", |e| match e {
+                    BackendEvent::LoginFailed(reason) => Some(reason.clone()),
+                    _ => None,
+                })
+                .await;
+            assert!(reason.contains(outcome), "{outcome}: {reason}");
+            anemo.task.await.unwrap();
+            assert!(storage.load_accounts().is_empty());
+            continue;
+        }
+        let user_id = anemo
+            .expect("signed in", |e| match e {
+                BackendEvent::LoggedIn { user_id } => Some(user_id.clone()),
+                _ => None,
+            })
+            .await;
+        assert!(user_id.starts_with(&format!("@{user}:")), "{user_id}");
+        // With MAS and the homeserver's secure channel, this device can show
+        // a code that signs in another one.
+        let (mut synced, mut can_grant) = (false, false);
+        anemo
+            .expect("the room list and the offer to sign in others", |e| {
+                synced |= matches!(e, BackendEvent::ConversationsReset(_));
+                can_grant |= matches!(e, BackendEvent::CanGrantLogin);
+                (synced && can_grant).then_some(())
+            })
+            .await;
+        let account = storage.load_accounts().pop().expect("the saved account");
+        let session = storage
+            .secret(&account.id, secret_keys::MATRIX_SESSION)
+            .expect("the saved session");
+        assert!(session.contains("client_id"), "an OAuth session");
+        log_out(anemo).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -462,13 +624,15 @@ async fn a_server_without_oauth_says_to_use_a_password() {
     let _ = env_logger::builder().is_test(true).try_init();
     let hs = std::env::var("ANEMO_TEST_HOMESERVER")
         .expect("set ANEMO_TEST_HOMESERVER to a homeserver without MAS");
-    let dir = tempfile::tempdir().unwrap();
-    let anemo = Anemo::sign_in_with_browser(dir.path(), &hs, "");
-    let reason = anemo
-        .expect("the refusal", |e| match e {
-            BackendEvent::LoginFailed(reason) => Some(reason.clone()),
-            _ => None,
-        })
-        .await;
-    assert!(reason.contains("password"), "{reason}");
+    for code in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let anemo = Anemo::sign_in(dir.path(), &hs, "", !code, code);
+        let reason = anemo
+            .expect("the refusal", |e| match e {
+                BackendEvent::LoginFailed(reason) => Some(reason.clone()),
+                _ => None,
+            })
+            .await;
+        assert!(reason.contains("password"), "{reason}");
+    }
 }

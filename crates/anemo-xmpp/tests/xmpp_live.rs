@@ -208,6 +208,7 @@ impl Anemo {
             server: server.address.clone(),
             password: PASSWORD.into(),
             browser: false,
+            code: false,
             register: false,
             token: None,
         });
@@ -223,6 +224,7 @@ impl Anemo {
             server: server.address.clone(),
             password: PASSWORD.into(),
             browser: false,
+            code: false,
             register: true,
             token: None,
         });
@@ -2359,6 +2361,7 @@ async fn blocking_pictures_password_and_closing_the_account() {
             server: server.address.clone(),
             password: "a-new-password".into(),
             browser: false,
+            code: false,
             register: false,
             token: None,
         }),

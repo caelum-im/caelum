@@ -1396,7 +1396,7 @@ impl Render for SecurityPanel {
 
 /// A QR code of `width` × `width` modules, dark where `modules` is
 /// `true`, black on white with the quiet zone scanners need around it.
-fn qr_code(width: usize, modules: Vec<bool>) -> AnyElement {
+pub(crate) fn qr_code(width: usize, modules: Vec<bool>) -> AnyElement {
     const SIDE: f32 = 232.;
     const QUIET: usize = 4;
     div()

@@ -46,6 +46,10 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
 - **Matrix:**
   - Password login, or signing in with the browser on servers that use
     OAuth 2.0 (the Matrix Authentication Service, MSC3861).
+  - Signing in with a code (the OAuth 2.0 device authorization grant): choose
+    **Use a browser on another device**, open the page Anemo shows on any
+    phone or computer, enter the code and approve the sign-in there. For
+    devices whose own browser can't come back to Anemo.
   - QR sign-in (MSC4108) on servers with OAuth device authorization. On
     Android, choose **Sign in with a QR code** and scan the code on your
     signed-in device. Enter the two digits there and approve the sign-in.
@@ -532,8 +536,9 @@ Synapse that delegates sign-in to the
 [Matrix Authentication Service](https://github.com/element-hq/matrix-authentication-service)
 (MAS). A cookie-keeping HTTP client fills in MAS's sign-in and consent
 pages. The test then waits for the access token to expire, checks that
-the refreshed tokens were saved, restores the session and signs out. To
-set it up with Podman:
+the refreshed tokens were saved, restores the session and signs out.
+Another test signs in with a code, which the same client enters on MAS's
+device page, then allows or declines. To set it up with Podman:
 
 1. Run PostgreSQL for MAS, for example `postgres:17-alpine` with
    `--network host -e PGPORT=5433` and `-c listen_addresses=localhost`.
@@ -544,7 +549,9 @@ set it up with Podman:
    so the token expires during the test.
 3. Give Synapse (here on port 8018) a `matrix_authentication_service`
    section with `enabled: true`, the MAS `endpoint` and the same `secret`,
-   and turn off `enable_registration`.
+   turn off `enable_registration`, and set
+   `experimental_features: {msc4108_enabled: true}`, which signing in
+   other devices with a QR code needs.
 4. Run `mas-cli database migrate`, then `mas-cli server`, both with
    `--network host`, then
    `mas-cli manage register-user --yes -p anemo-test-password oidcuser`.
