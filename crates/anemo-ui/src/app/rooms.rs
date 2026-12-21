@@ -422,6 +422,7 @@ impl AnemoApp {
             .into_iter()
             .filter(|t| !own.contains(t))
             .collect();
+        let grouped = !own.is_empty() || !others.is_empty();
         let groups = div()
             .flex()
             .flex_wrap()
@@ -472,7 +473,7 @@ impl AnemoApp {
             .flex_col()
             .gap_3()
             .child(chips)
-            .child(groups)
+            .when(grouped, |d| d.child(groups))
             .child(field_row(
                 "info-tag",
                 "New group",
@@ -1113,7 +1114,7 @@ impl AnemoApp {
                         .flex()
                         .items_center()
                         .gap_3()
-                        .child(icon(Icon::BookOpen, 16., muted))
+                        .child(icon(Icon::BookOpen, 18., muted))
                         .child(
                             div()
                                 .flex_1()
@@ -1356,7 +1357,7 @@ impl AnemoApp {
                             .flex()
                             .items_center()
                             .gap_3()
-                            .child(icon(Icon::Clock, 16., muted))
+                            .child(icon(Icon::Clock, 18., muted))
                             .child(div().flex_1().min_w_0().t_small().text_color(muted).child(
                                 "It replaced an older room, which keeps the earlier messages.",
                             ))
@@ -1447,7 +1448,7 @@ impl AnemoApp {
                             this.show_pinned(&shown, window, cx)
                         }),
                     )
-                    .child(icon(Icon::Pin, 16., palette.brand))
+                    .child(icon(Icon::Pin, 18., palette.brand))
                     .child(
                         div()
                             .flex()
@@ -1629,13 +1630,16 @@ fn field_row(
                 .min_w_0()
                 .child(text_field(id, label, input, palette, window, cx)),
         )
-        .child(button(
-            format!("{id}-submit"),
-            action,
-            ButtonKind::Secondary,
-            palette,
-            cx.listener(move |this, _, window, cx| submit(this, window, cx)),
-        ))
+        .child(
+            button(
+                format!("{id}-submit"),
+                action,
+                ButtonKind::Secondary,
+                palette,
+                cx.listener(move |this, _, window, cx| submit(this, window, cx)),
+            )
+            .min_w(px(crate::widgets::FIELD_ACTION_WIDTH)),
+        )
 }
 
 /// A question with a button that does what it asks and one that does not.

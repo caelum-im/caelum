@@ -1405,7 +1405,18 @@ impl AnemoApp {
                     ),
             )
             .when(!narrow, |d| {
-                d.child(
+                // Before the others, which stay under the pointer as it
+                // comes and goes.
+                d.when(zoomed, |d| {
+                    d.child(bar_button(
+                        "viewer-fit",
+                        Icon::Minimize2,
+                        "Show the whole picture",
+                        palette,
+                        zoom_by(None),
+                    ))
+                })
+                .child(
                     bar_button(
                         "viewer-zoom-out",
                         Icon::ZoomOut,
@@ -1427,15 +1438,6 @@ impl AnemoApp {
                     .disabled(most_magnified)
                     .map(|b| dim(b, most_magnified)),
                 )
-                .when(zoomed, |d| {
-                    d.child(bar_button(
-                        "viewer-fit",
-                        Icon::Minimize2,
-                        "Show the whole picture",
-                        palette,
-                        zoom_by(None),
-                    ))
-                })
             })
             .when(forwardable, |d| {
                 d.child(bar_button(

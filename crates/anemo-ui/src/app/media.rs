@@ -757,7 +757,7 @@ impl AnemoApp {
             .when(!attachment.voice, |d| {
                 d.child(
                     div()
-                        .text_sm()
+                        .t_name()
                         .font_weight(FontWeight::MEDIUM)
                         .truncate()
                         .child(attachment.name.clone()),
@@ -771,7 +771,7 @@ impl AnemoApp {
                         .flex_1()
                         .min_w_0()
                         .child(wave)
-                        .child(div().text_xs().opacity(0.75).child(time)),
+                        .child(div().t_meta().opacity(0.75).child(time)),
                 ),
             )
             .into_any_element()

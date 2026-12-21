@@ -387,10 +387,11 @@ impl Render for LoginView {
                                         button(
                                             "qr-login-cancel",
                                             "Cancel",
-                                            ButtonKind::Secondary,
+                                            ButtonKind::Outline,
                                             &palette,
                                             cx.listener(|this, _, _, cx| this.cancel_pending(cx)),
                                         )
+                                        .h(target_size(40.))
                                         .flex_1(),
                                     ),
                                 ),
@@ -621,7 +622,9 @@ impl Render for LoginView {
                                             Protocol::Xmpp => "Connect to a specific host",
                                         },
                                     )
-                                    .mt(px(-8.))
+                                    // Evenly between the field and the
+                                    // buttons.
+                                    .my(px(-8.))
                                     .on_click(cx.listener(
                                         |this, _, window, cx| {
                                             this.show_server = true;
@@ -737,14 +740,17 @@ impl Render for LoginView {
                                         )
                                     })
                                     .child(
-                                        div().t_meta().text_color(palette.muted_foreground).child(
-                                            if register {
+                                        // Close under the buttons it explains.
+                                        div()
+                                            .mt(px(-12.))
+                                            .t_meta()
+                                            .text_color(palette.muted_foreground)
+                                            .child(if register {
                                                 "For servers that make accounts on their own \
                                                  site, or with single sign-on."
                                             } else {
                                                 browser_sign_in::HINT
-                                            },
-                                        ),
+                                            }),
                                     )
                             })
                             .child(
@@ -832,10 +838,11 @@ impl LoginView {
                                         button(
                                             "login-browser-cancel",
                                             "Cancel",
-                                            ButtonKind::Secondary,
+                                            ButtonKind::Outline,
                                             palette,
                                             cx.listener(|this, _, _, cx| this.cancel_pending(cx)),
                                         )
+                                        .h(target_size(40.))
                                         .flex_1(),
                                     )
                                     .child(
@@ -848,6 +855,7 @@ impl LoginView {
                                                 this.hooks.open_url(&open_url, cx)
                                             }),
                                         )
+                                        .h(target_size(40.))
                                         .flex_1(),
                                     ),
                             ),
@@ -931,10 +939,11 @@ impl LoginView {
                                         button(
                                             "login-code-cancel",
                                             "Cancel",
-                                            ButtonKind::Secondary,
+                                            ButtonKind::Outline,
                                             palette,
                                             cx.listener(|this, _, _, cx| this.cancel_pending(cx)),
                                         )
+                                        .h(target_size(40.))
                                         .flex_1(),
                                     )
                                     .child(
@@ -947,6 +956,7 @@ impl LoginView {
                                                 this.hooks.open_url(&open_url, cx)
                                             }),
                                         )
+                                        .h(target_size(40.))
                                         .flex_1(),
                                     ),
                             ),

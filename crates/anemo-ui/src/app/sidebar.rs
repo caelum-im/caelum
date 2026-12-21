@@ -21,7 +21,8 @@ use crate::motion::HoverFadeExt as _;
 use crate::state::{Account, Connection, ListFilter};
 use crate::theme::{Palette, Type as _};
 use crate::widgets::{
-    Button, avatar_or_image, badge, icon_button_in, selectable, with_status_dot, with_tooltip,
+    Anchor, Button, avatar_or_image, badge, button_inset, icon_button_in, selectable,
+    with_status_dot, with_tooltip,
 };
 
 /// The rows of the sidebar's list: a room is a single line, a person a
@@ -356,15 +357,20 @@ impl AnemoApp {
                 }),
             ));
         }
-        rail = rail.child(rail_rule(palette)).child(rail_action(
-            "rail-new",
-            Icon::Plus,
-            "Start or join a conversation",
-            palette,
-            cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
-                this.toggle_menu(MenuKind::NewChat, event.position(), cx)
-            }),
-        ));
+        let anchor = Anchor::default();
+        rail = rail.child(rail_rule(palette)).child(
+            rail_action(
+                "rail-new",
+                Icon::Plus,
+                "Start or join a conversation",
+                palette,
+                cx.listener({
+                    let anchor = anchor.clone();
+                    move |this, _, _, cx| this.toggle_menu(MenuKind::NewChat, anchor.bounds(), cx)
+                }),
+            )
+            .child(anchor.mark()),
+        );
         rail = rail.child(rail_action(
             "rail-directory",
             Icon::Globe,
@@ -461,6 +467,7 @@ impl AnemoApp {
             None => "Home".to_owned(),
         };
 
+        let new_chat = Anchor::default();
         let header = div()
             .flex()
             .flex_none()
@@ -468,7 +475,7 @@ impl AnemoApp {
             .gap_1()
             .h(px(HEADER_HEIGHT))
             .pl_4()
-            .pr_2()
+            .pr(button_inset(8.))
             .border_b_1()
             .border_color(palette.border)
             .child(
@@ -494,17 +501,23 @@ impl AnemoApp {
                     }),
                 ))
             })
-            .child(icon_button_in(
-                "new-chat",
-                Icon::SquarePen,
-                18.,
-                palette.muted_foreground,
-                "New conversation",
-                palette,
-                cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
-                    this.toggle_menu(MenuKind::NewChat, event.position(), cx)
-                }),
-            ));
+            .child(
+                icon_button_in(
+                    "new-chat",
+                    Icon::SquarePen,
+                    18.,
+                    palette.muted_foreground,
+                    "New conversation",
+                    palette,
+                    cx.listener({
+                        let anchor = new_chat.clone();
+                        move |this, _, _, cx| {
+                            this.toggle_menu(MenuKind::NewChat, anchor.bounds(), cx)
+                        }
+                    }),
+                )
+                .child(new_chat.mark()),
+            );
 
         let search = (!browsing && (total > 0 || narrowed || filtering)).then(|| {
             InputBase::new("list-filter")
@@ -543,7 +556,7 @@ impl AnemoApp {
                                     .update(cx, |input, cx| input.set_value("", window, cx));
                             }),
                         )
-                        .size(px(22.)),
+                        .size(crate::widgets::target_size(22.)),
                     )
                 })
         });
@@ -690,6 +703,9 @@ impl AnemoApp {
             .gap_2()
             .px_2()
             .when(any_tools, |d| d.pt_2())
+            // The conversations' first label has room above it; the strip
+            // over rooms to browse has none.
+            .when(any_tools && browsing, |d| d.pb_2())
             .children(search)
             .children(list_filter)
             .children(security)
@@ -875,7 +891,7 @@ impl AnemoApp {
                 div()
                     .flex()
                     .items_end()
-                    .gap_1()
+                    .gap_2()
                     .child(div().flex_1().min_w_0().child(text_field(
                         "add-box-field",
                         label,
@@ -905,7 +921,8 @@ impl AnemoApp {
                             }),
                         )
                         // As tall as the field and the button beside it.
-                        .size(crate::widgets::target_size(36.)),
+                        .size(crate::widgets::target_size(36.))
+                        .ml(px(-4.)),
                     ),
             )
             .children(extra)
@@ -940,19 +957,23 @@ impl AnemoApp {
         });
         let accounts = chat.signed_in().count();
         fn open_menu(
+            anchor: &Anchor,
             cx: &Context<AnemoApp>,
         ) -> impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static {
-            cx.listener(|this: &mut AnemoApp, event: &gpui::ClickEvent, _, cx| {
-                this.toggle_menu(MenuKind::Account, event.position(), cx)
+            let anchor = anchor.clone();
+            cx.listener(move |this: &mut AnemoApp, _, _, cx| {
+                this.toggle_menu(MenuKind::Account, anchor.bounds(), cx)
             })
         }
+        let (panel, gear) = (Anchor::default(), Anchor::default());
         div()
             .flex()
             .flex_none()
             .items_center()
             .gap_1()
             .h(px(56.))
-            .px_2()
+            .pl_2()
+            .pr(button_inset(8.))
             .child(
                 Button::new("account-panel")
                     .accessibility_label(format!(
@@ -974,7 +995,8 @@ impl AnemoApp {
                     .rounded(px(8.))
                     .cursor_pointer()
                     .hover_fade(gpui::transparent_black(), palette.fill_hover)
-                    .on_click(open_menu(cx))
+                    .on_click(open_menu(&panel, cx))
+                    .child(panel.mark())
                     .child(
                         div()
                             .relative()
@@ -988,8 +1010,9 @@ impl AnemoApp {
                                 d.child(
                                     div()
                                         .absolute()
-                                        .top(px(-2.))
-                                        .right(px(-2.))
+                                        // In one column with the status.
+                                        .top(px(-1.))
+                                        .right(px(-1.))
                                         .size(px(10.))
                                         .rounded_full()
                                         .border_2()
@@ -1025,15 +1048,18 @@ impl AnemoApp {
                             ),
                     ),
             )
-            .child(icon_button_in(
-                "account-menu",
-                Icon::Settings,
-                18.,
-                palette.muted_foreground,
-                "Account menu",
-                palette,
-                open_menu(cx),
-            ))
+            .child(
+                icon_button_in(
+                    "account-menu",
+                    Icon::Settings,
+                    18.,
+                    palette.muted_foreground,
+                    "Account menu",
+                    palette,
+                    open_menu(&gear, cx),
+                )
+                .child(gear.mark()),
+            )
             .into_any_element()
     }
 
@@ -1078,6 +1104,7 @@ impl AnemoApp {
                     SectionAdd::Person => ("section-add-person", "Start a chat"),
                     SectionAdd::Room => ("section-add-room", "Join or create a group chat"),
                 };
+                let anchor = Anchor::default();
                 d.child(
                     icon_button_in(
                         id,
@@ -1086,18 +1113,20 @@ impl AnemoApp {
                         palette.muted_foreground,
                         label,
                         palette,
-                        cx.listener(
-                            move |this, event: &gpui::ClickEvent, window, cx| match add {
+                        cx.listener({
+                            let anchor = anchor.clone();
+                            move |this, _, window, cx| match add {
                                 SectionAdd::Person => {
                                     this.add_box = None;
                                     this.toggle_add_box(AddBox::Contact, window, cx)
                                 }
                                 SectionAdd::Room => {
-                                    this.toggle_menu(MenuKind::NewChat, event.position(), cx)
+                                    this.toggle_menu(MenuKind::NewChat, anchor.bounds(), cx)
                                 }
-                            },
-                        ),
+                            }
+                        }),
                     )
+                    .child(anchor.mark())
                     .rounded(px(4.))
                     .map(|d| {
                         if touch {
@@ -1440,7 +1469,7 @@ fn rail_action(
     label: &'static str,
     palette: &Palette,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-) -> AnyElement {
+) -> crate::motion::HoverFade<gpui_base::Button> {
     icon_button_in(
         id,
         glyph,
@@ -1453,7 +1482,6 @@ fn rail_action(
     .size(px(TILE))
     .rounded(px(10.))
     .colors(palette.background, palette.fill_selected)
-    .into_any_element()
 }
 
 fn rail_rule(palette: &Palette) -> AnyElement {

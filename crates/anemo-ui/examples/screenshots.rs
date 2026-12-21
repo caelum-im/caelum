@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anemo_core::{
-    BackendEvent, DeviceTrust, EncryptionStatus, IdentityTrust, Protocol, RecoveryStatus, SasEmoji,
-    Storage, VerificationPeer, VerificationStage,
+    BackendEvent, DeviceTrust, EncryptionStatus, GrantAction, IdentityTrust, LoginGrant, Protocol,
+    RecoveryStatus, SasEmoji, Storage, VerificationPeer, VerificationStage,
 };
 use anemo_ui::{AnemoApp, ChatState, PlatformHooks};
 use gpui::{AppContext as _, HeadlessAppContext, WindowAppearance, px, size};
@@ -64,6 +64,16 @@ enum Security {
     EmptySearch,
     /// Not a prompt: a picture of the room shown over the window.
     Viewer,
+    /// Not a prompt: the account's settings.
+    Settings,
+    /// Not a prompt: the room's threads.
+    Threads,
+    /// Not a prompt: answering a message, which has a picture that failed.
+    Reply,
+    /// Not a prompt: asking whether to leave the room.
+    Leave,
+    /// Approving the sign-in of another device.
+    Grant,
 }
 
 const SHOTS: &[Shot] = &[
@@ -337,6 +347,96 @@ const SHOTS: &[Shot] = &[
         open: true,
         security: Security::EmptySearch,
     },
+    Shot {
+        name: "settings",
+        width: 1100.,
+        height: 1000.,
+        dark: false,
+        demo: true,
+        open: true,
+        security: Security::Settings,
+    },
+    Shot {
+        name: "phone-settings",
+        width: 390.,
+        height: 1000.,
+        dark: true,
+        demo: true,
+        open: true,
+        security: Security::Settings,
+    },
+    Shot {
+        name: "threads",
+        width: 1100.,
+        height: 700.,
+        dark: false,
+        demo: true,
+        open: true,
+        security: Security::Threads,
+    },
+    Shot {
+        name: "phone-threads",
+        width: 390.,
+        height: 800.,
+        dark: true,
+        demo: true,
+        open: true,
+        security: Security::Threads,
+    },
+    Shot {
+        name: "reply",
+        width: 1100.,
+        height: 700.,
+        dark: false,
+        demo: true,
+        open: true,
+        security: Security::Reply,
+    },
+    Shot {
+        name: "phone-reply",
+        width: 390.,
+        height: 800.,
+        dark: true,
+        demo: true,
+        open: true,
+        security: Security::Reply,
+    },
+    Shot {
+        name: "leave",
+        width: 1100.,
+        height: 900.,
+        dark: false,
+        demo: true,
+        open: true,
+        security: Security::Leave,
+    },
+    Shot {
+        name: "phone-leave",
+        width: 390.,
+        height: 800.,
+        dark: false,
+        demo: true,
+        open: true,
+        security: Security::Leave,
+    },
+    Shot {
+        name: "grant",
+        width: 900.,
+        height: 640.,
+        dark: false,
+        demo: true,
+        open: true,
+        security: Security::Grant,
+    },
+    Shot {
+        name: "phone-grant",
+        width: 390.,
+        height: 800.,
+        dark: true,
+        demo: true,
+        open: true,
+        security: Security::Grant,
+    },
 ];
 
 /// Canned events for a shot's encryption prompt.
@@ -354,11 +454,16 @@ fn security_events(security: Security) -> Vec<BackendEvent> {
         | Security::Search
         | Security::EmptySearch
         | Security::SpaceRooms
-        | Security::Switcher => vec![],
+        | Security::Switcher
+        | Security::Threads
+        | Security::Reply
+        | Security::Grant => vec![],
         // The member list shows beside the room on wide windows.
-        Security::None | Security::RoomInfo | Security::RoomMenu => {
-            anemo_ui::demo::design_details()
-        }
+        Security::None
+        | Security::RoomInfo
+        | Security::RoomMenu
+        | Security::Leave
+        | Security::Settings => anemo_ui::demo::design_details(),
         Security::Unlock => vec![
             status(DeviceTrust::Unverified, RecoveryStatus::Incomplete),
             BackendEvent::RecoveryFailed("That recovery key or passphrase is not correct.".into()),
@@ -496,7 +601,12 @@ fn main() -> anyhow::Result<()> {
             if shot.security == Security::AccountMenu {
                 view.update(cx, |view, cx| {
                     // The account panel at the sidebar's foot.
-                    view.demo_account_menu(gpui::point(px(160.), px(shot.height - 28.)), cx)
+                    let side = if shot.width < 720. { shot.width } else { 312. };
+                    let panel = gpui::Bounds::new(
+                        gpui::point(px(8.), px(shot.height - 50.)),
+                        size(px(side - 52.), px(44.)),
+                    );
+                    view.demo_account_menu(panel, cx)
                 });
             }
             if shot.security == Security::IdentityChanged {
@@ -532,11 +642,50 @@ fn main() -> anyhow::Result<()> {
                 }
             }
             if shot.security == Security::RoomMenu {
-                let at = gpui::point(px(shot.width - 24.), px(30.));
+                let at = gpui::Bounds::new(
+                    gpui::point(px(shot.width - 40.), px(8.)),
+                    size(px(32.), px(32.)),
+                );
                 view.update(cx, |view, cx| view.demo_room_menu(at, cx));
             }
             if shot.security == Security::Switcher {
                 view.update(cx, |view, cx| view.demo_switcher(window, cx));
+            }
+            if shot.security == Security::Settings {
+                view.update(cx, |view, cx| view.demo_settings(window, cx));
+                chat.update(cx, |chat, cx| {
+                    chat.demo_event(Protocol::Matrix, anemo_ui::demo::devices(), cx)
+                });
+            }
+            if shot.security == Security::Threads {
+                chat.update(cx, |chat, cx| {
+                    chat.list_threads(false, cx);
+                    chat.demo_event(Protocol::Matrix, anemo_ui::demo::threads(), cx)
+                });
+            }
+            if shot.security == Security::Reply {
+                view.update(cx, |view, cx| view.demo_reply("4", window, cx));
+                chat.update(cx, |chat, cx| {
+                    chat.demo_event(Protocol::Matrix, anemo_ui::demo::failed_picture(), cx)
+                });
+            }
+            if shot.security == Security::Leave {
+                view.update(cx, |view, cx| {
+                    if shot.width >= 720. {
+                        view.demo_details(window, cx);
+                    }
+                    view.demo_leave(cx)
+                });
+            }
+            if shot.security == Security::Grant {
+                view.update(cx, |view, cx| view.demo_verify(cx));
+                let stage = LoginGrant::Approve("https://account.example.org/link".into());
+                chat.update(cx, |chat, cx| {
+                    if let Some(id) = chat.active_account.clone() {
+                        chat.login_grant(&id, GrantAction::Start, cx);
+                    }
+                    chat.demo_event(Protocol::Matrix, BackendEvent::LoginGrant(stage), cx)
+                });
             }
             if shot.security == Security::Viewer {
                 view.update(cx, |view, cx| view.demo_view("4b", window, cx));

@@ -73,6 +73,35 @@ pub fn target_size(desktop: f32) -> gpui::Pixels {
     })
 }
 
+/// The padding beside an icon button at a pane's edge: `desktop`, or on
+/// touch screens, where the button is larger, less by as much as keeps its
+/// icon in the same place.
+pub fn button_inset(desktop: f32) -> gpui::Pixels {
+    px(desktop) - (target_size(32.) - px(32.)) / 2.
+}
+
+/// The least width of the button that submits the field beside it, so that
+/// fields under each other end at one edge whatever their buttons say.
+pub const FIELD_ACTION_WIDTH: f32 = 76.;
+
+/// Where a button was last drawn, for its menu to open beside it. Put
+/// [`Self::mark`] in the button and read [`Self::bounds`] as it is clicked.
+#[derive(Clone, Default)]
+pub struct Anchor(Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>);
+
+impl Anchor {
+    pub fn bounds(&self) -> gpui::Bounds<gpui::Pixels> {
+        self.0.get()
+    }
+
+    pub fn mark(&self) -> impl IntoElement {
+        let bounds = self.0.clone();
+        gpui::canvas(move |at, _, _| bounds.set(at), |_, _, _, _| {})
+            .absolute()
+            .inset_0()
+    }
+}
+
 /// A filled or ghost button with a text label.
 pub fn button(
     id: impl Into<ElementId>,
@@ -346,10 +375,12 @@ pub fn menu(items: Vec<MenuItem>, palette: &Palette) -> gpui::Stateful<gpui::Div
                                 palette.muted_foreground
                             },
                         ))
-                        .child(label),
+                        .child(div().min_w_0().truncate().child(label)),
                 )
             }
-            MenuItem::Separator => list.child(div().mx_1().my_1().h(px(1.)).bg(palette.border)),
+            MenuItem::Separator => {
+                list.child(div().flex_none().mx_1().my_1().h(px(1.)).bg(palette.border))
+            }
             MenuItem::Element(element) => list.child(element),
         };
     }
@@ -396,7 +427,7 @@ pub fn notice(
                 .gap_3()
                 .flex_1()
                 .min_w(px(220.))
-                .child(div().pt(px(2.)).child(icons::icon(icon, 18., mark)))
+                .child(icons::icon(icon, 18., mark).flex_none())
                 .child(
                     div()
                         .flex_1()
@@ -869,6 +900,21 @@ pub fn with_status_dot(
                     .bg(color),
             )
         })
+}
+
+/// A pill naming what someone or something is, as tall as a [`badge`].
+pub fn tag(text: impl Into<SharedString>, bg: Hsla, fg: Hsla) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .h(px(18.))
+        .px_2()
+        .rounded_full()
+        .bg(bg)
+        .t_meta()
+        .text_color(fg)
+        .child(text.into())
 }
 
 /// A small pill, e.g. for unread counts and protocol tags.

@@ -41,6 +41,8 @@ pub struct SecurityPanel {
     asked_password: bool,
     /// The dialog last shown, drawn again while it fades away.
     last_shown: Option<Shown>,
+    /// The window is too narrow for three buttons beside each other.
+    narrow: bool,
     _subscriptions: Vec<gpui::Subscription>,
 }
 
@@ -151,6 +153,7 @@ impl SecurityPanel {
             password_input,
             open: None,
             last_shown: None,
+            narrow: false,
             copied: false,
             confirm_reset: false,
             approval_opened: None,
@@ -224,14 +227,17 @@ impl SecurityPanel {
                 .p_3()
                 .rounded(px(10.))
                 .bg(palette.brand_wash)
-                .child(div().pt(px(1.)).child(icon(
-                    match ask {
-                        Ask::SetUpRecovery => Icon::KeyRound,
-                        _ => Icon::ShieldCheck,
-                    },
-                    18.,
-                    palette.brand,
-                )))
+                .child(
+                    icon(
+                        match ask {
+                            Ask::SetUpRecovery => Icon::KeyRound,
+                            _ => Icon::ShieldCheck,
+                        },
+                        18.,
+                        palette.brand,
+                    )
+                    .flex_none(),
+                )
                 .child(
                     div()
                         .flex()
@@ -260,7 +266,7 @@ impl SecurityPanel {
                                         });
                                     },
                                 )
-                                .h(px(32.))
+                                .h(target_size(32.))
                                 .px_3(),
                             )
                         }),
@@ -620,12 +626,14 @@ impl SecurityPanel {
                 if scan {
                     buttons.push(scan_button(ButtonKind::Secondary));
                 }
-                card(
+                let stacked = self.narrow && buttons.len() > 2;
+                card_with(
                     palette,
                     "Scan this code",
                     text,
                     Some(qr_code(*width, modules.clone())),
                     buttons,
+                    stacked,
                 )
             }
             VerificationStage::ScanQr => {
@@ -633,7 +641,8 @@ impl SecurityPanel {
                 if can_scan {
                     buttons.push(scan_button(ButtonKind::Primary));
                 }
-                card(
+                let stacked = self.narrow && buttons.len() > 2;
+                card_with(
                     palette,
                     "Scan their code",
                     match person {
@@ -647,6 +656,7 @@ impl SecurityPanel {
                     },
                     None,
                     buttons,
+                    stacked,
                 )
             }
             VerificationStage::ScannedTheirs => card(
@@ -851,6 +861,7 @@ impl SecurityPanel {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let finished = matches!(stage, LoginGrant::Done | LoginGrant::Failed(_));
+        let alone = !matches!(stage, LoginGrant::EnterCode | LoginGrant::Approve(_));
         let mut buttons = vec![
             button(
                 "grant-close",
@@ -859,6 +870,8 @@ impl SecurityPanel {
                 palette,
                 cx.listener(|this, _, _, cx| this.close(cx)),
             )
+            // On its own, its words on the dialog's edge.
+            .when(alone, |b| b.mr(px(-12.)))
             .into_any_element(),
         ];
         let mut body = None;
@@ -925,7 +938,15 @@ impl SecurityPanel {
             LoginGrant::Done => "Your new device is signed in.".into(),
             LoginGrant::Failed(reason) => reason,
         };
-        card(palette, "Sign in another device", text, body, buttons)
+        let stacked = self.narrow && buttons.len() > 2;
+        card_with(
+            palette,
+            "Sign in another device",
+            text,
+            body,
+            buttons,
+            stacked,
+        )
     }
 
     fn render_unlock(
@@ -960,10 +981,12 @@ impl SecurityPanel {
                     .flex()
                     .flex_col()
                     .gap_3()
-                    .child(text_field(
+                    .child(text_field_with(
                         "reset-password",
                         "Password",
                         &self.password_input,
+                        None,
+                        *retry,
                         palette,
                         window,
                         cx,
@@ -971,7 +994,8 @@ impl SecurityPanel {
                     .when(*retry, |d| {
                         d.child(
                             div()
-                                .text_sm()
+                                .mt(px(-4.))
+                                .t_small()
                                 .text_color(palette.destructive)
                                 .child("That password was not accepted."),
                         )
@@ -1236,7 +1260,7 @@ impl SecurityPanel {
         .into_any_element();
         let error = error.map(|e| {
             div()
-                .text_sm()
+                .t_small()
                 .text_color(palette.destructive)
                 .child(e)
                 .into_any_element()
@@ -1323,6 +1347,7 @@ impl SecurityPanel {
 impl Render for SecurityPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::get(cx);
+        self.narrow = crate::zoom::viewport_width(window) < 440.;
         let current = self.dialog_account(self.chat.read(cx)).map(|account| {
             let id = account.id.clone();
             if let Some(stage) = account.verification.clone() {
@@ -1439,6 +1464,19 @@ fn card(
     body: Option<AnyElement>,
     buttons: Vec<AnyElement>,
 ) -> AnyElement {
+    card_with(palette, title, text, body, buttons, false)
+}
+
+/// A [`card`] whose buttons, when `stacked`, go under each other, for three
+/// that do not fit beside each other on a phone.
+fn card_with(
+    palette: &Palette,
+    title: impl Into<SharedString>,
+    text: impl Into<SharedString>,
+    body: Option<AnyElement>,
+    buttons: Vec<AnyElement>,
+    stacked: bool,
+) -> AnyElement {
     div()
         .flex()
         .flex_col()
@@ -1464,14 +1502,19 @@ fn card(
                 .child(text.into()),
         )
         .children(body)
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .justify_end()
-                .items_center()
-                .gap_2()
-                .children(buttons),
-        )
+        .when(!buttons.is_empty(), |d| {
+            d.child(if stacked {
+                // Under each other, the last and foremost on top.
+                div().flex().flex_col_reverse().gap_2().children(buttons)
+            } else {
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .justify_end()
+                    .items_center()
+                    .gap_2()
+                    .children(buttons)
+            })
+        })
         .into_any_element()
 }

@@ -240,16 +240,16 @@ impl AnemoApp {
                 let text = div()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap(px(2.))
                     .flex_1()
                     .min_w_0()
                     .when_some(site, |d, site| {
-                        d.child(div().text_xs().opacity(0.75).truncate().child(site))
+                        d.child(div().t_meta().opacity(0.75).truncate().child(site))
                     })
                     .when_some(title, |d, title| {
                         d.child(
                             div()
-                                .text_sm()
+                                .t_name()
                                 .font_weight(FontWeight::MEDIUM)
                                 .line_clamp(2)
                                 .child(title),
@@ -258,7 +258,7 @@ impl AnemoApp {
                     .when_some(description, |d, description| {
                         d.child(
                             div()
-                                .text_xs()
+                                .t_small()
                                 .opacity(0.85)
                                 .line_clamp(3)
                                 .child(description),
@@ -280,7 +280,7 @@ impl AnemoApp {
                         .id(gpui::ElementId::Name(format!("link-{}", message.id).into()))
                         .flex()
                         .gap_3()
-                        .mt_1()
+                        .my_1()
                         .max_w(px(420.))
                         .p_3()
                         .rounded(px(8.))
@@ -306,7 +306,7 @@ impl AnemoApp {
                 Some(
                     div()
                         .flex()
-                        .mt_1()
+                        .my_1()
                         .child(
                             Button::new(gpui::ElementId::Name(
                                 format!("ask-link-{}", message.id).into(),

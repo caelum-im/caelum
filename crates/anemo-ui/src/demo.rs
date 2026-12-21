@@ -278,6 +278,70 @@ pub fn design_details() -> Vec<BackendEvent> {
     ]
 }
 
+/// The account's sessions, as the backend lists them for the settings.
+pub fn devices() -> BackendEvent {
+    let device =
+        |id: &str, name: &str, ago_min: i64, current: bool, verified: bool| anemo_core::Device {
+            id: id.into(),
+            name: Some(name.into()),
+            last_seen_ms: Some(now_ms() - ago_min * MIN),
+            last_seen_ip: Some("192.0.2.7".into()),
+            current,
+            verified: Some(verified),
+        };
+    BackendEvent::Devices(Ok(vec![
+        device("ABCDEFGHIJ", "Anemo on Linux", 1, true, true),
+        device("KLMNOPQRST", "Element X on a phone", 90, false, false),
+    ]))
+}
+
+/// The design review room's threads.
+pub fn threads() -> BackendEvent {
+    let entry = |root: &str, sender: &str, body: &str, replies, latest: (&str, &str)| {
+        anemo_core::ThreadEntry {
+            root: root.into(),
+            sender: sender.into(),
+            body: body.into(),
+            summary: anemo_core::ThreadSummary {
+                replies,
+                latest: Some((latest.0.into(), latest.1.into())),
+            },
+        }
+    };
+    BackendEvent::ThreadList {
+        conversation: ConversationId("!design:example.org".into()),
+        entries: vec![
+            entry(
+                "4",
+                "Kofi",
+                "Nice. Are encrypted rooms decrypting on first open?",
+                3,
+                ("Me", "Yes, as soon as the room keys arrive."),
+            ),
+            entry(
+                "2",
+                "Ana",
+                "The room list felt much faster on my phone.",
+                1,
+                ("Kofi", "Same here."),
+            ),
+        ],
+        more: false,
+        error: None,
+    }
+}
+
+/// The design review room's picture failing to load.
+pub fn failed_picture() -> BackendEvent {
+    BackendEvent::Media {
+        conversation: ConversationId("!design:example.org".into()),
+        message_id: "4b".into(),
+        thumbnail: true,
+        whole: false,
+        result: Err("The server no longer has it".into()),
+    }
+}
+
 /// Adds a Matrix and an XMPP account. Returns the conversation to open.
 /// The direct chat with Ana, a verified Matrix user.
 pub fn ana() -> Conversation {

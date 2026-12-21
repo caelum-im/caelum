@@ -19,7 +19,8 @@ use crate::icons::{Icon, icon};
 use crate::motion::HoverFadeExt as _;
 use crate::theme::{Palette, Type as _};
 use crate::widgets::{
-    ButtonKind, avatar_or_image, button, icon_button, radio_list, radio_row, selectable, text_field,
+    ButtonKind, avatar_or_image, button, button_inset, icon_button, radio_list, radio_row,
+    selectable, tag, text_field,
 };
 
 /// Width of the panel beside the timeline.
@@ -121,13 +122,18 @@ impl AnemoApp {
                         .min_w_0()
                         .child(text_field(id, label, input, palette, window, cx)),
                 )
-                .child(button(
-                    format!("{id}-submit"),
-                    action,
-                    ButtonKind::Secondary,
-                    palette,
-                    cx.listener(move |this, _, window, cx| this.submit_detail(detail, window, cx)),
-                ))
+                .child(
+                    button(
+                        format!("{id}-submit"),
+                        action,
+                        ButtonKind::Secondary,
+                        palette,
+                        cx.listener(move |this, _, window, cx| {
+                            this.submit_detail(detail, window, cx)
+                        }),
+                    )
+                    .min_w(px(crate::widgets::FIELD_ACTION_WIDTH)),
+                )
         };
 
         // Who or what this is.
@@ -317,7 +323,7 @@ impl AnemoApp {
                                 .flex()
                                 .items_center()
                                 .justify_start()
-                                .gap_3()
+                                .gap_2()
                                 .w_full()
                                 .py_1()
                                 .px_2()
@@ -341,7 +347,7 @@ impl AnemoApp {
                                         .flex_1()
                                         .min_w_0()
                                         .truncate()
-                                        .t_small()
+                                        .t_name()
                                         .text_color(palette.foreground)
                                         .child(room.name.clone()),
                                 ),
@@ -420,7 +426,7 @@ impl AnemoApp {
                                 .id(("info-member", ix))
                                 .flex()
                                 .items_center()
-                                .gap_3()
+                                .gap_2()
                                 .py_1()
                                 // The pictures on the section's edge, and
                                 // the hover fill past it.
@@ -458,7 +464,7 @@ impl AnemoApp {
                                         .child(
                                             div()
                                                 .truncate()
-                                                .t_small()
+                                                .t_name()
                                                 .text_color(palette.foreground)
                                                 .child(member.name.clone()),
                                         )
@@ -471,18 +477,11 @@ impl AnemoApp {
                                         })),
                                 )
                                 .children(role.map(|role| {
-                                    div()
-                                        .flex_none()
-                                        .px_2()
-                                        .rounded_full()
-                                        .bg(palette.muted)
-                                        .t_meta()
-                                        .text_color(palette.muted_foreground)
-                                        .child(role)
+                                    tag(role, palette.muted, palette.muted_foreground)
                                 })),
                         );
                         if open {
-                            list = list.child(div().pl(px(44.)).pb_2().child(
+                            list = list.child(div().pl(px(40.)).pb_2().child(
                                 self.render_member_actions(
                                     member,
                                     &own_id,
@@ -679,8 +678,13 @@ impl AnemoApp {
             if confirming {
                 let question = if group {
                     format!(
-                        "Leave {}? You will stop getting its messages.",
-                        conversation.name
+                        "Leave {}? You will stop getting its messages.{}",
+                        conversation.name,
+                        if matrix {
+                            ""
+                        } else {
+                            " Your other devices leave it too."
+                        }
                     )
                 } else {
                     format!(
@@ -863,10 +867,16 @@ impl AnemoApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap_1()
                     .h(px(super::sidebar::HEADER_HEIGHT))
-                    .pr_2()
-                    .map(|d| if narrow { d.pl_2() } else { d.pl_4() })
+                    .pr(button_inset(8.))
+                    .map(|d| {
+                        if narrow {
+                            d.pl(button_inset(8.))
+                        } else {
+                            d.pl_4()
+                        }
+                    })
                     .flex_none()
                     .border_b_1()
                     .border_color(palette.border)
@@ -882,7 +892,14 @@ impl AnemoApp {
                     .child(
                         div()
                             .flex_1()
-                            .t_name()
+                            // On phones, where the chat's title was.
+                            .map(|d| {
+                                if narrow {
+                                    d.px_2().t_title()
+                                } else {
+                                    d.t_name()
+                                }
+                            })
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(palette.foreground)
                             .child(if group { "Room info" } else { "Contact info" }),

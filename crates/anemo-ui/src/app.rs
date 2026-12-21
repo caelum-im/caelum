@@ -17,7 +17,7 @@ use anemo_core::{
 };
 use chrono::{Datelike as _, Local, TimeZone as _};
 use gpui::{
-    AnyElement, AppContext as _, Context, Entity, FocusHandle, Focusable as _, FollowMode,
+    AnyElement, AppContext as _, Bounds, Context, Entity, FocusHandle, Focusable as _, FollowMode,
     FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyBinding, ListAlignment, ListState,
     ParentElement as _, Pixels, Point, Render, SharedString, StatefulInteractiveElement as _,
     Styled as _, StyledImage as _, Subscription, Task, Window, div, list,
@@ -35,9 +35,9 @@ use crate::settings::SettingsPanel;
 use crate::state::{ChatEvent, ChatState, Preview};
 use crate::theme::{Palette, Type as _};
 use crate::widgets::{
-    ButtonKind, MenuItem, Tone, avatar, avatar_or_image, badge, button, composer_field,
-    empty_state, icon_button_in, notice, on_long_press, selectable, selectable_in_order,
-    target_size, text_field, with_status_dot, with_tooltip,
+    ButtonKind, MenuItem, Tone, avatar, avatar_or_image, badge, button, button_inset,
+    composer_field, empty_state, icon_button_in, notice, on_long_press, selectable,
+    selectable_in_order, target_size, text_field, with_status_dot, with_tooltip,
 };
 use crate::{NotificationAction, PlatformHooks};
 
@@ -293,10 +293,11 @@ pub struct AnemoApp {
     compact: bool,
     /// The zoom factor the timeline was last measured at.
     zoom: f32,
-    /// The open menu, and where it was asked for.
-    menu: Option<(MenuKind, Point<Pixels>)>,
+    /// The open menu, and the button it belongs to; for a message's, the
+    /// point it was asked for at.
+    menu: Option<(MenuKind, Bounds<Pixels>)>,
     /// The menu last open, shown while it fades away.
-    menu_last: Option<(MenuKind, Point<Pixels>)>,
+    menu_last: Option<(MenuKind, Bounds<Pixels>)>,
     /// When the phone list came back from a conversation, to slide it in.
     list_returned: Option<web_time::Instant>,
     /// Whether the last frame showed a conversation on a phone.
@@ -935,9 +936,9 @@ impl AnemoApp {
         }
     }
 
-    /// Opens the account menu at the supplied location.
+    /// Opens the account menu as if its button, drawn at `at`, were clicked.
     #[cfg(feature = "demo")]
-    pub fn demo_account_menu(&mut self, at: gpui::Point<Pixels>, cx: &mut Context<Self>) {
+    pub fn demo_account_menu(&mut self, at: Bounds<Pixels>, cx: &mut Context<Self>) {
         self.toggle_menu(MenuKind::Account, at, cx);
     }
 
@@ -963,10 +964,10 @@ impl AnemoApp {
         self.toggle_details(window, cx);
     }
 
-    /// Opens the open conversation's menu, as if its button were clicked at
-    /// `at`.
+    /// Opens the open conversation's menu, as if its button, drawn at `at`,
+    /// were clicked.
     #[cfg(feature = "demo")]
-    pub fn demo_room_menu(&mut self, at: gpui::Point<Pixels>, cx: &mut Context<Self>) {
+    pub fn demo_room_menu(&mut self, at: Bounds<Pixels>, cx: &mut Context<Self>) {
         self.toggle_menu(MenuKind::Room, at, cx);
     }
 
@@ -990,6 +991,30 @@ impl AnemoApp {
     #[cfg(feature = "demo")]
     pub fn demo_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_switcher(window, cx);
+    }
+
+    /// Opens the active account's settings.
+    #[cfg(feature = "demo")]
+    pub fn demo_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.chat.read(cx).active_account.clone() {
+            self.settings
+                .update(cx, |panel, cx| panel.open(&id, window, cx));
+        }
+    }
+
+    /// Replies to the shown message `id`.
+    #[cfg(feature = "demo")]
+    pub fn demo_reply(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(message) = self.shown.iter().find(|m| m.id == id).cloned() {
+            self.reply_to(&message, window, cx);
+        }
+    }
+
+    /// Asks whether to leave the open room.
+    #[cfg(feature = "demo")]
+    pub fn demo_leave(&mut self, cx: &mut Context<Self>) {
+        self.ask_to_leave();
+        cx.notify();
     }
 
     /// Opens the "verify this device" dialog for the active account.
@@ -1619,7 +1644,7 @@ impl AnemoApp {
         self.jumped = None;
         self.confirm_delete = false;
         self.emoji = None;
-        self.menu = Some((MenuKind::Message, at));
+        self.menu = Some((MenuKind::Message, Bounds::new(at, Default::default())));
         cx.notify();
     }
 
@@ -1740,6 +1765,15 @@ impl AnemoApp {
         cx.notify();
     }
 
+    /// Asks whether to leave the open room: under its header or, where its
+    /// details are open, at their foot.
+    fn ask_to_leave(&mut self) {
+        self.confirm_leave = true;
+        if self.show_details {
+            self.info_keep.handle.scroll_to_bottom();
+        }
+    }
+
     /// Opens or closes the open conversation's details, filled in with
     /// what it has now.
     fn toggle_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1834,8 +1868,8 @@ impl AnemoApp {
 
     // ── panes ──────────────────────────────────────────────────────────────
 
-    /// Opens `kind`'s menu where the user clicked, or closes it.
-    fn toggle_menu(&mut self, kind: MenuKind, at: Point<Pixels>, cx: &mut Context<Self>) {
+    /// Opens `kind`'s menu beside the button drawn at `at`, or closes it.
+    fn toggle_menu(&mut self, kind: MenuKind, at: Bounds<Pixels>, cx: &mut Context<Self>) {
         self.menu = match self.menu {
             Some((open, _)) if open == kind => None,
             _ => Some((kind, at)),
@@ -1854,7 +1888,9 @@ impl AnemoApp {
         palette: &Palette,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let (tone, mark, text, actions) = if self.confirm_leave {
+        // The details, where they are open, ask themselves.
+        let asked_in_details = self.show_details && !conversation.pending();
+        let (tone, mark, text, actions) = if self.confirm_leave && !asked_in_details {
             let elsewhere =
                 if self.chat.read(cx).active().map(|a| a.protocol) == Some(Protocol::Xmpp) {
                     " Your other devices leave it too."
@@ -2191,6 +2227,11 @@ impl AnemoApp {
                 peer.user_id
             ),
         };
+        let (mark, color) = match peer.trust {
+            IdentityTrust::Verified => (Icon::ShieldCheck, palette.brand),
+            IdentityTrust::Unverified => (Icon::Shield, palette.muted_foreground),
+            IdentityTrust::Changed => (Icon::ShieldAlert, palette.destructive),
+        };
         // A changed identity's banner has the actions already.
         let actions = if peer.trust == IdentityTrust::Changed {
             Vec::new()
@@ -2208,12 +2249,46 @@ impl AnemoApp {
             .border_b_1()
             .border_color(palette.border)
             .bg(palette.surface)
-            .child(div().t_small().text_color(palette.foreground).child(status))
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap_3()
+                    // The close button under the header's last one.
+                    .mr(button_inset(8.) - px(16.))
+                    .child(icon(mark, 18., color).flex_none())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .t_small()
+                            .text_color(palette.foreground)
+                            .child(status),
+                    )
+                    .child(
+                        icon_button_in(
+                            "identity-close",
+                            Icon::X,
+                            16.,
+                            palette.muted_foreground,
+                            "Close",
+                            palette,
+                            cx.listener(|this, _, _, cx| {
+                                this.show_security = false;
+                                cx.notify();
+                            }),
+                        )
+                        // Centred on the first line without making it taller.
+                        .my((px(18.) - target_size(32.)) / 2.),
+                    ),
+            )
             .when(
                 !own_verified && peer.trust != IdentityTrust::Verified,
                 |d| {
                     d.child(
                         div()
+                            // Past the icon and its gap.
+                            .pl(px(30.))
                             .t_meta()
                             .text_color(palette.muted_foreground)
                             .child("Verify this device first; then you can verify others."),
@@ -2250,7 +2325,7 @@ impl AnemoApp {
                     .flex()
                     .items_center()
                     // The close button under the header's last one.
-                    .mr(px(-8.))
+                    .mr(button_inset(8.) - px(16.))
                     .child(
                         div()
                             .flex_1()
@@ -2325,7 +2400,7 @@ impl AnemoApp {
             .child(choices)
             .child(
                 div()
-                    .text_xs()
+                    .t_meta()
                     .text_color(palette.muted_foreground)
                     .child(explanation),
             )
@@ -2556,7 +2631,7 @@ impl AnemoApp {
                 }),
             )
             .text_color(palette.destructive)
-            .h(px(32.))
+            .h(target_size(32.))
         });
         let show_devices = self.show_devices;
         let hover = palette.accent;
@@ -2604,7 +2679,7 @@ impl AnemoApp {
                     // the devices' does below.
                     .gap_1()
                     // The close button under the header's last one.
-                    .mr(px(-8.))
+                    .mr(button_inset(8.) - px(16.))
                     .child(icon(
                         if enabled { Icon::Lock } else { Icon::LockOpen },
                         18.,
@@ -2628,7 +2703,7 @@ impl AnemoApp {
                             .gap_2()
                             .flex_1()
                             .min_w_0()
-                            .min_h(px(40.))
+                            .min_h(target_size(40.))
                             .px_2()
                             .py_1()
                             .rounded_md()
@@ -2668,7 +2743,7 @@ impl AnemoApp {
                                 muted,
                             )),
                     )
-                    .children(turn_on)
+                    .children(turn_on.map(|b| b.mr_1()))
                     .child(icon_button_in(
                         "encryption-close",
                         Icon::X,
@@ -2721,26 +2796,34 @@ impl AnemoApp {
                          servers it passes through.",
                     ),
             )
-            .child(button(
-                "encryption-off-cancel",
-                "Keep it on",
-                ButtonKind::Outline,
-                palette,
-                cx.listener(|this, _, _, cx| {
-                    this.confirm_encryption_off = false;
-                    cx.notify();
-                }),
-            ))
-            .child(button(
-                "encryption-off",
-                "Turn off",
-                ButtonKind::Danger,
-                palette,
-                cx.listener(|this, _, _, cx| {
-                    this.confirm_encryption_off = false;
-                    this.chat.update(cx, |chat, _| chat.set_encryption(false));
-                }),
-            ))
+            // Together, so neither wraps without the other.
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .gap_2()
+                    .ml_auto()
+                    .child(button(
+                        "encryption-off-cancel",
+                        "Keep it on",
+                        ButtonKind::Outline,
+                        palette,
+                        cx.listener(|this, _, _, cx| {
+                            this.confirm_encryption_off = false;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(button(
+                        "encryption-off",
+                        "Turn off",
+                        ButtonKind::Danger,
+                        palette,
+                        cx.listener(|this, _, _, cx| {
+                            this.confirm_encryption_off = false;
+                            this.chat.update(cx, |chat, _| chat.set_encryption(false));
+                        }),
+                    )),
+            )
             .into_any_element()
     }
 
@@ -2915,7 +2998,7 @@ impl AnemoApp {
             return div().into_any_element();
         };
         if let Some(list) = &chat.thread_list {
-            return self.render_threads(conversation, list, palette, cx);
+            return self.render_threads(conversation, list, narrow, palette, cx);
         }
         if let Some(search) = &chat.search {
             return self.render_search(conversation, search, palette, window, cx);
@@ -3084,12 +3167,18 @@ impl AnemoApp {
             && !pending
             && !self.show_details
             && zoom::viewport_width(window) >= MEMBERS_LAYOUT;
+        let menu_anchor = crate::widgets::Anchor::default();
         let header = div()
             .flex()
             .items_center()
             .gap_1()
             .h(px(sidebar::HEADER_HEIGHT))
-            .px_2()
+            .pl(if narrow || in_thread {
+                button_inset(8.)
+            } else {
+                px(8.)
+            })
+            .pr(button_inset(8.))
             .flex_none()
             .border_b_1()
             .border_color(palette.border)
@@ -3136,44 +3225,14 @@ impl AnemoApp {
                         )
                     })
                     .child(lead)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .t_title()
-                                    .text_color(palette.foreground)
-                                    .child(title),
-                            )
-                            .when(narrow && !subtitle.is_empty(), |d| {
-                                d.child(
-                                    div()
-                                        .truncate()
-                                        .t_meta()
-                                        .text_color(palette.muted_foreground)
-                                        .child(subtitle.clone()),
-                                )
-                            }),
-                    ),
+                    .child(title_lines(
+                        title,
+                        narrow.then(|| subtitle.clone()),
+                        palette,
+                    )),
             )
             .when(!narrow, |d| {
-                d.child(div().flex().items_center().gap_3().flex_1().min_w_0().when(
-                    !subtitle.is_empty(),
-                    |d| {
-                        d.child(div().flex_none().w(px(1.)).h(px(20.)).bg(palette.border))
-                            .child(
-                                selectable("chat-subtitle", subtitle.clone())
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .t_small()
-                                    .text_color(palette.muted_foreground),
-                            )
-                    },
-                ))
+                d.child(beside_title(subtitle.clone(), palette))
             })
             .when(changed, |d| {
                 d.child(icon_button_in(
@@ -3262,17 +3321,21 @@ impl AnemoApp {
                 ))
             })
             .when(!pending && !in_thread, |d| {
-                d.child(icon_button_in(
-                    "room-menu",
-                    Icon::EllipsisVertical,
-                    18.,
-                    palette.muted_foreground,
-                    "More",
-                    palette,
-                    cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
-                        this.toggle_menu(MenuKind::Room, event.position(), cx)
-                    }),
-                ))
+                let anchor = menu_anchor.clone();
+                d.child(
+                    icon_button_in(
+                        "room-menu",
+                        Icon::EllipsisVertical,
+                        18.,
+                        palette.muted_foreground,
+                        "More",
+                        palette,
+                        cx.listener(move |this, _, _, cx| {
+                            this.toggle_menu(MenuKind::Room, anchor.bounds(), cx)
+                        }),
+                    )
+                    .child(menu_anchor.mark()),
+                )
             });
 
         let timeline_area = div()
@@ -3382,7 +3445,7 @@ impl AnemoApp {
                                         cx.notify();
                                     }),
                                 )
-                                .size(px(36.))
+                                .size(target_size(36.))
                                 .rounded(px(10.))
                                 .colors(palette.elevated, palette.fill_selected)
                                 .border_1()
@@ -3533,13 +3596,21 @@ impl AnemoApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .pl_3()
-                    .pr_1()
+                    // The composer's columns: its first button, the text and
+                    // its last button.
+                    .gap_1()
+                    .px_1()
                     .h(target_size(36.))
                     .border_b_1()
                     .border_color(palette.border)
-                    .child(icon(glyph, 14., palette.muted_foreground))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .justify_center()
+                            .w(target_size(32.))
+                            .child(icon(glyph, 14., palette.muted_foreground)),
+                    )
                     .child(
                         div()
                             .flex()
@@ -3580,8 +3651,7 @@ impl AnemoApp {
                             this.replying_to = None;
                             cx.notify();
                         }),
-                    )
-                    .size(target_size(28.)),
+                    ),
                 )
             });
             let edit_strip = self.editing.as_ref().map(|_| {
@@ -3597,8 +3667,7 @@ impl AnemoApp {
                         "Cancel editing",
                         palette,
                         cx.listener(|this, _, window, cx| this.cancel_editing(window, cx)),
-                    )
-                    .size(target_size(28.)),
+                    ),
                 )
             });
             let mention_list = mention_list.map(|list| {
@@ -3766,6 +3835,7 @@ impl AnemoApp {
         &self,
         conversation: &Conversation,
         list: &crate::state::ThreadList,
+        narrow: bool,
         palette: &Palette,
         cx: &Context<Self>,
     ) -> AnyElement {
@@ -3800,7 +3870,7 @@ impl AnemoApp {
                         div()
                             .flex()
                             .w_full()
-                            .items_center()
+                            .items_end()
                             .gap_2()
                             .child(
                                 div()
@@ -3812,7 +3882,10 @@ impl AnemoApp {
                             )
                             .child(
                                 div()
+                                    .flex_none()
                                     .t_meta()
+                                    // Its baseline on the name's.
+                                    .line_height(px(16.))
                                     .text_color(palette.muted_foreground)
                                     .child(replies),
                             )
@@ -3849,7 +3922,8 @@ impl AnemoApp {
                     .items_center()
                     .gap_1()
                     .h(px(sidebar::HEADER_HEIGHT))
-                    .px_2()
+                    .pl(button_inset(8.))
+                    .pr_2()
                     .flex_none()
                     .border_b_1()
                     .border_color(palette.border)
@@ -3862,14 +3936,25 @@ impl AnemoApp {
                         palette,
                         cx.listener(|this, _, window, cx| this.back(window, cx)),
                     ))
-                    .child(div().flex_none().px_2().t_title().child("Threads"))
+                    // Laid out as an open thread's header.
                     .child(
                         div()
-                            .truncate()
-                            .t_small()
-                            .text_color(palette.muted_foreground)
-                            .child(conversation.name.clone()),
-                    ),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_2()
+                            .min_w_0()
+                            .map(|d| if narrow { d.flex_1() } else { d.flex_none() })
+                            .child(icon(Icon::MessagesSquare, 20., palette.faint).flex_none())
+                            .child(title_lines(
+                                "Threads".to_owned(),
+                                narrow.then(|| conversation.name.clone()),
+                                palette,
+                            )),
+                    )
+                    .when(!narrow, |d| {
+                        d.child(beside_title(conversation.name.clone(), palette))
+                    }),
             )
             .child(
                 div()
@@ -3887,15 +3972,13 @@ impl AnemoApp {
                             && !list.more
                             && list.error.is_none(),
                         |d| {
-                            d.child(
-                                div()
-                                    .p_4()
-                                    .t_small()
-                                    .text_color(palette.muted_foreground)
-                                    .child(
-                                        "No threads yet. Choose Thread on a message to start one.",
-                                    ),
-                            )
+                            d.child(div().flex().justify_center().pt_10().child(empty_state(
+                                Icon::MessagesSquare,
+                                "No threads yet",
+                                "Choose Thread on a message to start one.",
+                                Vec::new(),
+                                palette,
+                            )))
                         },
                     )
                     .when_some(list.error.as_ref(), |d, _| {
@@ -4041,8 +4124,9 @@ impl AnemoApp {
                 .flex()
                 .items_center()
                 .gap_2()
+                .min_w_0()
                 .text_color(palette.muted_foreground)
-                .child(icon(Icon::LockKeyhole, 14., palette.muted_foreground))
+                .child(icon(Icon::LockKeyhole, 14., palette.muted_foreground).flex_none())
                 .child(div().min_w_0().t_body().italic().child("Couldn’t decrypt this message."));
 
             let status = if own_verified {
@@ -4052,11 +4136,17 @@ impl AnemoApp {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .min_h(target_size(28.))
+                    .max_w_full()
+                    // The text wraps beside the receipts on a phone, with
+                    // the same space around it.
+                    .py((target_size(28.) - px(20.)) / 2.)
                     .cursor_pointer()
                     .rounded(px(6.))
                     .child(status)
-                    .child(icon(if expanded { Icon::ChevronUp } else { Icon::ChevronDown }, 16., palette.muted_foreground))
+                    .child(
+                        icon(if expanded { Icon::ChevronUp } else { Icon::ChevronDown }, 16., palette.muted_foreground)
+                            .flex_none(),
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle_decryption_help(&id, cx);
                         cx.stop_propagation();
@@ -4110,10 +4200,12 @@ impl AnemoApp {
             div()
                 .flex()
                 .flex_none()
-                .items_center()
+                // On the text's baseline, as the time is on the name's.
+                .items_end()
                 .gap_1()
                 .h(px(20.))
                 .t_meta()
+                .line_height(px(18.))
                 .text_color(palette.faint)
                 .when(in_clear, |d| {
                     d.child(
@@ -4121,6 +4213,9 @@ impl AnemoApp {
                             .id(gpui::ElementId::Name(
                                 format!("clear-{}", message.id).into(),
                             ))
+                            .flex()
+                            .items_center()
+                            .h(px(20.))
                             .child(icon(Icon::LockOpen, 12., palette.faint))
                             .map(|d| with_tooltip(d, "Not encrypted")),
                     )
@@ -4154,6 +4249,9 @@ impl AnemoApp {
                 .flex_none()
                 .w(px(gutter))
                 .pt(px(2.))
+                // A name and one line are as tall as the picture: moving it
+                // down leaves the row, and what is at its end, in place.
+                .mb(px(-2.))
                 .child(avatar_or_image(
                     sender_image,
                     &message.sender_id,
@@ -4169,9 +4267,11 @@ impl AnemoApp {
                 .w(px(gutter))
                 .h(px(20.))
                 .flex()
-                .items_center()
+                // On the text's baseline.
+                .items_end()
                 .justify_end()
                 .t_meta()
+                .line_height(px(18.))
                 .text_color(gpui::transparent_black())
                 .group_hover(group.clone(), move |s| s.text_color(faint))
                 .when(selected, |d| d.text_color(faint))
@@ -4662,7 +4762,7 @@ impl AnemoApp {
                 .max_w(px(420.))
                 .min_w_0()
                 .px_2()
-                .h(px(32.))
+                .h(target_size(32.))
                 .rounded(px(8.))
                 .border_1()
                 .border_color(palette.border)
@@ -4774,11 +4874,14 @@ impl AnemoApp {
                 Some(Preview::Failed(reason)) => {
                     let id = message.id.clone();
                     frame
+                        // At least what the reason and the button take.
+                        .w(px(w.max(160.)))
+                        .h(px(h).max(px(66.) + target_size(28.)))
                         .p_2()
                         .child(icon(Icon::Image, 22., palette.muted_foreground))
                         .child(
                             div()
-                                .text_xs()
+                                .t_meta()
                                 .text_center()
                                 .text_color(palette.muted_foreground)
                                 .child(reason),
@@ -4803,18 +4906,22 @@ impl AnemoApp {
                 }
                 Some(Preview::Loading) | None => frame
                     .child(icon(Icon::Image, 22., palette.muted_foreground))
-                    .child(div().text_xs().text_color(palette.muted_foreground).child(
-                        if message.state == MessageState::Sending {
-                            "Uploading…".to_owned()
-                        } else {
-                            match self.chat.read(cx).download(&message.id) {
-                                Some((received, total)) => {
-                                    format!("Loading image… {}", media::progress(received, total))
+                    // A small picture's box has room for the icon alone.
+                    .when(w >= 140. && h >= 56., |d| {
+                        d.child(div().t_meta().text_color(palette.muted_foreground).child(
+                            if message.state == MessageState::Sending {
+                                "Uploading…".to_owned()
+                            } else {
+                                match self.chat.read(cx).download(&message.id) {
+                                    Some((received, total)) => format!(
+                                        "Loading image… {}",
+                                        media::progress(received, total)
+                                    ),
+                                    None => "Loading image…".to_owned(),
                                 }
-                                None => "Loading image…".to_owned(),
-                            }
-                        },
-                    ))
+                            },
+                        ))
+                    })
                     .into_any_element(),
             };
         }
@@ -5068,7 +5175,9 @@ impl AnemoApp {
                 Button::new(gpui::ElementId::Name(id))
                     .accessibility_label(label)
                     .flex()
-                    .flex_none()
+                    // Narrower than a touch target's height where the menu
+                    // has no room for all of them.
+                    .min_w_0()
                     .items_center()
                     .justify_center()
                     .size(target_size(32.))
@@ -5318,6 +5427,7 @@ impl AnemoApp {
         } else {
             "Ctrl+K"
         };
+        let anchor = crate::widgets::Anchor::default();
         let (glyph, title, text, actions) = if signed_in {
             (
                 Icon::MessagesSquare,
@@ -5332,10 +5442,14 @@ impl AnemoApp {
                         "New conversation",
                         ButtonKind::Primary,
                         palette,
-                        cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
-                            this.toggle_menu(MenuKind::NewChat, event.position(), cx)
+                        cx.listener({
+                            let anchor = anchor.clone();
+                            move |this, _, _, cx| {
+                                this.toggle_menu(MenuKind::NewChat, anchor.bounds(), cx)
+                            }
                         }),
                     )
+                    .child(anchor.mark())
                     .into_any_element(),
                     button(
                         "placeholder-find",
@@ -5412,8 +5526,13 @@ impl AnemoApp {
                         .child(
                             div()
                                 .id("error-dismiss")
+                                .flex()
                                 .flex_none()
-                                .p_1()
+                                .items_center()
+                                .justify_center()
+                                // Room for a finger without a taller banner.
+                                .size(target_size(24.))
+                                .m((px(24.) - target_size(24.)) / 2.)
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.chat.update(cx, |chat, cx| {
@@ -5705,6 +5824,50 @@ fn trust_label(trust: KeyTrust) -> &'static str {
         KeyTrust::Verified => "Verified",
         KeyTrust::Untrusted => "Distrusted",
     }
+}
+
+/// A pane's title, with `under` on a line below it where there is no room
+/// beside it.
+fn title_lines(title: String, under: Option<String>, palette: &Palette) -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .min_w_0()
+        .child(
+            div()
+                .truncate()
+                .t_title()
+                .text_color(palette.foreground)
+                .child(title),
+        )
+        .children(under.filter(|under| !under.is_empty()).map(|under| {
+            div()
+                .truncate()
+                .t_meta()
+                .text_color(palette.muted_foreground)
+                .child(under)
+        }))
+}
+
+/// What a wide pane's header says beside its title, after a rule.
+fn beside_title(text: String, palette: &Palette) -> gpui::Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .flex_1()
+        .min_w_0()
+        .when(!text.is_empty(), |d| {
+            d.child(div().flex_none().w(px(1.)).h(px(20.)).bg(palette.border))
+                .child(
+                    selectable("chat-subtitle", text)
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .t_small()
+                        .text_color(palette.muted_foreground),
+                )
+        })
 }
 
 fn action_chip(

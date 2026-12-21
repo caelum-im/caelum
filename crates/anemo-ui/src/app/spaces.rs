@@ -10,7 +10,7 @@ use crate::icons::{Icon, icon};
 use crate::motion::HoverFadeExt as _;
 use crate::state::{Account, SpaceRooms};
 use crate::theme::{Palette, Type as _};
-use crate::widgets::{ButtonKind, avatar_or_image, button, icon_button};
+use crate::widgets::{ButtonKind, avatar_or_image, button, button_inset, icon_button, target_size};
 use crate::zoom::px;
 
 impl AnemoApp {
@@ -47,6 +47,8 @@ impl AnemoApp {
                     .gap_3()
                     .px_4()
                     .py_2()
+                    // One height, with a button to join or without.
+                    .min_h(target_size(36.) + px(17.))
                     .border_b_1()
                     .border_color(palette.border)
                     .hover_fade(
@@ -138,8 +140,8 @@ impl AnemoApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .px_2()
+                    .pl(button_inset(8.))
+                    .pr_4()
                     .py_1()
                     .border_b_1()
                     .border_color(palette.border)
@@ -155,6 +157,8 @@ impl AnemoApp {
                     .child(
                         div()
                             .flex_1()
+                            // Over the rooms' names, past their pictures.
+                            .pl(px(64.) - button_inset(8.) - target_size(32.))
                             .truncate()
                             .t_name()
                             .font_weight(FontWeight::MEDIUM)

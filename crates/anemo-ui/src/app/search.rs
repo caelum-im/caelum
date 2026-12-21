@@ -20,7 +20,8 @@ use crate::motion::HoverFadeExt as _;
 use crate::state::Search;
 use crate::theme::{Palette, Type as _};
 use crate::widgets::{
-    ButtonKind, avatar_or_image, button, empty_state, icon_button, icon_button_in, target_size,
+    ButtonKind, avatar_or_image, button, button_inset, empty_state, icon_button, icon_button_in,
+    target_size,
 };
 
 /// How long after the last keystroke the search runs.
@@ -279,7 +280,8 @@ impl AnemoApp {
                     .items_center()
                     .gap_1()
                     .h(px(super::sidebar::HEADER_HEIGHT))
-                    .px_2()
+                    .pl(button_inset(8.))
+                    .pr_2()
                     .flex_none()
                     .border_b_1()
                     .border_color(palette.border)
@@ -398,6 +400,7 @@ impl AnemoApp {
                         d.child(
                             div()
                                 .p_4()
+                                .t_small()
                                 .text_color(palette.destructive)
                                 .child(format!("The search failed: {error}")),
                         )

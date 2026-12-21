@@ -525,9 +525,9 @@ impl AnemoApp {
                             .border_color(palette.muted)
                             .bg(palette.muted)
                             .text_color(palette.foreground)
-                            .t_small()
+                            .t_body()
                             .styles(move |s| s.focused(move |f| f.border_color(ring)))
-                            .child(icon(Icon::Search, 15., palette.muted_foreground))
+                            .child(icon(Icon::Search, 16., palette.muted_foreground))
                             .child(
                                 div()
                                     .flex_1()
@@ -541,15 +541,19 @@ impl AnemoApp {
                         } else {
                             (Icon::Sticker, "Stickers")
                         };
-                        d.child(icon_button_in(
-                            "emoji-stickers",
-                            glyph,
-                            18.,
-                            palette.muted_foreground,
-                            tip,
-                            palette,
-                            cx.listener(|this, _, window, cx| this.toggle_stickers(window, cx)),
-                        ))
+                        d.child(
+                            icon_button_in(
+                                "emoji-stickers",
+                                glyph,
+                                18.,
+                                palette.muted_foreground,
+                                tip,
+                                palette,
+                                cx.listener(|this, _, window, cx| this.toggle_stickers(window, cx)),
+                            )
+                            .size(crate::widgets::target_size(36.))
+                            .rounded(px(10.)),
+                        )
                     })
                     .when(!self.stickers, |d| {
                         d.child(with_tooltip(
@@ -568,18 +572,22 @@ impl AnemoApp {
                             "Skin tone",
                         ))
                     })
-                    .child(icon_button_in(
-                        "emoji-close",
-                        Icon::X,
-                        16.,
-                        palette.muted_foreground,
-                        "Close",
-                        palette,
-                        cx.listener(|this, _, _, cx| {
-                            this.emoji = None;
-                            cx.notify();
-                        }),
-                    )),
+                    .child(
+                        icon_button_in(
+                            "emoji-close",
+                            Icon::X,
+                            16.,
+                            palette.muted_foreground,
+                            "Close",
+                            palette,
+                            cx.listener(|this, _, _, cx| {
+                                this.emoji = None;
+                                cx.notify();
+                            }),
+                        )
+                        .size(crate::widgets::target_size(36.))
+                        .rounded(px(10.)),
+                    ),
             )
             .children(tabs)
             .child(if empty {

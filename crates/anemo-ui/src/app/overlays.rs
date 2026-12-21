@@ -400,7 +400,7 @@ impl AnemoApp {
                 "menu-leave",
                 Icon::DoorOpen,
                 format!("Leave {}…", conversation.name),
-                self.menu_action(cx, |this, _, _| this.confirm_leave = true),
+                self.menu_action(cx, |this, _, _| this.ask_to_leave()),
             ));
         }
         items
@@ -438,40 +438,29 @@ impl AnemoApp {
         // A message's menu opens at the pointer, as context menus do; the
         // others under the button that opened them.
         let context = kind == MenuKind::Message;
-        let (gap_above, gap_below) = if context {
-            (px(4.), px(4.))
+        let gap = px(4.);
+        // Rightward from the pointer or the button's left edge, else
+        // leftward from the pointer or its right edge, as the widest menu
+        // fits; on a phone, where neither may, across the middle.
+        let edge = px(8.);
+        let aside = if context { px(2.) } else { px(0.) };
+        let (from_left, left, right) = if at.left() + aside + max_width <= viewport.width - edge {
+            (true, at.left() + aside, px(0.))
+        } else if at.right() - aside - max_width >= edge {
+            (false, px(0.), viewport.width - at.right() + aside)
         } else {
-            (px(36.), px(20.))
+            (true, ((viewport.width - max_width) / 2.).max(edge), px(0.))
         };
-        let (from_left, left, right) = if context {
-            // Rightward from the pointer, else leftward, as the widest menu
-            // fits; on a phone, where neither does, across the middle.
-            let edge = px(8.);
-            if at.x + px(2.) + max_width <= viewport.width - edge {
-                (true, at.x + px(2.), px(0.))
-            } else if at.x - px(2.) - max_width >= edge {
-                (false, px(0.), viewport.width - at.x + px(2.))
-            } else {
-                (true, ((viewport.width - max_width) / 2.).max(edge), px(0.))
-            }
-        } else {
-            (
-                at.x < px(316.) && at.x < viewport.width * 0.5,
-                px(8.),
-                (viewport.width - at.x - px(12.)).max(px(8.)),
-            )
-        };
-        // Near the bottom, as from the phone's new-chat button, it opens
-        // upward.
-        let upward = at.y > viewport.height * 0.6;
+        // Near the bottom, as from the account panel, it opens upward.
+        let upward = at.center().y > viewport.height * 0.6;
         // It grows out of where it was opened from.
         let drift = px(6. * (1. - shown)) * if upward { 1. } else { -1. };
         let placed = div()
             .absolute()
             .when(from_left, |d| d.left(left))
             .when(!from_left, |d| d.right(right))
-            .when(upward, |d| d.bottom(viewport.height - at.y + gap_above))
-            .when(!upward, |d| d.top(at.y + gap_below))
+            .when(upward, |d| d.bottom(viewport.height - at.top() + gap))
+            .when(!upward, |d| d.top(at.bottom() + gap))
             .child(
                 div()
                     .relative()
@@ -481,9 +470,9 @@ impl AnemoApp {
                         menu(items, palette)
                             .max_w(max_width)
                             .max_h(if upward {
-                                at.y - gap_above - px(8.)
+                                at.top() - gap - edge
                             } else {
-                                viewport.height - at.y - gap_below - px(8.)
+                                viewport.height - at.bottom() - gap - edge
                             })
                             .overflow_y_scroll(),
                     )
@@ -755,7 +744,7 @@ impl AnemoApp {
             .when(forwarding, |d| {
                 d.child(
                     div()
-                        .px_2()
+                        .px_3()
                         .pt_1()
                         .t_small()
                         .font_weight(FontWeight::MEDIUM)
@@ -815,8 +804,8 @@ impl AnemoApp {
                     .flex()
                     .gap_3()
                     .px_3()
-                    .pt_1()
-                    .pb_1()
+                    // As far from the rule as from the card's edge.
+                    .pt_2()
                     .border_t_1()
                     .border_color(palette.border)
                     .t_meta()

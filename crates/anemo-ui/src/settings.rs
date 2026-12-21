@@ -19,7 +19,7 @@ use crate::icons::{Icon, icon};
 use crate::motion::HoverFadeExt as _;
 use crate::state::{Account, ChatState};
 use crate::theme::{Palette, Type as _};
-use crate::widgets::{ButtonKind, button, icon_button, selectable, text_field};
+use crate::widgets::{ButtonKind, button, icon_button, selectable, tag, text_field};
 
 pub struct SettingsPanel {
     chat: Entity<ChatState>,
@@ -651,12 +651,27 @@ impl SettingsPanel {
             })
             .child(
                 div()
+                    // Close under the field it explains.
+                    .when(matrix, |d| d.mt(px(-8.)))
                     .t_meta()
                     .text_color(palette.muted_foreground)
                     .child(format!("Your address is {}.", account.user_id)),
             )
-            .child(subtitle("Availability", palette))
-            .child(presences)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    // Labelled as the fields around it are.
+                    .child(
+                        div()
+                            .t_meta()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette.muted_foreground)
+                            .child("Availability"),
+                    )
+                    .child(presences),
+            )
             .child(field_with_button(
                 "settings-status",
                 "Status message",
@@ -669,6 +684,7 @@ impl SettingsPanel {
             ))
             .child(
                 div()
+                    .mt(px(-8.))
                     .t_meta()
                     .text_color(palette.muted_foreground)
                     .child(if matrix {
@@ -810,16 +826,11 @@ impl SettingsPanel {
                                             .child(name.clone()),
                                     )
                                     .when(device.current, |d| {
-                                        d.child(
-                                            div()
-                                                .flex_none()
-                                                .px_2()
-                                                .rounded_full()
-                                                .bg(palette.brand_wash)
-                                                .t_meta()
-                                                .text_color(palette.brand)
-                                                .child("This device"),
-                                        )
+                                        d.child(tag(
+                                            "This device",
+                                            palette.brand_wash,
+                                            palette.brand,
+                                        ))
                                     }),
                             )
                             .child(
@@ -911,7 +922,7 @@ impl SettingsPanel {
                         .child(answers(vec![
                             button(
                                 "device-signout-open",
-                                "Open the page again",
+                                "Open again",
                                 ButtonKind::Outline,
                                 palette,
                                 cx.listener(move |this, _, _, cx| this.hooks.open_url(&url, cx)),
@@ -1231,10 +1242,19 @@ fn subtitle(text: impl Into<SharedString>, palette: &Palette) -> gpui::Div {
 
 /// The answers under a question, sharing its width.
 fn answers(buttons: Vec<AnyElement>) -> gpui::Div {
-    div().flex().gap_2().children(
+    div().flex().flex_wrap().gap_2().children(
         buttons
             .into_iter()
-            .map(|button| div().flex().flex_col().flex_1().min_w_0().child(button)),
+            // Wide enough for the longest; under each other where two such
+            // do not fit.
+            .map(|button| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(px(128.))
+                    .child(button)
+            }),
     )
 }
 
@@ -1259,16 +1279,19 @@ fn field_with_button(
                 .min_w_0()
                 .child(text_field(id, label, input, palette, window, cx)),
         )
-        .child(button(
-            format!("{id}-submit"),
-            action,
-            ButtonKind::Secondary,
-            palette,
-            cx.listener(move |this, _, _, cx| {
-                submit(this, cx);
-                cx.notify();
-            }),
-        ))
+        .child(
+            button(
+                format!("{id}-submit"),
+                action,
+                ButtonKind::Secondary,
+                palette,
+                cx.listener(move |this, _, _, cx| {
+                    submit(this, cx);
+                    cx.notify();
+                }),
+            )
+            .min_w(px(crate::widgets::FIELD_ACTION_WIDTH)),
+        )
 }
 
 /// "today 14:05", "yesterday", "on Mar 3" for when a session was last
