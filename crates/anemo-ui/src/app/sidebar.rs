@@ -702,11 +702,9 @@ impl AnemoApp {
             .when(narrow, |d| d.flex_1())
             .when(!narrow, |d| d.w(px(SIDEBAR_WIDTH)).flex_none())
             .bg(palette.sidebar)
-            // An inset card in the rail's darker frame: its corners round
-            // where they meet the frame, not along the chat beside it.
-            .rounded_tl(px(SIDEBAR_RADIUS))
-            .rounded_bl(px(SIDEBAR_RADIUS))
-            .rounded_br(px(SIDEBAR_RADIUS))
+            // An inset card in the rail's darker frame, rounded on the
+            // rail's side.
+            .rounded_l(px(SIDEBAR_RADIUS))
             .overflow_hidden()
             .child(header)
             .child(tools)
