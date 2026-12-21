@@ -5,11 +5,12 @@
 use std::collections::HashSet;
 use std::rc::Rc;
 
+use crate::zoom::px;
 use anemo_core::{Conversation, ConversationId, ConversationKind, NotifyLevel, Protocol, Space};
 use gpui::{
     AnyElement, Context, Focusable as _, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, Pixels, StatefulInteractiveElement as _, Styled as _, Window, div,
-    prelude::FluentBuilder as _, px, size,
+    prelude::FluentBuilder as _, size,
 };
 use gpui_base::input::Input;
 use gpui_base::{InputBase, v_virtual_list};

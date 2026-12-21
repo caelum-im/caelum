@@ -2,9 +2,10 @@
 //! directory or an XMPP group chat service's rooms, to find by name or
 //! topic, on the account's server or another, and join.
 
+use crate::zoom::px;
 use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _,
 };
 
 use super::AnemoApp;

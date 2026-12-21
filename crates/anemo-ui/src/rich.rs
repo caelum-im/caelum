@@ -7,13 +7,14 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 
+use crate::zoom::px;
 use anemo_core::markup::{Block, BlockKind, Rich, Style};
 use gpui::{
     AnyElement, App, AvailableSpace, Bounds, CursorStyle, Element, ElementId, FontStyle,
     FontWeight, GlobalElementId, HighlightStyle, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
     IntoElement as _, LayoutId, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement as _,
     Pixels, Point, SharedString, StrikethroughStyle, Styled as _, StyledText, UnderlineStyle,
-    Window, div, point, px, size,
+    Window, div, point, size,
 };
 
 use crate::images::Picture;
@@ -375,7 +376,10 @@ impl Element for LinkText {
             );
             let mut element = picture
                 .clone()
-                .contain(f32::from(side), f32::from(side))
+                .contain(
+                    f32::from(side) / crate::zoom::factor(),
+                    f32::from(side) / crate::zoom::factor(),
+                )
                 .into_any_element();
             let space = size(
                 AvailableSpace::Definite(side),
@@ -586,6 +590,7 @@ mod tests {
 
     /// Drags from `from` to `to` and gives what copying would.
     fn drag(cx: &mut VisualTestContext, from: (f32, f32), to: (f32, f32)) -> String {
+        let px = gpui::px;
         let (from, to) = (point(px(from.0), px(from.1)), point(px(to.0), px(to.1)));
         cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::default());

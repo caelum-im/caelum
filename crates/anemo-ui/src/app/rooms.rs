@@ -4,6 +4,7 @@
 //! and read it, encryption and upgrades. Also the banners a replaced room
 //! and pinned messages put over the timeline, and the report dialog.
 
+use crate::zoom::px;
 use anemo_core::{
     Conversation, ConversationKind, ConversationTag, HistoryVisibility, JoinRule, Member,
     Membership, Message, OWNER_POWER, ReportTarget, RoomSettings,
@@ -11,7 +12,7 @@ use anemo_core::{
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
-    Task, Window, div, prelude::FluentBuilder as _, px,
+    Task, Window, div, prelude::FluentBuilder as _,
 };
 use gpui_base::input::{InputEvent, InputState};
 

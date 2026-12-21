@@ -403,6 +403,8 @@ struct EmojiPrefs {
 struct DisplayPrefs {
     compact: bool,
     account_colors: HashMap<AccountId, u32>,
+    /// How much larger than normal the interface is drawn, if zoomed.
+    zoom: Option<f32>,
 }
 
 impl EventEmitter<ChatEvent> for ChatState {}
@@ -441,10 +443,13 @@ impl ChatState {
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
-        let display = anemo_core::fs::read(storage.root().join("display.json"))
+        let display: DisplayPrefs = anemo_core::fs::read(storage.root().join("display.json"))
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
+        if let Some(factor) = display.zoom {
+            crate::zoom::set_factor(factor);
+        }
         let mut state = Self {
             display,
             runtime,
@@ -1227,6 +1232,12 @@ impl ChatState {
         self.display.compact = !self.display.compact;
         self.save_display();
         cx.notify();
+    }
+
+    /// Keeps the zoom factor for the next start.
+    pub(crate) fn save_zoom(&mut self, factor: f32) {
+        self.display.zoom = (factor != 1.).then_some(factor);
+        self.save_display();
     }
 
     pub(crate) fn account_color(&self, id: &AccountId) -> Option<u32> {

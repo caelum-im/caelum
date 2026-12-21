@@ -2,6 +2,7 @@
 //! how it is encrypted, what the user may change and how to leave it. A
 //! panel beside the timeline on wide windows, a screen of its own on phones.
 
+use crate::zoom::px;
 use anemo_core::{
     Conversation, ConversationDetails, ConversationKind, IdentityTrust, Membership, NotifyLevel,
     Protocol, ReportTarget,
@@ -9,7 +10,7 @@ use anemo_core::{
 use gpui::{
     AnyElement, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
-    prelude::FluentBuilder as _, px,
+    prelude::FluentBuilder as _,
 };
 use gpui_base::input::InputState;
 

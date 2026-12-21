@@ -21,6 +21,7 @@ mod settings;
 mod state;
 mod theme;
 mod widgets;
+pub mod zoom;
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -330,12 +331,22 @@ impl PlatformHooks {
         }
     }
 
+    /// The safe-area insets in UI pixels, which [`zoom::px`] takes.
     pub fn safe_area(&self) -> Insets {
-        self.safe_area.as_ref().map(|f| f()).unwrap_or_default()
+        let insets: Insets = self.safe_area.as_ref().map(|f| f()).unwrap_or_default();
+        let zoom = zoom::factor();
+        Insets {
+            top: insets.top / zoom,
+            bottom: insets.bottom / zoom,
+            left: insets.left / zoom,
+            right: insets.right / zoom,
+        }
     }
 
+    /// The on-screen keyboard's height in UI pixels, which [`zoom::px`]
+    /// takes.
     pub fn keyboard_height(&self) -> f32 {
-        self.keyboard_height.as_ref().map(|f| f()).unwrap_or(0.)
+        self.keyboard_height.as_ref().map(|f| f()).unwrap_or(0.) / zoom::factor()
     }
 
     /// Pads a full-window overlay so the dialog it centers keeps `margin`
@@ -344,10 +355,10 @@ impl PlatformHooks {
     pub(crate) fn pad_dialog<E: gpui::Styled>(&self, overlay: E, margin: f32) -> E {
         let insets = self.safe_area();
         overlay
-            .pt(px(margin + insets.top))
-            .pb(px(margin + insets.bottom + self.keyboard_height()))
-            .pl(px(margin + insets.left))
-            .pr(px(margin + insets.right))
+            .pt(zoom::px(margin + insets.top))
+            .pb(zoom::px(margin + insets.bottom + self.keyboard_height()))
+            .pl(zoom::px(margin + insets.left))
+            .pr(zoom::px(margin + insets.right))
     }
 
     pub fn keep_alive(&self, on: bool) {
@@ -439,6 +450,7 @@ pub fn open_main_window(
             ..Default::default()
         }
     };
+    zoom::handle_actions(chat.downgrade(), cx);
     let shutdown_chat = chat.clone();
     let quit_hooks = hooks.clone();
     // GPUI waits up to its SHUTDOWN_TIMEOUT (200 ms) for this.

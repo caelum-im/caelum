@@ -5,7 +5,8 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
-use gpui::{ImageCacheError, ImageSource, RenderImage, Styled as _, StyledImage as _, px};
+use crate::zoom::px;
+use gpui::{ImageCacheError, ImageSource, RenderImage, Styled as _, StyledImage as _};
 use imagesize::ImageType;
 
 type Loaded = Result<Arc<RenderImage>, ImageCacheError>;
@@ -49,7 +50,8 @@ impl Picture {
     fn source(self, width: f32, height: f32) -> ImageSource {
         let Self { kind, bytes, hash } = self;
         ImageSource::from(move |window: &mut gpui::Window, cx: &mut gpui::App| {
-            let pixels = |side: f32| ((side * window.scale_factor()).round() as u32).max(1);
+            let scale = window.scale_factor() * crate::zoom::factor();
+            let pixels = |side: f32| ((side * scale).round() as u32).max(1);
             let target = (pixels(width), pixels(height));
             let mut key = DefaultHasher::new();
             (hash, target).hash(&mut key);

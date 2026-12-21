@@ -4,11 +4,12 @@
 
 use std::rc::Rc;
 
+use crate::zoom::px;
 use anemo_core::{ImagePack, PackImage};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    ScrollStrategy, SharedString, Styled as _, Window, div, px, size,
+    ScrollStrategy, SharedString, Styled as _, Window, div, size,
 };
 use gpui_base::input::{Input, InputBase};
 use gpui_base::v_virtual_list;

@@ -2,12 +2,13 @@
 
 use std::sync::Arc;
 
+use crate::zoom::px;
 use anemo_core::{LoginRequest, Protocol, SignInCode};
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, FontWeight, Image, ImageFormat,
     InteractiveElement as _, IntoElement, ParentElement as _, Render,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, img,
-    prelude::FluentBuilder as _, px,
+    prelude::FluentBuilder as _,
 };
 use gpui_base::input::{InputEvent, InputState};
 

@@ -7,6 +7,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use crate::widgets::Button;
+use crate::zoom::{self, px};
 use anemo_core::{
     AccountId, Attachment, AttachmentKind, BackendCommand, ContactStatus, Conversation,
     ConversationDetails, ConversationKind, ConversationSecurity, DeviceTrust, Features,
@@ -20,7 +21,7 @@ use gpui::{
     FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyBinding, ListAlignment, ListState,
     ParentElement as _, Pixels, Point, Render, SharedString, StatefulInteractiveElement as _,
     Styled as _, StyledImage as _, Subscription, Task, Window, div, list,
-    prelude::FluentBuilder as _, px, relative,
+    prelude::FluentBuilder as _, relative,
 };
 use gpui_base::input::{InputEvent, InputState, TextareaState};
 
@@ -70,6 +71,14 @@ pub fn bind_keys(cx: &mut gpui::App) {
         KeyBinding::new("escape", Dismiss, context),
         KeyBinding::new("ctrl-f", SearchConversation, context),
         KeyBinding::new("cmd-f", SearchConversation, context),
+        KeyBinding::new("ctrl-=", zoom::ZoomIn, None),
+        KeyBinding::new("ctrl-+", zoom::ZoomIn, None),
+        KeyBinding::new("cmd-=", zoom::ZoomIn, None),
+        KeyBinding::new("cmd-+", zoom::ZoomIn, None),
+        KeyBinding::new("ctrl--", zoom::ZoomOut, None),
+        KeyBinding::new("cmd--", zoom::ZoomOut, None),
+        KeyBinding::new("ctrl-0", zoom::ResetZoom, None),
+        KeyBinding::new("cmd-0", zoom::ResetZoom, None),
     ]);
 }
 
@@ -267,6 +276,8 @@ pub struct AnemoApp {
     emoji_columns: usize,
     decryption_help: Option<String>,
     compact: bool,
+    /// The zoom factor the timeline was last measured at.
+    zoom: f32,
     /// The open menu, and where it was asked for.
     menu: Option<(MenuKind, Point<Pixels>)>,
     /// The menu last open, shown while it fades away.
@@ -780,6 +791,7 @@ impl AnemoApp {
             emoji_columns: emoji::MAX_COLUMNS,
             decryption_help: None,
             compact: false,
+            zoom: zoom::factor(),
             menu: None,
             menu_last: None,
             list_returned: None,
@@ -2804,7 +2816,7 @@ impl AnemoApp {
                 .into_any_element();
         }
         let members = self
-            .members_shown(f32::from(window.viewport_size().width), cx)
+            .members_shown(zoom::viewport_width(window), cx)
             .then(|| self.render_members(palette, window, cx));
         switch_fade(
             &conversation.id,
@@ -3026,7 +3038,7 @@ impl AnemoApp {
             && !in_thread
             && !pending
             && !self.show_details
-            && f32::from(window.viewport_size().width) >= MEMBERS_LAYOUT;
+            && zoom::viewport_width(window) >= MEMBERS_LAYOUT;
         let header = div()
             .flex()
             .items_center()
@@ -5153,6 +5165,7 @@ impl AnemoApp {
 
 impl Render for AnemoApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        zoom::apply_rem(window);
         if let Some(back) = &self.hooks.back {
             let enabled = self.back_target(cx).is_some();
             if self.back_enabled != enabled {
@@ -5163,9 +5176,9 @@ impl Render for AnemoApp {
         let palette = Palette::get(cx);
         let insets = self.hooks.safe_area();
         let width = window.viewport_size().width;
-        let narrow = width < Pixels::from(WIDE_LAYOUT);
+        let narrow = width < px(WIDE_LAYOUT);
         if self.emoji.is_some() {
-            let width = f32::from(width) - insets.left - insets.right;
+            let width = zoom::viewport_width(window) - insets.left - insets.right;
             let pane = if narrow {
                 width
             } else {
@@ -5183,8 +5196,9 @@ impl Render for AnemoApp {
             self.fit_emoji(pane, cx);
         }
         let compact = !narrow && self.chat.read(cx).compact();
-        if self.compact != compact {
+        if self.compact != compact || self.zoom != zoom::factor() {
             self.compact = compact;
+            self.zoom = zoom::factor();
             self.timeline.remeasure();
         }
         let chat = self.chat.read(cx);

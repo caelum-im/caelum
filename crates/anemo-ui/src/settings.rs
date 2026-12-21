@@ -5,11 +5,12 @@
 
 use std::time::Duration;
 
+use crate::zoom::px;
 use anemo_core::{AccountId, BackendCommand, Device, OwnPresence, Presence, Protocol, ResetAuth};
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
-    div, prelude::FluentBuilder as _, px,
+    div, prelude::FluentBuilder as _,
 };
 use gpui_base::input::{InputEvent, InputState};
 

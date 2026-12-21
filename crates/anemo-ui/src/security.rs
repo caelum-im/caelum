@@ -4,6 +4,7 @@
 
 use std::time::Duration;
 
+use crate::zoom::px;
 use anemo_core::{
     AccountId, DeviceTrust, EncryptionStatus, GrantAction, LoginGrant, RecoveryStatus,
     VerificationPeer, VerificationStage,
@@ -11,7 +12,7 @@ use anemo_core::{
 use gpui::{
     AnyElement, AppContext as _, Bounds, ClipboardItem, Context, Entity, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
-    Window, canvas, div, fill, point, prelude::FluentBuilder as _, px, size,
+    Window, canvas, div, fill, point, prelude::FluentBuilder as _, size,
 };
 use gpui_base::input::{InputEvent, InputState};
 

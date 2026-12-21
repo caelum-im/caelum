@@ -10,10 +10,11 @@ use std::time::Duration;
 
 use web_time::Instant;
 
+use crate::zoom::px;
 use gpui::{
     AnyElement, App, Element, ElementId, GlobalElementId, Hsla, InspectorElementId,
     InteractiveElement, Interactivity, IntoElement, LayoutId, MouseButton, ParentElement, Pixels,
-    StatefulInteractiveElement, StyleRefinement, Styled, Window, px,
+    StatefulInteractiveElement, StyleRefinement, Styled, Window,
 };
 use gpui_base::motion::{Presence, ReducedMotion, Transition, TransitionState};
 

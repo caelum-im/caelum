@@ -1,10 +1,11 @@
 //! Who is in the open group chat, beside it on wide windows, grouped by
 //! what they may do.
 
+use crate::zoom::px;
 use anemo_core::{Member, Membership};
 use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _,
 };
 
 use super::sidebar::HEADER_HEIGHT;

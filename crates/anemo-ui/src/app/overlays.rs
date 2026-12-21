@@ -2,11 +2,12 @@
 //! finds a conversation by name.
 
 use crate::widgets::Button;
+use crate::zoom::px;
 use anemo_core::{AccountId, ConversationId, ConversationKind, Protocol};
 use gpui::{
     AnyElement, Context, Focusable as _, FontWeight, InteractiveElement as _, IntoElement,
     KeyDownEvent, ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div,
-    prelude::FluentBuilder as _, px,
+    prelude::FluentBuilder as _,
 };
 use gpui_base::input::Input;
 

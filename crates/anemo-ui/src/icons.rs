@@ -4,7 +4,8 @@
 //! text system has no fallback for them, so icons are SVG instead. Register
 //! [`Assets`] with the application so GPUI can load them.
 
-use gpui::{Hsla, Styled as _, Svg, px};
+use crate::zoom::px;
+use gpui::{Hsla, Styled as _, Svg};
 
 pub use gpui_icons::LucideAssetSource as Assets;
 pub use gpui_icons::LucideIcon as Icon;

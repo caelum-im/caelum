@@ -222,30 +222,34 @@ pub fn font_fallbacks() -> gpui::FontFallbacks {
 pub trait Type: gpui::Styled + Sized {
     /// Times, counts, badges and category labels.
     fn t_meta(self) -> Self {
-        self.text_size(gpui::px(11.)).line_height(gpui::px(14.))
+        self.text_size(crate::zoom::px(11.))
+            .line_height(crate::zoom::px(14.))
     }
     /// Secondary lines: previews, explanations, labels.
     fn t_small(self) -> Self {
-        self.text_size(gpui::px(12.5)).line_height(gpui::px(18.))
+        self.text_size(crate::zoom::px(12.5))
+            .line_height(crate::zoom::px(18.))
     }
     /// Message text.
     fn t_body(self) -> Self {
-        self.text_size(gpui::px(14.)).line_height(gpui::px(20.))
+        self.text_size(crate::zoom::px(14.))
+            .line_height(crate::zoom::px(20.))
     }
     /// Names in lists.
     fn t_name(self) -> Self {
-        self.text_size(gpui::px(14.)).line_height(gpui::px(18.))
+        self.text_size(crate::zoom::px(14.))
+            .line_height(crate::zoom::px(18.))
     }
     /// A pane's title.
     fn t_title(self) -> Self {
-        self.text_size(gpui::px(16.))
-            .line_height(gpui::px(21.))
+        self.text_size(crate::zoom::px(16.))
+            .line_height(crate::zoom::px(21.))
             .font_weight(gpui::FontWeight::MEDIUM)
     }
     /// A dialog's or screen's heading.
     fn t_heading(self) -> Self {
-        self.text_size(gpui::px(20.))
-            .line_height(gpui::px(26.))
+        self.text_size(crate::zoom::px(20.))
+            .line_height(crate::zoom::px(26.))
             .font_weight(gpui::FontWeight::MEDIUM)
     }
 }
@@ -498,16 +502,16 @@ impl Palette {
         vec![
             gpui::BoxShadow {
                 color: gpui::black().opacity(far),
-                offset: gpui::point(gpui::px(0.), gpui::px(8.)),
-                blur_radius: gpui::px(24.),
-                spread_radius: gpui::px(0.),
+                offset: gpui::point(crate::zoom::px(0.), crate::zoom::px(8.)),
+                blur_radius: crate::zoom::px(24.),
+                spread_radius: crate::zoom::px(0.),
                 inset: false,
             },
             gpui::BoxShadow {
                 color: gpui::black().opacity(near),
-                offset: gpui::point(gpui::px(0.), gpui::px(2.)),
-                blur_radius: gpui::px(6.),
-                spread_radius: gpui::px(0.),
+                offset: gpui::point(crate::zoom::px(0.), crate::zoom::px(2.)),
+                blur_radius: crate::zoom::px(6.),
+                spread_radius: crate::zoom::px(0.),
                 inset: false,
             },
         ]

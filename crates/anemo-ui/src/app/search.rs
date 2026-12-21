@@ -4,11 +4,12 @@ use std::ops::Range;
 use std::time::Duration;
 
 use crate::widgets::Button;
+use crate::zoom::px;
 use anemo_core::{Conversation, Message};
 use gpui::{
     AnyElement, Context, Focusable as _, FontWeight, HighlightStyle, InteractiveElement as _,
     IntoElement, ParentElement as _, StatefulInteractiveElement as _, Styled as _, StyledText,
-    Window, div, prelude::FluentBuilder as _, px,
+    Window, div, prelude::FluentBuilder as _,
 };
 use gpui_base::InputBase;
 use gpui_base::input::Input;

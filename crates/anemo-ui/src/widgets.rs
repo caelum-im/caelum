@@ -2,10 +2,11 @@
 
 use std::rc::Rc;
 
+use crate::zoom::px;
 use gpui::{
     AnyElement, App, ClickEvent, ElementId, Entity, Focusable as _, FontWeight, Hsla,
     InteractiveElement as _, IntoElement, ParentElement as _, SharedString, Styled as _, Window,
-    div, prelude::FluentBuilder as _, px,
+    div, prelude::FluentBuilder as _,
 };
 use gpui_base::InputBase;
 use gpui_base::input::{Input, InputState, Textarea, TextareaState};

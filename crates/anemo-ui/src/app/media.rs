@@ -13,13 +13,14 @@ use std::time::Duration;
 
 use web_time::Instant;
 
+use crate::zoom::px;
 use anemo_core::{
     AccountId, Attachment, ConversationId, Message, MessageState, WAVEFORM_MAX, format_duration,
 };
 use gpui::{
     AnyElement, Context, FontWeight, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, Task, div,
-    prelude::FluentBuilder as _, px, relative,
+    prelude::FluentBuilder as _, relative,
 };
 
 use super::AnemoApp;

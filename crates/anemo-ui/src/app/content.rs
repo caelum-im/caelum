@@ -2,11 +2,12 @@
 //! link points at.
 
 use crate::widgets::Button;
+use crate::zoom::px;
 use anemo_core::{Message, Poll};
 use gpui::{
     AnyElement, Context, FontWeight, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, div,
-    prelude::FluentBuilder as _, px, relative,
+    prelude::FluentBuilder as _, relative,
 };
 
 use super::{AnemoApp, action_chip};
