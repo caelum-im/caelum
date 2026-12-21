@@ -20,7 +20,9 @@ use crate::PlatformHooks;
 use crate::icons::{Icon, icon};
 use crate::state::{Account, ChatState, RecoveryTask};
 use crate::theme::{Palette, Type as _};
-use crate::widgets::{ButtonKind, button, icon_label_button, text_field, text_field_with};
+use crate::widgets::{
+    ButtonKind, button, icon_label_button, target_size, text_field, text_field_with,
+};
 
 pub struct SecurityPanel {
     chat: Entity<ChatState>,
@@ -567,8 +569,8 @@ impl SecurityPanel {
                             palette,
                             confirm(false),
                         )
+                        // Narrow, so both answers fit side by side on a phone.
                         .px_2()
-                        .h(px(44.))
                         .into_any_element(),
                         button(
                             "verify-match",
@@ -577,8 +579,8 @@ impl SecurityPanel {
                             palette,
                             confirm(true),
                         )
+                        // Narrow, so both answers fit side by side on a phone.
                         .px_2()
-                        .h(px(44.))
                         .into_any_element(),
                     ],
                 )
@@ -698,8 +700,8 @@ impl SecurityPanel {
                             palette,
                             confirm(false),
                         )
+                        // Narrow, so both answers fit side by side on a phone.
                         .px_2()
-                        .h(px(44.))
                         .into_any_element(),
                         button(
                             "verify-qr-yes",
@@ -708,8 +710,8 @@ impl SecurityPanel {
                             palette,
                             confirm(true),
                         )
+                        // Narrow, so both answers fit side by side on a phone.
                         .px_2()
-                        .h(px(44.))
                         .into_any_element(),
                     ],
                 )
@@ -1140,7 +1142,7 @@ impl SecurityPanel {
                     palette,
                     cx.listener(|this, _, _, cx| this.unlock(cx)),
                 )
-                .h(px(40.))
+                .h(target_size(40.))
                 .disabled(unlocking),
             )
             .when(can_use_device, |d| {
@@ -1169,7 +1171,7 @@ impl SecurityPanel {
                             chat.update(cx, |chat, cx| chat.start_verification(&id, cx));
                         },
                     )
-                    .h(px(40.)),
+                    .h(target_size(40.)),
                 )
             })
             .into_any_element();
@@ -1194,7 +1196,8 @@ impl SecurityPanel {
                     }),
                 )
                 .text_color(palette.brand)
-                .px_2()
+                // Its words, and Cancel's, on the dialog's edges.
+                .ml(px(-12.))
                 .mr_auto()
                 .disabled(unlocking)
                 .into_any_element(),
@@ -1205,6 +1208,7 @@ impl SecurityPanel {
                     palette,
                     cx.listener(|this, _, _, cx| this.close(cx)),
                 )
+                .mr(px(-12.))
                 .into_any_element(),
             ],
         )

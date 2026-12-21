@@ -20,7 +20,9 @@ use super::{AnemoApp, action_chip};
 use crate::icons::{Icon, icon};
 use crate::motion::HoverFadeExt as _;
 use crate::theme::{Palette, Type as _};
-use crate::widgets::{ButtonKind, Tone, button, notice, selectable, text_field};
+use crate::widgets::{
+    ButtonKind, Tone, button, notice, radio_list, radio_row, selectable, text_field,
+};
 
 /// How long the user may pause typing an address before the user
 /// directory is asked.
@@ -366,7 +368,9 @@ impl AnemoApp {
                 palette,
             )
             .selected(on)
-            .when(on, |d| d.border_1().border_color(palette.brand))
+            // Outlined, on or off, so their edges line up with the fields.
+            .border_1()
+            .border_color(if on { palette.brand } else { palette.border })
         };
         let favourite = conversation.favourite;
         let low = conversation.low_priority;
@@ -430,6 +434,8 @@ impl AnemoApp {
                     Some(icon(Icon::X, 12., palette.muted_foreground)),
                     palette,
                 )
+                .border_1()
+                .border_color(palette.border)
                 .accessibility_label(format!("Take it out of {tag}"))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let tag = ConversationTag::User(name.clone());
@@ -449,6 +455,8 @@ impl AnemoApp {
                     palette,
                 )
                 .text_color(palette.muted_foreground)
+                .border_1()
+                .border_color(palette.border)
                 .accessibility_label(format!("Put it in {tag}"))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let tag = ConversationTag::User(name.clone());
@@ -517,6 +525,7 @@ impl AnemoApp {
                             .flex_col()
                             .flex_1()
                             .min_w_0()
+                            .ml(px(-8.))
                             .px_2()
                             .py_1()
                             .rounded(px(8.))
@@ -564,20 +573,16 @@ impl AnemoApp {
             );
         }
         if missing > 0 {
-            list = list.child(
-                div()
-                    .px_2()
-                    .t_meta()
-                    .text_color(palette.muted_foreground)
-                    .child(match missing {
-                        1 => "1 more is loading or cannot be shown.".to_owned(),
-                        n => format!("{n} more are loading or cannot be shown."),
-                    }),
-            );
+            list = list.child(div().t_meta().text_color(palette.muted_foreground).child(
+                match missing {
+                    1 => "1 more is loading or cannot be shown.".to_owned(),
+                    n => format!("{n} more are loading or cannot be shown."),
+                },
+            ));
         }
         if total > PINNED_SHOWN && !self.rooms.all_pinned {
             list = list.child(
-                div().pt_1().child(
+                div().flex().ml(px(-8.)).pt_1().child(
                     action_chip(
                         "info-all-pinned".into(),
                         "Show all",
@@ -675,7 +680,8 @@ impl AnemoApp {
             .is_some_and(|a| a.protocol == anemo_core::Protocol::Xmpp);
         let user = member.id.clone();
         let name = member.name.clone();
-        let mut actions = div().flex().flex_wrap().gap_2();
+        // The labels under the member's name, not the chips' edges.
+        let mut actions = div().flex().flex_wrap().gap_2().ml(px(-8.));
         let confirming = self.rooms.confirm.clone().filter(|c| match c {
             Confirm::Kick { user, .. } | Confirm::Ban { user, .. } => user == &member.id,
             _ => false,
@@ -697,7 +703,7 @@ impl AnemoApp {
             return div()
                 .flex()
                 .flex_col()
-                .gap_2()
+                .gap_3()
                 .p_3()
                 .rounded(px(10.))
                 .bg(palette.destructive.opacity(0.1))
@@ -821,6 +827,7 @@ impl AnemoApp {
             if !can_invite && !settings.is_some_and(|s| s.can_kick(member.power)) {
                 actions = actions.child(
                     div()
+                        .px_2()
                         .t_small()
                         .text_color(palette.muted_foreground)
                         .child("A member with the right to invite can let them in."),
@@ -1582,7 +1589,7 @@ impl AnemoApp {
 }
 
 /// A titled section of the details panel.
-fn section(title: impl Into<SharedString>, palette: &Palette) -> gpui::Div {
+pub(super) fn section(title: impl Into<SharedString>, palette: &Palette) -> gpui::Div {
     div()
         .flex()
         .flex_col()
@@ -1704,66 +1711,24 @@ fn choices<T: Copy + PartialEq + 'static>(
     cx: &Context<AnemoApp>,
     pick: impl Fn(&mut AnemoApp, T, &mut Context<AnemoApp>) + Clone + 'static,
 ) -> gpui::Div {
-    let mut list = div().flex().flex_col();
+    let mut list = radio_list();
     for (ix, (value, label, meaning)) in options.into_iter().enumerate() {
         let on = value == chosen;
-        let radio = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .size(px(18.))
-            .rounded_full()
-            .border_2()
-            .border_color(if on { palette.brand } else { palette.input })
-            .when(on, |d| {
-                d.child(div().size(px(8.)).rounded_full().bg(palette.brand))
-            });
         let pick = pick.clone();
         list = list.child(
-            crate::widgets::Button::new(gpui::ElementId::Name(format!("{id}-{ix}").into()))
-                .accessibility_label(format!("{label}: {meaning}"))
-                .role(gpui::Role::RadioButton)
-                .selected(on)
-                .flex()
-                .items_center()
-                .justify_start()
-                .gap_3()
-                .w_full()
-                .px_2()
-                .py(px(6.))
-                .rounded(px(8.))
-                .cursor_pointer()
-                .hover_fade(gpui::transparent_black(), palette.accent)
-                .child(radio)
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .t_small()
-                                .text_color(palette.foreground)
-                                .when(on, |d| d.font_weight(FontWeight::MEDIUM))
-                                .child(label),
-                        )
-                        .when(!meaning.is_empty(), |d| {
-                            d.child(
-                                div()
-                                    .t_meta()
-                                    .text_color(palette.muted_foreground)
-                                    .child(meaning),
-                            )
-                        }),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if !on {
-                        pick(this, value, cx);
-                    }
-                    cx.notify();
-                })),
+            radio_row(
+                gpui::ElementId::Name(format!("{id}-{ix}").into()),
+                label,
+                meaning,
+                on,
+                palette,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !on {
+                    pick(this, value, cx);
+                }
+                cx.notify();
+            })),
         );
     }
     list

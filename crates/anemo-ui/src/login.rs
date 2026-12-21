@@ -18,7 +18,8 @@ use crate::motion::HoverFadeExt as _;
 use crate::state::{ChatEvent, ChatState};
 use crate::theme::{Palette, Type as _};
 use crate::widgets::{
-    ButtonKind, button, icon_button_in, icon_label_button, selectable, text_field, text_field_with,
+    ButtonKind, button, icon_button_in, icon_label_button, selectable, target_size, text_field,
+    text_field_with,
 };
 
 /// A browser can reach an XMPP server only over WebSocket or BOSH, never
@@ -354,24 +355,47 @@ impl Render for LoginView {
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "Connecting to the other device…".into());
             return div()
+                .id("login-qr-wait")
                 .size_full()
+                .overflow_y_scroll()
                 .bg(palette.background)
-                .p_6()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_4()
-                .text_color(palette.foreground)
-                .child(div().t_heading().child("Sign in with a QR code"))
-                .child(div().max_w(px(360.)).text_center().child(status))
-                .child(button(
-                    "qr-login-cancel",
-                    "Cancel",
-                    ButtonKind::Secondary,
-                    &palette,
-                    cx.listener(|this, _, _, cx| this.cancel_pending(cx)),
-                ))
+                .child(
+                    div()
+                        .min_h_full()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .p_4()
+                        .child(
+                            div()
+                                .w_full()
+                                .max_w(px(400.))
+                                .flex()
+                                .flex_col()
+                                .gap_4()
+                                .p_6()
+                                .rounded(px(16.))
+                                .border_1()
+                                .border_color(palette.border)
+                                .bg(palette.surface)
+                                .text_color(palette.foreground)
+                                .child(div().t_heading().child("Sign in with a QR code"))
+                                .child(div().t_small().child(status))
+                                .child(
+                                    div().flex().child(
+                                        button(
+                                            "qr-login-cancel",
+                                            "Cancel",
+                                            ButtonKind::Secondary,
+                                            &palette,
+                                            cx.listener(|this, _, _, cx| this.cancel_pending(cx)),
+                                        )
+                                        .flex_1(),
+                                    ),
+                                ),
+                        ),
+                )
                 .into_any_element();
         }
         if let Some(url) = self.browser_url.clone() {
@@ -444,8 +468,10 @@ impl Render for LoginView {
             crate::widgets::Button::new(id)
                 .accessibility_label(label)
                 .self_start()
+                // The words on the labels' edge, and the hover fill past it.
+                .ml(px(-4.))
                 .px_1()
-                .h(px(28.))
+                .h(target_size(28.))
                 .rounded(px(6.))
                 .t_small()
                 .font_weight(FontWeight::MEDIUM)
@@ -635,7 +661,7 @@ impl Render for LoginView {
                                                     cx.notify();
                                                 }),
                                             )
-                                            .h(px(40.))
+                                            .h(target_size(40.))
                                             .flex_1(),
                                         )
                                     })
@@ -655,7 +681,7 @@ impl Render for LoginView {
                                             }),
                                         )
                                         .disabled(self.pending)
-                                        .h(px(40.))
+                                        .h(target_size(40.))
                                         .flex_1(),
                                     ),
                             )
@@ -676,7 +702,7 @@ impl Render for LoginView {
                                                 this.sign_in(Way::Browser, cx)
                                             }),
                                         )
-                                        .h(px(40.))
+                                        .h(target_size(40.))
                                         .disabled(self.pending),
                                     )
                                     // A web page is a browser already.
@@ -692,7 +718,7 @@ impl Render for LoginView {
                                                     this.sign_in(Way::Code, cx)
                                                 }),
                                             )
-                                            .h(px(40.))
+                                            .h(target_size(40.))
                                             .disabled(self.pending),
                                         )
                                     })
@@ -706,7 +732,7 @@ impl Render for LoginView {
                                                 &palette,
                                                 cx.listener(|this, _, _, cx| this.scan_login(cx)),
                                             )
-                                            .h(px(40.))
+                                            .h(target_size(40.))
                                             .disabled(self.pending),
                                         )
                                     })
@@ -780,20 +806,19 @@ impl LoginView {
                             .bg(palette.surface)
                             .child(
                                 div()
-                                    .text_xl()
-                                    .font_weight(FontWeight::MEDIUM)
+                                    .t_heading()
                                     .text_color(palette.foreground)
                                     .child(browser_sign_in::WAIT_TITLE),
                             )
                             .child(
                                 div()
-                                    .text_sm()
+                                    .t_small()
                                     .text_color(palette.foreground)
                                     .child(browser_sign_in::WAIT_TEXT),
                             )
                             .child(
                                 selectable("login-url", url)
-                                    .text_xs()
+                                    .t_meta()
                                     .text_color(palette.muted_foreground)
                                     .overflow_hidden()
                                     .text_ellipsis()
@@ -867,19 +892,14 @@ impl LoginView {
                             .border_color(palette.border)
                             .bg(palette.surface)
                             .text_color(palette.foreground)
-                            .child(
-                                div()
-                                    .text_xl()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child("Sign in on another device"),
-                            )
-                            .child(div().text_sm().child(
+                            .child(div().t_heading().child("Sign in on another device"))
+                            .child(div().t_small().child(
                                 "On a phone or computer, open this page, sign in there and \
                                  enter the code. Anemo carries on once you approve it.",
                             ))
                             .child(
                                 selectable("login-code-url", code.url)
-                                    .text_sm()
+                                    .t_small()
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(palette.brand),
                             )
@@ -897,7 +917,7 @@ impl LoginView {
                             .when_some(code.qr, |d, (width, modules)| {
                                 d.child(
                                     div()
-                                        .text_sm()
+                                        .t_small()
                                         .text_color(palette.muted_foreground)
                                         .child("Or scan this with the other device’s camera."),
                                 )

@@ -170,7 +170,9 @@ impl AnemoApp {
             .flex_col()
             .gap_1()
             .min_w(px(220.))
-            .mb_1()
+            .w_full()
+            .max_w(px(420.))
+            .my_1()
             .child(
                 div()
                     .flex()
@@ -196,7 +198,8 @@ impl AnemoApp {
             )
             .when(message.own && !poll.ended, |d| {
                 d.child(
-                    div().flex().child(
+                    // The label under the votes, not the chip's edge.
+                    div().flex().ml(px(-8.)).child(
                         action_chip(
                             format!("end-poll-{}", message.id),
                             "End poll",

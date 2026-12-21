@@ -28,7 +28,7 @@ use super::AnemoApp;
 use crate::PlaybackStatus;
 use crate::icons::{Icon, icon};
 use crate::motion::HoverFadeExt as _;
-use crate::theme::Palette;
+use crate::theme::{Palette, Type as _};
 use crate::widgets::icon_button_in;
 
 /// How often playback and recording redraw.
@@ -749,7 +749,7 @@ impl AnemoApp {
             );
         }
         div()
-            .mb_1()
+            .my_1()
             .flex()
             .flex_col()
             .gap_1()
@@ -808,6 +808,9 @@ impl AnemoApp {
             .flex()
             .items_center()
             .gap_2()
+            // The composer's own row: the same height and insets.
+            .px_1()
+            .py(px(4.))
             .child(
                 icon_button_in(
                     "cancel-recording",
@@ -818,7 +821,7 @@ impl AnemoApp {
                     palette,
                     cx.listener(|this, _, _, cx| this.cancel_recording(cx)),
                 )
-                .size(px(40.))
+                .size(crate::widgets::target_size(32.))
                 .rounded_full(),
             )
             .child(
@@ -828,7 +831,7 @@ impl AnemoApp {
                     .gap_2()
                     .flex_1()
                     .min_w_0()
-                    .h(px(40.))
+                    .h(crate::widgets::target_size(32.))
                     .px_3()
                     .rounded_full()
                     .bg(palette.muted)
@@ -842,7 +845,7 @@ impl AnemoApp {
                     .child(
                         div()
                             .flex_none()
-                            .text_sm()
+                            .t_body()
                             .text_color(palette.foreground)
                             .child(format_duration(elapsed)),
                     )
@@ -858,7 +861,7 @@ impl AnemoApp {
                     palette,
                     cx.listener(|this, _, _, cx| this.send_recording(cx)),
                 )
-                .size(px(40.))
+                .size(crate::widgets::target_size(32.))
                 .rounded_full()
                 .colors(palette.primary, send_hover)
                 .press(palette.primary_pressed),

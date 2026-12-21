@@ -18,7 +18,9 @@ use super::{AnemoApp, Detail, action_chip};
 use crate::icons::{Icon, icon};
 use crate::motion::HoverFadeExt as _;
 use crate::theme::{Palette, Type as _};
-use crate::widgets::{ButtonKind, avatar_or_image, button, icon_button, selectable, text_field};
+use crate::widgets::{
+    ButtonKind, avatar_or_image, button, icon_button, radio_list, radio_row, selectable, text_field,
+};
 
 /// Width of the panel beside the timeline.
 pub(super) const INFO_WIDTH: f32 = 340.;
@@ -48,7 +50,7 @@ impl AnemoApp {
             Protocol::Matrix => "Messages that mention you or one of your keywords",
             Protocol::Xmpp => "Messages that mention your nickname",
         };
-        let mut choices = div().flex().flex_col();
+        let mut choices = radio_list();
         for (level, label, meaning) in [
             (NotifyLevel::Default, "Default", default),
             (NotifyLevel::All, "All messages", "Every new message"),
@@ -56,54 +58,12 @@ impl AnemoApp {
             (NotifyLevel::Off, "Off", "Nothing here notifies you"),
         ] {
             let chosen = conversation.notify == level;
-            let radio = div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .size(px(18.))
-                .rounded_full()
-                .border_2()
-                .border_color(if chosen { palette.brand } else { palette.input })
-                .when(chosen, |d| {
-                    d.child(div().size(px(8.)).rounded_full().bg(palette.brand))
-                });
-            let row = crate::widgets::Button::new(gpui::ElementId::Name(
-                format!("notify-{label}").into(),
-            ))
-            .accessibility_label(format!("{label}: {meaning}"))
-            .role(gpui::Role::RadioButton)
-            .selected(chosen)
-            .flex()
-            .items_center()
-            .justify_start()
-            .gap_3()
-            .w_full()
-            .px_2()
-            .py(px(6.))
-            .rounded(px(8.))
-            .cursor_pointer()
-            .hover_fade(gpui::transparent_black(), palette.accent)
-            .child(radio)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .t_small()
-                            .text_color(palette.foreground)
-                            .when(chosen, |d| d.font_weight(FontWeight::MEDIUM))
-                            .child(label),
-                    )
-                    .child(
-                        div()
-                            .t_meta()
-                            .text_color(palette.muted_foreground)
-                            .child(meaning),
-                    ),
+            let row = radio_row(
+                gpui::ElementId::Name(format!("notify-{label}").into()),
+                label,
+                meaning,
+                chosen,
+                palette,
             )
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.chat.update(cx, |chat, _| chat.set_notify(level));
@@ -145,23 +105,7 @@ impl AnemoApp {
         let own_id = account.map(|a| a.user_id.clone()).unwrap_or_default();
         let ignored = account.map(|a| a.ignored.clone()).unwrap_or_default();
 
-        let section = |title: SharedString| {
-            div()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .px_4()
-                .py_4()
-                .border_t_1()
-                .border_color(palette.border)
-                .child(
-                    div()
-                        .t_small()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette.foreground)
-                        .child(title),
-                )
-        };
+        let section = |title: SharedString| super::rooms::section(title, palette);
         let row = |id: &'static str,
                    label: &'static str,
                    input: &Entity<InputState>,
@@ -367,39 +311,41 @@ impl AnemoApp {
                 for (ix, room) in rooms.into_iter().enumerate() {
                     let id = room.id.clone();
                     list = list.child(
-                        crate::widgets::Button::new(("info-common", ix))
-                            .accessibility_label(format!("Open {}", room.name))
-                            .flex()
-                            .items_center()
-                            .justify_start()
-                            .gap_3()
-                            .w_full()
-                            .py_1()
-                            .px_1()
-                            .rounded(px(8.))
-                            .cursor_pointer()
-                            .hover_fade(gpui::transparent_black(), palette.accent)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.show_details = false;
-                                this.open_conversation(id.clone(), cx);
-                                cx.notify();
-                            }))
-                            .child(avatar_or_image(
-                                account.and_then(|a| a.avatar_image(room.avatar.as_deref())),
-                                &room.id.0,
-                                &room.name,
-                                32.,
-                                palette,
-                            ))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .t_small()
-                                    .text_color(palette.foreground)
-                                    .child(room.name.clone()),
-                            ),
+                        div().flex().mx(px(-8.)).child(
+                            crate::widgets::Button::new(("info-common", ix))
+                                .accessibility_label(format!("Open {}", room.name))
+                                .flex()
+                                .items_center()
+                                .justify_start()
+                                .gap_3()
+                                .w_full()
+                                .py_1()
+                                .px_2()
+                                .rounded(px(8.))
+                                .cursor_pointer()
+                                .hover_fade(gpui::transparent_black(), palette.accent)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.show_details = false;
+                                    this.open_conversation(id.clone(), cx);
+                                    cx.notify();
+                                }))
+                                .child(avatar_or_image(
+                                    account.and_then(|a| a.avatar_image(room.avatar.as_deref())),
+                                    &room.id.0,
+                                    &room.name,
+                                    32.,
+                                    palette,
+                                ))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .t_small()
+                                        .text_color(palette.foreground)
+                                        .child(room.name.clone()),
+                                ),
+                        ),
                     );
                 }
                 section("Rooms in common".into()).child(list)
@@ -476,7 +422,10 @@ impl AnemoApp {
                                 .items_center()
                                 .gap_3()
                                 .py_1()
-                                .px_1()
+                                // The pictures on the section's edge, and
+                                // the hover fill past it.
+                                .mx(px(-8.))
+                                .px_2()
                                 .rounded(px(8.))
                                 // XMPP rooms have actions once joined.
                                 .when(matrix || room.is_some(), |d| {
@@ -548,7 +497,7 @@ impl AnemoApp {
                     }
                     if all.len() > MEMBERS_SHOWN && !self.all_members {
                         list = list.child(
-                            div().pt_1().child(
+                            div().flex().ml(px(-8.)).pt_1().child(
                                 action_chip(
                                     "info-all-members".into(),
                                     "Show everyone",
@@ -647,6 +596,7 @@ impl AnemoApp {
                         .flex()
                         .flex_wrap()
                         .gap_2()
+                        .ml(px(-8.))
                         .child(
                             action_chip(
                                 "info-picture".into(),
@@ -811,7 +761,7 @@ impl AnemoApp {
                 // XMPP servers take reports about people only.
                 if let Some(target) = target.filter(|_| matrix || !group) {
                     let name = conversation.name.clone();
-                    let mut chips = div().flex().flex_wrap().gap_2().child(
+                    let mut chips = div().flex().flex_wrap().gap_2().ml(px(-8.)).child(
                         action_chip(
                             "info-report".into(),
                             if group { "Report room" } else { "Report" },
@@ -856,7 +806,7 @@ impl AnemoApp {
                 }
                 zone = zone.when(group || can_remove, |zone| {
                     zone.child(
-                        div().flex().child(
+                        div().flex().ml(px(-8.)).child(
                             action_chip(
                                 "info-danger".into(),
                                 if group {
@@ -915,7 +865,8 @@ impl AnemoApp {
                     .items_center()
                     .gap_2()
                     .h(px(super::sidebar::HEADER_HEIGHT))
-                    .px_3()
+                    .pr_2()
+                    .map(|d| if narrow { d.pl_2() } else { d.pl_4() })
                     .flex_none()
                     .border_b_1()
                     .border_color(palette.border)

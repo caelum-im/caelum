@@ -384,7 +384,7 @@ pub fn notice(
         .gap_x_3()
         .gap_y_2()
         .px_4()
-        .py_3()
+        .py_2()
         .flex_none()
         .border_b_1()
         .border_color(palette.border)
@@ -609,6 +609,72 @@ pub fn on_long_press(
     .inset_0()
 }
 
+/// Holds [`radio_row`]s. Their hover fill reaches 8px past the text above
+/// and below, so the dots line up with it.
+pub fn radio_list() -> gpui::Div {
+    div().flex().flex_col().mx(px(-8.))
+}
+
+/// One choice of a list to pick one from: a dot, its name and, unless
+/// empty, what it means.
+pub fn radio_row(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    meaning: &'static str,
+    on: bool,
+    palette: &Palette,
+) -> HoverFade<gpui_base::Button> {
+    let dot = div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(18.))
+        .rounded_full()
+        .border_2()
+        .border_color(if on { palette.brand } else { palette.input })
+        .when(on, |d| {
+            d.child(div().size(px(8.)).rounded_full().bg(palette.brand))
+        });
+    Button::new(id)
+        .accessibility_label(format!("{label}: {meaning}"))
+        .role(gpui::Role::RadioButton)
+        .selected(on)
+        .flex()
+        .items_center()
+        .justify_start()
+        .gap_3()
+        .w_full()
+        .px_2()
+        .py(px(6.))
+        .rounded(px(8.))
+        .cursor_pointer()
+        .hover_fade(gpui::transparent_black(), palette.accent)
+        .child(dot)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .t_small()
+                        .text_color(palette.foreground)
+                        .when(on, |d| d.font_weight(FontWeight::MEDIUM))
+                        .child(label),
+                )
+                .when(!meaning.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .t_meta()
+                            .text_color(palette.muted_foreground)
+                            .child(meaning),
+                    )
+                }),
+        )
+}
+
 /// A labelled single-line text field.
 pub fn text_field(
     id: impl Into<ElementId>,
@@ -679,6 +745,7 @@ pub fn text_field_with(
                 })
                 .bg(palette.field)
                 .text_color(palette.foreground)
+                .t_body()
                 .styles(move |s| s.focused(move |f| f.border_color(ring)))
                 .child(div().flex_1().min_w_0().child(Input::new(state)))
                 .children(suffix),

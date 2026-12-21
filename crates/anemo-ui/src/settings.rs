@@ -419,16 +419,13 @@ impl SettingsPanel {
                         "Your server manages your password on its own page, where you \
                          change it.",
                     ))
-                    .child(buttons(vec![
-                        button(
-                            "settings-password-page",
-                            "Open your server's page",
-                            ButtonKind::Secondary,
-                            palette,
-                            cx.listener(move |this, _, _, cx| this.hooks.open_url(&url, cx)),
-                        )
-                        .into_any_element(),
-                    ]));
+                    .child(div().flex().child(button(
+                        "settings-password-page",
+                        "Open your server's page",
+                        ButtonKind::Secondary,
+                        palette,
+                        cx.listener(move |this, _, _, cx| this.hooks.open_url(&url, cx)),
+                    )));
             }
             Some(None) => {}
         }
@@ -461,16 +458,13 @@ impl SettingsPanel {
         if let Some((text, color)) = outcome {
             column = column.child(div().t_small().text_color(color).child(text));
         }
-        column.child(buttons(vec![
-            button(
-                "settings-password-change",
-                "Change password",
-                ButtonKind::Secondary,
-                palette,
-                cx.listener(|this, _, _, cx| this.change_password(cx)),
-            )
-            .into_any_element(),
-        ]))
+        column.child(div().flex().child(button(
+            "settings-password-change",
+            "Change password",
+            ButtonKind::Secondary,
+            palette,
+            cx.listener(|this, _, _, cx| this.change_password(cx)),
+        )))
     }
 
     fn render_close_account(
@@ -547,7 +541,7 @@ impl SettingsPanel {
                     .child(reason.clone()),
             );
         }
-        column.child(buttons(vec![
+        column.child(answers(vec![
             button(
                 "settings-delete-cancel",
                 "Cancel",
@@ -693,7 +687,7 @@ impl SettingsPanel {
         cx: &Context<Self>,
     ) -> gpui::Div {
         let private = account.private_receipts;
-        let mut list = div().flex().flex_col();
+        let mut list = crate::widgets::radio_list();
         for (value, label, meaning) in [
             (
                 false,
@@ -708,47 +702,18 @@ impl SettingsPanel {
         ] {
             let on = private == value;
             list = list.child(
-                crate::widgets::Button::new(gpui::ElementId::Name(
-                    format!("receipts-{value}").into(),
-                ))
-                .accessibility_label(format!("{label}: {meaning}"))
-                .role(gpui::Role::RadioButton)
-                .selected(on)
-                .flex()
-                .items_center()
-                .gap_3()
-                .w_full()
-                .px_2()
-                .py(px(6.))
-                .rounded(px(8.))
-                .cursor_pointer()
-                .hover_fade(gpui::transparent_black(), palette.accent)
+                crate::widgets::radio_row(
+                    gpui::ElementId::Name(format!("receipts-{value}").into()),
+                    label,
+                    meaning,
+                    on,
+                    palette,
+                )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if !on {
                         this.send(BackendCommand::SetPrivateReceipts(value), cx);
                     }
-                }))
-                .child(radio(on, palette))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .t_small()
-                                .text_color(palette.foreground)
-                                .when(on, |d| d.font_weight(FontWeight::MEDIUM))
-                                .child(label),
-                        )
-                        .child(
-                            div()
-                                .t_meta()
-                                .text_color(palette.muted_foreground)
-                                .child(meaning),
-                        ),
-                ),
+                })),
             );
         }
         list
@@ -893,9 +858,9 @@ impl SettingsPanel {
             let mut confirm = div()
                 .flex()
                 .flex_col()
-                .gap_2()
+                .gap_3()
                 .p_3()
-                .rounded(px(8.))
+                .rounded(px(10.))
                 .bg(palette.destructive.opacity(0.1));
             match needs {
                 Some(ResetAuth::Password { retry }) => {
@@ -918,7 +883,7 @@ impl SettingsPanel {
                             window,
                             cx,
                         ))
-                        .child(buttons(vec![
+                        .child(answers(vec![
                             button(
                                 "device-signout-cancel",
                                 "Cancel",
@@ -943,7 +908,7 @@ impl SettingsPanel {
                             "Your server signs sessions out on its account page, which opened \
                              in your browser. Refresh the list once you are done.",
                         ))
-                        .child(buttons(vec![
+                        .child(answers(vec![
                             button(
                                 "device-signout-open",
                                 "Open the page again",
@@ -973,7 +938,7 @@ impl SettingsPanel {
                         .child(div().t_small().text_color(palette.foreground).child(format!(
                             "Sign out {name}? It stops getting messages and must sign in again."
                         )))
-                        .child(buttons(vec![
+                        .child(answers(vec![
                             button(
                                 "device-signout-cancel",
                                 "Cancel",
@@ -1003,25 +968,22 @@ impl SettingsPanel {
                 div()
                     .flex()
                     .gap_2()
-                    .child(
-                        button(
-                            gpui::ElementId::Name(format!("device-rename-{id}").into()),
-                            "Rename",
-                            ButtonKind::Outline,
-                            palette,
-                            cx.listener(move |this, _, window, cx| {
-                                this.renaming = Some(rename_id.clone());
-                                this.signing_out = None;
-                                let name = rename_name.clone();
-                                this.device_name.update(cx, |input, cx| {
-                                    input.set_value(name, window, cx);
-                                    input.focus(window, cx);
-                                });
-                                cx.notify();
-                            }),
-                        )
-                        .h(px(30.)),
-                    )
+                    .child(button(
+                        gpui::ElementId::Name(format!("device-rename-{id}").into()),
+                        "Rename",
+                        ButtonKind::Outline,
+                        palette,
+                        cx.listener(move |this, _, window, cx| {
+                            this.renaming = Some(rename_id.clone());
+                            this.signing_out = None;
+                            let name = rename_name.clone();
+                            this.device_name.update(cx, |input, cx| {
+                                input.set_value(name, window, cx);
+                                input.focus(window, cx);
+                            });
+                            cx.notify();
+                        }),
+                    ))
                     .when(!device.current, |d| {
                         let id = id.clone();
                         d.child(
@@ -1044,7 +1006,6 @@ impl SettingsPanel {
                                     cx.notify();
                                 }),
                             )
-                            .h(px(30.))
                             .text_color(palette.destructive),
                         )
                     }),
@@ -1091,24 +1052,21 @@ impl SettingsPanel {
                         .t_small()
                         .text_color(palette.foreground),
                     )
-                    .child(
-                        button(
-                            gpui::ElementId::Name(format!("unignore-{user}").into()),
-                            if xmpp { "Unblock" } else { "Stop ignoring" },
-                            ButtonKind::Outline,
-                            palette,
-                            cx.listener(move |this, _, _, cx| {
-                                this.send(
-                                    BackendCommand::SetIgnored {
-                                        user: id.clone(),
-                                        ignored: false,
-                                    },
-                                    cx,
-                                )
-                            }),
-                        )
-                        .h(px(30.)),
-                    ),
+                    .child(button(
+                        gpui::ElementId::Name(format!("unignore-{user}").into()),
+                        if xmpp { "Unblock" } else { "Stop ignoring" },
+                        ButtonKind::Outline,
+                        palette,
+                        cx.listener(move |this, _, _, cx| {
+                            this.send(
+                                BackendCommand::SetIgnored {
+                                    user: id.clone(),
+                                    ignored: false,
+                                },
+                                cx,
+                            )
+                        }),
+                    )),
             );
         }
         list
@@ -1271,23 +1229,13 @@ fn subtitle(text: impl Into<SharedString>, palette: &Palette) -> gpui::Div {
         .child(text.into())
 }
 
-fn radio(on: bool, palette: &Palette) -> gpui::Div {
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .size(px(18.))
-        .rounded_full()
-        .border_2()
-        .border_color(if on { palette.brand } else { palette.input })
-        .when(on, |d| {
-            d.child(div().size(px(8.)).rounded_full().bg(palette.brand))
-        })
-}
-
-fn buttons(buttons: Vec<AnyElement>) -> gpui::Div {
-    div().flex().justify_end().gap_2().children(buttons)
+/// The answers under a question, sharing its width.
+fn answers(buttons: Vec<AnyElement>) -> gpui::Div {
+    div().flex().gap_2().children(
+        buttons
+            .into_iter()
+            .map(|button| div().flex().flex_col().flex_1().min_w_0().child(button)),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -12,7 +12,7 @@ use super::AnemoApp;
 use crate::icons::{Icon, icon};
 use crate::motion::HoverFadeExt as _;
 use crate::state::{Account, Directory};
-use crate::theme::Palette;
+use crate::theme::{Palette, Type as _};
 use crate::widgets::{ButtonKind, avatar_or_image, button, icon_button, text_field};
 
 impl AnemoApp {
@@ -74,7 +74,7 @@ impl AnemoApp {
                     .flex()
                     .items_center()
                     .gap_3()
-                    .px_3()
+                    .px_4()
                     .py_2()
                     .border_b_1()
                     .border_color(palette.border)
@@ -115,6 +115,7 @@ impl AnemoApp {
                                     .child(
                                         div()
                                             .truncate()
+                                            .t_name()
                                             .font_weight(FontWeight::MEDIUM)
                                             .child(room.name.clone()),
                                     )
@@ -125,7 +126,8 @@ impl AnemoApp {
                             .child(
                                 div()
                                     .truncate()
-                                    .text_xs()
+                                    .text_size(px(12.))
+                                    .line_height(px(16.))
                                     .text_color(palette.muted_foreground)
                                     .child(detail),
                             ),
@@ -133,7 +135,7 @@ impl AnemoApp {
                     .child(if joined {
                         div()
                             .flex_none()
-                            .text_xs()
+                            .t_meta()
                             .text_color(palette.muted_foreground)
                             .child("Joined")
                             .into_any_element()
@@ -187,6 +189,7 @@ impl AnemoApp {
                         div()
                             .flex_1()
                             .truncate()
+                            .t_name()
                             .font_weight(FontWeight::MEDIUM)
                             .child(format!("Public rooms on {whose}")),
                     ),
@@ -196,7 +199,8 @@ impl AnemoApp {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .p_3()
+                    .px_4()
+                    .py_3()
                     .border_b_1()
                     .border_color(palette.border)
                     .child(text_field(
@@ -240,7 +244,7 @@ impl AnemoApp {
                         d.child(
                             div()
                                 .p_4()
-                                .text_sm()
+                                .t_small()
                                 .text_color(palette.muted_foreground)
                                 .child("Loading rooms…"),
                         )
@@ -249,7 +253,7 @@ impl AnemoApp {
                         d.child(
                             div()
                                 .p_4()
-                                .text_sm()
+                                .t_small()
                                 .text_color(palette.destructive)
                                 .child(format!("Couldn’t load the rooms: {error}")),
                         )
@@ -262,7 +266,7 @@ impl AnemoApp {
                             d.child(
                                 div()
                                     .p_4()
-                                    .text_sm()
+                                    .t_small()
                                     .text_color(palette.muted_foreground)
                                     .child(if directory.query.is_empty() {
                                         "This server lists no public rooms."
@@ -273,7 +277,7 @@ impl AnemoApp {
                         },
                     )
                     .when(directory.more && !directory.loading, |d| {
-                        d.child(div().p_3().child(button(
+                        d.child(div().px_4().py_3().child(button(
                             "more-directory",
                             "Load more rooms",
                             ButtonKind::Secondary,
@@ -282,8 +286,7 @@ impl AnemoApp {
                                 this.chat.update(cx, |chat, cx| chat.more_directory(cx));
                             }),
                         )))
-                    })
-                    .child(div().h(px(24.))),
+                    }),
             )
             .into_any_element()
     }

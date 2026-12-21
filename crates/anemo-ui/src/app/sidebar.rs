@@ -677,13 +677,19 @@ impl AnemoApp {
         };
 
         let user_id = account.user_id.clone();
+        // Nothing in it, as over a space's rooms, takes no room.
+        let any_tools = search.is_some()
+            || list_filter.is_some()
+            || security.is_some()
+            || self.confirm_sign_out
+            || self.add_box.is_some();
         let tools = div()
             .flex()
             .flex_col()
             .flex_none()
             .gap_2()
             .px_2()
-            .pt_2()
+            .when(any_tools, |d| d.pt_2())
             .children(search)
             .children(list_filter)
             .children(security)
@@ -758,10 +764,10 @@ impl AnemoApp {
         div()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_3()
             .p_3()
-            .rounded(px(8.))
-            .bg(palette.danger_subtle)
+            .rounded(px(10.))
+            .bg(palette.destructive.opacity(0.1))
             .child(
                 div()
                     .t_small()
@@ -778,7 +784,7 @@ impl AnemoApp {
                         button(
                             "sign-out-cancel",
                             "Cancel",
-                            ButtonKind::Secondary,
+                            ButtonKind::Outline,
                             palette,
                             cx.listener(|this, _, _, cx| {
                                 this.confirm_sign_out = false;
@@ -885,18 +891,22 @@ impl AnemoApp {
                         palette,
                         cx.listener(|this, _, window, cx| this.submit_add_box(window, cx)),
                     ))
-                    .child(icon_button_in(
-                        "add-box-close",
-                        Icon::X,
-                        16.,
-                        palette.muted_foreground,
-                        "Close",
-                        palette,
-                        cx.listener(|this, _, _, cx| {
-                            this.add_box = None;
-                            cx.notify();
-                        }),
-                    )),
+                    .child(
+                        icon_button_in(
+                            "add-box-close",
+                            Icon::X,
+                            16.,
+                            palette.muted_foreground,
+                            "Close",
+                            palette,
+                            cx.listener(|this, _, _, cx| {
+                                this.add_box = None;
+                                cx.notify();
+                            }),
+                        )
+                        // As tall as the field and the button beside it.
+                        .size(crate::widgets::target_size(36.)),
+                    ),
             )
             .children(extra)
             .into_any_element()
@@ -1036,6 +1046,7 @@ impl AnemoApp {
         palette: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let touch = cfg!(target_os = "android");
         div()
             .flex()
             .items_end()
@@ -1043,8 +1054,10 @@ impl AnemoApp {
             .w_full()
             .h(px(SECTION_ROW))
             .pl_4()
-            .pr_2()
-            .pb(px(4.))
+            // The plus ends where the badges and the header's icons do; on
+            // touch screens its button is wider.
+            .pr(px(if touch { 0. } else { 11. }))
+            .pb(px(1.))
             .when_some(motion, |d, motion| {
                 d.relative().top(motion.offset).opacity(motion.opacity)
             })
@@ -1054,6 +1067,8 @@ impl AnemoApp {
                     .min_w_0()
                     .truncate()
                     .t_meta()
+                    // As tall as the button, so both center on one line.
+                    .line_height(px(20.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(palette.muted_foreground)
                     .child(label.to_owned()),
@@ -1083,8 +1098,16 @@ impl AnemoApp {
                             },
                         ),
                     )
-                    .size(px(20.))
-                    .rounded(px(4.)),
+                    .rounded(px(4.))
+                    .map(|d| {
+                        if touch {
+                            // The whole row's height, with the plus still
+                            // on the label's line.
+                            d.w(px(44.)).h(px(SECTION_ROW - 1.)).items_end().pb(px(3.))
+                        } else {
+                            d.size(px(20.))
+                        }
+                    }),
                 )
             })
             .into_any_element()

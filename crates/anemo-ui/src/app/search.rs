@@ -20,7 +20,7 @@ use crate::motion::HoverFadeExt as _;
 use crate::state::Search;
 use crate::theme::{Palette, Type as _};
 use crate::widgets::{
-    ButtonKind, avatar_or_image, button, empty_state, icon_button, icon_button_in,
+    ButtonKind, avatar_or_image, button, empty_state, icon_button, icon_button_in, target_size,
 };
 
 /// How long after the last keystroke the search runs.
@@ -183,7 +183,8 @@ impl AnemoApp {
                     .items_start()
                     .justify_start()
                     .gap_3()
-                    .p_3()
+                    .px_4()
+                    .py_3()
                     .border_b_1()
                     .border_color(palette.border)
                     .cursor_pointer()
@@ -206,6 +207,7 @@ impl AnemoApp {
                             .child(
                                 div()
                                     .flex()
+                                    .items_end()
                                     .w_full()
                                     .gap_2()
                                     .child(
@@ -221,6 +223,8 @@ impl AnemoApp {
                                         div()
                                             .flex_none()
                                             .t_meta()
+                                            // Its baseline on the name's.
+                                            .line_height(px(17.))
                                             .text_color(palette.muted_foreground)
                                             .child(format!(
                                                 "{}, {}",
@@ -250,7 +254,7 @@ impl AnemoApp {
         let found = search.messages.len();
         let count = (found > 0 && !search.loading).then(|| {
             div()
-                .px_3()
+                .px_4()
                 .pt_3()
                 .pb_1()
                 .t_meta()
@@ -273,9 +277,9 @@ impl AnemoApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .px_3()
-                    .py_2()
+                    .gap_1()
+                    .h(px(super::sidebar::HEADER_HEIGHT))
+                    .px_2()
                     .flex_none()
                     .border_b_1()
                     .border_color(palette.border)
@@ -295,9 +299,9 @@ impl AnemoApp {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .h(px(40.))
-                            .px_3()
-                            .rounded(px(10.))
+                            .h(target_size(32.))
+                            .px_2()
+                            .rounded(px(8.))
                             .border_1()
                             .border_color(palette.input)
                             .bg(palette.background)
@@ -328,7 +332,7 @@ impl AnemoApp {
                                             this.submit_search(cx);
                                         }),
                                     )
-                                    .size(px(24.)),
+                                    .size(target_size(24.)),
                                 )
                             }),
                     ),
@@ -346,7 +350,7 @@ impl AnemoApp {
                                 .flex_wrap()
                                 .items_center()
                                 .gap_2()
-                                .px_3()
+                                .px_4()
                                 .py_2()
                                 .bg(palette.muted)
                                 .child(
@@ -373,8 +377,8 @@ impl AnemoApp {
                                             }),
                                         )
                                         .disabled(loading_older || self.search_reload)
-                                        .bg(palette.background)
-                                        .h(crate::widgets::target_size(32.)),
+                                        .colors(palette.background, palette.fill_selected)
+                                        .h(target_size(32.)),
                                     )
                                 }),
                         )

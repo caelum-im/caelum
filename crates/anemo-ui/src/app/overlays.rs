@@ -182,7 +182,9 @@ impl AnemoApp {
                 }),
             ));
         }
-        let mut colors = div().flex().items_center().justify_between().px_2().pb_1();
+        // Each swatch is 28px in a 44px button: its edge is 8px in, where
+        // the menu's icons are.
+        let mut colors = div().flex().items_center().justify_between().pb_1();
         for (name, fill) in [
             ("Default", None),
             ("Teal", Some(0x117480)),
@@ -235,7 +237,7 @@ impl AnemoApp {
                 .flex_col()
                 .child(
                     div()
-                        .px_4()
+                        .px_2()
                         .pt_2()
                         .t_meta()
                         .text_color(palette.muted_foreground)
