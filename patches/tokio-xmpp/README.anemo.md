@@ -50,7 +50,16 @@ where Anemo connects over WebSocket or BOSH:
   `time` and `rt-multi-thread` features, and the TCP and DNS connectors in
   `connect/dns.rs`, are left out of browser builds.
 
-The changes touch `stanzastream/{mod,worker,connected,stream_management}.rs`,
+One more stops two connections on one resource from pushing each other
+off the server without end:
+
+- A stream error the server sends ends the connection with that error
+  (`StreamEvent::Error`, `Event::Disconnected(Error::StreamError)` from
+  `Client`), instead of being answered with an `unsupported-stanza-type`
+  error of our own and reconnected after silently. After a `conflict` the
+  stream does not reconnect: it fails what is sent until it is closed.
+
+The changes touch `stanzastream/{mod,worker,connected,queue,stream_management}.rs`,
 `stanzastream/negotiation.rs`, `client/{mod,worker}.rs`, `xmlstream/{mod,xmpp,initiator,common}.rs`,
 `connect/{tls_common,dns}.rs`, `lib.rs`, the new `rt.rs` and `Cargo.toml`. Drop the patch once upstream
 can do all of this.

@@ -598,6 +598,16 @@ impl ConnectedState {
                         Poll::Ready(None)
                     }
 
+                    // Anemo patch: the peer ended the stream with an error.
+                    // It closes the stream after it, so there is nothing
+                    // to answer; the error goes to the frontend.
+                    Ok(FallibleStreamElement::Ok(XmppStreamElement::StreamError(error))) => {
+                        log::debug!("Received stream error: {error}");
+                        let sm_state = sm_state.take();
+                        self.to_failed_state(io::Error::other(error), sm_state);
+                        Poll::Ready(None)
+                    }
+
                     Ok(FallibleStreamElement::Ok(other)) => {
                         log::warn!(
                             "Received unsupported stream element: {other:?}. Emitting stream error.",

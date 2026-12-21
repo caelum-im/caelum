@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio::sync::{mpsc, oneshot, watch};
-use xmpp_parsers::{jid::Jid, stream_features::StreamFeatures};
+use xmpp_parsers::{jid::Jid, stream_error::ReceivedStreamError, stream_features::StreamFeatures};
 
 use crate::connect::ServerConnector;
 use crate::xmlstream::Timeouts;
@@ -77,6 +77,12 @@ pub enum StreamEvent {
     /// merely informative and may be used to prolong timeouts or inform the
     /// user that the connection is currently unstable.
     Suspended,
+
+    /// The peer ended the stream with this error (Anemo patch). `Suspended`
+    /// follows. After a `conflict` (another connection bound the same
+    /// resource) the stream does not reconnect, as that would push the
+    /// other connection off in turn; it stays down until closed.
+    Error(ReceivedStreamError),
 
     /// The stream was reestablished **without** loss of state.
     ///

@@ -357,4 +357,15 @@ impl TransmitQueue<QueueEntry> {
         }
         self.peek.shrink_to(1);
     }
+
+    /// Fails every item queued now or later with `error`, until the
+    /// sending side closes (Anemo patch).
+    pub async fn fail_until_closed(&mut self, error: &OpaqueIoError) {
+        self.fail(error);
+        while let Some(item) = self.inner.recv().await {
+            item.token.send_replace(StanzaState::Failed {
+                error: error.clone(),
+            });
+        }
+    }
 }

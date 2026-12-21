@@ -39,6 +39,9 @@ pub struct Connection {
     /// Stanzas handed to the session since the stream was reset: the count
     /// a resumption tells the server, so that it sends the rest again.
     inbound: u32,
+    /// The server just ended the stream with an error, which was reported
+    /// in place of the `Suspended` that follows.
+    ended_with_error: bool,
 }
 
 /// A stream left to the server, and where it was bound.
@@ -76,6 +79,7 @@ impl Connection {
                 .map(|(bound, _, _)| (bound.clone(), StreamFeatures::default())),
             resumable: saved.as_ref().map(|(_, id, _)| id.clone()),
             inbound: saved.map_or(0, |(_, _, inbound)| inbound),
+            ended_with_error: false,
         }
     }
 
@@ -141,6 +145,7 @@ impl Stream for Connection {
                     self.online = Some((bound_jid.clone(), features.clone()));
                     self.resumable = resumable;
                     self.inbound = 0;
+                    self.ended_with_error = false;
                     Event::Online {
                         bound_jid,
                         features,
@@ -155,6 +160,16 @@ impl Stream for Connection {
                     },
                     None => continue,
                 },
+                // The server ended the stream, and with it the session: it
+                // cannot be resumed. After a conflict the stream stays down
+                // (see the patched tokio-xmpp).
+                StreamEvent::Stream(Change::Error(error)) => {
+                    self.resumable = None;
+                    self.ended_with_error = true;
+                    Event::Disconnected(tokio_xmpp::Error::StreamError(error))
+                }
+                // Reported with the error.
+                StreamEvent::Stream(Change::Suspended) if self.ended_with_error => continue,
                 // The connection dropped; the stream may still resume.
                 StreamEvent::Stream(Change::Suspended) => {
                     Event::Disconnected(tokio_xmpp::Error::Disconnected)

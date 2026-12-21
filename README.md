@@ -494,7 +494,8 @@ cargo run -p anemo-ui --features demo --example screenshots -- docs/screenshots
 ### Live XMPP tests
 
 `crates/anemo-xmpp/tests/xmpp_live.rs` runs against a real server: contact
-requests, presence after a reconnect, setting the availability and a status
+requests, presence after a reconnect, a session pushed off by another on
+its resource staying off, setting the availability and a status
 message, the server holding back typing while the app is in the background,
 forwarding messages and files, private group chats (invitations,
 bookmarks across devices, leaving, encrypted messages and their archive),

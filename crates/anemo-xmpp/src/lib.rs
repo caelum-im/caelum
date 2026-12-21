@@ -509,14 +509,17 @@ impl Session {
             // The connection dropped (see `Connection`). Sign-in failures
             // come from the connection attempts instead. The stream may
             // still resume, so its state is kept until a new one starts.
-            Event::Disconnected(_) => {
+            Event::Disconnected(error) => {
                 // A server may close the stream of an account it closed
                 // instead of answering (XEP-0077 §3.2).
                 if self.account.removing() {
                     self.account.removed = true;
                     return Ok(true);
                 }
-                if self.ever_online {
+                if let Some(reason) = stream_error_reason(&error) {
+                    log::warn!("xmpp: {error}");
+                    self.ctx.events.send(BackendEvent::Disconnected(reason));
+                } else if self.ever_online {
                     self.ctx.events.send(BackendEvent::Disconnected(
                         "connection lost; reconnecting".into(),
                     ));
@@ -2736,6 +2739,27 @@ impl Session {
         self.counter += 1;
         format!("anemo-{prefix}-{:x}-{}", now_ms(), self.counter)
     }
+}
+
+/// What to tell the user when the server ended the stream with an error.
+fn stream_error_reason(error: &tokio_xmpp::Error) -> Option<String> {
+    let tokio_xmpp::Error::StreamError(error) = error else {
+        return None;
+    };
+    let error = &error.0;
+    // The stream stays down: reconnecting would push the other connection
+    // off in turn (see the patched tokio-xmpp).
+    if error.condition == tokio_xmpp::parsers::stream_error::DefinedCondition::Conflict {
+        return Some(
+            "another connection took over this session, perhaps Anemo running \
+             elsewhere with the same data; restart Anemo to connect again"
+                .into(),
+        );
+    }
+    let text = error
+        .get_best_text(vec!["en"])
+        .map_or_else(|| error.condition.to_string(), |(_, text)| text.clone());
+    Some(format!("the server closed the connection ({text}); reconnecting"))
 }
 
 fn connect(

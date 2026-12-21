@@ -23,7 +23,7 @@ use xmpp_parsers::{
     csi, iq,
     jid::Jid,
     ping,
-    stream_error::{DefinedCondition, StreamError},
+    stream_error::{DefinedCondition, ReceivedStreamError, StreamError},
     stream_features::StreamFeatures,
 };
 
@@ -578,6 +578,22 @@ impl StanzaStreamWorker {
                             Self::tell_inactive(&mut self.stream, &mut self.inactive, &mut self.inactive_told, false).await;
                         }
                         WorkerEvent::Disconnected { slot, error } => {
+                            // Anemo patch: tell the frontend what the peer
+                            // ended the stream with.
+                            let received = error
+                                .as_ref()
+                                .and_then(|e| e.get_ref())
+                                .and_then(|e| e.downcast_ref::<ReceivedStreamError>())
+                                .map(|e| ReceivedStreamError(e.0.clone()));
+                            let replaced = received
+                                .as_ref()
+                                .is_some_and(|e| e.0.condition == DefinedCondition::Conflict);
+                            if let Some(received) = received {
+                                send_or_break!(
+                                    Event::Stream(StreamEvent::Error(received)) => permit in self.frontend_tx,
+                                    self.transmit_queue => self.stream,
+                                );
+                            }
                             send_or_break!(
                                 Event::Stream(StreamEvent::Suspended) => permit in self.frontend_tx,
                                 self.transmit_queue => self.stream,
@@ -589,6 +605,20 @@ impl StanzaStreamWorker {
                             }
                             if self.frontend_tx.is_closed() || self.transmit_queue.is_closed() {
                                 log::debug!("Immediately aborting reconnect because the frontend is gone.");
+                                break;
+                            }
+                            if replaced {
+                                // Stay down: what is sent fails at once, until
+                                // the frontend closes the stream. Holding the
+                                // slot keeps the worker from taking it for a
+                                // failed reconnect.
+                                log::info!("Another connection bound this resource; not reconnecting.");
+                                let _slot = slot;
+                                let error = io::Error::new(
+                                    io::ErrorKind::ConnectionAborted,
+                                    "another connection took over this session",
+                                );
+                                self.transmit_queue.fail_until_closed(&error.into()).await;
                                 break;
                             }
                             (self.reconnector)(None, slot);

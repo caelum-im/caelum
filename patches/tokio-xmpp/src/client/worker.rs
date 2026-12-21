@@ -100,6 +100,10 @@ impl ClientWorker {
                 resumed: true,
             },
             StanzaStreamEvent::Stream(StreamEvent::Suspended) => return,
+            // Anemo patch.
+            StanzaStreamEvent::Stream(StreamEvent::Error(error)) => {
+                Event::Disconnected(crate::Error::StreamError(error))
+            }
         };
 
         let Ok(()) = self.stanza_w2f_tx.send(send_event).await else {

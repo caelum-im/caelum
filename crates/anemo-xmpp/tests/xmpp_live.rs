@@ -666,6 +666,53 @@ async fn presence_after_a_reconnect() {
     alice.shutdown().await;
 }
 
+/// Two sessions of one account on one device bind the same resource, as
+/// two copies of Anemo on the same data would. The one pushed off says so
+/// and stays off, instead of pushing the other off in turn every second.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a test XMPP server; see the module docs"]
+async fn a_session_replaced_on_its_resource_stays_off() {
+    let server = server();
+    let jid = server.register("twice").await;
+    let first = Anemo::sign_in(&server, &jid);
+    first.online().await;
+    let mode = StartMode::Login(LoginRequest {
+        protocol: Protocol::Xmpp,
+        user: jid.clone(),
+        server: server.address.clone(),
+        password: PASSWORD.into(),
+        browser: false,
+        code: false,
+        register: false,
+        token: None,
+    });
+    let second = Anemo::start(&jid, first.id.clone(), mode, tempfile::tempdir().unwrap());
+    second.online().await;
+    let reason = first
+        .expect("being replaced", |e| match e {
+            BackendEvent::Disconnected(reason) => Some(reason.clone()),
+            _ => None,
+        })
+        .await;
+    assert!(reason.contains("another connection"), "{reason}");
+
+    // Neither connects again nor is pushed off.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    for (name, anemo) in [("first", &first), ("second", &second)] {
+        while let Ok((_, event)) = anemo.events.try_recv() {
+            assert!(
+                !matches!(
+                    event,
+                    BackendEvent::Disconnected(_) | BackendEvent::LoggedIn { .. }
+                ),
+                "{name}: {event:?}"
+            );
+        }
+    }
+    first.shutdown().await;
+    second.shutdown().await;
+}
+
 /// A message and a file someone sent go on to another contact as the
 /// user's own: the file downloaded, decrypted and uploaded again.
 #[tokio::test(flavor = "multi_thread")]
