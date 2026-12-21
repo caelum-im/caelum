@@ -12,7 +12,7 @@ use anemo_core::{
     AccountId, Attachment, AttachmentKind, BackendCommand, ContactStatus, Conversation,
     ConversationDetails, ConversationKind, ConversationSecurity, DeviceTrust, Features,
     IdentityChange, IdentityTrust, KeyTrust, Member, Message, MessageKind, MessageState,
-    PeerIdentity, Protocol, ReplyPreview, ReportTarget, ThreadSummary, format_size,
+    PeerIdentity, Protocol, Reader, ReplyPreview, ReportTarget, ThreadSummary, format_size,
     group_fingerprint,
 };
 use chrono::{Datelike as _, Local, TimeZone as _};
@@ -3912,13 +3912,7 @@ impl AnemoApp {
         };
         let rich = self.message_rich(message, cx);
         let sending = message.state == MessageState::Sending;
-        // What follows the text: edited, failed, and the ticks.
-        let receipt = match message.state {
-            MessageState::Sent if message.own => Some(icon(Icon::Check, 12., palette.faint)),
-            MessageState::Delivered => Some(icon(Icon::CheckCheck, 12., palette.faint)),
-            MessageState::Read => Some(icon(Icon::CheckCheck, 12., palette.read_receipt())),
-            _ => None,
-        };
+        // What follows the text: edited, or failed.
         let state_note =
             (message.state == MessageState::Failed).then_some(("Not sent", palette.destructive));
         let features = self
@@ -4058,33 +4052,31 @@ impl AnemoApp {
                 message.kind,
                 MessageKind::Redacted | MessageKind::Undecryptable
             );
-        let tail =
-            (message.edited || state_note.is_some() || receipt.is_some() || in_clear).then(|| {
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap_1()
-                    .h(px(20.))
-                    .t_meta()
-                    .text_color(palette.faint)
-                    .when(in_clear, |d| {
-                        d.child(
-                            div()
-                                .id(gpui::ElementId::Name(
-                                    format!("clear-{}", message.id).into(),
-                                ))
-                                .child(icon(Icon::LockOpen, 12., palette.faint))
-                                .map(|d| with_tooltip(d, "Not encrypted")),
-                        )
-                    })
-                    .when(message.edited, |d| d.child("(edited)"))
-                    .when_some(state_note, |d, (note, color)| {
-                        d.child(div().text_color(color).child(note))
-                    })
-                    .children(receipt)
-            });
-        // Short text puts the edit mark and ticks right after its words;
+        let tail = (message.edited || state_note.is_some() || in_clear).then(|| {
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_1()
+                .h(px(20.))
+                .t_meta()
+                .text_color(palette.faint)
+                .when(in_clear, |d| {
+                    d.child(
+                        div()
+                            .id(gpui::ElementId::Name(
+                                format!("clear-{}", message.id).into(),
+                            ))
+                            .child(icon(Icon::LockOpen, 12., palette.faint))
+                            .map(|d| with_tooltip(d, "Not encrypted")),
+                    )
+                })
+                .when(message.edited, |d| d.child("(edited)"))
+                .when_some(state_note, |d, (note, color)| {
+                    d.child(div().text_color(color).child(note))
+                })
+        });
+        // Short text puts the edit mark right after its words;
         // anything taller puts them below.
         let inline_tail = show_body
             && message.attachment.is_none()
@@ -4245,6 +4237,8 @@ impl AnemoApp {
             .children(reactions)
             .children(thread)
             .children(actions);
+        // At the row's end: who read up to here, or that it arrived.
+        let receipts = self.render_receipts(ix, message, selected, &group, &palette, cx);
         let hover = palette.fill_hover;
         let line = || div().flex_1().h(px(1.)).bg(palette.border);
         let row = div()
@@ -4327,7 +4321,8 @@ impl AnemoApp {
                         )))
                     })
                     .child(lead)
-                    .child(content),
+                    .child(content)
+                    .children(receipts),
             );
         let arriving = self.arrived.get(&message.id).is_some_and(|at| {
             cx.background_executor()
@@ -4350,6 +4345,165 @@ impl AnemoApp {
         } else {
             row.into_any_element()
         }
+    }
+
+    /// Who read up to the shown message `ix`, as the protocol says; in an
+    /// XMPP direct chat, the contact by the last own message they saw.
+    fn readers_of(&self, ix: usize, message: &Message, cx: &gpui::App) -> Vec<Reader> {
+        if !message.read_by.is_empty() {
+            return message.read_by.clone();
+        }
+        if !message.own || message.state != MessageState::Read {
+            return Vec::new();
+        }
+        let chat = self.chat.read(cx);
+        let Some(account) = chat.active().filter(|a| a.protocol == Protocol::Xmpp) else {
+            return Vec::new();
+        };
+        let Some(peer) = chat
+            .active_conversation
+            .as_ref()
+            .and_then(|id| account.conversations.get(id))
+            .filter(|c| c.kind == ConversationKind::Direct)
+        else {
+            return Vec::new();
+        };
+        let later = self.shown.get(ix + 1..).unwrap_or_default();
+        if later.iter().any(|m| m.own && m.state == MessageState::Read) {
+            return Vec::new();
+        }
+        vec![Reader {
+            id: peer.id.0.clone(),
+            name: peer.name.clone(),
+            avatar: peer.avatar.clone(),
+        }]
+    }
+
+    /// At the end of a message's row: the pictures of who read up to it,
+    /// overlapping, the first three and how many more; or, for an own XMPP
+    /// message that arrived but is not read yet, a check.
+    fn render_receipts(
+        &self,
+        ix: usize,
+        message: &Message,
+        selected: bool,
+        group: &SharedString,
+        palette: &Palette,
+        cx: &gpui::App,
+    ) -> Option<AnyElement> {
+        /// Side of a reader's picture, inside its ring.
+        const SIDE: f32 = 16.;
+        /// The ring that parts overlapping pictures.
+        const RING: f32 = 2.;
+        /// How far each picture tucks under the one before.
+        const OVERLAP: f32 = 6.;
+        /// Pictures shown before "+n".
+        const SHOWN: usize = 3;
+        let slot = || {
+            div()
+                .flex_none()
+                .self_end()
+                .flex()
+                .items_center()
+                .justify_end()
+                .h(px(20.))
+                .pl_2()
+        };
+        let readers = self.readers_of(ix, message, cx);
+        if readers.is_empty() {
+            return (message.own && message.state == MessageState::Delivered).then(|| {
+                slot()
+                    .id(gpui::ElementId::Name(
+                        format!("delivered-{}", message.id).into(),
+                    ))
+                    .child(icon(Icon::Check, 14., palette.faint))
+                    .map(|d| with_tooltip(d, "Delivered"))
+                    .into_any_element()
+            });
+        }
+        // The ring takes the row's color, which changes under the pointer.
+        let ring = if message.state == MessageState::Failed {
+            palette.background.blend(palette.danger_subtle)
+        } else if selected {
+            palette.background.blend(palette.fill_selected)
+        } else {
+            palette.background
+        };
+        let hover = palette.background.blend(palette.fill_hover);
+        let ringed = |child: AnyElement, first: bool| {
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .min_w(px(SIDE + 2. * RING))
+                .h(px(SIDE + 2. * RING))
+                .rounded_full()
+                .border(px(RING))
+                .border_color(ring)
+                .when(!selected, |d| {
+                    d.group_hover(group.clone(), move |s| s.border_color(hover))
+                })
+                .when(!first, |d| d.ml(px(-OVERLAP)))
+                .child(child)
+        };
+        let account = self.chat.read(cx).active();
+        let more = readers.len().saturating_sub(SHOWN);
+        let names = match readers.as_slice() {
+            [one] => one.name.clone(),
+            [rest @ .., last] if more == 0 => format!(
+                "{} and {}",
+                rest.iter()
+                    .map(|r| r.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                last.name
+            ),
+            shown => format!(
+                "{} and {more} more",
+                shown[..SHOWN]
+                    .iter()
+                    .map(|r| r.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ),
+        };
+        let pictures = readers.iter().take(SHOWN).enumerate().map(|(i, reader)| {
+            let image = account.and_then(|a| a.avatar_image(reader.avatar.as_deref()));
+            ringed(
+                avatar_or_image(image, &reader.id, &reader.name, SIDE, palette),
+                i == 0,
+            )
+            .into_any_element()
+        });
+        let count = (more > 0).then(|| {
+            ringed(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .min_w(px(SIDE))
+                    .h(px(SIDE))
+                    .px(px(2.))
+                    .rounded_full()
+                    .bg(palette.muted)
+                    .text_size(px(9.))
+                    .line_height(px(SIDE))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette.muted_foreground)
+                    .child(format!("+{more}"))
+                    .into_any_element(),
+                false,
+            )
+        });
+        Some(
+            slot()
+                .id(gpui::ElementId::Name(format!("read-{}", message.id).into()))
+                .children(pictures)
+                .children(count)
+                .map(|d| with_tooltip(d, format!("Read by {names}")))
+                .into_any_element(),
+        )
     }
 
     /// A message's text with its formatting: as the protocol sent it, or

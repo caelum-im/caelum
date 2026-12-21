@@ -56,11 +56,31 @@ enum Security {
     Switcher,
     ContactRequest,
     AccountMenu,
+    /// Not a prompt: an XMPP chat with a delivered and a read message.
+    XmppChat,
     Numbers,
     EmptySearch,
 }
 
 const SHOTS: &[Shot] = &[
+    Shot {
+        name: "xmpp-receipts",
+        width: 1100.,
+        height: 700.,
+        dark: false,
+        demo: true,
+        open: false,
+        security: Security::XmppChat,
+    },
+    Shot {
+        name: "phone-xmpp-receipts",
+        width: 390.,
+        height: 800.,
+        dark: true,
+        demo: true,
+        open: false,
+        security: Security::XmppChat,
+    },
     Shot {
         name: "desktop-light",
         width: 1100.,
@@ -284,6 +304,7 @@ fn security_events(security: Security) -> Vec<BackendEvent> {
     let status = |device, recovery| BackendEvent::Encryption(EncryptionStatus { device, recovery });
     match security {
         Security::AccountMenu
+        | Security::XmppChat
         | Security::ContactRequest
         | Security::Omemo
         | Security::Room
@@ -409,6 +430,11 @@ fn main() -> anyhow::Result<()> {
             if shot.security == Security::Omemo {
                 view.update(cx, |view, cx| {
                     view.demo_xmpp("juliet@example.net", true, cx)
+                });
+            }
+            if shot.security == Security::XmppChat {
+                view.update(cx, |view, cx| {
+                    view.demo_xmpp("juliet@example.net", false, cx)
                 });
             }
             if shot.security == Security::ContactRequest {

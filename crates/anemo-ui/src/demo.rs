@@ -6,7 +6,7 @@ use anemo_core::{
     Attachment, AttachmentKind, BackendEvent, ContactStatus, Conversation, ConversationId,
     ConversationKind, ConversationSecurity, DeviceKey, IdentityTrust, Invite, KeyTrust,
     LinkPreview, LinkPreviewResult, Message, MessageKind, MessageState, PeerIdentity, Poll,
-    PollAnswer, Presence, Protocol, Reaction, ReplyPreview, Space, SpaceChild, now_ms,
+    PollAnswer, Presence, Protocol, Reaction, Reader, ReplyPreview, Space, SpaceChild, now_ms,
 };
 use gpui::{App, Entity};
 
@@ -27,6 +27,15 @@ fn conversation(
     c.last_message = Some(last.to_owned());
     c.last_activity_ms = Some(now_ms() - ago_min * MIN);
     c
+}
+
+/// Someone who read up to a message, with a picture when `avatar`.
+fn reader(id: &str, name: &str, avatar: Option<&str>) -> Reader {
+    Reader {
+        id: id.into(),
+        name: name.into(),
+        avatar: avatar.map(Into::into),
+    }
 }
 
 fn message(id: &str, sender: &str, name: &str, body: &str, ago_min: i64, own: bool) -> Message {
@@ -408,7 +417,18 @@ pub fn populate(chat: &Entity<ChatState>, cx: &mut App) -> ConversationId {
         false,
     );
     utd.kind = MessageKind::Undecryptable;
+    utd.read_by = vec![
+        reader("@kofi:example.org", "Kofi", Some("mxc://example.org/kofi")),
+        reader("@ana:example.org", "Ana", None),
+        reader("@sam:example.org", "Sam", None),
+        reader("@priya:example.org", "Priya", None),
+        reader("@jo:example.org", "Jo", None),
+    ];
     timeline.push(utd);
+    // Someone who stopped reading a while back.
+    if let Some(m) = timeline.iter_mut().find(|m| m.id == "3") {
+        m.read_by = vec![reader("@mia:example.org", "Mia", None)];
+    }
     let mut sending = message(
         "7",
         "@me:example.org",
@@ -469,7 +489,24 @@ pub fn populate(chat: &Entity<ChatState>, cx: &mut App) -> ConversationId {
             5,
             false,
         ),
+        message("j4", "me@example.net", "me", "Yes, around eight.", 3, true),
+        message(
+            "j5",
+            "me@example.net",
+            "me",
+            "Should I bring anything?",
+            2,
+            true,
+        ),
     ];
+    let mut juliet_timeline = juliet_timeline;
+    for m in &mut juliet_timeline {
+        m.state = match m.id.as_str() {
+            "j2" | "j4" => MessageState::Read,
+            "j5" => MessageState::Delivered,
+            _ => m.state,
+        };
+    }
     let juliet_security = ConversationSecurity {
         conversation: juliet_id.clone(),
         enabled: true,

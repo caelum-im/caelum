@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use anemo_core::{
     Attachment, AttachmentKind, Conversation, ConversationKind, IdentityTrust, Invite, Message,
-    MessageKind, MessageState, PeerIdentity, Poll, PollAnswer, Reaction, ReplyPreview,
+    MessageKind, MessageState, PeerIdentity, Poll, PollAnswer, Reaction, Reader, ReplyPreview,
     ThreadSummary, WAVEFORM_MAX,
 };
 use matrix_sdk::encryption::identities::UserIdentity;
@@ -283,9 +283,32 @@ fn summary(name: String, event: &TimelineItemContent) -> Option<Preview> {
 
 /// Converts a timeline to messages. An own message counts as read once
 /// another member's read receipt points at it or at a later event.
-pub fn messages(items: &[Arc<TimelineItem>], own: &UserId) -> Vec<Message> {
-    let mut messages = Vec::new();
+///
+/// Each other member's receipt shows at the message it points at, or at
+/// the last shown message before it (state events are not shown), except
+/// on the reader's own message, where it goes without saying. `members`
+/// names the readers; others are named as the timeline knows them.
+pub fn messages(
+    items: &[Arc<TimelineItem>],
+    own: &UserId,
+    members: &HashMap<OwnedUserId, Reader>,
+) -> Vec<Message> {
+    let mut messages: Vec<Message> = Vec::new();
     let mut read_up_to = None;
+    // Readers by the profiles the timeline has for senders.
+    let mut senders: HashMap<&UserId, Reader> = HashMap::new();
+    for item in items {
+        let Some(event) = item.as_event() else {
+            continue;
+        };
+        if let TimelineDetails::Ready(profile) = event.sender_profile() {
+            senders.entry(event.sender()).or_insert_with(|| Reader {
+                id: event.sender().to_string(),
+                name: sender_name(event.sender(), event.sender_profile()),
+                avatar: profile.avatar_url.as_ref().map(ToString::to_string),
+            });
+        }
+    }
     for item in items {
         let Some(event) = item.as_event() else {
             continue;
@@ -293,8 +316,36 @@ pub fn messages(items: &[Arc<TimelineItem>], own: &UserId) -> Vec<Message> {
         if let Some(message) = message(item, own) {
             messages.push(message);
         }
-        if !messages.is_empty() && event.read_receipts().keys().any(|user| user != own) {
-            read_up_to = Some(messages.len() - 1);
+        let count = messages.len();
+        let Some(last) = messages.last_mut() else {
+            continue;
+        };
+        let mut receipts: Vec<_> = event
+            .read_receipts()
+            .iter()
+            .filter(|(user, _)| *user != own)
+            .collect();
+        if receipts.is_empty() {
+            continue;
+        }
+        read_up_to = Some(count - 1);
+        // The latest reader first.
+        receipts.sort_by_key(|(_, receipt)| std::cmp::Reverse(receipt.ts));
+        for (user, _) in receipts {
+            if user.as_str() == last.sender_id {
+                continue;
+            }
+            last.read_by.push(
+                members
+                    .get(user)
+                    .or_else(|| senders.get(&**user))
+                    .cloned()
+                    .unwrap_or_else(|| Reader {
+                        id: user.to_string(),
+                        name: user.to_string(),
+                        avatar: None,
+                    }),
+            );
         }
     }
     if let Some(last) = read_up_to {
@@ -305,6 +356,24 @@ pub fn messages(items: &[Arc<TimelineItem>], own: &UserId) -> Vec<Message> {
         }
     }
     messages
+}
+
+/// The other members with a read receipt in the timeline that `members`
+/// does not name yet.
+pub fn unnamed_readers(
+    items: &[Arc<TimelineItem>],
+    own: &UserId,
+    members: &HashMap<OwnedUserId, Reader>,
+) -> Vec<OwnedUserId> {
+    let mut found: Vec<OwnedUserId> = Vec::new();
+    for event in items.iter().filter_map(|item| item.as_event()) {
+        for user in event.read_receipts().keys() {
+            if user != own && !members.contains_key(user) && !found.contains(user) {
+                found.push(user.clone());
+            }
+        }
+    }
+    found
 }
 
 /// Converts a timeline item to a message, or `None` for items Anemo does
@@ -349,6 +418,7 @@ pub fn message(item: &TimelineItem, own: &UserId) -> Option<Message> {
         },
         poll,
         formatted: formatted(event.content()),
+        read_by: Vec::new(),
     })
 }
 

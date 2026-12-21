@@ -44,7 +44,7 @@ use anemo_core::rt::JoinHandle;
 use anemo_core::{
     AttachmentKind, BackendCommand, BackendContext, BackendEvent, Conversation, ConversationId,
     EncryptionStatus, EventSink, IdentityTrust, LocalFile, LoginRequest, NotifyLevel, Protocol,
-    StartMode, Storage, StoredAccount, VerificationPeer, VerificationStage, secret_keys,
+    Reader, StartMode, Storage, StoredAccount, VerificationPeer, VerificationStage, secret_keys,
 };
 use anyhow::{Context as _, Result, anyhow, bail};
 use eyeball_im::Vector;
@@ -2244,7 +2244,17 @@ impl Session {
                 conversation: conversation.clone(),
                 users: Vec::new(),
             });
-            send_timeline(&events, &conversation, &items, &own, &retention.borrow());
+            // Who read up to where, by their names in the room.
+            let mut readers = HashMap::new();
+            name_readers(&room, &items, &own, &mut readers).await;
+            send_timeline(
+                &events,
+                &conversation,
+                &items,
+                &own,
+                &readers,
+                &retention.borrow(),
+            );
             fetch_replies(&fetcher, &items, &mut fetched);
             loop {
                 tokio::select! {
@@ -2253,7 +2263,8 @@ impl Session {
                         for diff in diffs {
                             diff.apply(&mut items);
                         }
-                        if !send_timeline(&events, &conversation, &items, &own, &retention.borrow()) {
+                        name_readers(&room, &items, &own, &mut readers).await;
+                        if !send_timeline(&events, &conversation, &items, &own, &readers, &retention.borrow()) {
                             break;
                         }
                         fetch_replies(&fetcher, &items, &mut fetched);
@@ -2261,7 +2272,7 @@ impl Session {
                     // Messages expired.
                     Ok(()) = retention.changed() => {
                         let current = retention.borrow_and_update().clone();
-                        if !send_timeline(&events, &conversation, &items, &own, &current) {
+                        if !send_timeline(&events, &conversation, &items, &own, &readers, &current) {
                             break;
                         }
                     }
@@ -2362,7 +2373,7 @@ impl Session {
                 let items: Vec<Arc<TimelineItem>> = items.iter().cloned().collect();
                 events.send(BackendEvent::Pinned {
                     conversation: conversation.clone(),
-                    messages: convert::messages(&items, &own),
+                    messages: convert::messages(&items, &own, &HashMap::new()),
                 })
             };
             send(&items);
@@ -2563,7 +2574,7 @@ impl Session {
             let mut fetched = HashSet::new();
             let send = |items: &Vector<Arc<TimelineItem>>, retention: &retention::Retention| {
                 let items: Vec<Arc<TimelineItem>> = items.iter().cloned().collect();
-                let mut messages = convert::messages(&items, &own);
+                let mut messages = convert::messages(&items, &own, &HashMap::new());
                 retention.keep_current(&mut messages);
                 events.send(BackendEvent::ThreadReset {
                     conversation: id.clone(),
@@ -2922,15 +2933,44 @@ async fn display_names(room: &Room, users: Vec<OwnedUserId>) -> Vec<String> {
     names
 }
 
+/// Looks up the room members with a read receipt in `items` that
+/// `readers` does not name yet. Someone the store does not know is kept by
+/// their address, so they are not looked up again with each update.
+async fn name_readers(
+    room: &matrix_sdk::Room,
+    items: &Vector<Arc<TimelineItem>>,
+    own: &UserId,
+    readers: &mut HashMap<OwnedUserId, Reader>,
+) {
+    let items: Vec<Arc<TimelineItem>> = items.iter().cloned().collect();
+    for user in convert::unnamed_readers(&items, own, readers) {
+        let member = room.get_member_no_sync(&user).await.ok().flatten();
+        let reader = match member {
+            Some(member) => Reader {
+                id: user.to_string(),
+                name: member.name().to_owned(),
+                avatar: member.avatar_url().map(ToString::to_string),
+            },
+            None => Reader {
+                id: user.to_string(),
+                name: user.to_string(),
+                avatar: None,
+            },
+        };
+        readers.insert(user, reader);
+    }
+}
+
 fn send_timeline(
     events: &EventSink,
     conversation: &ConversationId,
     items: &Vector<Arc<TimelineItem>>,
     own: &UserId,
+    readers: &HashMap<OwnedUserId, Reader>,
     retention: &retention::Retention,
 ) -> bool {
     let items: Vec<Arc<TimelineItem>> = items.iter().cloned().collect();
-    let mut messages = convert::messages(&items, own);
+    let mut messages = convert::messages(&items, own, readers);
     retention.keep_current(&mut messages);
     events.send(BackendEvent::TimelineReset {
         conversation: conversation.clone(),

@@ -169,10 +169,13 @@ impl Account {
         }
     }
 
-    /// Asks for the pictures `messages` show: their senders', and the
-    /// custom emoji in their text and reactions.
+    /// Asks for the pictures `messages` show: their senders' and readers',
+    /// and the custom emoji in their text and reactions.
     fn request_pictures(&mut self, messages: &[Message]) {
-        self.request_avatars(messages.iter().filter_map(|m| m.sender_avatar.as_ref()));
+        self.request_avatars(messages.iter().flat_map(|m| {
+            let readers = m.read_by.iter().filter_map(|r| r.avatar.as_ref());
+            m.sender_avatar.iter().chain(readers)
+        }));
         self.request_images(messages.iter().flat_map(|m| {
             let text = m.formatted.iter().flat_map(|rich| rich.emoticon_keys());
             let reactions = m

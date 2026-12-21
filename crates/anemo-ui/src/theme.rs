@@ -490,12 +490,6 @@ impl Palette {
         }
     }
 
-    /// The color of the "read" ticks on an own message: the accent, apart
-    /// from the quieter ticks for sent and delivered.
-    pub fn read_receipt(&self) -> Hsla {
-        self.brand
-    }
-
     /// The popover shadow: a soft offset drop and a tight contact shadow.
     pub fn popover_shadow(&self) -> Vec<gpui::BoxShadow> {
         let (far, near) = if self.dark { (0.5, 0.4) } else { (0.12, 0.08) };

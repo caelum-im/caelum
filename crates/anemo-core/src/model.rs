@@ -663,6 +663,20 @@ pub struct Message {
     /// `body` (Matrix HTML). Otherwise the UI reads `body` as the protocol
     /// marks text up.
     pub formatted: Option<crate::markup::Rich>,
+    /// The other people whose latest read receipt is at this message, in
+    /// the order they read it. Each person is at one message only, so they
+    /// move down as they read on. Empty where the protocol does not say
+    /// (XMPP direct chats, whose reader the UI knows from the state).
+    pub read_by: Vec<Reader>,
+}
+
+/// Someone who read up to a message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reader {
+    pub id: String,
+    pub name: String,
+    /// Their picture, as for [`Message::sender_avatar`].
+    pub avatar: Option<String>,
 }
 
 /// A thread in the room’s paginated directory.
@@ -844,6 +858,7 @@ impl Message {
             sender_avatar: None,
             poll: None,
             formatted: None,
+            read_by: Vec::new(),
         }
     }
 }
