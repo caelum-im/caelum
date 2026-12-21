@@ -20,23 +20,64 @@ use imagesize::ImageType;
 const MAX_PIXELS: u32 = 16 * 1024 * 1024;
 const MAX_FRAMES: usize = 1024;
 const FRAME_BUDGET: usize = 64 * 1024 * 1024;
+/// The smallest copy [`decode_levels`] makes is no larger than this either
+/// way.
+const SMALLEST_LEVEL: u32 = 512;
 
 /// Decodes a picture to be shown at `target` device pixels, cropped like
 /// GPUI's `ObjectFit::Cover`. Frames come out in BGRA, the channel order of
 /// GPUI's textures, ready for `RenderImage::new`.
 pub async fn decode(kind: ImageType, bytes: &[u8], target: (u32, u32)) -> Result<Vec<Frame>> {
-    let mut frames = Frames::new(target);
+    let mut frames = Frames::new(Fit::Cover(target));
     frames.decode(kind, bytes).await?;
     let mut frames = frames.items;
     ensure!(!frames.is_empty(), "No image frames");
+    to_bgra(&mut frames).await;
+    Ok(frames)
+}
+
+/// Decodes a whole picture to look at on its own, zoomed in and out: turned
+/// as its file says, no larger than `max` pixels either way, and after it
+/// smaller copies, each half the size of the one before, down to one that
+/// fits within [`SMALLEST_LEVEL`]. The atlas has no mipmaps, so showing the
+/// copy nearest in size keeps fine detail from flickering when it shrinks.
+/// An animation gets no copies. Frames come out in BGRA, as from [`decode`].
+pub async fn decode_levels(kind: ImageType, bytes: &[u8], max: u32) -> Result<Vec<Vec<Frame>>> {
+    let mut frames = Frames::new(Fit::Within(max.max(1)));
+    frames.decode(kind, bytes).await?;
+    let mut whole = frames.items;
+    ensure!(!whole.is_empty(), "No image frames");
+    to_bgra(&mut whole).await;
+    let mut levels = vec![whole];
+    let mut resizer = Resizer::new();
     let mut pacer = Pacer::new();
-    for frame in &mut frames {
+    while let [frame] = levels[levels.len() - 1].as_slice() {
+        let (w, h) = frame.buffer().dimensions();
+        if w.max(h) <= SMALLEST_LEVEL {
+            break;
+        }
+        let half = filtered(&mut resizer, frame, ((w / 2).max(1), (h / 2).max(1)))?;
+        levels.push(vec![half]);
+        pacer.breathe().await;
+    }
+    Ok(levels)
+}
+
+/// [`decode_levels`] in one go, for a background thread.
+#[cfg(not(target_family = "wasm"))]
+pub fn decode_levels_now(kind: ImageType, bytes: &[u8], max: u32) -> Result<Vec<Vec<Frame>>> {
+    now(decode_levels(kind, bytes, max))
+}
+
+/// From the decoders' RGBA to the BGRA of GPUI's textures.
+async fn to_bgra(frames: &mut [Frame]) {
+    let mut pacer = Pacer::new();
+    for frame in frames {
         for pixel in frame.buffer_mut().pixels_mut() {
             pixel.0.swap(0, 2);
         }
         pacer.breathe().await;
     }
-    Ok(frames)
 }
 
 /// A profile picture from an image file's content: its first frame, cut to
@@ -119,8 +160,14 @@ pub fn thumbnail(bytes: &[u8], max: u32) -> Result<Option<Thumbnail>> {
 /// pauses, so the future is done the first time it is polled.
 #[cfg(not(target_family = "wasm"))]
 pub fn decode_now(kind: ImageType, bytes: &[u8], target: (u32, u32)) -> Result<Vec<Frame>> {
+    now(decode(kind, bytes, target))
+}
+
+/// The result of a decoding future, which outside the browser never pauses.
+#[cfg(not(target_family = "wasm"))]
+fn now<T>(future: impl Future<Output = T>) -> T {
     use std::task::{Context, Poll, Waker};
-    let mut future = std::pin::pin!(decode(kind, bytes, target));
+    let mut future = std::pin::pin!(future);
     match future
         .as_mut()
         .poll(&mut Context::from_waker(Waker::noop()))
@@ -182,17 +229,26 @@ fn check_size(decoder: &impl ImageDecoder) -> Result<()> {
     Ok(())
 }
 
+/// How decoded frames are sized.
+#[derive(Clone, Copy)]
+enum Fit {
+    /// For a box of these device pixels, cropped like `ObjectFit::Cover`.
+    Cover((u32, u32)),
+    /// Whole, no larger than this either way.
+    Within(u32),
+}
+
 struct Frames {
-    target: (u32, u32),
+    fit: Fit,
     resizer: Resizer,
     items: Vec<Frame>,
     pacer: Pacer,
 }
 
 impl Frames {
-    fn new(target: (u32, u32)) -> Self {
+    fn new(fit: Fit) -> Self {
         Self {
-            target,
+            fit,
             resizer: Resizer::new(),
             items: Vec::new(),
             pacer: Pacer::new(),
@@ -245,7 +301,7 @@ impl Frames {
 
     fn still(&mut self, pixels: RgbaImage) -> Result<()> {
         let frame = Frame::new(pixels);
-        let size = self.cover_size(&frame);
+        let size = self.size(&frame);
         self.push(frame, size)
     }
 
@@ -259,13 +315,14 @@ impl Frames {
     }
 
     // Let GPUI enlarge small originals. Otherwise filter the same centered
-    // crop that ObjectFit::Cover would show, directly to device pixels.
-    fn cover_size(&self, frame: &Frame) -> (u32, u32) {
+    // crop that ObjectFit::Cover would show, directly to device pixels, or
+    // the whole picture to the largest size allowed.
+    fn size(&self, frame: &Frame) -> (u32, u32) {
         let (w, h) = frame.buffer().dimensions();
-        if w < self.target.0 || h < self.target.1 {
-            (w, h)
-        } else {
-            self.target
+        match self.fit {
+            Fit::Cover(target) if w < target.0 || h < target.1 => (w, h),
+            Fit::Cover(target) => target,
+            Fit::Within(max) => within((w, h), max),
         }
     }
 
@@ -297,11 +354,10 @@ impl Frames {
             } else {
                 (w, h)
             }
+        } else if let Fit::Cover(_) = self.fit {
+            within(self.size(&frame), 480)
         } else {
-            let (w, h) = self.cover_size(&frame);
-            let edge = w.max(h).max(480);
-            let fit = |side: u32| ((u64::from(side) * 480 / u64::from(edge)) as u32).max(1);
-            (fit(w), fit(h))
+            self.size(&frame)
         };
         self.push(frame, size)?;
         Ok(true)
@@ -351,6 +407,17 @@ impl Frames {
         }
         Ok(())
     }
+}
+
+/// `size` scaled down, keeping its shape, until it is no larger than `max`
+/// either way.
+fn within((w, h): (u32, u32), max: u32) -> (u32, u32) {
+    let edge = w.max(h);
+    if edge <= max {
+        return (w, h);
+    }
+    let fit = |side: u32| ((u64::from(side) * u64::from(max) / u64::from(edge)) as u32).max(1);
+    (fit(w), fit(h))
 }
 
 // The atlas has no mipmaps. A single bilinear lookup skips fine detail when
@@ -442,7 +509,7 @@ mod tests {
                 Rgba([0, 0, 255, 0])
             }
         });
-        let mut frames = Frames::new((40, 40));
+        let mut frames = Frames::new(Fit::Cover((40, 40)));
         frames.still(wide).unwrap();
         let avatar = frames.items[0].buffer();
         assert_eq!(avatar.dimensions(), (40, 40));
@@ -486,7 +553,7 @@ mod tests {
     #[test]
     fn scaling_preserves_aspect_ratio_and_delay() {
         let delay = Delay::from_numer_denom_ms(50, 1);
-        let mut frames = Frames::new((960, 320));
+        let mut frames = Frames::new(Fit::Cover((960, 320)));
         assert!(
             frames
                 .append(Frame::from_parts(RgbaImage::new(960, 320), 0, 0, delay))
@@ -494,6 +561,60 @@ mod tests {
         );
         assert_eq!(frames.items[0].buffer().dimensions(), (480, 160));
         assert_eq!(frames.items[0].delay(), delay);
+    }
+
+    #[test]
+    fn whole_pictures_come_with_halved_copies_down_to_the_smallest() {
+        let photo = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            3000,
+            1500,
+            image::Rgb([200, 120, 40]),
+        ));
+        let mut bytes = Cursor::new(Vec::new());
+        photo.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let levels = decode_levels_now(ImageType::Png, bytes.get_ref(), 2048).unwrap();
+        let sizes: Vec<_> = levels
+            .iter()
+            .map(|level| {
+                assert_eq!(level.len(), 1);
+                level[0].buffer().dimensions()
+            })
+            .collect();
+        assert_eq!(sizes, [(2048, 1024), (1024, 512), (512, 256)]);
+        // In BGRA, the copies too.
+        assert_eq!(levels[2][0].buffer().get_pixel(0, 0).0, [40, 120, 200, 255]);
+    }
+
+    #[test]
+    fn whole_pictures_turn_as_their_file_says() {
+        // A 4 × 2 picture stored on its side: EXIF orientation 6 turns it
+        // a quarter clockwise, to 2 × 4.
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+            .encode_image(&image::RgbImage::new(4, 2))
+            .unwrap();
+        let exif = [
+            b"Exif\0\0".as_slice(),
+            b"MM\0\x2a\0\0\0\x08",
+            b"\0\x01",
+            b"\x01\x12\0\x03\0\0\0\x01\0\x06\0\0",
+            b"\0\0\0\0",
+        ]
+        .concat();
+        let len = u16::try_from(exif.len() + 2).unwrap().to_be_bytes();
+        let turned = [&jpeg[..2], &[0xFF, 0xE1], &len, &exif, &jpeg[2..]].concat();
+        let levels = decode_levels_now(ImageType::Jpeg, &turned, 4096).unwrap();
+        assert_eq!(levels.len(), 1);
+        assert_eq!(levels[0][0].buffer().dimensions(), (2, 4));
+    }
+
+    #[test]
+    fn animations_come_whole_without_copies() {
+        let bytes = include_bytes!("../tests/images/two.gif");
+        let levels = decode_levels_now(ImageType::Gif, bytes, 4096).unwrap();
+        assert_eq!(levels.len(), 1);
+        assert_eq!(levels[0].len(), 2);
+        assert_eq!(levels[0][0].buffer().dimensions(), (16, 16));
     }
 
     #[test]

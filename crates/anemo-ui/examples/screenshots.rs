@@ -62,9 +62,29 @@ enum Security {
     XmppChat,
     Numbers,
     EmptySearch,
+    /// Not a prompt: a picture of the room shown over the window.
+    Viewer,
 }
 
 const SHOTS: &[Shot] = &[
+    Shot {
+        name: "picture-viewer",
+        width: 1100.,
+        height: 700.,
+        dark: false,
+        demo: true,
+        open: true,
+        security: Security::Viewer,
+    },
+    Shot {
+        name: "phone-picture-viewer",
+        width: 390.,
+        height: 800.,
+        dark: false,
+        demo: true,
+        open: true,
+        security: Security::Viewer,
+    },
     Shot {
         name: "message-menu",
         width: 1100.,
@@ -324,6 +344,7 @@ fn security_events(security: Security) -> Vec<BackendEvent> {
     let status = |device, recovery| BackendEvent::Encryption(EncryptionStatus { device, recovery });
     match security {
         Security::AccountMenu
+        | Security::Viewer
         | Security::MessageMenu
         | Security::XmppChat
         | Security::ContactRequest
@@ -516,6 +537,9 @@ fn main() -> anyhow::Result<()> {
             }
             if shot.security == Security::Switcher {
                 view.update(cx, |view, cx| view.demo_switcher(window, cx));
+            }
+            if shot.security == Security::Viewer {
+                view.update(cx, |view, cx| view.demo_view("4b", window, cx));
             }
             if shot.security == Security::SpaceRooms {
                 chat.update(cx, |chat, cx| {

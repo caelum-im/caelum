@@ -1274,6 +1274,7 @@ impl Session {
                 let request = self
                     .media_request(&conversation, &message_id, thumbnail)
                     .await;
+                let whole = request.as_ref().is_ok_and(|(_, whole)| *whole);
                 let client = self.client.clone();
                 let events = self.ctx.events.clone();
                 // Thumbnails are small; a whole picture may take a while.
@@ -1284,7 +1285,7 @@ impl Session {
                 });
                 anemo_core::rt::spawn(async move {
                     let result = match request {
-                        Ok(request) => media::content(&client, &request, download)
+                        Ok((request, _)) => media::content(&client, &request, download)
                             .await
                             .map(Arc::new)
                             .map_err(|e| e.to_string()),
@@ -1294,6 +1295,7 @@ impl Session {
                         conversation,
                         message_id,
                         thumbnail,
+                        whole,
                         result,
                     });
                 });
@@ -1390,7 +1392,10 @@ impl Session {
                 message_id,
                 path,
             } => {
-                let request = self.media_request(&conversation, &message_id, false).await;
+                let request = self
+                    .media_request(&conversation, &message_id, false)
+                    .await
+                    .map(|(request, _)| request);
                 let client = self.client.clone();
                 let events = self.ctx.events.clone();
                 let download = media::Download {
@@ -2782,12 +2787,14 @@ async fn message_count(timeline: &Timeline) -> usize {
 /// The event behind a message id the UI holds.
 impl Session {
     /// How to download the attachment of a message in an open room.
+    /// How to download a message's attachment, or a thumbnail of it, and
+    /// whether that is the whole file.
     async fn media_request(
         &mut self,
         conversation: &ConversationId,
         message_id: &str,
         thumbnail: bool,
-    ) -> Result<MediaRequestParameters> {
+    ) -> Result<(MediaRequestParameters, bool)> {
         let (_, event) = self.find_message(conversation, message_id).await?;
         let msg_like = event
             .content()

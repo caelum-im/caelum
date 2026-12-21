@@ -13,6 +13,7 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
 | ![Verifying a device](docs/screenshots/verify-device.png) | ![Comparing emojis](docs/screenshots/phone-emojis.png) |
 | ![OMEMO fingerprints in an XMPP chat](docs/screenshots/omemo.png) | ![A new recovery key](docs/screenshots/recovery-key.png) |
 | ![A verified person's identity changed](docs/screenshots/identity-changed.png) | ![Comparing emojis with another person](docs/screenshots/phone-verify-person.png) |
+| ![A picture opened whole](docs/screenshots/picture-viewer.png) | ![Phone, a picture opened whole](docs/screenshots/phone-picture-viewer.png) |
 
 > **Status: early MVP.** Text chat and media work on both networks, with
 > end-to-end encryption: on Matrix with verification of devices and people
@@ -213,11 +214,17 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
   Known limitations).
 - Animated GIF, WebP, PNG (APNG) and AVIF pictures play inline while the
   window is active. The system’s reduced-motion setting keeps them still.
+- Tapping a picture shows it whole over the window, downloading the original
+  where the timeline had a thumbnail. It zooms with the wheel, a pinch, a
+  double tap or click, or the + and − keys. When zoomed in, it moves by
+  dragging. Swiping or the arrow keys step through the conversation's other
+  pictures. Pulling the picture up or down closes it, as do Back and Escape.
+  Its bar forwards it, saves it, or opens it in another app.
 - Audio messages play in the timeline, with a waveform to seek in.
   Voice messages are recorded from the microphone button that takes the
   Send button's place while nothing is typed; on Matrix they go as voice
   messages (MSC3245) with their waveform, on XMPP as an audio file. Tapping
-  an image or a video opens it in the system's viewer. Desktop plays and
+  a video opens it in the system's player. Desktop plays and
   records Ogg Opus itself; Android uses its own media player and recorder
   (Ogg Opus from Android 10, AAC before). In the browser, audio and videos
   open in a new tab, and voice messages cannot be recorded.
@@ -599,7 +606,9 @@ that expects a refusal there.
   bring the window forward, as the compositor decides.
 - **Media:** videos do not play inside Anemo but in another app, and
   only one audio message plays at a time, while its conversation is
-  open. Desktop plays Opus, Vorbis, MP3, AAC (in MP4), FLAC and WAV.
+  open. The picture viewer shows a picture at most 4096 pixels on its
+  longer side (2048 in the browser), so a larger photo loses detail when
+  zoomed in; opening it in another app shows all of it. Desktop plays Opus, Vorbis, MP3, AAC (in MP4), FLAC and WAV.
   Downloaded media is kept for 14 days. On Android, saved files go to
   Downloads (on Android 8 and 9, the app's own downloads folder), as there
   is no dialog to choose where.

@@ -811,10 +811,12 @@ pub fn image_request(key: &str) -> Option<MediaRequestParameters> {
 }
 
 /// How to download a sticker, or a thumbnail of it.
+/// How to download a sticker, or a thumbnail of it, and whether that is
+/// the whole file.
 pub fn sticker_request(
     sticker: &matrix_sdk_ui::timeline::Sticker,
     thumbnail: bool,
-) -> MediaRequestParameters {
+) -> (MediaRequestParameters, bool) {
     let content = sticker.content();
     let source = MediaSource::from(content.source.clone());
     let format = match (&source, thumbnail) {
@@ -823,13 +825,17 @@ pub fn sticker_request(
         }
         _ => MediaFormat::File,
     };
-    MediaRequestParameters { source, format }
+    let whole = matches!(format, MediaFormat::File);
+    (MediaRequestParameters { source, format }, whole)
 }
 
-/// How to download a media message's file, or a thumbnail of an image.
-/// Encrypted images have no server thumbnails, so without one from the
-/// sender the whole file is fetched.
-pub fn media_request(msgtype: &MessageType, thumbnail: bool) -> Option<MediaRequestParameters> {
+/// How to download a media message's file, or a thumbnail of an image,
+/// and whether that is the whole file. Encrypted images have no server
+/// thumbnails, so without one from the sender the whole file is fetched.
+pub fn media_request(
+    msgtype: &MessageType,
+    thumbnail: bool,
+) -> Option<(MediaRequestParameters, bool)> {
     let (source, sender_thumbnail, image) = match msgtype {
         MessageType::Image(i) => (
             &i.source,
@@ -856,20 +862,23 @@ pub fn media_request(msgtype: &MessageType, thumbnail: bool) -> Option<MediaRequ
     if !thumbnail
         || matches!(msgtype, MessageType::Image(i) if prefer_original(i.filename(), i.info.as_deref()))
     {
-        return Some(file(source.clone()));
+        return Some((file(source.clone()), true));
     }
     if let Some(sender_thumbnail) = sender_thumbnail {
-        return Some(file(sender_thumbnail));
+        return Some((file(sender_thumbnail), false));
     }
     if !image {
         return None;
     }
     Some(match source {
-        MediaSource::Plain(_) => MediaRequestParameters {
-            source: source.clone(),
-            format: thumbnail_format(Method::Scale, THUMBNAIL_SIZE),
-        },
-        MediaSource::Encrypted(_) => file(source.clone()),
+        MediaSource::Plain(_) => (
+            MediaRequestParameters {
+                source: source.clone(),
+                format: thumbnail_format(Method::Scale, THUMBNAIL_SIZE),
+            },
+            false,
+        ),
+        MediaSource::Encrypted(_) => (file(source.clone()), true),
     })
 }
 
@@ -934,7 +943,8 @@ mod tests {
                 "info":{"mimetype":mime, "size":size, "thumbnail_url":"mxc://example.org/thumb"}
             }))
             .unwrap();
-            let request = media_request(&msg, true).unwrap();
+            let (request, whole) = media_request(&msg, true).unwrap();
+            assert_eq!(whole, original);
             assert!(matches!(request.format, MediaFormat::File));
             assert_eq!(
                 match request.source {

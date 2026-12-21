@@ -7,7 +7,11 @@ Only `src/`, `Cargo.toml` and the licenses are copied. The workspace uses this
 copy through `[patch."https://github.com/itsbalamurali/gpui-mobile"]`, so it
 must stay at the rev the workspace pins (see the GPUI pins in `Cargo.toml`).
 
-The patch is in `AndroidWindow::init_window` (`src/android/window.rs`). When
+There are two patches.
+
+## Text fields after the app was in the background
+
+The first is in `AndroidWindow::init_window` (`src/android/window.rs`). When
 Android handed back a surface, for example after the file picker or after
 switching apps, `init_window` stored `active = true` without telling GPUI.
 The `Resume` that follows then called `set_active(true)`, saw nothing change
@@ -18,3 +22,28 @@ no text field could be used until the app restarted. `init_window` now calls
 `set_active(true)`, which tells GPUI.
 
 Drop this patch when upstream reports activation from `init_window`.
+
+## Two-finger pinches
+
+GPUI 0.3.0's touch recognizer follows one contact and ignores the rest, and
+it recognizes no pinch. On Android two fingers therefore only scrolled, so
+pictures in Anemo's viewer could not be pinched to zoom (desktop platforms
+send their own `PinchEvent`s). `src/pinch.rs` adds a `PinchTracker`, and the
+`on_touch` handler in `AndroidWindow::on_input` (`src/android/window.rs`)
+runs each raw contact through it before GPUI sees it:
+
+- One finger passes through unchanged.
+- When a second finger comes down, the first finger's GPUI contact is
+  cancelled (so it does not turn into a tap, long press or pan), and a
+  `PinchEvent` with phase `Started` is sent at the point between the fingers.
+- While both are down, their movement becomes `PinchEvent`s whose `delta` is
+  how much the distance between them grew (0.1 means 10% farther apart), at
+  the point between them.
+- When either finger lifts, the pinch ends (`Ended`). The other finger is
+  kept from GPUI until it lifts too, so the content does not jump into a pan;
+  putting a finger down again beside it starts a new pinch. A third finger
+  is ignored.
+
+The tracker's unit tests are in `src/pinch.rs`. This crate is not a
+workspace member, so `cargo test -p gpui-mobile` does not run them. Drop this
+patch when GPUI's recognizer sends pinches for touch.

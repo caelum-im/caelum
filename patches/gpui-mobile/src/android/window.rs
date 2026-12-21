@@ -1673,6 +1673,8 @@ impl PlatformWindow for AndroidPlatformWindow {
             };
             let mut active_touches = HashMap::new();
             let mut fling_guard = crate::fling_guard::FlingGuard::new();
+            // Anemo: two fingers pinch, see `crate::pinch`.
+            let mut pinch = crate::pinch::PinchTracker::new();
             self.window.on_touch(move |touch| {
                 let phase = match touch.action {
                     0 => gpui::TouchPhase::Started,
@@ -1681,6 +1683,38 @@ impl PlatformWindow for AndroidPlatformWindow {
                     3 => gpui::TouchPhase::Cancelled,
                     _ => return,
                 };
+                let Some(window) = window.upgrade() else {
+                    return;
+                };
+                let scale = window.scale_factor();
+                let position = gpui::point(gpui::px(touch.x / scale), gpui::px(touch.y / scale));
+                match pinch.touch(touch.id, phase, position) {
+                    crate::pinch::Step::Pass => {}
+                    crate::pinch::Step::Swallow => return,
+                    crate::pinch::Step::Start { cancel, event } => {
+                        let mut cb = cb.lock();
+                        if let Some((pointer, position)) = cancel {
+                            if let Some(id) = active_touches.remove(&pointer) {
+                                let cancelled = gpui::TouchEvent {
+                                    id,
+                                    phase: gpui::TouchPhase::Cancelled,
+                                    position,
+                                    predicted_position: None,
+                                    force: None,
+                                };
+                                fling_guard.relay(cancelled, &mut next_touch_id, |event| {
+                                    cb(gpui::PlatformInput::Touch(event));
+                                });
+                            }
+                        }
+                        cb(gpui::PlatformInput::Pinch(event));
+                        return;
+                    }
+                    crate::pinch::Step::Pinch(event) => {
+                        cb.lock()(gpui::PlatformInput::Pinch(event));
+                        return;
+                    }
+                }
                 let id = if phase == gpui::TouchPhase::Started {
                     // Android pointer IDs are reused after release.
                     let id = next_touch_id();
@@ -1692,14 +1726,10 @@ impl PlatformWindow for AndroidPlatformWindow {
                     };
                     id
                 };
-                let Some(window) = window.upgrade() else {
-                    return;
-                };
-                let scale = window.scale_factor();
                 let event = gpui::TouchEvent {
                     id,
                     phase,
-                    position: gpui::point(gpui::px(touch.x / scale), gpui::px(touch.y / scale)),
+                    position,
                     predicted_position: None,
                     force: None,
                 };

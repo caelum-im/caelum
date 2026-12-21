@@ -1739,6 +1739,7 @@ impl Session {
                     conversation,
                     message_id,
                     thumbnail,
+                    whole: false,
                     result: Err(
                         "Not loaded automatically from someone outside your contacts".to_owned(),
                     ),
@@ -1759,10 +1760,12 @@ impl Session {
                     media::download(&http, &url, thumbnail.then_some(PREVIEW_LIMIT)).await
                 }
             };
+            // XMPP files have no thumbnails: a preview is the whole file.
             events.send(BackendEvent::Media {
                 conversation,
                 message_id,
                 thumbnail,
+                whole: true,
                 result: result.map(Arc::new).map_err(|e| format!("{e:#}")),
             });
         });

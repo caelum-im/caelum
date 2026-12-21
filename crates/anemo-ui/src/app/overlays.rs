@@ -890,6 +890,10 @@ impl AnemoApp {
             cx.notify();
             return;
         }
+        if self.viewing() {
+            self.close_viewer(cx);
+            return;
+        }
         let bare_chat = {
             let chat = self.chat.read(cx);
             chat.active_conversation.is_some()

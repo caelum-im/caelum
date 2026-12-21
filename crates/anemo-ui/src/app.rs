@@ -80,6 +80,7 @@ pub fn bind_keys(cx: &mut gpui::App) {
         KeyBinding::new("ctrl-0", zoom::ResetZoom, None),
         KeyBinding::new("cmd-0", zoom::ResetZoom, None),
     ]);
+    viewer::bind_keys(cx);
 }
 
 /// Which floating menu is open.
@@ -178,9 +179,12 @@ mod rooms;
 mod search;
 mod sidebar;
 mod spaces;
+mod viewer;
 
 /// The visible layer that owns the next system Back action.
 enum BackTarget {
+    /// The picture shown over the window.
+    Viewer,
     Security,
     Settings,
     Report,
@@ -254,6 +258,8 @@ pub struct AnemoApp {
     /// Audio playing, attachments downloading to play or open, and the
     /// voice message being recorded.
     media: media::MediaState,
+    /// The picture shown over the window, or fading away.
+    viewer: Option<viewer::Viewer>,
     /// The open conversation's encryption panel is showing.
     show_security: bool,
     /// The open conversation's notification settings are showing.
@@ -784,6 +790,7 @@ impl AnemoApp {
             mentions: Vec::new(),
             downloads: HashMap::new(),
             media: Default::default(),
+            viewer: None,
             pushing: HashSet::new(),
             show_security: false,
             show_notify: false,
@@ -965,6 +972,15 @@ impl AnemoApp {
         self.open_message_menu(id.to_owned(), at, cx);
     }
 
+    /// Shows the picture of the shown message `id` over the window, as if
+    /// it were tapped.
+    #[cfg(feature = "demo")]
+    pub fn demo_view(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(message) = self.shown.iter().find(|m| m.id == id).cloned() {
+            self.view_image(&message, window, cx);
+        }
+    }
+
     /// Opens the conversation switcher.
     #[cfg(feature = "demo")]
     pub fn demo_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1075,7 +1091,9 @@ impl AnemoApp {
     fn back_target(&self, cx: &gpui::App) -> Option<BackTarget> {
         let chat = self.chat.read(cx);
         let signed_in = chat.signed_in().next().is_some();
-        if signed_in && self.security.read(cx).dialog_account(chat).is_some() {
+        if self.viewing() {
+            Some(BackTarget::Viewer)
+        } else if signed_in && self.security.read(cx).dialog_account(chat).is_some() {
             Some(BackTarget::Security)
         } else if signed_in && self.settings.read(cx).is_open() {
             Some(BackTarget::Settings)
@@ -1106,6 +1124,7 @@ impl AnemoApp {
         };
         window.blur(cx);
         match target {
+            BackTarget::Viewer => self.close_viewer(cx),
             BackTarget::Security => self.security.update(cx, |panel, cx| panel.back(cx)),
             BackTarget::Settings => self.settings.update(cx, |panel, cx| panel.back(cx)),
             BackTarget::Report => self.rooms.report = None,
@@ -4682,8 +4701,8 @@ impl AnemoApp {
                     .cursor_pointer()
                     .on_click({
                         let message = message.clone();
-                        cx.listener(move |this, _, _, cx| {
-                            this.open_media(&message, cx);
+                        cx.listener(move |this, _, window, cx| {
+                            this.view_image(&message, window, cx);
                             cx.stop_propagation();
                         })
                     })
@@ -5472,6 +5491,7 @@ impl Render for AnemoApp {
         );
         let switcher =
             switcher_shown.and_then(|shown| self.render_switcher(&palette, shown, window, cx));
+        let viewer = self.render_viewer(&palette, narrow, window, cx);
         let ui_font = gpui_base::Theme::global(cx).tokens.typography.sans.clone();
         div()
             .id("anemo")
@@ -5525,6 +5545,7 @@ impl Render for AnemoApp {
                     .child(self.settings.clone())
                     .children(self.render_report_dialog(&palette, window, cx))
             })
+            .children(viewer)
             .children(menu)
             .children(switcher)
             .children(self.render_error(&palette, insets, cx))
@@ -6177,6 +6198,323 @@ mod tests {
             .map(|s| String::from_utf8_lossy(s).to_string())
             .collect::<Vec<_>>();
         assert_eq!(seen, vec!["first", "second"]);
+    }
+
+    fn png(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        image::RgbaImage::from_pixel(width, height, image::Rgba([40, 120, 200, 255]))
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        bytes
+    }
+
+    fn saves(rx: &async_channel::Receiver<BackendCommand>) -> Vec<std::path::PathBuf> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|cmd| match cmd {
+                BackendCommand::SaveMedia { path, .. } => Some(path),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[gpui::test]
+    fn a_viewed_picture_downloads_once_and_back_closes_it(cx: &mut TestAppContext) {
+        let (mut cx, app, chat, rx, _dir, id) = chat_fixture(cx);
+        let m = photo();
+        chat.update(&mut cx, |chat, cx| {
+            chat.apply_test_event(
+                id.clone(),
+                BackendEvent::TimelineReset {
+                    conversation: ConversationId("!a:example.org".into()),
+                    messages: vec![m.clone()],
+                },
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        while rx.try_recv().is_ok() {}
+        // Two quick taps share one download.
+        app.update_in(&mut cx, |app, window, cx| {
+            app.view_image(&m, window, cx);
+            app.view_image(&m, window, cx);
+        });
+        let saved = saves(&rx);
+        assert_eq!(saved.len(), 1, "{saved:?}");
+        assert!(app.read_with(&cx, |app, _| app.viewing()));
+        assert_eq!(app.read_with(&cx, |app, _| app.viewed_pixels()), None);
+        std::fs::write(&saved[0], png(6, 4)).unwrap();
+        chat.update(&mut cx, |chat, cx| {
+            chat.apply_test_event(id.clone(), BackendEvent::Saved(saved[0].clone()), cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            app.read_with(&cx, |app, _| app.viewed_pixels()),
+            Some((6, 4))
+        );
+        // Viewed again, it comes from the cache.
+        app.update_in(&mut cx, |app, window, cx| app.view_image(&m, window, cx));
+        cx.run_until_parked();
+        assert_eq!(saves(&rx), Vec::<std::path::PathBuf>::new());
+        assert_eq!(
+            app.read_with(&cx, |app, _| app.viewed_pixels()),
+            Some((6, 4))
+        );
+        app.update_in(&mut cx, |app, window, cx| app.system_back(window, cx));
+        assert!(!app.read_with(&cx, |app, _| app.viewing()));
+    }
+
+    #[gpui::test]
+    fn a_whole_preview_is_viewed_without_downloading(cx: &mut TestAppContext) {
+        let (mut cx, app, chat, rx, _dir, id) = chat_fixture(cx);
+        let m = photo();
+        let conversation = ConversationId("!a:example.org".into());
+        chat.update(&mut cx, |chat, cx| {
+            chat.apply_test_event(
+                id.clone(),
+                BackendEvent::TimelineReset {
+                    conversation: conversation.clone(),
+                    messages: vec![m.clone()],
+                },
+                cx,
+            );
+            chat.load_media(m.id.clone());
+            // As XMPP sends every preview.
+            chat.apply_test_event(
+                id.clone(),
+                BackendEvent::Media {
+                    conversation,
+                    message_id: m.id.clone(),
+                    thumbnail: true,
+                    whole: true,
+                    result: Ok(std::sync::Arc::new(png(5, 3))),
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        while rx.try_recv().is_ok() {}
+        app.update_in(&mut cx, |app, window, cx| app.view_image(&m, window, cx));
+        cx.run_until_parked();
+        assert_eq!(saves(&rx), Vec::<std::path::PathBuf>::new());
+        assert_eq!(
+            app.read_with(&cx, |app, _| app.viewed_pixels()),
+            Some((5, 3))
+        );
+    }
+
+    fn draw(cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
+
+    /// The viewer open on the first of two pictures, 1200 × 900, whose
+    /// previews are whole.
+    fn viewing_two_pictures(
+        cx: &mut TestAppContext,
+    ) -> (
+        VisualTestContext,
+        Entity<AnemoApp>,
+        Vec<Message>,
+        tempfile::TempDir,
+    ) {
+        cx.update(bind_keys);
+        let (mut cx, app, chat, _rx, dir, id) = chat_fixture(cx);
+        let conversation = ConversationId("!a:example.org".into());
+        let pictures: Vec<Message> = ["p1", "p2"]
+            .into_iter()
+            .map(|name| {
+                let mut m = photo();
+                m.id = name.into();
+                m
+            })
+            .collect();
+        chat.update(&mut cx, |chat, cx| {
+            chat.apply_test_event(
+                id.clone(),
+                BackendEvent::TimelineReset {
+                    conversation: conversation.clone(),
+                    messages: pictures.clone(),
+                },
+                cx,
+            );
+            for m in &pictures {
+                chat.load_media(m.id.clone());
+                chat.apply_test_event(
+                    id.clone(),
+                    BackendEvent::Media {
+                        conversation: conversation.clone(),
+                        message_id: m.id.clone(),
+                        thumbnail: true,
+                        whole: true,
+                        result: Ok(std::sync::Arc::new(png(1200, 900))),
+                    },
+                    cx,
+                );
+            }
+        });
+        draw(&mut cx);
+        app.update_in(&mut cx, |app, window, cx| {
+            app.view_image(&pictures[0], window, cx)
+        });
+        draw(&mut cx);
+        (cx, app, pictures, dir)
+    }
+
+    #[gpui::test]
+    fn the_viewer_answers_keys_the_wheel_pinches_drags_and_clicks(cx: &mut TestAppContext) {
+        use gpui::{
+            Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, PinchEvent, ScrollDelta,
+            ScrollEvent, TouchPhase, point, px,
+        };
+        let (mut cx, app, pictures, _dir) = viewing_two_pictures(cx);
+        let state = |cx: &mut VisualTestContext| {
+            app.read_with(cx, |app, _| app.viewer_state())
+                .expect("viewing")
+        };
+        let zoom = |cx: &mut VisualTestContext| state(cx).1;
+        let middle = app.update_in(&mut cx, |app, window, cx| app.viewer_middle(window, cx));
+
+        cx.simulate_keystrokes("=");
+        draw(&mut cx);
+        assert!((zoom(&mut cx) - 1.5).abs() < 1e-4, "{:?}", state(&mut cx));
+        cx.simulate_keystrokes("0");
+        draw(&mut cx);
+        assert_eq!(zoom(&mut cx), 1.);
+
+        cx.simulate_event(ScrollEvent {
+            position: middle,
+            delta: ScrollDelta::Lines(point(0., 1.)),
+            ..Default::default()
+        });
+        draw(&mut cx);
+        assert_ne!(zoom(&mut cx), 1., "the wheel zooms");
+        cx.simulate_keystrokes("0");
+        draw(&mut cx);
+
+        for (delta, phase) in [
+            (0., TouchPhase::Started),
+            (0.5, TouchPhase::Moved),
+            (0., TouchPhase::Ended),
+        ] {
+            cx.simulate_event(PinchEvent {
+                position: middle,
+                delta,
+                modifiers: Modifiers::default(),
+                phase,
+            });
+        }
+        draw(&mut cx);
+        assert!((zoom(&mut cx) - 1.5).abs() < 1e-4, "{:?}", state(&mut cx));
+
+        // The test window is 1920 wide at scale 2: zoomed in all the way,
+        // two of its pixels to one of the picture's, it is 2400 wide.
+        cx.simulate_keystrokes("0 = =");
+        draw(&mut cx);
+        assert_eq!(state(&mut cx).2, (0., 0.));
+        let to = middle + point(px(-100.), px(-50.));
+        cx.simulate_mouse_down(middle, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+        draw(&mut cx);
+        assert_eq!(state(&mut cx).2, (-100., -50.));
+
+        // A double click shows the whole picture again.
+        for click_count in [1, 2] {
+            cx.simulate_event(MouseDownEvent {
+                position: middle,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+                click_count,
+                first_mouse: false,
+            });
+            cx.simulate_event(MouseUpEvent {
+                position: middle,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+                click_count,
+            });
+        }
+        draw(&mut cx);
+        assert_eq!((zoom(&mut cx), state(&mut cx).2), (1., (0., 0.)));
+
+        cx.simulate_keystrokes("right");
+        draw(&mut cx);
+        assert_eq!(state(&mut cx).0, "p2");
+        cx.simulate_keystrokes("right");
+        draw(&mut cx);
+        assert_eq!(state(&mut cx).0, "p2", "nothing after the last");
+        cx.simulate_keystrokes("left");
+        draw(&mut cx);
+        assert_eq!(state(&mut cx).0, "p1");
+
+        // A click on the picture leaves it; one beside it closes.
+        cx.simulate_click(middle, Modifiers::default());
+        draw(&mut cx);
+        assert!(app.read_with(&cx, |app, _| app.viewing()));
+        cx.simulate_click(middle - point(px(700.), px(0.)), Modifiers::default());
+        draw(&mut cx);
+        assert!(!app.read_with(&cx, |app, _| app.viewing()));
+
+        app.update_in(&mut cx, |app, window, cx| {
+            app.view_image(&pictures[1], window, cx)
+        });
+        draw(&mut cx);
+        cx.simulate_keystrokes("escape");
+        draw(&mut cx);
+        assert!(!app.read_with(&cx, |app, _| app.viewing()));
+    }
+
+    #[gpui::test]
+    fn the_viewer_follows_a_finger(cx: &mut TestAppContext) {
+        use gpui::{Pixels, Point, TouchDragEvent, TouchPhase, point, px};
+        let (mut cx, app, _pictures, _dir) = viewing_two_pictures(cx);
+        let state = |cx: &mut VisualTestContext| app.read_with(cx, |app, _| app.viewer_state());
+        let middle = app.update_in(&mut cx, |app, window, cx| app.viewer_middle(window, cx));
+        // A finger from `from` moved by `by`, in four steps, then lifted.
+        let slide = |cx: &mut VisualTestContext, from: Point<Pixels>, by: Point<Pixels>| {
+            let event = |phase, position| TouchDragEvent {
+                phase,
+                start_position: from,
+                position,
+            };
+            cx.simulate_event(event(TouchPhase::Started, from));
+            for step in 1..=4 {
+                cx.simulate_event(event(TouchPhase::Moved, from + by * (step as f32 / 4.)));
+            }
+            cx.simulate_event(event(TouchPhase::Ended, from + by));
+            draw(cx);
+        };
+
+        // Past a fifth of the width, a swipe steps; at the end, nothing.
+        slide(&mut cx, middle, point(px(-600.), px(0.)));
+        assert_eq!(state(&mut cx).unwrap().0, "p2");
+        slide(&mut cx, middle, point(px(-600.), px(0.)));
+        assert_eq!(state(&mut cx).unwrap().0, "p2");
+        slide(&mut cx, middle, point(px(200.), px(0.)));
+        assert_eq!(state(&mut cx).unwrap().0, "p2", "too short to step");
+        slide(&mut cx, middle, point(px(600.), px(0.)));
+        assert_eq!(state(&mut cx).unwrap(), ("p1".into(), 1., (0., 0.)));
+
+        // A double tap zooms in; then the finger moves the picture.
+        slide(&mut cx, middle, Point::default());
+        slide(&mut cx, middle, Point::default());
+        assert_eq!(state(&mut cx).unwrap().1, 2.);
+        slide(&mut cx, middle, point(px(-100.), px(-50.)));
+        assert_eq!(state(&mut cx).unwrap().2, (-100., -50.));
+        slide(&mut cx, middle, Point::default());
+        slide(&mut cx, middle, Point::default());
+        assert_eq!(state(&mut cx).unwrap().1, 1.);
+
+        // Pulled a little, it stays; pulled further, it goes.
+        slide(&mut cx, middle, point(px(0.), px(60.)));
+        assert!(state(&mut cx).is_some());
+        slide(&mut cx, middle, point(px(0.), px(200.)));
+        assert_eq!(state(&mut cx), None);
     }
 
     #[gpui::test]

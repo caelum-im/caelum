@@ -296,6 +296,8 @@ pub enum Preview {
         image: Picture,
         /// Width and height in pixels.
         size: (u32, u32),
+        /// The picture is the attachment's whole file, not a thumbnail.
+        whole: bool,
     },
     Failed(String),
 }
@@ -324,7 +326,11 @@ impl Preview {
             | ImageType::Heif(imagesize::Compression::Av1) => Picture::new(kind, bytes),
             _ => return Preview::Failed("This image format cannot be shown".into()),
         };
-        Preview::Ready { image, size }
+        Preview::Ready {
+            image,
+            size,
+            whole: false,
+        }
     }
 }
 
@@ -1351,7 +1357,15 @@ impl ChatState {
             return;
         };
         for (id, preview) in &mut self.previews {
-            *preview = Preview::decode(Arc::new(image.to_vec()));
+            // The sample is all there is of the demo's pictures.
+            *preview = match Preview::decode(Arc::new(image.to_vec())) {
+                Preview::Ready { image, size, .. } => Preview::Ready {
+                    image,
+                    size,
+                    whole: true,
+                },
+                other => other,
+            };
             cx.emit(ChatEvent::PreviewChanged(
                 account.clone(),
                 conversation.clone(),
@@ -2388,6 +2402,7 @@ impl ChatState {
             BackendEvent::Media {
                 conversation,
                 message_id,
+                whole,
                 result,
                 ..
             } => {
@@ -2396,8 +2411,11 @@ impl ChatState {
                     self.downloads.remove(&message_id);
                 }
                 if open && self.previews.contains_key(&message_id) {
-                    let preview = match result {
-                        Ok(bytes) => Preview::decode(bytes),
+                    let preview = match result.map(Preview::decode) {
+                        Ok(Preview::Ready { image, size, .. }) => {
+                            Preview::Ready { image, size, whole }
+                        }
+                        Ok(preview) => preview,
                         Err(reason) => Preview::Failed(reason),
                     };
                     self.previews.insert(message_id.clone(), preview);

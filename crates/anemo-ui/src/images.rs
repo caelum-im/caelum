@@ -30,6 +30,11 @@ impl Picture {
         }
     }
 
+    /// The kind of picture and its encoded bytes.
+    pub fn data(&self) -> (ImageType, Arc<Vec<u8>>) {
+        (self.kind, self.bytes.clone())
+    }
+
     pub fn cover(self, width: f32, height: f32) -> gpui::Img {
         gpui::img(self.source(width, height))
             .w(px(width))

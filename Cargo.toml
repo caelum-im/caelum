@@ -120,5 +120,6 @@ gpui_renderer_wgpu = { path = "patches/gpui_renderer_wgpu" }
 matrix-sdk-common = { path = "patches/matrix-sdk-common" }
 
 [patch."https://github.com/itsbalamurali/gpui-mobile"]
-# Text fields dead after the app was in the background: see patches/gpui-mobile/README.anemo.md.
+# Text fields dead after the app was in the background, and two-finger pinches:
+# see patches/gpui-mobile/README.anemo.md.
 gpui-mobile = { path = "patches/gpui-mobile" }

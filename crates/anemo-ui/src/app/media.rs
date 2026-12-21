@@ -1,5 +1,6 @@
-//! Playing audio attachments in their bubbles, opening images and videos
-//! in another app, and recording voice messages.
+//! Playing audio attachments in their bubbles, downloading pictures to view
+//! them whole, opening images and videos in another app, and recording
+//! voice messages.
 //!
 //! An attachment is downloaded once into the media cache, under a name
 //! made from its message and an extension from its MIME type. The sender
@@ -48,7 +49,7 @@ pub(super) struct MediaState {
     recording: Option<Recording>,
     /// Attachments downloading: the partial file, the file it becomes, and
     /// what then.
-    fetching: HashMap<PathBuf, (PathBuf, Then)>,
+    fetching: HashMap<PathBuf, (PathBuf, Vec<Then>)>,
     ticker: Option<Task<()>>,
 }
 
@@ -60,11 +61,11 @@ impl MediaState {
 
 /// A message in a conversation of an account.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct MediaKey {
-    account: AccountId,
-    conversation: ConversationId,
-    message_id: String,
-    event_id: Option<String>,
+pub(super) struct MediaKey {
+    pub(super) account: AccountId,
+    pub(super) conversation: ConversationId,
+    pub(super) message_id: String,
+    pub(super) event_id: Option<String>,
 }
 
 struct Playing {
@@ -82,9 +83,13 @@ struct Recording {
     levels: Vec<f32>,
 }
 
-enum Then {
+/// What a download is for.
+#[derive(PartialEq)]
+pub(super) enum Then {
     Play(MediaKey),
     Open(String),
+    /// Showing the picture whole, in the viewer.
+    View(MediaKey),
 }
 
 /// The MIME type of an attachment another app may open: an image, video
@@ -151,7 +156,7 @@ fn bars(waveform: &[u16], bars: usize) -> Vec<f32> {
 
 impl AnemoApp {
     /// The open conversation's message `message_id`.
-    fn media_key(&self, message: &Message, cx: &Context<Self>) -> Option<MediaKey> {
+    pub(super) fn media_key(&self, message: &Message, cx: &Context<Self>) -> Option<MediaKey> {
         let chat = self.chat.read(cx);
         Some(MediaKey {
             account: chat.active_account.clone()?,
@@ -163,7 +168,7 @@ impl AnemoApp {
 
     /// Where an attachment is cached: a name from its message, with the
     /// extension of its type.
-    fn media_path(&self, key: &MediaKey, mime: &str, cx: &Context<Self>) -> PathBuf {
+    pub(super) fn media_path(&self, key: &MediaKey, mime: &str, cx: &Context<Self>) -> PathBuf {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         // Matrix timeline item IDs are reused across threads and reopenings.
         // Only an event ID can identify a remote Matrix file across sessions.
@@ -294,7 +299,10 @@ impl AnemoApp {
     }
 
     /// The open conversation, with its account.
-    fn shown_conversation(&self, cx: &Context<Self>) -> Option<(AccountId, ConversationId)> {
+    pub(super) fn shown_conversation(
+        &self,
+        cx: &Context<Self>,
+    ) -> Option<(AccountId, ConversationId)> {
         let chat = self.chat.read(cx);
         Some((
             chat.active_account.clone()?,
@@ -315,7 +323,7 @@ impl AnemoApp {
             return;
         };
         let path = self.media_path(&key, &mime, cx);
-        if anemo_core::fs::is_file(&path) {
+        if anemo_core::fs::is_file(&path) || self.cache_whole_preview(&message.id, &path, cx) {
             self.open_path(&path, &mime, cx);
         } else {
             self.chat.update(cx, |chat, cx| {
@@ -323,6 +331,26 @@ impl AnemoApp {
             });
             self.fetch(&key, path, Then::Open(mime), cx);
         }
+    }
+
+    /// Puts a picture the timeline has whole into the media cache at
+    /// `path`, rather than downloading it again. Says whether it did.
+    fn cache_whole_preview(&self, message_id: &str, path: &Path, cx: &Context<Self>) -> bool {
+        let Some(crate::state::Preview::Ready {
+            image, whole: true, ..
+        }) = self.chat.read(cx).preview(message_id)
+        else {
+            return false;
+        };
+        let (_, bytes) = image.data();
+        let written = path
+            .parent()
+            .map_or(Ok(()), anemo_core::fs::create_dir_all)
+            .and_then(|()| anemo_core::fs::write_atomic(path, &bytes));
+        if let Err(e) = &written {
+            log::warn!("media cache: {e}");
+        }
+        written.is_ok()
     }
 
     fn open_path(&mut self, path: &Path, mime: &str, cx: &mut Context<Self>) {
@@ -341,12 +369,21 @@ impl AnemoApp {
 
     /// Downloads the attachment of `key`'s message to `path`, through a
     /// partial file, then does `then`.
-    fn fetch(&mut self, key: &MediaKey, path: PathBuf, then: Then, cx: &mut Context<Self>) {
+    pub(super) fn fetch(
+        &mut self,
+        key: &MediaKey,
+        path: PathBuf,
+        then: Then,
+        cx: &mut Context<Self>,
+    ) {
         let mut partial = path.clone().into_os_string();
         partial.push(".part");
         let partial = PathBuf::from(partial);
-        if self.media.fetching.contains_key(&partial) {
+        if let Some((_, waiting)) = self.media.fetching.get_mut(&partial) {
             // Already on its way.
+            if !waiting.contains(&then) {
+                waiting.push(then);
+            }
             return;
         }
         if let Some(dir) = path.parent()
@@ -358,7 +395,9 @@ impl AnemoApp {
             });
             return;
         }
-        self.media.fetching.insert(partial.clone(), (path, then));
+        self.media
+            .fetching
+            .insert(partial.clone(), (path, vec![then]));
         let id = key.message_id.clone();
         self.chat.update(cx, |chat, _| chat.save_media(id, partial));
     }
@@ -366,7 +405,7 @@ impl AnemoApp {
     /// A file is saved: if it was an attachment downloading here, finishes
     /// what it was for and says so.
     pub(super) fn media_saved(&mut self, partial: &Path, cx: &mut Context<Self>) -> bool {
-        let Some((path, then)) = self.media.fetching.remove(partial) else {
+        let Some((path, waiting)) = self.media.fetching.remove(partial) else {
             return false;
         };
         if let Err(e) = anemo_core::fs::rename(partial, &path) {
@@ -374,27 +413,43 @@ impl AnemoApp {
                 chat.error = Some(format!("Could not download it: {e}"));
                 cx.notify();
             });
+            for then in waiting {
+                self.download_failed(then, cx);
+            }
             return true;
         }
-        match then {
-            // Unless another started meanwhile.
-            Then::Play(key) => {
-                if self.media.playing.as_ref().is_some_and(|p| p.key == key) {
-                    self.start_playback(&path, cx);
+        for then in waiting {
+            match then {
+                // Unless another started meanwhile.
+                Then::Play(key) => {
+                    if self.media.playing.as_ref().is_some_and(|p| p.key == key) {
+                        self.start_playback(&path, cx);
+                    }
                 }
+                Then::Open(mime) => self.open_path(&path, &mime, cx),
+                Then::View(key) => self.viewed_saved(&key, &path, cx),
             }
-            Then::Open(mime) => self.open_path(&path, &mime, cx),
         }
         true
     }
 
     /// A download failed: stops waiting for it.
     pub(super) fn media_save_failed(&mut self, partial: &Path, cx: &mut Context<Self>) {
-        if let Some((_, Then::Play(key))) = self.media.fetching.remove(partial)
-            && self.media.playing.as_ref().is_some_and(|p| p.key == key)
-        {
-            self.media.playing = None;
-            cx.notify();
+        if let Some((_, waiting)) = self.media.fetching.remove(partial) {
+            for then in waiting {
+                self.download_failed(then, cx);
+            }
+        }
+    }
+
+    fn download_failed(&mut self, then: Then, cx: &mut Context<Self>) {
+        match then {
+            Then::Play(key) if self.media.playing.as_ref().is_some_and(|p| p.key == key) => {
+                self.media.playing = None;
+                cx.notify();
+            }
+            Then::View(key) => self.viewed_failed(&key, cx),
+            Then::Play(_) | Then::Open(_) => {}
         }
     }
 
