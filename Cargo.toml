@@ -116,3 +116,5 @@ ndk-context = { path = "patches/ndk-context" }
 tokio-xmpp = { path = "patches/tokio-xmpp" }
 # Emoji fonts as font fallbacks: see patches/gpui_renderer_wgpu/README.anemo.md.
 gpui_renderer_wgpu = { path = "patches/gpui_renderer_wgpu" }
+# "The chunk is not found" panics: see patches/matrix-sdk-common/README.anemo.md.
+matrix-sdk-common = { path = "patches/matrix-sdk-common" }
