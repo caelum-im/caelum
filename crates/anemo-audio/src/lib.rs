@@ -4,6 +4,7 @@
 //! own media APIs instead.
 
 mod opus_ogg;
+pub mod track;
 
 use std::cell::RefCell;
 use std::fs::File;
@@ -15,7 +16,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow};
-use rodio::Source as _;
+pub use rodio::Source;
 
 pub use opus_ogg::{Decoded, OpusWriter, decode};
 
@@ -50,26 +51,102 @@ struct Output {
     duration: Option<Duration>,
 }
 
+impl Output {
+    /// The sound device in `slot`, opened if it was not yet.
+    fn open(slot: &mut Option<Self>) -> Result<&mut Self> {
+        if let Some(output) = slot {
+            return Ok(output);
+        }
+        let sink = rodio::DeviceSinkBuilder::open_default_sink()
+            .map_err(|e| anyhow!("cannot open the sound device: {e}"))?;
+        Ok(slot.insert(Self {
+            sink,
+            player: None,
+            duration: None,
+        }))
+    }
+}
+
+/// The sound track of a video, playing next to whatever else does. It stops
+/// when this goes.
+pub struct Playing(rodio::Player);
+
+impl Playing {
+    pub fn pause(&self) {
+        self.0.pause();
+    }
+
+    pub fn resume(&self) {
+        self.0.play();
+    }
+
+    pub fn seek(&self, to: Duration) -> Result<()> {
+        self.0.try_seek(to).map_err(|e| anyhow!("cannot seek: {e}"))
+    }
+
+    /// How loud it plays, from 0 to 1.
+    pub fn set_volume(&self, volume: f32) {
+        self.0.set_volume(volume);
+    }
+
+    pub fn position(&self) -> Duration {
+        self.0.get_pos()
+    }
+}
+
+/// A track followed by silence without end, so that it can seek back after
+/// its end, and tells the time to pictures that go on for longer.
+struct Endless(track::Track);
+
+impl Iterator for Endless {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<f32> {
+        Some(self.0.next().unwrap_or(0.))
+    }
+}
+
+impl rodio::Source for Endless {
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+
+    fn channels(&self) -> rodio::ChannelCount {
+        self.0.channels()
+    }
+
+    fn sample_rate(&self) -> rodio::SampleRate {
+        self.0.sample_rate()
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        None
+    }
+
+    fn try_seek(&mut self, to: Duration) -> Result<(), rodio::source::SeekError> {
+        self.0.try_seek(to)
+    }
+}
+
 impl Audio {
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Gets a sound track ready to play, paused.
+    pub fn load(&self, track: track::Track) -> Result<Playing> {
+        let mut output = self.output.borrow_mut();
+        let output = Output::open(&mut output)?;
+        let player = rodio::Player::connect_new(output.sink.mixer());
+        player.pause();
+        player.append(Endless(track));
+        Ok(Playing(player))
+    }
+
     /// Plays the file from its start, stopping what played before.
     pub fn play(&self, path: &Path) -> Result<()> {
         let mut output = self.output.borrow_mut();
-        if output.is_none() {
-            let sink = rodio::DeviceSinkBuilder::open_default_sink()
-                .map_err(|e| anyhow!("cannot open the sound device: {e}"))?;
-            *output = Some(Output {
-                sink,
-                player: None,
-                duration: None,
-            });
-        }
-        let Some(output) = output.as_mut() else {
-            return Ok(());
-        };
+        let output = Output::open(&mut output)?;
         if let Some(player) = output.player.take() {
             player.stop();
         }

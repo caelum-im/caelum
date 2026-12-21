@@ -218,16 +218,21 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
   where the timeline had a thumbnail. It zooms with the wheel, a pinch, a
   double tap or click, or the + and − keys. When zoomed in, it moves by
   dragging. Swiping or the arrow keys step through the conversation's other
-  pictures. Pulling the picture up or down closes it, as do Back and Escape.
-  Its bar forwards it, saves it, or opens it in another app.
+  pictures and videos. Pulling the picture up or down closes it, as do Back
+  and Escape. Its bar forwards it, saves it, or opens it in another app.
 - Audio messages play in the timeline, with a waveform to seek in.
   Voice messages are recorded from the microphone button that takes the
   Send button's place while nothing is typed; on Matrix they go as voice
-  messages (MSC3245) with their waveform, on XMPP as an audio file. Tapping
-  a video opens it in the system's player. Desktop plays and
-  records Ogg Opus itself; Android uses its own media player and recorder
-  (Ogg Opus from Android 10, AAC before). In the browser, audio and videos
-  open in a new tab, and voice messages cannot be recorded.
+  messages (MSC3245) with their waveform, on XMPP as an audio file.
+  Desktop plays and records Ogg Opus itself; Android uses its own media
+  player and recorder (Ogg Opus from Android 10, AAC before). In the
+  browser, audio opens in a new tab, and voice messages cannot be recorded.
+- Tapping a video plays it over the window, in the same viewer as pictures.
+  A tap, Space or K pauses it, M mutes it, and a slider seeks. Desktop
+  decodes videos in Rust, with no codecs to install: H.264, HEVC, VP8 and
+  VP9 in MP4, MOV, WebM and Matroska files. Android and the browser use
+  their own players. A video that cannot be played can be opened in another
+  app from there.
 - Adaptive layout: three panes on wide windows, a stacked list/chat view on
   phones and narrow windows. Light and dark follow the system.
 
@@ -454,6 +459,7 @@ crates/
   anemo-core/     protocol-neutral model, backend bridge, storage and secrets
   anemo-matrix/   Matrix backend (matrix-sdk + matrix-sdk-ui)
   anemo-xmpp/     XMPP backend (tokio-xmpp + xmpp-parsers)
+  anemo-video/    video decoding and playback for the desktop
   anemo-ui/       GPUI views and app state; `--features demo` adds sample data
   anemo-desktop/  the `anemo` binary for Linux, macOS and Windows
   anemo-android/  the Android cdylib (android_main)
@@ -604,11 +610,13 @@ that expects a refusal there.
   is opened again, and Doze may delay messages. Windows notifications are
   silent. On Wayland, clicking a notification may not
   bring the window forward, as the compositor decides.
-- **Media:** videos do not play inside Anemo but in another app, and
-  only one audio message plays at a time, while its conversation is
-  open. The picture viewer shows a picture at most 4096 pixels on its
-  longer side (2048 in the browser), so a larger photo loses detail when
-  zoomed in; opening it in another app shows all of it. Desktop plays Opus, Vorbis, MP3, AAC (in MP4), FLAC and WAV.
+- **Media:** only one audio message plays at a time, while its
+  conversation is open. Videos download whole before they play. Desktop
+  does not play AV1 videos, and decodes on the processor, so a large video
+  may drop pictures on a slow computer. The picture viewer shows a picture
+  at most 4096 pixels on its longer side (2048 in the browser), so a larger
+  photo loses detail when zoomed in; opening it in another app shows all of
+  it. Desktop plays Opus, Vorbis, MP3, AAC (in MP4), FLAC and WAV.
   Downloaded media is kept for 14 days. On Android, saved files go to
   Downloads (on Android 8 and 9, the app's own downloads folder), as there
   is no dialog to choose where.

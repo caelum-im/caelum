@@ -14,7 +14,7 @@ const FRAME: usize = RATE as usize / 50;
 /// Enough for speech in mono.
 const BITRATE: i32 = 32_000;
 /// The longest Opus frame there is: 120 ms.
-const MAX_FRAME: usize = RATE as usize * 120 / 1000;
+pub const MAX_FRAME: usize = RATE as usize * 120 / 1000;
 
 /// Writes mono audio at 48 kHz as an Ogg Opus stream.
 pub struct OpusWriter<W: Write> {

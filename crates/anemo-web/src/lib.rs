@@ -11,6 +11,7 @@
 mod files;
 mod logging;
 mod notifications;
+mod video;
 
 use std::rc::Rc;
 
@@ -116,6 +117,7 @@ fn hooks(root: &std::path::Path) -> anemo_ui::PlatformHooks {
         pick_file: Some(files::picker(root.join("media").join("uploads"))),
         save_download: Some(files::downloader()),
         open_file: Some(files::opener()),
+        video: Some(Rc::new(video::WebVideo)),
         ..Default::default()
     }
 }

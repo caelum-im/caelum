@@ -1,10 +1,11 @@
-//! Looking at a picture of the open conversation on its own, over the whole
-//! window: the whole file rather than the timeline's thumbnail, zoomed with
-//! the wheel, a pinch or a double tap, moved by dragging, and stepped
-//! through the conversation's other pictures with the arrow keys, the
-//! buttons at its sides or a swipe. Pulling it down or up closes it.
+//! Looking at a picture or video of the open conversation on its own, over
+//! the whole window: the whole file rather than the timeline's thumbnail,
+//! zoomed with the wheel, a pinch or a double tap, moved by dragging, and
+//! stepped through the conversation's other pictures and videos with the
+//! arrow keys, the buttons at its sides or a swipe. Pulling it down or up
+//! closes it. "Picture" means a video too here; `video.rs` plays them.
 //!
-//! The picture is decoded once, with copies of half the size and less (see
+//! A picture is decoded once, with copies of half the size and less (see
 //! [`anemo_image::decode_levels`]), and drawn from the copy nearest in size
 //! to how large it shows.
 
@@ -14,16 +15,17 @@ use std::time::Duration;
 
 use anemo_core::{AttachmentKind, Message, MessageKind, MessageState};
 use gpui::{
-    AnyElement, App, ClickEvent, Context, CursorStyle, FocusHandle, FontWeight, HitboxBehavior,
-    ImageSource, InteractiveElement as _, IntoElement, KeyBinding, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement as _, PinchEvent, Pixels, Point, RenderImage,
-    ScrollDelta, ScrollEvent, ScrollSource, Size, Styled as _, Task, TouchDragEvent, TouchPhase,
-    Window, div, point, prelude::FluentBuilder as _, relative, size,
+    AnyElement, AnyWindowHandle, App, ClickEvent, Context, CursorStyle, FocusHandle, FontWeight,
+    HitboxBehavior, ImageSource, InteractiveElement as _, IntoElement, KeyBinding, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, PinchEvent, Pixels, Point,
+    RenderImage, ScrollDelta, ScrollEvent, ScrollSource, Size, Styled as _, Task, TouchDragEvent,
+    TouchPhase, Window, div, point, prelude::FluentBuilder as _, relative, size,
 };
 use web_time::Instant;
 
 use super::AnemoApp;
 use super::media::MediaKey;
+use super::video::{self, Film};
 use crate::icons::{Icon, icon};
 use crate::motion::HoverFade;
 use crate::state::Preview;
@@ -44,6 +46,10 @@ gpui::actions!(
         ZoomOut,
         /// Show the whole picture again.
         ZoomToFit,
+        /// Play or pause the video.
+        TogglePlay,
+        /// Turn the video's sound off or on.
+        ToggleMute,
     ]
 );
 
@@ -57,6 +63,9 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new("+", ZoomIn, context),
         KeyBinding::new("-", ZoomOut, context),
         KeyBinding::new("0", ZoomToFit, context),
+        KeyBinding::new("space", TogglePlay, context),
+        KeyBinding::new("k", TogglePlay, context),
+        KeyBinding::new("m", ToggleMute, context),
     ]);
 }
 
@@ -119,9 +128,14 @@ pub(super) struct Viewer {
     restore: Option<FocusHandle>,
     closing: bool,
     decoding: Option<Task<()>>,
+    window: AnyWindowHandle,
 }
 
 impl Viewer {
+    fn is_video(&self) -> bool {
+        is_video(&self.message)
+    }
+
     /// Whether the viewer shows `key`'s picture and is not on its way out.
     fn shows(&self, key: &MediaKey) -> bool {
         &self.key == key && !self.closing
@@ -142,6 +156,8 @@ enum Whole {
         /// The picture, then copies each half the size of the one before.
         levels: Vec<Arc<RenderImage>>,
     },
+    /// A video, in the platform's player.
+    Film(Box<Film>),
     /// Only the thumbnail shows, with why, if worth saying.
     Failed(Option<String>),
 }
@@ -270,7 +286,7 @@ fn real(value: f32) -> Pixels {
 }
 
 /// A button of the bar over the picture, light on its dark backdrop.
-fn bar_button(
+pub(super) fn bar_button(
     id: &'static str,
     icon: Icon,
     label: &'static str,
@@ -290,15 +306,30 @@ fn dim(button: gpui_base::Button, disabled: bool) -> gpui_base::Button {
     button.when(disabled, |b| b.opacity(0.4))
 }
 
-/// The pictures of `messages` that a viewer steps through: those the
-/// timeline shows.
-fn viewable(message: &Message, preview: Option<&Preview>) -> bool {
+fn is_video(message: &Message) -> bool {
     message
         .attachment
         .as_ref()
-        .is_some_and(|a| a.kind == AttachmentKind::Image && !a.sticker)
-        && message.kind != MessageKind::Redacted
-        && matches!(preview, Some(Preview::Ready { .. }))
+        .is_some_and(|a| a.kind == AttachmentKind::Video)
+}
+
+/// Whether the viewer steps to `message`: to the pictures the timeline
+/// shows, and to all videos if Anemo `plays` them.
+fn viewable(message: &Message, preview: Option<&Preview>, plays: bool) -> bool {
+    if message.kind == MessageKind::Redacted {
+        return false;
+    }
+    match &message.attachment {
+        Some(a) if a.kind == AttachmentKind::Video => {
+            plays && message.state != MessageState::Sending
+        }
+        Some(a) => {
+            a.kind == AttachmentKind::Image
+                && !a.sticker
+                && matches!(preview, Some(Preview::Ready { .. }))
+        }
+        None => false,
+    }
 }
 
 impl AnemoApp {
@@ -307,9 +338,17 @@ impl AnemoApp {
         self.viewer.as_ref().is_some_and(|v| !v.closing)
     }
 
-    /// Shows the picture of `message`, in the open conversation, over the
-    /// window.
-    pub(super) fn view_image(
+    /// The video in the viewer, once it is there.
+    pub(super) fn film(&mut self) -> Option<&mut Film> {
+        match &mut self.viewer.as_mut()?.whole {
+            Whole::Film(film) => Some(film),
+            _ => None,
+        }
+    }
+
+    /// Shows the picture or plays the video of `message`, in the open
+    /// conversation, over the window.
+    pub(super) fn view_media(
         &mut self,
         message: &Message,
         window: &mut Window,
@@ -343,6 +382,7 @@ impl AnemoApp {
             restore,
             closing: false,
             decoding: None,
+            window: window.window_handle(),
         });
         self.load_viewed(cx);
         cx.notify();
@@ -355,6 +395,7 @@ impl AnemoApp {
             viewer.touch = None;
             viewer.mouse = None;
             viewer.decoding = None;
+            self.pause_film(cx);
             cx.notify();
         }
     }
@@ -373,7 +414,8 @@ impl AnemoApp {
             return (None, None);
         };
         let chat = self.chat.read(cx);
-        let viewable = |m: &&Message| viewable(m, chat.preview(&m.id));
+        let plays = self.hooks.video.is_some();
+        let viewable = |m: &&Message| viewable(m, chat.preview(&m.id), plays);
         (
             self.shown[..ix].iter().rev().find(viewable),
             self.shown[ix + 1..].iter().find(viewable),
@@ -388,7 +430,7 @@ impl AnemoApp {
         let (before, after) = self.neighbors(cx);
         let next = if step < 0 { before } else { after };
         if let Some(next) = next.cloned() {
-            self.view_image(&next, window, cx);
+            self.view_media(&next, window, cx);
         }
     }
 
@@ -399,6 +441,7 @@ impl AnemoApp {
         let Some(viewer) = &mut self.viewer else {
             return;
         };
+        let video = viewer.is_video();
         if viewer.message.state == MessageState::Sending {
             // Not on the server yet; the timeline has what there is.
             viewer.whole = Whole::Failed(None);
@@ -408,10 +451,16 @@ impl AnemoApp {
         let Some(attachment) = &viewer.message.attachment else {
             return;
         };
-        let mime = super::media::openable_mime(attachment).unwrap_or_else(|| "image/*".into());
+        let mime = super::media::openable_mime(attachment)
+            .unwrap_or_else(|| if video { "video/mp4" } else { "image/*" }.into());
         let path = self.media_path(&key, &mime, cx);
         if anemo_core::fs::is_file(&path) {
-            self.decode_viewed(&key, Source::File(path), cx);
+            self.viewed_saved(&key, &path, cx);
+            return;
+        }
+        if video {
+            // The timeline has no more than a picture of it.
+            self.fetch(&key, path, super::media::Then::View(key.clone()), cx);
             return;
         }
         let whole = match self.chat.read(cx).preview(&key.message_id) {
@@ -428,15 +477,39 @@ impl AnemoApp {
 
     /// The file of `key`'s picture is in the media cache at `path`.
     pub(super) fn viewed_saved(&mut self, key: &MediaKey, path: &Path, cx: &mut Context<Self>) {
-        if self.viewer.as_ref().is_some_and(|v| v.shows(key)) {
+        let Some(viewer) = self.viewer.as_ref().filter(|v| v.shows(key)) else {
+            return;
+        };
+        if !viewer.is_video() {
             self.decode_viewed(key, Source::File(path.to_owned()), cx);
+            return;
         }
+        let mime = viewer
+            .message
+            .attachment
+            .as_ref()
+            .and_then(super::media::openable_mime)
+            .unwrap_or_default();
+        let film = self.play_film(path, &mime, viewer.window, cx);
+        if let Some(viewer) = &mut self.viewer {
+            viewer.whole = match film {
+                Ok(film) => Whole::Film(Box::new(film)),
+                Err(reason) => Whole::Failed(Some(reason)),
+            };
+        }
+        self.keep_rolling(cx);
+        cx.notify();
     }
 
     /// The file of `key`'s picture could not be downloaded.
     pub(super) fn viewed_failed(&mut self, key: &MediaKey, cx: &mut Context<Self>) {
         if let Some(viewer) = self.viewer.as_mut().filter(|v| v.shows(key)) {
-            viewer.whole = Whole::Failed(Some("Could not download the whole picture".into()));
+            let what = if viewer.is_video() {
+                "Could not download the video"
+            } else {
+                "Could not download the whole picture"
+            };
+            viewer.whole = Whole::Failed(Some(what.into()));
             cx.notify();
         }
     }
@@ -500,16 +573,30 @@ impl AnemoApp {
         let insets = self.hooks.safe_area();
         let viewport = window.viewport_size();
         let bar = BAR_HEIGHT * factor;
+        let controls = if viewer.is_video() {
+            video::CONTROLS_HEIGHT * factor
+        } else {
+            0.
+        };
         let stage = Stage {
             origin: point(insets.left * factor, insets.top * factor + bar),
             size: size(
                 (f32::from(viewport.width) - (insets.left + insets.right) * factor).max(1.),
-                (f32::from(viewport.height) - (insets.top + insets.bottom) * factor - bar).max(1.),
+                (f32::from(viewport.height)
+                    - (insets.top + insets.bottom) * factor
+                    - bar
+                    - controls)
+                    .max(1.),
             ),
         };
-        let pixels = match &viewer.whole {
+        let known = match &viewer.whole {
             Whole::Ready { pixels, .. } => Some(*pixels),
-            _ => match self.chat.read(cx).preview(&viewer.key.message_id) {
+            Whole::Film(film) => film.size(),
+            _ => None,
+        };
+        let pixels = match known {
+            Some(pixels) => Some(pixels),
+            None => match self.chat.read(cx).preview(&viewer.key.message_id) {
                 Some(Preview::Ready { size, .. }) => Some(*size),
                 _ => None,
             }
@@ -662,7 +749,8 @@ impl AnemoApp {
         }
     }
 
-    /// A click: twice zooms; once beside the picture closes it.
+    /// A click: twice zooms; once beside the picture closes it, and on a
+    /// video plays or pauses it.
     fn viewer_mouse_up(&mut self, event: &MouseUpEvent, layout: Layout, cx: &mut Context<Self>) {
         let Some(viewer) = &mut self.viewer else {
             return;
@@ -672,14 +760,20 @@ impl AnemoApp {
         }
         let at = layout.stage.offset_of(event.position);
         if event.click_count == 2 {
+            // What the first click did to the video is undone.
+            self.toggle_film(cx);
             self.toggle_zoom(at, layout, cx);
             return;
         }
         let shown = layout.shown(viewer.zoom);
         let on_picture = (at.x - viewer.offset.x).abs() <= shown.width / 2.
             && (at.y - viewer.offset.y).abs() <= shown.height / 2.;
-        if event.click_count == 1 && !on_picture {
-            self.close_viewer(cx);
+        if event.click_count == 1 {
+            if on_picture {
+                self.toggle_film(cx);
+            } else {
+                self.close_viewer(cx);
+            }
         }
     }
 
@@ -696,6 +790,7 @@ impl AnemoApp {
         /// What the touch leads to, once the viewer is let go of.
         enum Then {
             Nothing,
+            Tap,
             Pan(Point<f32>),
             ToggleZoom(Point<f32>),
             Step(isize),
@@ -765,7 +860,7 @@ impl AnemoApp {
                         Then::ToggleZoom(layout.stage.offset_of(event.position))
                     } else {
                         viewer.tap = Some((now, at));
-                        Then::Nothing
+                        Then::Tap
                     }
                 }
                 Way::Pan => Then::Nothing,
@@ -796,7 +891,12 @@ impl AnemoApp {
         match then {
             Then::Nothing => {}
             Then::Pan(by) => self.pan_viewer(by, layout),
-            Then::ToggleZoom(at) => self.toggle_zoom(at, layout, cx),
+            Then::Tap => self.toggle_film(cx),
+            Then::ToggleZoom(at) => {
+                // What the first tap did to the video is undone.
+                self.toggle_film(cx);
+                self.toggle_zoom(at, layout, cx);
+            }
             Then::Step(step) => self.show_neighbor(step, window, cx),
             Then::Close => self.close_viewer(cx),
         }
@@ -838,9 +938,23 @@ impl AnemoApp {
             window.focus(&focus, cx);
         }
         let layout = self.viewer_layout(window, cx)?;
+        if let Some(zoom) = self.viewer.as_ref().map(|v| v.zoom)
+            && let Some(film) = self.film()
+        {
+            let shown = layout.shown(zoom);
+            let pixels = |side: f32| (side * layout.scale).ceil() as u32;
+            if film.show_at((pixels(shown.width), pixels(shown.height))) {
+                self.keep_rolling(cx);
+            }
+        }
         let (before, after) = self.neighbors(cx);
         let (has_before, has_after) = (before.is_some(), after.is_some());
         let viewer = self.viewer.as_ref()?;
+        let film = match &viewer.whole {
+            Whole::Film(film) => Some(film.as_ref()),
+            _ => None,
+        };
+        let video = viewer.is_video();
         let closing = viewer.closing;
         let message = viewer.message.clone();
         let white = gpui::white();
@@ -886,6 +1000,13 @@ impl AnemoApp {
                     shown_size,
                 ))
             }
+            Whole::Film(film) if film.picture().is_some() => film.picture().map(|p| {
+                place(
+                    gpui::img(ImageSource::Render(p.clone())),
+                    middle,
+                    shown_size,
+                )
+            }),
             _ => preview(&viewer.key.message_id).map(|(image, _)| {
                 place(
                     image.contain(shown_size.width / factor, shown_size.height / factor),
@@ -915,18 +1036,28 @@ impl AnemoApp {
                 size,
             )
         });
+        let loading_what = if video {
+            "Loading the video…"
+        } else {
+            "Loading the whole picture…"
+        };
+        let loading =
+            matches!(viewer.whole, Whole::Loading) || film.is_some_and(|film| film.loading());
         let status = match &viewer.whole {
-            Whole::Loading => Some(match self.chat.read(cx).download(&message.id) {
-                Some((received, total)) => format!(
-                    "Loading the whole picture… {}",
-                    super::media::progress(received, total)
-                ),
-                None => "Loading the whole picture…".to_owned(),
+            _ if loading => Some(match self.chat.read(cx).download(&message.id) {
+                Some((received, total)) => {
+                    format!("{loading_what} {}", super::media::progress(received, total))
+                }
+                None => loading_what.to_owned(),
             }),
             Whole::Failed(reason) => reason.clone(),
-            Whole::Ready { .. } => None,
+            Whole::Film(film) if film.error().is_some() => {
+                Some("Anemo cannot play this video".to_owned())
+            }
+            _ => None,
         };
-        let loading = matches!(viewer.whole, Whole::Loading);
+        let unplayable = film.is_some_and(|film| film.error().is_some());
+        let playing = film.is_some_and(|film| film.playing());
         // The text sent with the picture, unless it is just its name.
         let caption = message.attachment.as_ref().and_then(|a| {
             let body = message.body.trim();
@@ -1067,7 +1198,7 @@ impl AnemoApp {
                     .flex_col()
                     .items_center()
                     .gap_2()
-                    .when_some(caption.filter(|_| !zoomed), |d, caption| {
+                    .when_some(caption.filter(|_| !zoomed && !playing), |d, caption| {
                         d.child(
                             div()
                                 .max_w(px(640.))
@@ -1097,8 +1228,25 @@ impl AnemoApp {
                                 })
                                 .child(status),
                         )
+                    })
+                    .when(unplayable, |d| {
+                        let message = message.clone();
+                        d.child(
+                            super::action_chip(
+                                "viewer-open-instead".into(),
+                                "Open in another app",
+                                None,
+                                palette,
+                            )
+                            .colors(white.opacity(0.14), white.opacity(0.22))
+                            .text_color(white)
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.open_media(&message, cx)),
+                            ),
+                        )
                     }),
             );
+        let controls = video.then(|| video::controls(film, palette, cx));
 
         let bar = self.render_viewer_bar(&message, narrow, zoomed, layout, palette, cx);
         let insets = self.hooks.safe_area();
@@ -1109,12 +1257,34 @@ impl AnemoApp {
                 .inset_0()
                 .track_focus(&viewer.focus)
                 .key_context("MediaViewer")
+                // The arrow keys move the video's slider while it has focus.
                 .on_action(cx.listener(|this, _: &ShowPrevious, window, cx| {
-                    this.show_neighbor(-1, window, cx)
+                    if this.film_slider_focused(window) {
+                        cx.propagate();
+                    } else {
+                        this.show_neighbor(-1, window, cx)
+                    }
                 }))
-                .on_action(
-                    cx.listener(|this, _: &ShowNext, window, cx| this.show_neighbor(1, window, cx)),
-                )
+                .on_action(cx.listener(|this, _: &ShowNext, window, cx| {
+                    if this.film_slider_focused(window) {
+                        cx.propagate();
+                    } else {
+                        this.show_neighbor(1, window, cx)
+                    }
+                }))
+                // The space bar presses a button that has focus.
+                .on_action(cx.listener(|this, _: &TogglePlay, window, cx| {
+                    let on_stage = this
+                        .viewer
+                        .as_ref()
+                        .is_some_and(|v| v.focus.is_focused(window));
+                    if on_stage || this.film_slider_focused(window) {
+                        this.toggle_film(cx);
+                    } else {
+                        cx.propagate();
+                    }
+                }))
+                .on_action(cx.listener(|this, _: &ToggleMute, _, cx| this.toggle_film_sound(cx)))
                 .on_action(cx.listener(move |this, _: &ZoomIn, _, cx| {
                     if let Some(zoom) = this.viewer.as_ref().map(|v| v.zoom) {
                         this.zoom_viewer(zoom * KEY_STEP, Point::default(), layout, cx);
@@ -1139,6 +1309,7 @@ impl AnemoApp {
                 .text_color(white)
                 .child(bar.opacity(shown))
                 .child(stage_element.opacity(shown))
+                .children(controls.map(|controls| controls.opacity(shown)))
                 .children(crate::motion::inert(closing))
                 .into_any_element(),
         )
@@ -1303,10 +1474,14 @@ impl AnemoApp {
 
 /// Gives the window's atlas back the space of a picture no longer shown.
 fn release(whole: Whole, cx: &mut App) {
-    if let Whole::Ready { levels, .. } = whole {
-        for level in levels {
-            cx.drop_image(level, None);
+    match whole {
+        Whole::Ready { levels, .. } => {
+            for level in levels {
+                cx.drop_image(level, None);
+            }
         }
+        Whole::Film(film) => film.release(cx),
+        Whole::Loading | Whole::Failed(_) => {}
     }
 }
 
@@ -1316,6 +1491,14 @@ impl AnemoApp {
     pub(super) fn viewed_pixels(&self) -> Option<(u32, u32)> {
         match &self.viewer.as_ref()?.whole {
             Whole::Ready { pixels, .. } => Some(*pixels),
+            _ => None,
+        }
+    }
+
+    /// Where the video in the viewer stands.
+    pub(super) fn film_status(&self) -> Option<crate::VideoStatus> {
+        match &self.viewer.as_ref()?.whole {
+            Whole::Film(film) => Some(film.status().clone()),
             _ => None,
         }
     }

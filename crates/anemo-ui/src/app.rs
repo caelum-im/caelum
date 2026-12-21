@@ -179,6 +179,7 @@ mod rooms;
 mod search;
 mod sidebar;
 mod spaces;
+mod video;
 mod viewer;
 
 /// The visible layer that owns the next system Back action.
@@ -735,6 +736,10 @@ impl AnemoApp {
                 // The app may be closed while in the background.
                 if !active {
                     this.save_draft(cx);
+                    // On a phone, no longer to be seen either.
+                    if cfg!(target_os = "android") {
+                        this.pause_film(cx);
+                    }
                 }
                 this.chat
                     .update(cx, |chat, cx| chat.set_window_active(active, cx));
@@ -977,7 +982,7 @@ impl AnemoApp {
     #[cfg(feature = "demo")]
     pub fn demo_view(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(message) = self.shown.iter().find(|m| m.id == id).cloned() {
-            self.view_image(&message, window, cx);
+            self.view_media(&message, window, cx);
         }
     }
 
@@ -4659,6 +4664,20 @@ impl AnemoApp {
             .into_any_element()
     }
 
+    /// Shows a picture or video over the window, or opens a video in
+    /// another app where Anemo has no player.
+    fn open_attachment(&mut self, message: &Message, window: &mut Window, cx: &mut Context<Self>) {
+        let picture = message
+            .attachment
+            .as_ref()
+            .is_some_and(|a| a.kind == AttachmentKind::Image);
+        if picture || self.hooks.video.is_some() {
+            self.view_media(message, window, cx);
+        } else {
+            self.open_media(message, cx);
+        }
+    }
+
     /// An attachment inside a bubble: the image itself, or a file line.
     fn render_attachment(
         &self,
@@ -4671,8 +4690,12 @@ impl AnemoApp {
         if attachment.kind == AttachmentKind::Audio {
             return self.render_audio(message, attachment, fg, cx);
         }
-        if attachment.kind == AttachmentKind::Image {
-            let preview = self.chat.read(cx).preview(&message.id).cloned();
+        let preview = self.chat.read(cx).preview(&message.id).cloned();
+        let video = attachment.kind == AttachmentKind::Video;
+        // Videos show as files unless they came with a picture.
+        if attachment.kind == AttachmentKind::Image
+            || (video && matches!(preview, Some(Preview::Ready { .. })))
+        {
             let (w, h) = image_box(match &preview {
                 Some(Preview::Ready { size, .. }) => Some(*size),
                 _ => attachment.dimensions,
@@ -4694,6 +4717,7 @@ impl AnemoApp {
                 .items_center()
                 .justify_center()
                 .gap_1()
+                .relative()
                 .bg(palette.muted);
             return match preview {
                 Some(Preview::Ready { image, .. }) => frame
@@ -4702,7 +4726,7 @@ impl AnemoApp {
                     .on_click({
                         let message = message.clone();
                         cx.listener(move |this, _, window, cx| {
-                            this.view_image(&message, window, cx);
+                            this.open_attachment(&message, window, cx);
                             cx.stop_propagation();
                         })
                     })
@@ -4715,6 +4739,7 @@ impl AnemoApp {
                             })
                             .rounded(px(8.)),
                     )
+                    .when(video, |d| d.children(play_overlay(attachment.duration_ms)))
                     .into_any_element(),
                 Some(Preview::Failed(reason)) => {
                     let id = message.id.clone();
@@ -4769,10 +4794,22 @@ impl AnemoApp {
             _ if let Some((received, total)) = download => {
                 format!("Downloading… {}", media::progress(received, total))
             }
-            (Some(size), _) => format_size(size),
-            (None, _) => attachment.kind.label().to_owned(),
+            (size, _) => {
+                let duration = attachment.duration_ms.filter(|_| video);
+                let parts: Vec<_> = duration
+                    .map(anemo_core::format_duration)
+                    .into_iter()
+                    .chain(size.map(format_size))
+                    .collect();
+                if parts.is_empty() {
+                    attachment.kind.label().to_owned()
+                } else {
+                    parts.join(" · ")
+                }
+            }
         };
-        // Videos open in another app; other files only save.
+        let plays = video && self.hooks.video.is_some();
+        // Videos play, here or in another app; other files only save.
         let openable =
             message.state != MessageState::Sending && media::openable_mime(attachment).is_some();
         let tap = message.clone();
@@ -4791,8 +4828,8 @@ impl AnemoApp {
             .bg(palette.field)
             .when(openable, |d| {
                 d.cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_media(&tap, cx);
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_attachment(&tap, window, cx);
                         cx.stop_propagation();
                     }))
             })
@@ -4807,6 +4844,7 @@ impl AnemoApp {
                     .child(icon(
                         match attachment.kind {
                             AttachmentKind::Image => Icon::Image,
+                            AttachmentKind::Video if plays => Icon::Play,
                             AttachmentKind::Video => Icon::Video,
                             AttachmentKind::Audio => Icon::Music,
                             AttachmentKind::File => Icon::File,
@@ -5595,6 +5633,40 @@ fn image_box(size: Option<(u32, u32)>) -> (f32, f32) {
     ((w * scale).max(48.), (h * scale).max(48.))
 }
 
+/// Over a video's picture in the timeline: that it plays, and for how long.
+fn play_overlay(duration_ms: Option<u64>) -> impl Iterator<Item = gpui::Div> {
+    let shade = gpui::black().opacity(0.55);
+    let play = div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(44.))
+                .rounded_full()
+                .bg(shade)
+                .child(icon(Icon::Play, 20., gpui::white())),
+        );
+    let duration = duration_ms.map(|ms| {
+        div()
+            .absolute()
+            .left(px(6.))
+            .bottom(px(6.))
+            .px(px(6.))
+            .rounded(px(6.))
+            .bg(shade)
+            .t_meta()
+            .text_color(gpui::white())
+            .child(anemo_core::format_duration(ms))
+    });
+    [play].into_iter().chain(duration)
+}
+
 /// What a device's trust means, in a few words.
 fn trust_label(trust: KeyTrust) -> &'static str {
     match trust {
@@ -5914,6 +5986,78 @@ mod tests {
             Ok(2400)
         }
         fn cancel_recording(&self) {}
+    }
+
+    /// A player whose video, 16 × 8 for 4 seconds, moves only when told.
+    #[derive(Default)]
+    struct DummyVideo {
+        /// What it was asked to do.
+        asked: std::cell::RefCell<Vec<String>>,
+        state: std::cell::RefCell<Option<crate::VideoStatus>>,
+        new_frame: std::cell::Cell<bool>,
+    }
+
+    impl DummyVideo {
+        fn ask(&self, what: impl Into<String>, change: impl FnOnce(&mut crate::VideoStatus)) {
+            self.asked.borrow_mut().push(what.into());
+            change(self.state.borrow_mut().as_mut().unwrap());
+        }
+
+        fn asked(&self) -> Vec<String> {
+            self.asked.take()
+        }
+    }
+
+    struct DummyDevice(Rc<DummyVideo>);
+
+    impl crate::VideoDevice for DummyDevice {
+        fn open(
+            &self,
+            path: &std::path::Path,
+            mime: &str,
+        ) -> Result<Rc<dyn crate::VideoPlayer>, String> {
+            assert!(path.is_file());
+            self.0.state.replace(Some(crate::VideoStatus {
+                playback: crate::PlaybackStatus {
+                    position_ms: 0,
+                    duration_ms: Some(4000),
+                    playing: true,
+                    finished: false,
+                },
+                loading: false,
+                muted: false,
+                size: Some((16, 8)),
+                error: None,
+            }));
+            self.0.new_frame.set(true);
+            self.0.ask(format!("open {mime}"), |_| {});
+            Ok(self.0.clone())
+        }
+    }
+
+    impl crate::VideoPlayer for DummyVideo {
+        fn play(&self) {
+            self.ask("play", |s| s.playback.playing = true);
+        }
+        fn pause(&self) {
+            self.ask("pause", |s| s.playback.playing = false);
+        }
+        fn seek(&self, ms: u64) {
+            self.ask(format!("seek {ms}"), |s| s.playback.position_ms = ms);
+        }
+        fn set_muted(&self, muted: bool) {
+            self.ask(format!("mute {muted}"), |s| s.muted = muted);
+        }
+        fn status(&self) -> crate::VideoStatus {
+            self.state.borrow().clone().unwrap()
+        }
+        fn frame(&self, _: (u32, u32)) -> Option<crate::VideoFrame> {
+            self.new_frame.take().then(|| crate::VideoFrame {
+                width: 16,
+                height: 8,
+                bgra: vec![255; 16 * 8 * 4],
+            })
+        }
     }
 
     #[allow(clippy::type_complexity)]
@@ -6238,8 +6382,8 @@ mod tests {
         while rx.try_recv().is_ok() {}
         // Two quick taps share one download.
         app.update_in(&mut cx, |app, window, cx| {
-            app.view_image(&m, window, cx);
-            app.view_image(&m, window, cx);
+            app.view_media(&m, window, cx);
+            app.view_media(&m, window, cx);
         });
         let saved = saves(&rx);
         assert_eq!(saved.len(), 1, "{saved:?}");
@@ -6255,7 +6399,7 @@ mod tests {
             Some((6, 4))
         );
         // Viewed again, it comes from the cache.
-        app.update_in(&mut cx, |app, window, cx| app.view_image(&m, window, cx));
+        app.update_in(&mut cx, |app, window, cx| app.view_media(&m, window, cx));
         cx.run_until_parked();
         assert_eq!(saves(&rx), Vec::<std::path::PathBuf>::new());
         assert_eq!(
@@ -6296,7 +6440,7 @@ mod tests {
         });
         cx.run_until_parked();
         while rx.try_recv().is_ok() {}
-        app.update_in(&mut cx, |app, window, cx| app.view_image(&m, window, cx));
+        app.update_in(&mut cx, |app, window, cx| app.view_media(&m, window, cx));
         cx.run_until_parked();
         assert_eq!(saves(&rx), Vec::<std::path::PathBuf>::new());
         assert_eq!(
@@ -6359,10 +6503,119 @@ mod tests {
         });
         draw(&mut cx);
         app.update_in(&mut cx, |app, window, cx| {
-            app.view_image(&pictures[0], window, cx)
+            app.view_media(&pictures[0], window, cx)
         });
         draw(&mut cx);
         (cx, app, pictures, dir)
+    }
+
+    fn clip(id: &str) -> Message {
+        let mut m = Message::text(id, "@bo:example.org", "", 100);
+        m.attachment = Some(Attachment {
+            kind: AttachmentKind::Video,
+            name: "clip.mp4".into(),
+            mime: Some("video/mp4".into()),
+            ..Default::default()
+        });
+        m
+    }
+
+    #[gpui::test]
+    fn a_video_plays_in_the_viewer(cx: &mut TestAppContext) {
+        cx.update(bind_keys);
+        let (mut cx, app, chat, rx, _dir, id) = chat_fixture(cx);
+        let video = Rc::new(DummyVideo::default());
+        let device = Rc::new(DummyDevice(video.clone()));
+        app.update(&mut cx, |app, _| app.hooks.video = Some(device));
+        let conversation = ConversationId("!a:example.org".into());
+        let clips = [clip("v1"), clip("v2")];
+        chat.update(&mut cx, |chat, cx| {
+            chat.apply_test_event(
+                id.clone(),
+                BackendEvent::TimelineReset {
+                    conversation: conversation.clone(),
+                    messages: clips.to_vec(),
+                },
+                cx,
+            );
+        });
+        draw(&mut cx);
+        while rx.try_recv().is_ok() {}
+
+        app.update_in(&mut cx, |app, window, cx| {
+            app.open_attachment(&clips[0], window, cx)
+        });
+        draw(&mut cx);
+        assert!(app.read_with(&cx, |app, _| app.viewing()));
+        assert_eq!(app.read_with(&cx, |app, _| app.film_status()), None);
+        let saved = saves(&rx);
+        assert_eq!(saved.len(), 1, "{saved:?}");
+        std::fs::write(&saved[0], b"a video").unwrap();
+        chat.update(&mut cx, |chat, cx| {
+            chat.apply_test_event(id.clone(), BackendEvent::Saved(saved[0].clone()), cx)
+        });
+        draw(&mut cx);
+        assert_eq!(video.asked(), ["open video/mp4"]);
+
+        // The space bar and a click on the picture pause it and go on.
+        cx.simulate_keystrokes("space");
+        draw(&mut cx);
+        let middle = app.update_in(&mut cx, |app, window, cx| app.viewer_middle(window, cx));
+        cx.simulate_click(middle, gpui::Modifiers::default());
+        draw(&mut cx);
+        cx.simulate_keystrokes("m");
+        assert_eq!(video.asked(), ["pause", "play", "mute true"]);
+
+        // What the player says shows a tick later.
+        video
+            .state
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .playback
+            .position_ms = 2500;
+        cx.executor().advance_clock(Duration::from_millis(20));
+        draw(&mut cx);
+        let status = app.read_with(&cx, |app, _| app.film_status()).unwrap();
+        assert_eq!(status.playback.position_ms, 2500);
+
+        // Dragging the slider pauses, and lets it play on after.
+        app.update(&mut cx, |app, cx| {
+            app.drag_film(1., cx);
+            app.drag_film(2., cx);
+            app.drop_film(3., cx);
+        });
+        assert_eq!(
+            video.asked(),
+            ["pause", "seek 1000", "seek 2000", "seek 3000", "play"]
+        );
+
+        // One that turns out not to be playable stops, and stays so: its
+        // sound would play alone.
+        video.state.borrow_mut().as_mut().unwrap().error = Some("no decoder".into());
+        cx.executor().advance_clock(Duration::from_millis(20));
+        draw(&mut cx);
+        cx.simulate_keystrokes("space");
+        assert_eq!(video.asked(), ["pause"]);
+
+        // The next one stops this one, and closing the viewer both.
+        cx.simulate_keystrokes("right");
+        draw(&mut cx);
+        assert_eq!(Rc::strong_count(&video), 2, "the test's and the device's");
+        assert_eq!(saves(&rx).len(), 1);
+        cx.simulate_keystrokes("escape");
+        draw(&mut cx);
+        assert!(!app.read_with(&cx, |app, _| app.viewing()));
+    }
+
+    #[gpui::test]
+    fn a_video_opens_in_another_app_without_a_player(cx: &mut TestAppContext) {
+        let (mut cx, app, _chat, rx, _dir, _id) = chat_fixture(cx);
+        app.update_in(&mut cx, |app, window, cx| {
+            app.open_attachment(&clip("v1"), window, cx)
+        });
+        assert!(!app.read_with(&cx, |app, _| app.viewing()));
+        assert_eq!(saves(&rx).len(), 1);
     }
 
     #[gpui::test]
@@ -6461,7 +6714,7 @@ mod tests {
         assert!(!app.read_with(&cx, |app, _| app.viewing()));
 
         app.update_in(&mut cx, |app, window, cx| {
-            app.view_image(&pictures[1], window, cx)
+            app.view_media(&pictures[1], window, cx)
         });
         draw(&mut cx);
         cx.simulate_keystrokes("escape");

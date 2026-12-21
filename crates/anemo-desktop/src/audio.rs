@@ -1,19 +1,15 @@
 //! The UI's audio through `anemo-audio`.
 
 use std::path::Path;
+use std::rc::Rc;
 use std::time::Duration;
 
 use anemo_ui::{AudioDevice, PlaybackStatus};
 
-pub struct DesktopAudio(anemo_audio::Audio);
+/// Shared with the videos, so there is one sound device.
+pub struct DesktopAudio(pub Rc<anemo_audio::Audio>);
 
-impl DesktopAudio {
-    pub fn new() -> Self {
-        Self(anemo_audio::Audio::new())
-    }
-}
-
-fn ms(d: Duration) -> u64 {
+pub fn ms(d: Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 

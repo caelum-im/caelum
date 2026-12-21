@@ -105,8 +105,8 @@ pub fn opener() -> FileOpener {
     })
 }
 
-/// A `blob:` address for the file at `path`, valid for a minute.
-fn object_url(path: &Path, mime: Option<&str>) -> Result<String, String> {
+/// A `blob:` address for the file at `path`, valid until it is revoked.
+pub(crate) fn blob_url(path: &Path, mime: Option<&str>) -> Result<String, String> {
     let bytes = anemo_core::fs::read(path).map_err(|e| format!("Could not read it: {e}"))?;
     let parts = js_sys::Array::of1(&js_sys::Uint8Array::from(bytes.as_slice()));
     let options = web_sys::BlobPropertyBag::new();
@@ -115,7 +115,12 @@ fn object_url(path: &Path, mime: Option<&str>) -> Result<String, String> {
     }
     let blob = web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &options)
         .map_err(describe)?;
-    let url = web_sys::Url::create_object_url_with_blob(&blob).map_err(describe)?;
+    web_sys::Url::create_object_url_with_blob(&blob).map_err(describe)
+}
+
+/// A `blob:` address for the file at `path`, valid for a minute.
+fn object_url(path: &Path, mime: Option<&str>) -> Result<String, String> {
+    let url = blob_url(path, mime)?;
     let revoke = url.clone();
     let revoke = Closure::once_into_js(move || {
         let _ = web_sys::Url::revoke_object_url(&revoke);
@@ -144,7 +149,7 @@ fn download(url: &str, name: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn describe(value: JsValue) -> String {
+pub(crate) fn describe(value: JsValue) -> String {
     value
         .dyn_ref::<js_sys::Error>()
         .map(|e| String::from(e.message()))

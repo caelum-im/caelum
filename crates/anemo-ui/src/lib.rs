@@ -188,6 +188,8 @@ pub struct PlatformHooks {
     /// Plays audio and records voice messages. Without it, audio opens in
     /// another app and nothing records.
     pub audio: Option<Rc<dyn AudioDevice>>,
+    /// Plays videos. Without it, they open in another app.
+    pub video: Option<Rc<dyn VideoDevice>>,
     /// Opens a downloaded image, video or audio file in another app, where
     /// GPUI's `open_with_system` cannot (Android).
     pub open_file: Option<FileOpener>,
@@ -296,6 +298,51 @@ pub trait AudioDevice {
     fn finish_recording(&self) -> Result<u64, String>;
     /// Ends the recording and deletes its file.
     fn cancel_recording(&self);
+}
+
+/// See [`PlatformHooks::video`].
+pub trait VideoDevice {
+    /// Opens the file and starts playing it. Loading goes on in the
+    /// background, and what goes wrong there shows in
+    /// [`VideoPlayer::status`]. The errors are for the user.
+    fn open(&self, path: &std::path::Path, mime: &str) -> Result<Rc<dyn VideoPlayer>, String>;
+}
+
+/// A video, which stops once this is dropped.
+pub trait VideoPlayer {
+    /// Goes on, or starts again from the start once it finished.
+    fn play(&self);
+    fn pause(&self);
+    /// Goes to a position, and stays paused if it is. The picture there
+    /// comes either way.
+    fn seek(&self, position_ms: u64);
+    fn set_muted(&self, muted: bool);
+    fn status(&self) -> VideoStatus;
+    /// The picture to show now, if it is another than the last one this
+    /// gave. `fit` is how large it shows, in the screen's pixels: a larger
+    /// one is a waste. Asked for often while the video plays.
+    fn frame(&self, fit: (u32, u32)) -> Option<VideoFrame>;
+}
+
+/// Where a video stands.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VideoStatus {
+    pub playback: PlaybackStatus,
+    /// The picture to go on with is not there yet.
+    pub loading: bool,
+    pub muted: bool,
+    /// Width and height in pixels as it shows, once known.
+    pub size: Option<(u32, u32)>,
+    /// Why it cannot play.
+    pub error: Option<String>,
+}
+
+/// A picture of a video.
+pub struct VideoFrame {
+    pub width: u32,
+    pub height: u32,
+    /// Four bytes a pixel: blue, green, red and alpha.
+    pub bgra: Vec<u8>,
 }
 
 /// See [`PushHooks::register`].

@@ -13,6 +13,8 @@ mod keystore;
 #[cfg(any(target_os = "android", test))]
 mod qr;
 #[cfg(target_os = "android")]
+mod video;
+#[cfg(target_os = "android")]
 mod wake;
 
 #[cfg(target_os = "android")]
@@ -415,6 +417,7 @@ mod android {
             save_download: Some(Arc::new(save_download)),
             push: Some(push_hooks()),
             audio: Some(Rc::new(crate::audio::AndroidAudio)),
+            video: Some(Rc::new(crate::video::AndroidVideo)),
             open_file: Some(Arc::new(crate::audio::open_file)),
             qr_scanner: Some(crate::qr::scanner()),
             // GPUI's prompt opens gpui-mobile's picker.

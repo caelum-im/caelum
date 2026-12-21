@@ -10,6 +10,7 @@ mod audio;
 mod instance;
 #[cfg(target_os = "linux")]
 mod notifications;
+mod video;
 
 fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(
@@ -85,9 +86,11 @@ fn macos_menu(cx: &mut gpui::App) {
 
 /// Linux uses D-Bus. The UI uses GPUI notifications on Windows and macOS.
 fn hooks() -> anemo_ui::PlatformHooks {
+    let audio = std::rc::Rc::new(anemo_audio::Audio::new());
     #[allow(unused_mut)]
     let mut hooks = anemo_ui::PlatformHooks {
-        audio: Some(std::rc::Rc::new(audio::DesktopAudio::new())),
+        audio: Some(std::rc::Rc::new(audio::DesktopAudio(audio.clone()))),
+        video: Some(std::rc::Rc::new(video::DesktopVideo(audio))),
         ..Default::default()
     };
     #[cfg(target_os = "linux")]

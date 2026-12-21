@@ -1,0 +1,29 @@
+[package]
+name = "anemo-video"
+description = "Video playback for Anemo on Linux, macOS and Windows"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+# Debug builds optimize this crate and its decoders (see the workspace
+# Cargo.toml).
+
+[dependencies]
+anemo-audio.workspace = true
+anyhow.workspace = true
+log.workspace = true
+# The pictures of the formats chat clients send, decoded in Rust: the files
+# come from other people. None needs a library of the system.
+rust_h264 = "0.6"
+rust_h265 = "0.4"
+rusty_vp9 = "0.4"
+vp8-decoder = "0.1"
+# WebM and Matroska files. MP4 is read by mp4.rs.
+matroska-demuxer = "0.8"
+# From the decoders' YUV to GPUI's BGRA.
+yuv = "0.8"
+fast_image_resize = { version = "5.5", features = ["only_u8x4"] }
+
+[dev-dependencies]
+tempfile = "3"

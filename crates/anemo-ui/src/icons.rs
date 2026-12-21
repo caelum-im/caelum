@@ -103,6 +103,8 @@ mod tests {
             Icon::UserPlus,
             Icon::Users,
             Icon::Video,
+            Icon::Volume2,
+            Icon::VolumeX,
             Icon::X,
         ] {
             let svg = Assets.load(icon.asset_path()).unwrap().unwrap();

@@ -17,6 +17,7 @@ anemo-xmpp = { path = "crates/anemo-xmpp" }
 anemo-ui = { path = "crates/anemo-ui" }
 anemo-audio = { path = "crates/anemo-audio" }
 anemo-image = { path = "crates/anemo-image" }
+anemo-video = { path = "crates/anemo-video" }
 
 # UI. These pins must move together: gpui-mobile and gpui-base 1.0.0 both
 # require the official gpui =0.3.0. See README "Dependency pins".
@@ -55,6 +56,26 @@ panic = "abort"
 strip = true
 overflow-checks = true
 incremental = false
+
+# The decoders of videos and their sound: see the ones of the dev profile.
+[profile.release.package.rust_h264]
+overflow-checks = false
+[profile.release.package.rust_h265]
+overflow-checks = false
+[profile.release.package.rusty_vp9]
+overflow-checks = false
+[profile.release.package.vp8-decoder]
+overflow-checks = false
+[profile.release.package.yuv]
+overflow-checks = false
+[profile.release.package.symphonia-core]
+overflow-checks = false
+[profile.release.package.symphonia-codec-aac]
+overflow-checks = false
+[profile.release.package.lewton]
+overflow-checks = false
+[profile.release.package.symphonia-bundle-mp3]
+overflow-checks = false
 
 # Debug-mode wgpu labels every GPU object (vkSetDebugUtilsObjectNameEXT),
 # which crashes the Android emulator's Vulkan driver, and its validation makes
@@ -96,6 +117,47 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.fast_image_resize]
 opt-level = 3
+# Nor would a video play in a debug build.
+[profile.dev.package.anemo-video]
+opt-level = 3
+# A damaged file can make a decoder's numbers overflow. That should spoil a
+# picture or a sound, not end Anemo, in release builds too (see below).
+[profile.dev.package.rust_h264]
+opt-level = 3
+overflow-checks = false
+debug-assertions = false
+[profile.dev.package.rust_h265]
+opt-level = 3
+overflow-checks = false
+debug-assertions = false
+[profile.dev.package.rusty_vp9]
+opt-level = 3
+overflow-checks = false
+debug-assertions = false
+[profile.dev.package.vp8-decoder]
+opt-level = 3
+overflow-checks = false
+debug-assertions = false
+[profile.dev.package.yuv]
+opt-level = 3
+overflow-checks = false
+debug-assertions = false
+[profile.dev.package.symphonia-core]
+opt-level = 3
+overflow-checks = false
+debug-assertions = false
+[profile.dev.package.symphonia-codec-aac]
+opt-level = 3
+overflow-checks = false
+debug-assertions = false
+[profile.dev.package.lewton]
+opt-level = 3
+overflow-checks = false
+debug-assertions = false
+[profile.dev.package.symphonia-bundle-mp3]
+opt-level = 3
+overflow-checks = false
+debug-assertions = false
 
 # Debug builds for devices: no DWARF (it makes the APK gigabytes large), but
 # symbols stay so tombstones and panics show function names.

@@ -27,6 +27,7 @@ async-channel.workspace = true
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 anemo-audio.workspace = true
+anemo-video.workspace = true
 gpui_platform.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]

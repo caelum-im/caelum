@@ -1,6 +1,6 @@
-//! Playing audio attachments in their bubbles, downloading pictures to view
-//! them whole, opening images and videos in another app, and recording
-//! voice messages.
+//! Playing audio attachments in their bubbles, downloading pictures and
+//! videos for the viewer, opening them in another app, and recording voice
+//! messages.
 //!
 //! An attachment is downloaded once into the media cache, under a name
 //! made from its message and an extension from its MIME type. The sender
@@ -88,7 +88,7 @@ struct Recording {
 pub(super) enum Then {
     Play(MediaKey),
     Open(String),
-    /// Showing the picture whole, in the viewer.
+    /// Showing the picture whole or playing the video, in the viewer.
     View(MediaKey),
 }
 
@@ -296,6 +296,16 @@ impl AnemoApp {
         }
         self.keep_ticking(cx);
         cx.notify();
+    }
+
+    /// Stops the audio message playing, if one is.
+    pub(super) fn stop_audio(&mut self, cx: &mut Context<Self>) {
+        if self.media.playing.take().is_some() {
+            if let Some(audio) = &self.hooks.audio {
+                audio.stop();
+            }
+            cx.notify();
+        }
     }
 
     /// The open conversation, with its account.

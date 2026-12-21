@@ -1405,7 +1405,7 @@ impl ChatState {
     }
 
     /// Asks for the previews of the open conversation's images that have
-    /// none yet.
+    /// none yet, and of its videos where they come with one (Matrix).
     fn request_previews(&mut self, account: &AccountId, conversation: &ConversationId) {
         if self.active_account.as_ref() != Some(account)
             || self.active_conversation.as_ref() != Some(conversation)
@@ -1418,18 +1418,17 @@ impl ChatState {
         let Some(timeline) = self.active_timeline() else {
             return;
         };
+        let videos = account.protocol == Protocol::Matrix;
         let wanted: Vec<String> = timeline
             .messages()
             .iter()
             .filter(|m| {
-                m.attachment
-                    .as_ref()
-                    .is_some_and(|a| a.kind == AttachmentKind::Image)
-                    && matches!(
-                        m.state,
-                        MessageState::Sent | MessageState::Delivered | MessageState::Read
-                    )
-                    && !self.previews.contains_key(&m.id)
+                m.attachment.as_ref().is_some_and(|a| {
+                    a.kind == AttachmentKind::Image || (videos && a.kind == AttachmentKind::Video)
+                }) && matches!(
+                    m.state,
+                    MessageState::Sent | MessageState::Delivered | MessageState::Read
+                ) && !self.previews.contains_key(&m.id)
             })
             .map(|m| m.id.clone())
             .collect();
