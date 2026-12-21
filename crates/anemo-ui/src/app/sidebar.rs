@@ -31,6 +31,8 @@ const SECTION_ROW: f32 = 36.;
 /// The height of the sidebar's and the chat's headers.
 pub(super) const HEADER_HEIGHT: f32 = 48.;
 const TILE: f32 = 48.;
+/// The rounding of the sidebar's corners against the rail's frame.
+const SIDEBAR_RADIUS: f32 = 12.;
 
 /// One row of the sidebar's list.
 #[derive(Clone)]
@@ -673,7 +675,6 @@ impl AnemoApp {
             .into_any_element()
         };
 
-        let panel = self.render_account_panel(account, palette, cx);
         let user_id = account.user_id.clone();
         let tools = div()
             .flex()
@@ -701,10 +702,49 @@ impl AnemoApp {
             .when(narrow, |d| d.flex_1())
             .when(!narrow, |d| d.w(px(SIDEBAR_WIDTH)).flex_none())
             .bg(palette.sidebar)
+            // An inset card in the rail's darker frame: its corners round
+            // where they meet the frame, not along the chat beside it.
+            .rounded_tl(px(SIDEBAR_RADIUS))
+            .rounded_bl(px(SIDEBAR_RADIUS))
+            .rounded_br(px(SIDEBAR_RADIUS))
+            .overflow_hidden()
             .child(header)
             .child(tools)
             .child(body)
-            .child(panel)
+            .into_any_element()
+    }
+
+    /// The rail and the sidebar beside it, with the account bar across the
+    /// foot of both.
+    pub(super) fn render_side(
+        &self,
+        palette: &Palette,
+        narrow: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let panel = self
+            .chat
+            .read(cx)
+            .active()
+            .map(|account| self.render_account_panel(account, palette, cx));
+        div()
+            .flex()
+            .flex_col()
+            .h_full()
+            .when(narrow, |d| d.flex_1())
+            .when(!narrow, |d| d.flex_none())
+            .min_w_0()
+            .bg(palette.rail)
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.render_rail(palette, cx))
+                    .child(self.render_sidebar(palette, narrow, window, cx)),
+            )
+            .children(panel)
             .into_any_element()
     }
 
@@ -904,7 +944,6 @@ impl AnemoApp {
             .gap_1()
             .h(px(56.))
             .px_2()
-            .bg(palette.rail)
             .child(
                 Button::new("account-panel")
                     .accessibility_label(format!(

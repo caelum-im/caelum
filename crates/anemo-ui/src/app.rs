@@ -5227,8 +5227,7 @@ impl Render for AnemoApp {
                 let list = div()
                     .flex()
                     .size_full()
-                    .child(self.render_rail(&palette, cx))
-                    .child(self.render_sidebar(&palette, true, window, cx));
+                    .child(self.render_side(&palette, true, window, cx));
                 use gpui::AnimationExt as _;
                 div()
                     .relative()
@@ -5249,8 +5248,7 @@ impl Render for AnemoApp {
             div()
                 .flex()
                 .size_full()
-                .child(self.render_rail(&palette, cx))
-                .child(self.render_sidebar(&palette, false, window, cx))
+                .child(self.render_side(&palette, false, window, cx))
                 .child(self.render_chat(&palette, false, window, cx))
                 .into_any_element()
         };
