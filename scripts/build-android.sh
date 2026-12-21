@@ -43,16 +43,14 @@ find "$jni_libs" -name '*.so' ! -name 'libanemo_android.so' -delete
 
 # Emoji: Android 13+ ships a COLR v1 emoji font that gpui-mobile cannot
 # draw, so it loads a bitmap (CBDT) Noto Color Emoji from the APK's assets.
-# Take the copy in the pinned gpui-mobile checkout (SIL OFL 1.1; the licence
-# is committed next to it).
+# Download it from upstream gpui-mobile at the pinned rev (the vendored copy in
+# patches/gpui-mobile leaves out example/). SIL OFL 1.1; the licence is
+# committed next to it.
 emoji=android/app/src/main/assets/fonts/NotoColorEmoji.ttf
 emoji_sha256=c2f19f6a404baa7da7a710b018c2892d7b51386983ddca146811f76aea0b6861
+emoji_url=https://raw.githubusercontent.com/itsbalamurali/gpui-mobile/fc9bd578b6e8966955b5888e8544bb3822b90701/example/android/gradle/app/src/main/assets/fonts/NotoColorEmoji.ttf
 if ! echo "$emoji_sha256  $emoji" | sha256sum --check --status 2>/dev/null; then
-    gpui_mobile="$(cargo metadata --format-version 1 --locked | python3 -c '
-import json, os, sys
-packages = json.load(sys.stdin)["packages"]
-print(next(os.path.dirname(p["manifest_path"]) for p in packages if p["name"] == "gpui-mobile"))')"
-    cp "$gpui_mobile/example/android/gradle/app/src/main/assets/fonts/NotoColorEmoji.ttf" "$emoji"
+    curl -fsSL --retry 3 -o "$emoji" "$emoji_url"
     echo "$emoji_sha256  $emoji" | sha256sum --check
 fi
 

@@ -2759,7 +2759,9 @@ fn stream_error_reason(error: &tokio_xmpp::Error) -> Option<String> {
     let text = error
         .get_best_text(vec!["en"])
         .map_or_else(|| error.condition.to_string(), |(_, text)| text.clone());
-    Some(format!("the server closed the connection ({text}); reconnecting"))
+    Some(format!(
+        "the server closed the connection ({text}); reconnecting"
+    ))
 }
 
 fn connect(

@@ -64,7 +64,10 @@ pub fn claim(root: &Path) -> Instance {
     if let Err(e) = listen(root, shown_tx) {
         log::warn!("later launches cannot show this window: {e}");
     }
-    Instance::First(Guard { _lock: Some(lock), shown })
+    Instance::First(Guard {
+        _lock: Some(lock),
+        shown,
+    })
 }
 
 #[cfg(unix)]
@@ -75,7 +78,10 @@ fn ask_to_show(root: &Path) -> io::Result<()> {
 
 #[cfg(not(unix))]
 fn ask_to_show(_root: &Path) -> io::Result<()> {
-    Err(io::Error::new(io::ErrorKind::Unsupported, "not on this platform"))
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "not on this platform",
+    ))
 }
 
 /// Answers later launches from a thread of its own. Only the lock holder
@@ -130,8 +136,17 @@ mod tests {
         #[cfg(unix)]
         assert_eq!(guard.shown.recv_blocking(), Ok(()));
         drop(guard);
-        // Once the first ends, a new launch runs.
-        assert!(matches!(claim(&root), Instance::First(_)));
+        // Once the first ends, a new launch runs. Another test in this
+        // process may have forked to spawn a process while the lock was
+        // open; the child keeps the lock until it execs, so allow a moment.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while !matches!(claim(&root), Instance::First(_)) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the lock outlived the first instance"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
