@@ -13,3 +13,10 @@ as black outlines. The check now applies only to the primary font
 (`cosmic_text_system.rs`, the `primary` argument of `load_family`).
 
 Drop this patch when upstream skips the check for fallbacks.
+
+A second patch shows emoji as emoji. A grapheme that asks for emoji
+presentation (U+FE0F, a keycap, or a character that is an emoji by default)
+goes to the first fallback with color glyphs that has it, even when the primary
+font has a plain glyph for it. Inter draws ❤ (U+2764), so ❤️ was a black heart
+(`compute_run_spans_with_emoji` and `wants_emoji_presentation` in
+`cosmic_text_system.rs`). Text-style hearts without U+FE0F stay text.

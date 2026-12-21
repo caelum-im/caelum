@@ -717,13 +717,19 @@ impl CosmicTextSystemState {
             } else {
                 let loaded_fonts = &self.loaded_fonts;
                 let covers = |id: FontId, ch: char| charmap_covers(loaded_fonts, id, ch);
-                compute_run_spans(
+                let colored = |id: FontId| {
+                    loaded_fonts
+                        .get(id.0)
+                        .is_some_and(|loaded| loaded.has_color_glyphs)
+                };
+                compute_run_spans_with_emoji(
                     text,
                     offs,
                     run.len,
                     run.font_id,
                     &properties.fallback_chain,
                     &covers,
+                    &colored,
                 )
             };
 
@@ -1037,6 +1043,7 @@ struct RunSpan {
 /// walks `text[run_offset..run_offset + run_len]` and groups codepoints into
 /// spans. inheriting codepoints stay in the current span so shaping clusters
 /// like emoji zwj sequences and combining marks are not torn apart.
+#[cfg(test)]
 fn compute_run_spans(
     text: &str,
     run_offset: usize,
@@ -1044,6 +1051,30 @@ fn compute_run_spans(
     primary: FontId,
     fallback_chain: &[(FontId, SharedString)],
     covers: &impl Fn(FontId, char) -> bool,
+) -> SmallVec<[RunSpan; 4]> {
+    compute_run_spans_with_emoji(
+        text,
+        run_offset,
+        run_len,
+        primary,
+        fallback_chain,
+        covers,
+        &|_| false,
+    )
+}
+
+/// As `compute_run_spans`, but a grapheme shown as emoji (see
+/// `wants_emoji_presentation`) goes to the first fallback with color glyphs
+/// that has it, even when the primary font has a plain glyph for it: Inter
+/// draws ❤ (U+2764), so ❤️ came out as a black heart. (Anemo patch.)
+fn compute_run_spans_with_emoji(
+    text: &str,
+    run_offset: usize,
+    run_len: usize,
+    primary: FontId,
+    fallback_chain: &[(FontId, SharedString)],
+    covers: &impl Fn(FontId, char) -> bool,
+    colored: &impl Fn(FontId) -> bool,
 ) -> SmallVec<[RunSpan; 4]> {
     let mut spans = SmallVec::new();
     let run_end = run_offset + run_len;
@@ -1066,7 +1097,16 @@ fn compute_run_spans(
     for (grapheme_idx, grapheme) in run_text.grapheme_indices(true) {
         let abs = run_offset + grapheme_idx;
         let ch = grapheme.chars().next().unwrap_or('\0');
-        let next_slot = pick_covering_slot(ch, span_slot, primary, fallback_chain, covers);
+        let emoji_slot = if wants_emoji_presentation(grapheme) {
+            fallback_chain
+                .iter()
+                .position(|&(id, _)| colored(id) && covers(id, ch))
+        } else {
+            None
+        };
+        let next_slot = emoji_slot.or_else(|| {
+            pick_covering_slot(ch, span_slot, primary, fallback_chain, covers)
+        });
         if next_slot == span_slot {
             continue;
         }
@@ -1091,6 +1131,34 @@ fn compute_run_spans(
         });
     }
     spans
+}
+
+/// Whether `grapheme` is shown as an emoji rather than as text: it asks for
+/// emoji presentation with U+FE0F, is a keycap, or has a character that is
+/// an emoji by default (UTS #51), and does not ask for text with U+FE0E.
+fn wants_emoji_presentation(grapheme: &str) -> bool {
+    use unicode_properties::{EmojiStatus, UnicodeEmoji as _};
+    // Most text is ASCII letters, none of them emoji on their own.
+    if grapheme.len() == 1 {
+        return false;
+    }
+    let mut emoji = false;
+    for ch in grapheme.chars() {
+        match ch {
+            '\u{FE0E}' => return false,
+            '\u{FE0F}' | '\u{20E3}' => emoji = true,
+            _ => {
+                emoji |= matches!(
+                    ch.emoji_status(),
+                    EmojiStatus::EmojiPresentation
+                        | EmojiStatus::EmojiPresentationAndModifierBase
+                        | EmojiStatus::EmojiPresentationAndEmojiComponent
+                        | EmojiStatus::EmojiPresentationAndModifierAndEmojiComponent
+                )
+            }
+        }
+    }
+    emoji
 }
 
 fn slot_font_id(
