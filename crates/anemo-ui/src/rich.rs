@@ -543,9 +543,7 @@ mod tests {
             div()
                 .id("bubble")
                 .w(px(400.))
-                .on_click(crate::widgets::on_text_click(move |_, _, _| {
-                    clicked.set(true)
-                }))
+                .on_click(move |_, _, _| clicked.set(true))
                 .child(render(
                     &self.rich,
                     colors(),
@@ -599,7 +597,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_link_opens_instead_of_the_bubble_actions(cx: &mut TestAppContext) {
+    fn a_link_opens_instead_of_a_click_on_the_bubble(cx: &mut TestAppContext) {
         let rich = Rich::plain("go https://example.org/a/long/page now");
         let Opened {
             mut cx,

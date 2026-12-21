@@ -607,9 +607,7 @@ impl AnemoApp {
             Some(ix) => {
                 let id = self.shown[ix].id.clone();
                 self.timeline.scroll_to_reveal_item(ix);
-                if self.selected.as_ref() != Some(&id) {
-                    self.toggle_selected(id, cx);
-                }
+                self.jumped = Some(id);
             }
             None => self.chat.update(cx, |chat, cx| {
                 chat.set_notice(

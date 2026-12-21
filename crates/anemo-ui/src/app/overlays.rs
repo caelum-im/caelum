@@ -43,7 +43,7 @@ struct Match {
 
 impl AnemoApp {
     /// Closes the menu, for a choice made in it.
-    fn menu_action(
+    pub(super) fn menu_action(
         &self,
         cx: &Context<Self>,
         act: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
@@ -426,14 +426,39 @@ impl AnemoApp {
                 self.new_chat_menu(protocol, cx)
             }
             MenuKind::Room => self.room_menu(narrow, cx),
+            MenuKind::Message => self.message_menu(cx),
         };
         if items.is_empty() {
             return None;
         }
         let viewport = window.viewport_size();
-        let right = (viewport.width - at.x - px(12.)).max(px(8.));
-        let from_left = at.x < px(316.) && at.x < viewport.width * 0.5;
         let max_width = (viewport.width - px(16.)).min(px(320.));
+        // A message's menu opens at the pointer, as context menus do; the
+        // others under the button that opened them.
+        let context = kind == MenuKind::Message;
+        let (gap_above, gap_below) = if context {
+            (px(4.), px(4.))
+        } else {
+            (px(36.), px(20.))
+        };
+        let (from_left, left, right) = if context {
+            // Rightward from the pointer, else leftward, as the widest menu
+            // fits; on a phone, where neither does, across the middle.
+            let edge = px(8.);
+            if at.x + px(2.) + max_width <= viewport.width - edge {
+                (true, at.x + px(2.), px(0.))
+            } else if at.x - px(2.) - max_width >= edge {
+                (false, px(0.), viewport.width - at.x + px(2.))
+            } else {
+                (true, ((viewport.width - max_width) / 2.).max(edge), px(0.))
+            }
+        } else {
+            (
+                at.x < px(316.) && at.x < viewport.width * 0.5,
+                px(8.),
+                (viewport.width - at.x - px(12.)).max(px(8.)),
+            )
+        };
         // Near the bottom, as from the phone's new-chat button, it opens
         // upward.
         let upward = at.y > viewport.height * 0.6;
@@ -441,10 +466,10 @@ impl AnemoApp {
         let drift = px(6. * (1. - shown)) * if upward { 1. } else { -1. };
         let placed = div()
             .absolute()
-            .when(from_left, |d| d.left(px(8.)))
+            .when(from_left, |d| d.left(left))
             .when(!from_left, |d| d.right(right))
-            .when(upward, |d| d.bottom(viewport.height - at.y + px(36.)))
-            .when(!upward, |d| d.top(at.y + px(20.)))
+            .when(upward, |d| d.bottom(viewport.height - at.y + gap_above))
+            .when(!upward, |d| d.top(at.y + gap_below))
             .child(
                 div()
                     .relative()
@@ -454,9 +479,9 @@ impl AnemoApp {
                         menu(items, palette)
                             .max_w(max_width)
                             .max_h(if upward {
-                                at.y - px(44.)
+                                at.y - gap_above - px(8.)
                             } else {
-                                viewport.height - at.y - px(28.)
+                                viewport.height - at.y - gap_below - px(8.)
                             })
                             .overflow_y_scroll(),
                     )
@@ -472,6 +497,7 @@ impl AnemoApp {
                         gpui::MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
                             this.menu = None;
+                            this.confirm_delete = false;
                             cx.notify();
                         }),
                     )
@@ -871,7 +897,7 @@ impl AnemoApp {
                 && chat.thread_list.is_none()
                 && chat.search.is_none()
                 && self.emoji.is_none()
-                && self.selected.is_none()
+                && self.jumped.is_none()
                 && !self.confirm_leave
                 && !self.show_security
                 && !self.show_notify

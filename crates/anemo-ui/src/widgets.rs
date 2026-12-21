@@ -500,15 +500,32 @@ pub fn selectable_in_order(
     }
 }
 
-/// A drag inside a bubble must not also open its actions.
-pub fn on_text_click(
-    listener: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl Fn(&ClickEvent, &mut Window, &mut App) {
-    move |event, window, cx| {
-        if !gpui_base::TextSelection::has_selection(window, cx) {
-            listener(event, window, cx);
-        }
-    }
+/// Calls `listener` with where a touch was held on the element this is put
+/// in, which must be `relative`. It covers that element without taking
+/// clicks, scrolls or hover from what is under it.
+pub fn on_long_press(
+    listener: impl Fn(gpui::Point<gpui::Pixels>, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let listener = Rc::new(listener);
+    gpui::canvas(
+        |bounds, window, _| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal),
+        move |_, hitbox, window, _| {
+            let listener = listener.clone();
+            window.on_mouse_event(move |event: &gpui::LongPressEvent, phase, window, cx| {
+                if phase.bubble()
+                    && event.phase == gpui::TouchPhase::Started
+                    && !window.default_prevented()
+                    && hitbox.is_hovered(window)
+                {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    listener(event.position, window, cx);
+                }
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
 }
 
 /// A labelled single-line text field.
@@ -726,19 +743,16 @@ pub fn badge(text: impl Into<SharedString>, bg: Hsla, fg: Hsla) -> impl IntoElem
 mod tests {
     use super::*;
     use gpui::{
-        AppContext as _, Context, Modifiers, MouseButton, Render, StatefulInteractiveElement as _,
-        TestAppContext, VisualTestContext, point,
+        AppContext as _, Context, Modifiers, MouseButton, Render, TestAppContext,
+        VisualTestContext, point,
     };
-    use std::cell::Cell;
 
-    struct Bubble(Rc<Cell<bool>>);
+    struct Bubble;
 
     impl Render for Bubble {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            let clicked = self.0.clone();
             div()
                 .id("bubble")
-                .on_click(on_text_click(move |_, _, _| clicked.set(true)))
                 .child(selectable("body", "alpha beta").w(px(240.)).h(px(32.)))
         }
     }
@@ -784,12 +798,10 @@ mod tests {
     }
 
     #[gpui::test]
-    fn drag_copies_text_and_click_still_opens_actions(cx: &mut TestAppContext) {
+    fn drag_copies_text(cx: &mut TestAppContext) {
         cx.update(gpui_base::init);
-        let clicked = Rc::new(Cell::new(false));
-        let window = cx.add_window(|window, cx| {
-            gpui_base::Root::new(cx.new(|_| Bubble(clicked.clone())), window, cx)
-        });
+        let window =
+            cx.add_window(|window, cx| gpui_base::Root::new(cx.new(|_| Bubble), window, cx));
         let mut cx = VisualTestContext::from_window(window.into(), cx);
         cx.update(|window, cx| {
             let _ = window.draw(cx);
@@ -802,7 +814,6 @@ mod tests {
         cx.update(|window, cx| {
             let _ = window.draw(cx);
         });
-        assert!(!clicked.get());
         cx.simulate_keystrokes(if cfg!(target_os = "macos") {
             "cmd-c"
         } else {
@@ -812,7 +823,5 @@ mod tests {
             cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
             Some("alpha beta")
         );
-        cx.simulate_click(start, Modifiers::default());
-        assert!(clicked.get());
     }
 }

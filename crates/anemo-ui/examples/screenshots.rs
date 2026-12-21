@@ -56,6 +56,8 @@ enum Security {
     Switcher,
     ContactRequest,
     AccountMenu,
+    /// Not a prompt: a message's menu, as from a right click.
+    MessageMenu,
     /// Not a prompt: an XMPP chat with a delivered and a read message.
     XmppChat,
     Numbers,
@@ -63,6 +65,24 @@ enum Security {
 }
 
 const SHOTS: &[Shot] = &[
+    Shot {
+        name: "message-menu",
+        width: 1100.,
+        height: 700.,
+        dark: false,
+        demo: true,
+        open: true,
+        security: Security::MessageMenu,
+    },
+    Shot {
+        name: "phone-message-menu",
+        width: 390.,
+        height: 800.,
+        dark: true,
+        demo: true,
+        open: true,
+        security: Security::MessageMenu,
+    },
     Shot {
         name: "xmpp-receipts",
         width: 1100.,
@@ -304,6 +324,7 @@ fn security_events(security: Security) -> Vec<BackendEvent> {
     let status = |device, recovery| BackendEvent::Encryption(EncryptionStatus { device, recovery });
     match security {
         Security::AccountMenu
+        | Security::MessageMenu
         | Security::XmppChat
         | Security::ContactRequest
         | Security::Omemo
@@ -431,6 +452,15 @@ fn main() -> anyhow::Result<()> {
                 view.update(cx, |view, cx| {
                     view.demo_xmpp("juliet@example.net", true, cx)
                 });
+            }
+            if shot.security == Security::MessageMenu {
+                // Kofi's question, held or right clicked.
+                let at = if shot.width < 720. {
+                    gpui::point(px(150.), px(330.))
+                } else {
+                    gpui::point(px(560.), px(220.))
+                };
+                view.update(cx, |view, cx| view.demo_message_menu("4b", at, cx));
             }
             if shot.security == Security::XmppChat {
                 view.update(cx, |view, cx| {

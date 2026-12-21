@@ -35,9 +35,9 @@ use crate::settings::SettingsPanel;
 use crate::state::{ChatEvent, ChatState, Preview};
 use crate::theme::{Palette, Type as _};
 use crate::widgets::{
-    ButtonKind, Tone, avatar, avatar_or_image, badge, button, composer_field, empty_state,
-    icon_button, icon_button_in, notice, on_text_click, selectable, selectable_in_order,
-    target_size, text_field, with_status_dot, with_tooltip,
+    ButtonKind, MenuItem, Tone, avatar, avatar_or_image, badge, button, composer_field,
+    empty_state, icon_button, icon_button_in, notice, on_long_press, selectable,
+    selectable_in_order, target_size, text_field, with_status_dot, with_tooltip,
 };
 use crate::{NotificationAction, PlatformHooks};
 
@@ -91,6 +91,8 @@ enum MenuKind {
     NewChat,
     /// The open conversation's actions.
     Room,
+    /// A message's actions, for [`AnemoApp::selected`].
+    Message,
 }
 
 fn account_avatar(
@@ -219,9 +221,13 @@ pub struct AnemoApp {
     /// The box under the account header that joins a room or adds a contact.
     add_box: Option<AddBox>,
     confirm_sign_out: bool,
-    /// The message whose actions (react, reply, edit, delete) are showing.
+    /// The message whose menu (react, reply, edit, delete) is open, or was
+    /// last open: it stays while the menu fades away.
     selected: Option<String>,
-    /// The selected message's actions ask to confirm deleting it.
+    /// The message gone to from the pinned messages or a search, marked
+    /// until clicked.
+    jumped: Option<String>,
+    /// The message menu asks to confirm deleting its message.
     confirm_delete: bool,
     /// Asking whether to leave the open group chat.
     confirm_leave: bool,
@@ -764,6 +770,7 @@ impl AnemoApp {
             add_box: None,
             confirm_sign_out: false,
             selected: None,
+            jumped: None,
             confirm_delete: false,
             confirm_leave: false,
             replying_to: None,
@@ -948,6 +955,13 @@ impl AnemoApp {
         self.toggle_menu(MenuKind::Room, at, cx);
     }
 
+    /// Opens the menu of the shown message `id`, as if it were right
+    /// clicked at `at`.
+    #[cfg(feature = "demo")]
+    pub fn demo_message_menu(&mut self, id: &str, at: gpui::Point<Pixels>, cx: &mut Context<Self>) {
+        self.open_message_menu(id.to_owned(), at, cx);
+    }
+
     /// Opens the conversation switcher.
     #[cfg(feature = "demo")]
     pub fn demo_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1022,8 +1036,8 @@ impl AnemoApp {
         if self.editing.is_some() {
             self.cancel_editing(window, cx);
         }
-        self.selected = None;
-        self.confirm_delete = false;
+        self.close_message_menu(cx);
+        self.jumped = None;
         self.replying_to = None;
         self.shown.clear();
         self.timeline.reset(0);
@@ -1032,7 +1046,7 @@ impl AnemoApp {
     /// Forgets what belonged to the previous conversation.
     fn clear_conversation_ui(&mut self) {
         self.decryption_help = None;
-        self.selected = None;
+        self.jumped = None;
         self.confirm_delete = false;
         self.confirm_leave = false;
         self.replying_to = None;
@@ -1103,10 +1117,11 @@ impl AnemoApp {
                     self.emoji = None;
                 } else if self.chat.read(cx).search.is_some() {
                     self.close_search(cx);
-                } else if self.confirm_delete {
-                    self.cancel_delete(cx);
-                } else if let Some(id) = self.selected.clone() {
-                    self.toggle_selected(id, cx);
+                } else if self.menu.is_some() {
+                    self.menu = None;
+                    self.confirm_delete = false;
+                } else if self.jumped.is_some() {
+                    self.jumped = None;
                 } else if self.confirm_leave {
                     self.confirm_leave = false;
                 } else if self.show_security {
@@ -1343,9 +1358,6 @@ impl AnemoApp {
         };
         if self.hooks.save_download.is_some() {
             let id = message.id.clone();
-            if self.selected.as_ref() == Some(&id) {
-                self.toggle_selected(id.clone(), cx);
-            }
             let name = attachment.name.clone();
             self.chat.update(cx, |chat, cx| match chat.staging_path() {
                 Ok(path) => {
@@ -1373,9 +1385,6 @@ impl AnemoApp {
         let event_id = message.event_id.clone();
         let picked = cx.prompt_for_new_path(&directory, Some(&attachment.name));
         let id = message.id.clone();
-        if self.selected.as_ref() == Some(&id) {
-            self.toggle_selected(id.clone(), cx);
-        }
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(path))) = picked.await {
                 let _ = this.update(cx, |this, cx| {
@@ -1473,7 +1482,7 @@ impl AnemoApp {
         };
         self.composer
             .update(cx, |s, cx| s.set_value(body, window, cx));
-        self.toggle_selected(message.id.clone(), cx);
+        self.close_message_menu(cx);
         self.composer.update(cx, |s, cx| s.focus(window, cx));
     }
 
@@ -1500,11 +1509,6 @@ impl AnemoApp {
 
     fn cancel_delete(&mut self, cx: &mut Context<Self>) {
         self.confirm_delete = false;
-        if let Some(id) = &self.selected
-            && let Some(ix) = self.shown.iter().position(|m| &m.id == id)
-        {
-            self.timeline.splice(ix..ix + 1, 1);
-        }
         cx.notify();
     }
 
@@ -1514,9 +1518,7 @@ impl AnemoApp {
         if self.editing.as_ref() == Some(&id) {
             self.cancel_editing(window, cx);
         }
-        if self.selected.as_ref() == Some(&id) {
-            self.toggle_selected(id, cx);
-        }
+        self.close_message_menu(cx);
     }
 
     /// Reports typing while the composer has text, until a pause, and in
@@ -1583,27 +1585,35 @@ impl AnemoApp {
         cx.notify();
     }
 
-    /// Shows or hides the actions of a message.
-    fn toggle_selected(&mut self, id: String, cx: &mut Context<Self>) {
-        let previous = self.selected.take();
+    /// Opens a message's menu at `at`, as a right click or a held touch
+    /// asks.
+    fn open_message_menu(&mut self, id: String, at: Point<Pixels>, cx: &mut Context<Self>) {
+        self.selected = Some(id);
+        self.jumped = None;
         self.confirm_delete = false;
-        if previous.as_ref() != Some(&id) {
-            self.selected = Some(id);
-        }
-        for id in previous.iter().chain(self.selected.iter()) {
-            if let Some(ix) = self.shown.iter().position(|m| &m.id == id) {
-                self.timeline.splice(ix..ix + 1, 1);
-            }
-        }
+        self.emoji = None;
+        self.menu = Some((MenuKind::Message, at));
         cx.notify();
+    }
+
+    fn close_message_menu(&mut self, cx: &mut Context<Self>) {
+        if self.menu.is_some_and(|(kind, _)| kind == MenuKind::Message) {
+            self.menu = None;
+        }
+        self.confirm_delete = false;
+        cx.notify();
+    }
+
+    /// Whether `id`'s menu is open.
+    fn menu_open_for(&self, id: &str) -> bool {
+        self.menu.is_some_and(|(kind, _)| kind == MenuKind::Message)
+            && self.selected.as_deref() == Some(id)
     }
 
     fn react(&mut self, id: String, key: String, cx: &mut Context<Self>) {
         self.chat
             .update(cx, |chat, _| chat.toggle_reaction(id.clone(), key));
-        if self.selected.as_ref() == Some(&id) {
-            self.toggle_selected(id, cx);
-        }
+        self.close_message_menu(cx);
     }
 
     fn reply_to(&mut self, message: &Message, window: &mut Window, cx: &mut Context<Self>) {
@@ -1617,7 +1627,7 @@ impl AnemoApp {
                 body: message.body.clone(),
             },
         ));
-        self.toggle_selected(message.id.clone(), cx);
+        self.close_message_menu(cx);
         self.composer.update(cx, |s, cx| s.focus(window, cx));
     }
 
@@ -3926,7 +3936,8 @@ impl AnemoApp {
                 message.kind,
                 MessageKind::Text | MessageKind::Notice | MessageKind::Emote
             );
-        let selected = actionable && self.selected.as_ref() == Some(&message.id);
+        let selected = (actionable && self.menu_open_for(&message.id))
+            || self.jumped.as_ref() == Some(&message.id);
         let reactions = self.render_reactions(message, features.reactions, &palette, cx);
         let in_thread = self.chat.read(cx).thread.is_some();
         let thread = message
@@ -3937,7 +3948,6 @@ impl AnemoApp {
             .map(|(summary, root)| {
                 self.render_thread_summary(message, root.clone(), summary, &palette, cx)
             });
-        let actions = selected.then(|| self.render_actions(message, features, &palette, cx));
         let poll = message
             .poll
             .as_ref()
@@ -4235,8 +4245,7 @@ impl AnemoApp {
                 }
             })
             .children(reactions)
-            .children(thread)
-            .children(actions);
+            .children(thread);
         // At the row's end: who read up to here, or that it arrived.
         let receipts = self.render_receipts(ix, message, selected, &group, &palette, cx);
         let hover = palette.fill_hover;
@@ -4315,14 +4324,36 @@ impl AnemoApp {
                     })
                     .when(selected, |d| d.bg(palette.fill_selected))
                     .when(!selected, |d| d.hover(move |s| s.bg(hover)))
-                    .when(actionable, |d| {
-                        d.cursor_pointer().on_click(on_text_click(cx.listener(
-                            move |this, _, _, cx| this.toggle_selected(message_id.clone(), cx),
-                        )))
+                    .relative()
+                    .when(self.jumped.as_ref() == Some(&message.id), |d| {
+                        d.on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.jumped = None;
+                                cx.notify();
+                            }),
+                        )
                     })
                     .child(lead)
                     .child(content)
-                    .children(receipts),
+                    .children(receipts)
+                    .when(actionable, |d| {
+                        let id = message_id.clone();
+                        let app = cx.entity().downgrade();
+                        d.on_mouse_down(
+                            gpui::MouseButton::Right,
+                            cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                                this.open_message_menu(id.clone(), event.position, cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(on_long_press(move |at, _, cx| {
+                            app.update(cx, |this, cx| {
+                                this.open_message_menu(message_id.clone(), at, cx)
+                            })
+                            .ok();
+                        }))
+                    }),
             );
         let arriving = self.arrived.get(&message.id).is_some_and(|at| {
             cx.background_executor()
@@ -4880,132 +4911,127 @@ impl AnemoApp {
         Some(row.into_any_element())
     }
 
-    /// Quick reactions, Reply, and Edit and Delete on own messages, for the
-    /// selected message.
-    fn render_actions(
-        &self,
-        message: &Message,
-        features: Features,
-        palette: &Palette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let hover = palette.accent;
-        // A small toolbar under the message, hugging its buttons.
-        let toolbar = |row: gpui::Div| div().flex().pt_1().child(row).into_any_element();
-        let mut row = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(2.))
-            .p(px(3.))
-            .rounded(px(8.))
-            .border_1()
-            .border_color(palette.border)
-            .bg(palette.elevated)
-            .shadow(palette.popover_shadow());
+    /// The menu of the message [`Self::selected`]: quick reactions, then
+    /// what can be done with it; or, once Delete was chosen, whether to.
+    pub(super) fn message_menu(&self, cx: &Context<Self>) -> Vec<MenuItem> {
+        let palette = Palette::get(cx);
+        let mut items = Vec::new();
+        let Some(message) = self
+            .selected
+            .as_ref()
+            .and_then(|id| self.shown.iter().find(|m| &m.id == id))
+            .cloned()
+        else {
+            return items;
+        };
+        let features = self
+            .chat
+            .read(cx)
+            .active()
+            .map(|a| a.protocol.features())
+            .unwrap_or(Features::NONE);
+        let entity = cx.entity();
+        // Leaves the menu open, as for asking before deleting.
+        let stay = |act: fn(&mut Self, &mut Context<Self>)| {
+            let entity = entity.clone();
+            move |_: &mut Window, cx: &mut gpui::App| {
+                entity.update(cx, |this, cx| {
+                    act(this, cx);
+                    cx.notify();
+                })
+            }
+        };
         if self.confirm_delete {
+            items.push(MenuItem::Element(
+                div()
+                    .px_2()
+                    .py_1()
+                    .t_small()
+                    .text_color(palette.muted_foreground)
+                    .child(if message.own {
+                        "Delete this message for everyone?"
+                    } else {
+                        "Delete this message for everyone? Its sender is not told."
+                    })
+                    .into_any_element(),
+            ));
             let id = message.id.clone();
-            let destructive_hover = palette.destructive.opacity(0.85);
-            return toolbar(
-                row.child(
-                    div()
-                        .px_2()
-                        .t_small()
-                        .text_color(palette.foreground)
-                        .child("Delete for everyone?"),
-                )
-                .child(
-                    action_chip(
-                        format!("confirm-delete-{}", message.id),
-                        "Delete",
-                        Some(icon(Icon::Trash2, 14., palette.destructive_foreground)),
-                        palette,
-                    )
-                    .colors(palette.destructive, destructive_hover)
-                    .text_color(palette.destructive_foreground)
-                    .on_click(
-                        cx.listener(move |this, _, window, cx| this.delete(id.clone(), window, cx)),
-                    ),
-                )
-                .child(
-                    action_chip(
-                        format!("cancel-delete-{}", message.id),
-                        "Cancel",
-                        None,
-                        palette,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| this.cancel_delete(cx))),
-                ),
-            );
+            items.push(MenuItem::danger(
+                format!("confirm-delete-{}", message.id),
+                Icon::Trash2,
+                "Delete",
+                self.menu_action(cx, move |this, window, cx| {
+                    this.delete(id.clone(), window, cx)
+                }),
+            ));
+            items.push(MenuItem::action(
+                format!("cancel-delete-{}", message.id),
+                Icon::X,
+                "Cancel",
+                stay(|this, cx| this.cancel_delete(cx)),
+            ));
+            return items;
         }
         if features.reactions {
+            let hover = palette.accent;
+            let reaction = |id: SharedString, label: SharedString| {
+                Button::new(gpui::ElementId::Name(id))
+                    .accessibility_label(label)
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .size(target_size(32.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover_fade(gpui::transparent_black(), hover)
+            };
+            let mut row = div().flex().items_center().justify_between().gap(px(2.));
             for key in QUICK_REACTIONS {
-                let id = message.id.clone();
-                row =
-                    row.child(
-                        Button::new(gpui::ElementId::Name(
-                            format!("react-{}-{key}", message.id).into(),
-                        ))
-                        .accessibility_label(format!("React {key}"))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(target_size(28.))
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .hover_fade(gpui::transparent_black(), hover)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.react(id.clone(), key.to_owned(), cx)
-                        }))
-                        .child(key),
-                    );
+                let (id, entity) = (message.id.clone(), entity.clone());
+                row = row.child(
+                    reaction(
+                        format!("react-{}-{key}", message.id).into(),
+                        format!("React {key}").into(),
+                    )
+                    .text_xl()
+                    .on_click(move |_, _, cx| {
+                        entity.update(cx, |this, cx| this.react(id.clone(), key.to_owned(), cx))
+                    })
+                    .child(key),
+                );
             }
-            let id = message.id.clone();
+            let (id, entity) = (message.id.clone(), entity.clone());
             row = row.child(
-                Button::new(gpui::ElementId::Name(
+                reaction(
                     format!("react-more-{}", message.id).into(),
-                ))
-                .accessibility_label("More reactions")
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(target_size(28.))
-                .rounded(px(6.))
-                .cursor_pointer()
-                .hover_fade(gpui::transparent_black(), hover)
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.toggle_emoji(emoji::EmojiTarget::Reaction(id.clone()), window, cx)
-                }))
+                    "More reactions".into(),
+                )
+                .on_click(move |_, window, cx| {
+                    entity.update(cx, |this, cx| {
+                        this.close_message_menu(cx);
+                        this.toggle_emoji(emoji::EmojiTarget::Reaction(id.clone()), window, cx)
+                    })
+                })
                 .child(icon(
                     Icon::FaceSlightlySmilingPlus,
-                    16.,
+                    18.,
                     palette.foreground,
                 )),
             );
+            items.push(MenuItem::Element(row.into_any_element()));
+            items.push(MenuItem::Separator);
         }
         if features.replies {
             let message = message.clone();
-            row = row.child(
-                Button::new(gpui::ElementId::Name(
-                    format!("reply-{}", message.id).into(),
-                ))
-                .accessibility_label("Reply")
-                .flex()
-                .items_center()
-                .gap_1()
-                .px_2()
-                .h(target_size(28.))
-                .rounded(px(6.))
-                .t_small()
-                .text_color(palette.foreground)
-                .cursor_pointer()
-                .hover_fade(gpui::transparent_black(), hover)
-                .on_click(
-                    cx.listener(move |this, _, window, cx| this.reply_to(&message, window, cx)),
-                )
-                .child(icon(Icon::Reply, 14., palette.foreground))
-                .child("Reply"),
-            );
+            items.push(MenuItem::action(
+                format!("reply-{}", message.id),
+                Icon::Reply,
+                "Reply",
+                self.menu_action(cx, move |this, window, cx| {
+                    this.reply_to(&message, window, cx)
+                }),
+            ));
         }
         let sent = matches!(
             message.state,
@@ -5016,34 +5042,52 @@ impl AnemoApp {
             && self.chat.read(cx).thread.is_none()
             && let Some(root) = message.event_id.clone()
         {
-            row = row.child(
-                action_chip(
-                    format!("reply-in-thread-{}", message.id),
-                    "Thread",
-                    Some(icon(Icon::MessagesSquare, 14., palette.foreground)),
-                    palette,
-                )
-                .accessibility_label("Reply in a thread")
-                .on_click(cx.listener(move |this, _, window, cx| {
+            items.push(MenuItem::action(
+                format!("reply-in-thread-{}", message.id),
+                Icon::MessagesSquare,
+                "Reply in a thread",
+                self.menu_action(cx, move |this, window, cx| {
                     this.open_thread(root.clone(), window, cx);
                     this.composer
                         .update(cx, |composer, cx| composer.focus(window, cx));
-                })),
-            );
+                }),
+            ));
         }
-        // Android has no dialog to ask where; it saves to the downloads.
-        let can_save = self.hooks.save_download.is_some() || !cfg!(target_os = "android");
-        if message.attachment.is_some() && can_save && message.state != MessageState::Sending {
+        let editable = matches!(message.kind, MessageKind::Text | MessageKind::Emote)
+            && message.attachment.is_none()
+            && message.poll.is_none()
+            && message.state != MessageState::Sending;
+        if message.own && features.edits && editable {
             let message = message.clone();
-            row = row.child(
-                action_chip(
-                    format!("save-{}", message.id),
-                    "Save",
-                    Some(icon(Icon::Download, 14., palette.foreground)),
-                    palette,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| this.save(&message, cx))),
-            );
+            items.push(MenuItem::action(
+                format!("edit-{}", message.id),
+                Icon::Pencil,
+                "Edit",
+                self.menu_action(cx, move |this, window, cx| {
+                    this.start_editing(&message, window, cx)
+                }),
+            ));
+        }
+        // The text as it reads, where the platform cannot select it.
+        if !message.body.trim().is_empty()
+            && message.poll.is_none()
+            && matches!(
+                message.kind,
+                MessageKind::Text | MessageKind::Notice | MessageKind::Emote
+            )
+        {
+            let text = match message.kind {
+                MessageKind::Emote => format!("* {} {}", message.sender_name, message.body),
+                _ => message.body.clone(),
+            };
+            items.push(MenuItem::action(
+                format!("copy-{}", message.id),
+                Icon::Copy,
+                "Copy text",
+                self.menu_action(cx, move |_, _, cx| {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()))
+                }),
+            ));
         }
         // A copy of a sent message, text or file, to another conversation.
         let forwardable = matches!(
@@ -5055,36 +5099,25 @@ impl AnemoApp {
             && !matches!(message.state, MessageState::Sending | MessageState::Failed);
         if forwardable {
             let id = message.id.clone();
-            row = row.child(
-                action_chip(
-                    format!("forward-{}", message.id),
-                    "Forward",
-                    Some(icon(Icon::Forward, 14., palette.foreground)),
-                    palette,
-                )
-                .on_click(cx.listener(move |this, _, window, cx| {
+            items.push(MenuItem::action(
+                format!("forward-{}", message.id),
+                Icon::Forward,
+                "Forward",
+                self.menu_action(cx, move |this, window, cx| {
                     this.start_forward(id.clone(), window, cx)
-                })),
-            );
+                }),
+            ));
         }
-        let editable = matches!(message.kind, MessageKind::Text | MessageKind::Emote)
-            && message.attachment.is_none()
-            && message.poll.is_none()
-            && message.state != MessageState::Sending;
-        if message.own && features.edits && editable {
+        // Android has no dialog to ask where; it saves to the downloads.
+        let can_save = self.hooks.save_download.is_some() || !cfg!(target_os = "android");
+        if message.attachment.is_some() && can_save && message.state != MessageState::Sending {
             let message = message.clone();
-            row =
-                row.child(
-                    action_chip(
-                        format!("edit-{}", message.id),
-                        "Edit",
-                        Some(icon(Icon::Pencil, 14., palette.foreground)),
-                        palette,
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.start_editing(&message, window, cx)
-                    })),
-                );
+            items.push(MenuItem::action(
+                format!("save-{}", message.id),
+                Icon::Download,
+                "Save",
+                self.menu_action(cx, move |this, _, cx| this.save(&message, cx)),
+            ));
         }
         // Pinning, for those the room lets, reporting others' messages
         // (Matrix), and deleting them for moderators.
@@ -5109,18 +5142,11 @@ impl AnemoApp {
             )
         };
         if let Some(event_id) = message.event_id.clone().filter(|_| can_pin && sent) {
-            row = row.child(
-                action_chip(
-                    format!("pin-{}", message.id),
-                    if pinned { "Unpin" } else { "Pin" },
-                    Some(icon(
-                        if pinned { Icon::PinOff } else { Icon::Pin },
-                        14.,
-                        palette.foreground,
-                    )),
-                    palette,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
+            items.push(MenuItem::action(
+                format!("pin-{}", message.id),
+                if pinned { Icon::PinOff } else { Icon::Pin },
+                if pinned { "Unpin" } else { "Pin" },
+                self.menu_action(cx, move |this, _, cx| {
                     let event_id = event_id.clone();
                     this.chat.update(cx, |chat, _| {
                         chat.send_open(|conversation| BackendCommand::SetPinned {
@@ -5129,8 +5155,8 @@ impl AnemoApp {
                             pinned: !pinned,
                         })
                     });
-                })),
-            );
+                }),
+            ));
         }
         // A Matrix message by its event ID; an XMPP one by the id the
         // backend knows it by, as XMPP reports block its sender too.
@@ -5139,19 +5165,27 @@ impl AnemoApp {
             Some(Protocol::Xmpp) => Some(message.id.clone()),
             None => None,
         };
-        if let (Some(event_id), Some(conversation)) = (report_id, room_id)
-            && !message.own
+        let deletable = (message.own || moderates)
+            && features.deletes
             && message.state != MessageState::Sending
+            && message.kind != MessageKind::Redacted;
+        let report = report_id
+            .zip(room_id)
+            .filter(|_| !message.own && message.state != MessageState::Sending);
+        if (report.is_some() || deletable)
+            && items
+                .last()
+                .is_some_and(|i| !matches!(i, MenuItem::Separator))
         {
+            items.push(MenuItem::Separator);
+        }
+        if let Some((event_id, conversation)) = report {
             let sender = message.sender_name.clone();
-            row = row.child(
-                action_chip(
-                    format!("report-{}", message.id),
-                    "Report",
-                    Some(icon(Icon::Flag, 14., palette.foreground)),
-                    palette,
-                )
-                .on_click(cx.listener(move |this, _, window, cx| {
+            items.push(MenuItem::action(
+                format!("report-{}", message.id),
+                Icon::Flag,
+                "Report",
+                self.menu_action(cx, move |this, window, cx| {
                     this.start_report(
                         ReportTarget::Message {
                             conversation: conversation.clone(),
@@ -5161,34 +5195,25 @@ impl AnemoApp {
                         window,
                         cx,
                     )
-                })),
-            );
+                }),
+            ));
         }
         // Moderators delete others' messages too.
-        if (message.own || moderates)
-            && features.deletes
-            && message.state != MessageState::Sending
-            && message.kind != MessageKind::Redacted
-        {
-            let id = message.id.clone();
-            row = row.child(
-                action_chip(
-                    format!("delete-{}", message.id),
-                    "Delete",
-                    Some(icon(Icon::Trash2, 14., palette.destructive)),
-                    palette,
-                )
-                .text_color(palette.destructive)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.confirm_delete = true;
-                    if let Some(ix) = this.shown.iter().position(|m| m.id == id) {
-                        this.timeline.splice(ix..ix + 1, 1);
-                    }
-                    cx.notify();
-                })),
-            );
+        if deletable {
+            items.push(MenuItem::danger(
+                format!("delete-{}", message.id),
+                Icon::Trash2,
+                "Delete…",
+                stay(|this, _| this.confirm_delete = true),
+            ));
         }
-        toolbar(row)
+        if items
+            .last()
+            .is_some_and(|i| matches!(i, MenuItem::Separator))
+        {
+            items.pop();
+        }
+        items
     }
 
     /// The pane where a conversation would be: what to do to see one.
