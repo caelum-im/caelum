@@ -893,10 +893,14 @@ impl AnemoApp {
             zone
         });
 
+        // Above the on-screen keyboard, with the field being typed in kept
+        // in view.
+        let keyboard = self.hooks.keyboard_height();
         div()
             .flex()
             .flex_col()
             .h_full()
+            .pb(px(keyboard))
             .when(narrow, |d| d.w_full())
             .when(!narrow, |d| {
                 d.w(px(INFO_WIDTH))
@@ -948,6 +952,8 @@ impl AnemoApp {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&self.info_keep.handle)
+                    .child(self.info_keep.start())
                     .child(identity)
                     .child(quick)
                     .children(encryption)
@@ -959,7 +965,8 @@ impl AnemoApp {
                     .children(settings)
                     .children(room_settings)
                     .children(danger)
-                    .child(div().h(px(24.))),
+                    .child(div().h(px(24.)))
+                    .child(self.info_keep.apply(keyboard)),
             )
             .into_any_element()
     }

@@ -500,6 +500,87 @@ pub fn selectable_in_order(
     }
 }
 
+thread_local! {
+    /// Where the focused [`text_field`] is, from its prepaint until a
+    /// [`KeepInView`] around it reads it.
+    static FOCUSED_FIELD: std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Covers a focused text field, which must be `relative`, to note where it
+/// is for a [`KeepInView`] around it.
+fn note_focused_field() -> impl IntoElement {
+    gpui::canvas(
+        |bounds, _, _| FOCUSED_FIELD.with(|field| field.set(Some(bounds))),
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0()
+}
+
+/// Keeps the focused [`text_field`] of a scrolling panel in view above the
+/// on-screen keyboard. Android does not count the keyboard as a window
+/// inset, so GPUI's own reveal of a focused field never sees it.
+///
+/// Give the panel's scroll container [`Self::handle`] with `track_scroll`,
+/// put [`Self::start`] first in it and [`Self::apply`] last, and pad the
+/// panel by the keyboard's height. The field is scrolled to whenever the
+/// keyboard's height changes, and left alone in between, so the panel still
+/// scrolls by hand.
+#[derive(Clone, Default)]
+pub struct KeepInView {
+    pub handle: gpui::ScrollHandle,
+    /// The keyboard height the field was last brought into view for.
+    shown_for: Rc<std::cell::Cell<Option<f32>>>,
+}
+
+impl KeepInView {
+    /// Forgets fields outside the container. Goes before every row.
+    pub fn start(&self) -> impl IntoElement {
+        gpui::canvas(
+            |_, _, _| FOCUSED_FIELD.with(|field| field.set(None)),
+            |_, _, _, _| {},
+        )
+        .w_full()
+        .h(gpui::px(0.))
+    }
+
+    /// Scrolls the container to its focused field when the keyboard's
+    /// height is not the one it last did so for. Goes after every row.
+    pub fn apply(&self, keyboard: f32) -> impl IntoElement {
+        let (handle, shown_for) = (self.handle.clone(), self.shown_for.clone());
+        gpui::canvas(
+            move |_, window, _| {
+                let Some(field) = FOCUSED_FIELD.with(|field| field.take()) else {
+                    shown_for.set(None);
+                    return;
+                };
+                if shown_for.replace(Some(keyboard)) == Some(keyboard) {
+                    return;
+                }
+                let margin = gpui::px(12.);
+                let view = handle.bounds();
+                let offset = handle.offset();
+                let shift = if field.bottom() + margin > view.bottom() {
+                    view.bottom() - field.bottom() - margin
+                } else if field.top() - margin < view.top() {
+                    view.top() - field.top() + margin
+                } else {
+                    return;
+                };
+                let y = (offset.y + shift).clamp(-handle.max_offset().y, gpui::px(0.));
+                if y != offset.y {
+                    handle.set_offset(gpui::point(offset.x, y));
+                    window.refresh();
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .w_full()
+        .h(gpui::px(0.))
+    }
+}
+
 /// Calls `listener` with where a touch was held on the element this is put
 /// in, which must be `relative`. It covers that element without taking
 /// clicks, scrolls or hover from what is under it.
@@ -562,9 +643,11 @@ pub fn text_field_with(
         palette.ring
     };
     div()
+        .relative()
         .flex()
         .flex_col()
         .gap_1()
+        .when(focused, |d| d.child(note_focused_field()))
         .child(
             div()
                 .t_meta()
@@ -743,8 +826,8 @@ pub fn badge(text: impl Into<SharedString>, bg: Hsla, fg: Hsla) -> impl IntoElem
 mod tests {
     use super::*;
     use gpui::{
-        AppContext as _, Context, Modifiers, MouseButton, Render, TestAppContext,
-        VisualTestContext, point,
+        AppContext as _, Context, Modifiers, MouseButton, Render, StatefulInteractiveElement as _,
+        TestAppContext, VisualTestContext, point,
     };
 
     struct Bubble;
@@ -755,6 +838,102 @@ mod tests {
                 .id("bubble")
                 .child(selectable("body", "alpha beta").w(px(240.)).h(px(32.)))
         }
+    }
+
+    /// A short scrolling panel of fields, padded by a pretend keyboard.
+    struct Panel {
+        fields: Vec<Entity<InputState>>,
+        keep: KeepInView,
+        keyboard: f32,
+    }
+
+    impl Render for Panel {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let palette = Palette::get(cx);
+            div()
+                .flex()
+                .flex_col()
+                .h(px(300.))
+                .pb(px(self.keyboard))
+                .child(
+                    div()
+                        .id("panel")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.keep.handle)
+                        .child(self.keep.start())
+                        .children(self.fields.iter().enumerate().map(|(i, field)| {
+                            div().h(px(100.)).child(text_field(
+                                ElementId::Name(format!("field-{i}").into()),
+                                "Field",
+                                field,
+                                &palette,
+                                window,
+                                cx,
+                            ))
+                        }))
+                        .child(self.keep.apply(self.keyboard)),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn focused_field_is_kept_above_the_keyboard(cx: &mut TestAppContext) {
+        cx.update(gpui_base::init);
+        let mut panel = None;
+        let window = cx.add_window(|window, cx| {
+            let fields = (0..6)
+                .map(|_| cx.new(|cx| InputState::new(window, cx)))
+                .collect();
+            let view = cx.new(|_| Panel {
+                fields,
+                keep: KeepInView::default(),
+                keyboard: 0.,
+            });
+            panel = Some(view.clone());
+            gpui_base::Root::new(view, window, cx)
+        });
+        let panel = panel.unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let draw = |cx: &mut VisualTestContext| {
+            for _ in 0..2 {
+                cx.update(|window, cx| {
+                    window.refresh();
+                    let _ = window.draw(cx);
+                });
+            }
+        };
+        let offset = |cx: &mut VisualTestContext| {
+            panel.read_with(cx, |panel, _| panel.keep.handle.offset().y)
+        };
+        draw(&mut cx);
+        // The fourth field, below the panel's 300px, gets focus.
+        cx.update(|window, cx| {
+            let field = panel.read(cx).fields[3].clone();
+            field.update(cx, |field, cx| field.focus(window, cx));
+        });
+        draw(&mut cx);
+        let at_focus = offset(&mut cx);
+        // Its bottom, with the margin, meets the panel's.
+        assert!(
+            at_focus < gpui::px(-50.),
+            "scrolled to the field: {at_focus:?}"
+        );
+        // The keyboard takes the lower 150px: it scrolls on by as much.
+        panel.update(&mut cx, |panel, _| panel.keyboard = 150.);
+        draw(&mut cx);
+        let with_keyboard = offset(&mut cx);
+        assert_eq!(with_keyboard, at_focus - gpui::px(150.));
+        // Scrolling by hand is left alone while the keyboard stays.
+        panel.read_with(&cx, |panel, _| {
+            panel
+                .keep
+                .handle
+                .set_offset(gpui::point(gpui::px(0.), gpui::px(0.)))
+        });
+        draw(&mut cx);
+        assert_eq!(offset(&mut cx), gpui::px(0.));
     }
 
     struct Composer(Entity<TextareaState>);

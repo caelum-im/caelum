@@ -224,6 +224,8 @@ pub struct AnemoApp {
     /// The message whose menu (react, reply, edit, delete) is open, or was
     /// last open: it stays while the menu fades away.
     selected: Option<String>,
+    /// Keeps the details panel's focused field above the keyboard.
+    info_keep: crate::widgets::KeepInView,
     /// The message gone to from the pinned messages or a search, marked
     /// until clicked.
     jumped: Option<String>,
@@ -770,6 +772,7 @@ impl AnemoApp {
             add_box: None,
             confirm_sign_out: false,
             selected: None,
+            info_keep: Default::default(),
             jumped: None,
             confirm_delete: false,
             confirm_leave: false,
