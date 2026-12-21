@@ -3911,18 +3911,16 @@ impl AnemoApp {
             _ => message.body.clone(),
         };
         let rich = self.message_rich(message, cx);
-        // What follows the text: edited, sending or failed, and the ticks.
+        let sending = message.state == MessageState::Sending;
+        // What follows the text: edited, failed, and the ticks.
         let receipt = match message.state {
             MessageState::Sent if message.own => Some(icon(Icon::Check, 12., palette.faint)),
             MessageState::Delivered => Some(icon(Icon::CheckCheck, 12., palette.faint)),
             MessageState::Read => Some(icon(Icon::CheckCheck, 12., palette.read_receipt())),
             _ => None,
         };
-        let state_note = match message.state {
-            MessageState::Sending => Some(("Sending…", palette.faint)),
-            MessageState::Failed => Some(("Not sent", palette.destructive)),
-            _ => None,
-        };
+        let state_note =
+            (message.state == MessageState::Failed).then_some(("Not sent", palette.destructive));
         let features = self
             .chat
             .read(cx)
@@ -4055,6 +4053,7 @@ impl AnemoApp {
         // encrypted conversation.
         let in_clear = encrypted_room
             && !message.encrypted
+            && !sending
             && !matches!(
                 message.kind,
                 MessageKind::Redacted | MessageKind::Undecryptable
@@ -4162,7 +4161,7 @@ impl AnemoApp {
         // Without `min_w_0` a flex item is at least as wide as its longest
         // line, so the text never wraps and runs out of the row.
         let colors = crate::rich::RichColors {
-            text: if italic || message.kind == MessageKind::Notice {
+            text: if italic || sending || message.kind == MessageKind::Notice {
                 palette.muted_foreground
             } else {
                 fg
@@ -4194,7 +4193,7 @@ impl AnemoApp {
             .when(cfg!(not(target_os = "android")), |d| d.focusable())
             .min_w_0()
             .t_body()
-            .when(message.state == MessageState::Sending, |d| d.opacity(0.6))
+            .text_color(colors.text)
             .map(|d| match emoticons {
                 Some(emoticons) => d.child(
                     div().flex().flex_wrap().items_center().gap_1().children(
