@@ -7,6 +7,7 @@ use anemo_core::Storage;
 use anyhow::Context as _;
 
 mod audio;
+mod instance;
 #[cfg(target_os = "linux")]
 mod notifications;
 
@@ -19,7 +20,15 @@ fn main() -> anyhow::Result<()> {
     let root = Storage::default_root().context("no data directory for this user")?;
     let storage = Storage::new(&root, true)?;
     log::info!("data directory: {}", root.display());
+    let guard = match instance::claim(&root) {
+        instance::Instance::First(guard) => guard,
+        instance::Instance::Running => {
+            log::info!("Anemo already runs on this data directory; showing its window");
+            return Ok(());
+        }
+    };
 
+    let shown = guard.shown.clone();
     gpui_platform::application()
         .with_quit_mode(gpui::QuitMode::LastWindowClosed)
         .with_assets(anemo_ui::Assets)
@@ -37,7 +46,20 @@ fn main() -> anyhow::Result<()> {
                 }
             })
             .detach();
+            // A later launch shows this window instead of running twice.
+            cx.spawn(async move |cx| {
+                while shown.recv().await.is_ok() {
+                    cx.update(|cx| {
+                        for window in cx.windows() {
+                            let _ = window.update(cx, |_, window, _| window.activate_window());
+                        }
+                        cx.activate(true);
+                    });
+                }
+            })
+            .detach();
         });
+    drop(guard);
     Ok(())
 }
 
