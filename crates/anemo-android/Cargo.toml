@@ -20,7 +20,10 @@ tokio.workspace = true
 async-channel.workspace = true
 log.workspace = true
 gpui.workspace = true
-gpui-mobile = { workspace = true, default-features = false }
+# `clipboard` puts copied text on the system clipboard, through the vendored
+# android/app/src/main/java/dev/gpui/mobile/GpuiClipboard.java; without it,
+# copies stay inside the app.
+gpui-mobile = { workspace = true, default-features = false, features = ["clipboard"] }
 android-activity = { version = "0.6.1", features = ["native-activity"] }
 android_logger = "0.15"
 anyhow.workspace = true
