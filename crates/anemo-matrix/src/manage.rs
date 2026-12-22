@@ -189,7 +189,9 @@ impl Session {
                 can_invite: group && levels.user_can_invite(own),
                 can_remove: false,
                 can_configure: group && room.state() == RoomState::Joined,
+                can_destroy: false,
                 nickname: None,
+                voice: Default::default(),
                 room: (room.state() == RoomState::Joined)
                     .then(|| settings(room, own, &levels, published, default_version, lifetime)),
             }));

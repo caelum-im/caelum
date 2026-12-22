@@ -3081,6 +3081,175 @@ async fn moderating_a_room() {
     carol.expect("back again", ready(&room)).await;
 }
 
+/// In a private room everyone sees who read how far; reactions follow the
+/// person, not the nickname.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a test XMPP server; see the module docs"]
+async fn readers_and_reactions_in_a_room() {
+    let server = server();
+    let alice_jid = server.register("alice").await;
+    let bob_jid = server.register("bob").await;
+    let room = server
+        .private_room("Readers", &alice_jid, &[&bob_jid])
+        .await;
+    let bob = Anemo::sign_in(&server, &bob_jid);
+    bob.online().await;
+    let alice = Anemo::sign_in(&server, &alice_jid);
+    alice.online().await;
+    for (who, other) in [(&bob, &alice_jid), (&alice, &bob_jid)] {
+        who.send(RoomCommand::Join(room.clone()));
+        who.expect("the room joined", ready(&room)).await;
+        who.open(&room);
+        // By then the room is known to be private.
+        who.security("encryption", &room, |s| {
+            s.enabled && (other == &alice_jid || !Anemo::devices(s, other).is_empty())
+        })
+        .await;
+    }
+    alice.say(&room, "Who has read this?");
+    let sent = alice
+        .message("the reflection", &room, |m| {
+            m.own && m.state == MessageState::Sent
+        })
+        .await;
+    assert!(sent.read_by.is_empty());
+    let got = bob
+        .message("Alice's message", &room, |m| m.body == "Who has read this?")
+        .await;
+    bob.send(ConversationCommand::MarkRead(conversation(&room)));
+    let bob_nick = bob_jid.split('@').next().unwrap().to_owned();
+    alice
+        .message("Bob reading it", &room, |m| {
+            m.id == sent.id && m.read_by.iter().any(|r| r.name == bob_nick)
+        })
+        .await;
+
+    // Bob answers, which moves him past it.
+    bob.say(&room, "Me");
+    alice
+        .message("Bob gone from it", &room, |m| {
+            m.id == sent.id && m.read_by.is_empty()
+        })
+        .await;
+
+    // Bob reacts, takes another nickname, and takes the reaction back.
+    let react = || {
+        bob.send(MessageCommand::ToggleReaction {
+            conversation: conversation(&room),
+            message_id: got.id.clone(),
+            key: "👍".into(),
+        })
+    };
+    react();
+    alice
+        .message("the reaction", &room, |m| {
+            m.id == sent.id && m.reactions.len() == 1
+        })
+        .await;
+    bob.send(RoomCommand::SetNickname {
+        conversation: conversation(&room),
+        nickname: "Robert".into(),
+    });
+    bob.details("the new nickname", &room, |d| {
+        d.nickname.as_deref() == Some("Robert")
+    })
+    .await;
+    react();
+    alice
+        .message("the reaction gone", &room, |m| {
+            m.id == sent.id && m.reactions.is_empty()
+        })
+        .await;
+}
+
+/// Someone who may only read asks to write; then the owner closes the room.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a test XMPP server; see the module docs"]
+async fn asking_to_write_and_closing_a_room() {
+    use anemo_core::{Membership, Voice};
+    let server = server();
+    let alice_jid = server.register("alice").await;
+    let bob_jid = server.register("bob").await;
+    let alice = Anemo::sign_in(&server, &alice_jid);
+    alice.online().await;
+    let bob = Anemo::sign_in(&server, &bob_jid);
+    bob.online().await;
+    alice.send(RoomCommand::CreateRoom {
+        name: "Lecture".into(),
+        private: false,
+        invite: Vec::new(),
+        space: None,
+    });
+    let room = alice
+        .expect("the room created", |e| match e {
+            BackendEvent::Room(RoomEvent::ConversationReady(c)) => Some(c.0.clone()),
+            _ => None,
+        })
+        .await;
+    alice.open(&room);
+    alice
+        .details("Alice's rights", &room, |d| {
+            d.can_destroy && d.can_configure
+        })
+        .await;
+    alice.send(RoomCommand::SaveSettingsForm {
+        conversation: conversation(&room),
+        changes: vec![
+            ("muc#roomconfig_moderatedroom".into(), vec!["1".into()]),
+            ("members_by_default".into(), vec!["0".into()]),
+        ],
+    });
+    alice
+        .expect("the room moderated", |e| match e {
+            BackendEvent::Room(RoomEvent::SettingsSaved { result, .. }) => {
+                assert_eq!(*result, Ok(()));
+                Some(())
+            }
+            _ => None,
+        })
+        .await;
+
+    bob.send(RoomCommand::Join(room.clone()));
+    bob.expect("the room joined", ready(&room)).await;
+    bob.open(&room);
+    let bob_details = bob
+        .details("only reading", &room, |d| d.voice == Voice::Missing)
+        .await;
+    assert!(!bob_details.can_destroy);
+    bob.send(RoomCommand::AskToWrite(conversation(&room)));
+    bob.details("asked", &room, |d| d.voice == Voice::Asked)
+        .await;
+    let members = alice
+        .members("Bob asking", &room, |m| {
+            m.iter().any(|m| m.membership == Membership::AsksToWrite)
+        })
+        .await;
+    alice.send(RoomCommand::AnswerAskToWrite {
+        conversation: conversation(&room),
+        user: members[0].id.clone(),
+        allow: true,
+    });
+    bob.details("leave to write", &room, |d| d.voice == Voice::Granted)
+        .await;
+    alice
+        .members("nobody asking", &room, |m| {
+            m.len() == 2 && m.iter().all(|m| m.membership == Membership::Joined)
+        })
+        .await;
+    bob.say(&room, "Thank you");
+    alice
+        .message("Bob's message", &room, |m| m.body == "Thank you")
+        .await;
+
+    alice.send(RoomCommand::DestroyRoom(conversation(&room)));
+    alice.expect("the room gone", removed(&room)).await;
+    let notice = bob.error("the room closed").await;
+    assert!(
+        notice.contains("Lecture") && notice.contains("closed"),
+        "{notice}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a test XMPP server; see the module docs"]
 async fn browsing_public_rooms() {

@@ -14,6 +14,7 @@ use gpui::{
 };
 use gpui_base::input::InputState;
 
+use super::rooms::{Confirm, confirm_box};
 use super::{AnemoApp, Detail, Panel, action_chip};
 use crate::icons::{Icon, icon};
 use crate::motion::HoverFadeExt as _;
@@ -687,6 +688,7 @@ impl AnemoApp {
         } else {
             zone.children(self.render_report_actions(info, cx))
                 .when(can_leave, |zone| zone.child(self.render_leave(info, cx)))
+                .children(self.render_destroy(info, cx))
         })
     }
 
@@ -855,6 +857,42 @@ impl AnemoApp {
                 cx.notify();
             })),
         )
+    }
+
+    /// Closing the room for everyone, which asks first.
+    fn render_destroy(&self, info: &Info, cx: &Context<Self>) -> Option<gpui::Div> {
+        info.details.filter(|d| d.can_destroy)?;
+        let palette = info.palette;
+        if self.open.confirm == Some(Confirm::Destroy) {
+            return Some(confirm_box(
+                "Close this room for good? Everyone is sent away, and its messages are \
+                 deleted from the server. This cannot be undone.",
+                "Close room",
+                true,
+                palette,
+                cx,
+                |this, cx| {
+                    this.open.confirm = None;
+                    this.open.show_details = false;
+                    this.chat.update(cx, |chat, _| {
+                        chat.send_open(anemo_core::RoomCommand::DestroyRoom)
+                    });
+                },
+            ));
+        }
+        let chip = action_chip(
+            "info-destroy".into(),
+            "Close room for everyone",
+            Some(icon(Icon::Trash2, 14., palette.destructive)),
+            palette,
+        )
+        .text_color(palette.destructive)
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.open.confirm = Some(Confirm::Destroy);
+            this.info_keep.handle.scroll_to_bottom();
+            cx.notify();
+        }));
+        Some(div().flex().ml(px(-8.)).child(chip))
     }
 
     /// A field for one of the details, with the button that applies it.

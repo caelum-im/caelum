@@ -47,7 +47,7 @@
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0045.html"/>
         <xmpp:status>partial</xmpp:status>
         <xmpp:since>0.1.0</xmpp:since>
-        <xmpp:note xml:lang="en">Join, leave, groupchat messages and rejoin; room name and privacy from disco#info; occupant list by nickname, real JIDs where visible and member affiliations; mediated invitations received and sent; room creation, renaming and subject; ranks shown, kick, ban and unban, admin, moderator and member changes; public room browsing and search; nickname changes; private messages with occupants</xmpp:note>
+        <xmpp:note xml:lang="en">Join, leave, groupchat messages and rejoin; room name and privacy from disco#info; occupant list by nickname, real JIDs where visible and member affiliations; mediated invitations received and sent; room creation, renaming and subject; ranks shown, kick, ban and unban, admin, moderator and member changes; public room browsing and search; nickname changes; private messages with occupants; room destruction; voice requests, made and answered</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>
@@ -122,9 +122,9 @@
     <implements>
       <xmpp:SupportedXep>
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0333.html"/>
-        <xmpp:status>partial</xmpp:status>
+        <xmpp:status>complete</xmpp:status>
         <xmpp:since>0.1.0</xmpp:since>
-        <xmpp:note xml:lang="en">Displayed markers in one-to-one chats only</xmpp:note>
+        <xmpp:note xml:lang="en">Displayed markers in one-to-one chats and private rooms</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>
@@ -502,9 +502,9 @@
     <implements>
       <xmpp:SupportedXep>
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0421.html"/>
-        <xmpp:status>partial</xmpp:status>
+        <xmpp:status>complete</xmpp:status>
         <xmpp:since>0.1.0</xmpp:since>
-        <xmpp:note xml:lang="en">Corrections and retractions are matched to their author by occupant id where the room sets it, and own messages are recognised under any nickname</xmpp:note>
+        <xmpp:note xml:lang="en">Corrections, retractions, reactions, read markers and mentions are matched to their author by occupant id where the room sets it, and own messages are recognised under any nickname</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>

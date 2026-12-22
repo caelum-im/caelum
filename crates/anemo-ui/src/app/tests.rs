@@ -1542,6 +1542,34 @@ fn a_space_takes_new_rooms_and_changes(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_room_to_read_only_and_to_close_draws(cx: &mut TestAppContext) {
+    let (mut cx, app, chat, _rx, _dir, id) = chat_fixture(cx);
+    let room = ConversationId("!a:example.org".into());
+    chat.update(&mut cx, |chat, cx| {
+        chat.open_conversation(room.clone(), cx);
+        let details = anemo_core::ConversationDetails {
+            conversation: room.clone(),
+            can_destroy: true,
+            voice: anemo_core::Voice::Missing,
+            room: Some(anemo_core::RoomSettings::default()),
+            ..Default::default()
+        };
+        let event = BackendEvent::Room(RoomEvent::Details(details));
+        chat.apply_test_event(id.clone(), event, cx);
+    });
+    draw(&mut cx);
+    app.update_in(&mut cx, |app, window, cx| {
+        app.toggle_details(window, cx);
+        app.open.confirm = Some(super::rooms::Confirm::Destroy);
+    });
+    draw(&mut cx);
+    app.update(&mut cx, |app, _| {
+        assert!(app.open.close_in_details());
+        assert_eq!(app.open.confirm, None);
+    });
+}
+
+#[gpui::test]
 fn only_changed_room_settings_are_saved(cx: &mut TestAppContext) {
     let (mut cx, app, chat, rx, _dir, id) = chat_fixture(cx);
     let room = ConversationId("!a:example.org".into());
@@ -1679,7 +1707,9 @@ fn levels_are_set_up_to_ones_own(cx: &mut TestAppContext) {
             can_invite: true,
             can_remove: false,
             can_configure: true,
+            can_destroy: false,
             nickname: None,
+            voice: Default::default(),
             room: Some(anemo_core::RoomSettings {
                 own_power: 50,
                 change_power: 50,

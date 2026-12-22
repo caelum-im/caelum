@@ -64,7 +64,11 @@ impl Session {
                 changes,
             } => self.save_permissions(conversation, changes).await?,
             // Room nicknames are not offered.
-            command @ RoomCommand::SetNickname { .. } => {
+            // Nor closing rooms, and who may write goes by their level.
+            command @ (RoomCommand::SetNickname { .. }
+            | RoomCommand::DestroyRoom(_)
+            | RoomCommand::AskToWrite(_)
+            | RoomCommand::AnswerAskToWrite { .. }) => {
                 anemo_core::unsupported(Protocol::Matrix, &command)
             }
             RoomCommand::SetRoomAvatar { conversation, path } => {

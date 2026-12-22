@@ -568,7 +568,9 @@ fn details_belong_to_the_open_conversation_and_changes_go_to_it(cx: &mut TestApp
             can_invite: true,
             can_remove: false,
             can_configure: false,
+            can_destroy: false,
             nickname: None,
+            voice: Default::default(),
             room: None,
         };
         chat.apply(

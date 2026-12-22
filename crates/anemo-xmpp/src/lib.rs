@@ -34,11 +34,13 @@ mod pm;
 mod presence;
 mod preview;
 mod push;
+mod readers;
 mod search;
 mod sharing;
 mod spoiler;
 mod stickers;
 mod timeline;
+mod voice;
 mod websocket;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -796,7 +798,10 @@ impl Session {
         {
             return Ok(());
         }
-        if self.on_invitation(&message) || self.on_room_notice(&message).await? {
+        if self.on_invitation(&message)
+            || self.on_ask_to_write(&message)
+            || self.on_room_notice(&message).await?
+        {
             return Ok(());
         }
         let unwrapped = parse::unwrap(message, &self.own);
@@ -866,6 +871,11 @@ impl Session {
             }
             Envelope::CarbonSent | Envelope::Archive { .. } => {}
         }
+        if archive_query.as_ref().is_none_or(|asked| {
+            unwrapped.message.from.as_ref().map(Jid::to_bare).as_ref() == Some(asked)
+        }) {
+            self.on_room_marker(&unwrapped);
+        }
         let rooms = &self.rooms;
         let roster = &self.roster;
         let room_nick = |jid: &BareJid| rooms.get(jid).map(|r| r.nick.clone());
@@ -900,15 +910,15 @@ impl Session {
         {
             parsed.occupant_id = None;
         }
-        // The user's own, from before a nickname change too.
-        if parsed.occupant_id.is_some()
-            && parsed.occupant_id.as_ref()
-                == self
-                    .rooms
-                    .get(&parsed.conversation)
-                    .and_then(|r| r.own_occupant_id.as_ref())
+        // The user's own from before a nickname change too, but not those of
+        // someone who had their nickname earlier.
+        if let Some(id) = &parsed.occupant_id
+            && let Some(own) = self
+                .rooms
+                .get(&parsed.conversation)
+                .and_then(|r| r.own_occupant_id.as_ref())
         {
-            parsed.message.own = true;
+            parsed.message.own = id == own;
         }
         if parsed.message.sender_avatar.is_none() {
             parsed.message.sender_avatar = sender.as_ref().and_then(|j| self.avatar_of(j));
@@ -997,10 +1007,9 @@ impl Session {
             parsed.message.sender_avatar = self.sender_avatar(&parsed);
         }
         let conversation = parsed.conversation.clone();
-        let own_sender = self.own_sender(&conversation);
         let group = parsed.group;
         self.index_change(&parsed);
-        let messages = self.timelines.apply(parsed, &own_sender);
+        let messages = self.timelines.apply(parsed);
         self.index_messages(&conversation, &messages);
         self.fetch_waiting_media();
         for message in &messages {
@@ -1059,8 +1068,13 @@ impl Session {
             };
             message.formatted = text.formatted;
         }
-        let group = self.rooms.contains_key(conversation);
-        self.apply(Parsed::own(conversation.clone(), group, message, action));
+        let room = self.rooms.get(conversation);
+        self.apply(Parsed {
+            occupant_id: room
+                .filter(|room| room.occupant_ids)
+                .and_then(|room| room.own_occupant_id.clone()),
+            ..Parsed::own(conversation.clone(), room.is_some(), message, action)
+        });
     }
 
     /// A message of ours that an edit or deletion may change.
@@ -1124,8 +1138,7 @@ impl Session {
 
     async fn toggle_reaction(&mut self, to: BareJid, id: String, key: String) -> Result<()> {
         let target = self.reference(&to, &id)?;
-        let own_sender = self.own_sender(&to);
-        let mut keys = self.timelines.reactions_of(&to, &id, &own_sender);
+        let mut keys = self.timelines.own_reactions(&to, &id);
         match keys.iter().position(|k| *k == key) {
             Some(i) => {
                 keys.remove(i);
@@ -1260,7 +1273,10 @@ impl Session {
                 if nick != room.nick
                     && let Some(typing) = typing
                 {
-                    self.set_typing(&peer, nick, typing);
+                    self.set_typing(&peer, nick.clone(), typing);
+                }
+                if signals.markable && has_body && nick != self.rooms[&peer].nick {
+                    self.expect_marker(message, &peer);
                 }
             }
             MessageType::Chat | MessageType::Normal => {
@@ -1443,16 +1459,7 @@ impl Session {
             return;
         };
         if let Some(conversation) = self.pending.remove(&id) {
-            let own_sender = self.own_sender(&conversation);
-            if let Some(failed) =
-                self.timelines
-                    .set_state(&conversation, &id, MessageState::Failed, &own_sender)
-            {
-                self.ctx.events.send(TimelineEvent::MessagesUpserted {
-                    conversation: ConversationId(conversation.to_string()),
-                    messages: vec![failed],
-                });
-            }
+            self.show_state(&conversation, &id, MessageState::Failed);
         }
     }
 
@@ -1837,6 +1844,8 @@ impl Session {
         stanza.payloads.push(ChatState::Active.into());
         if !group {
             stanza.payloads.push(receipts::Request.into());
+        }
+        if self.wants_markers(&to) {
             stanza.payloads.push(Markable.into());
         }
         // An out-of-band link would tell the server where the file is.
@@ -1929,11 +1938,7 @@ impl Session {
     }
 
     fn show_state(&mut self, conversation: &BareJid, id: &str, state: MessageState) {
-        let own_sender = self.own_sender(conversation);
-        if let Some(message) = self
-            .timelines
-            .set_state(conversation, id, state, &own_sender)
-        {
+        if let Some(message) = self.timelines.set_state(conversation, id, state) {
             self.index_messages(conversation, std::slice::from_ref(&message));
             self.ctx.events.send(TimelineEvent::MessagesUpserted {
                 conversation: ConversationId(conversation.to_string()),
@@ -2469,7 +2474,9 @@ impl Session {
                 .events
                 .send(RoomEvent::ConversationUpserted(c.clone()));
         }
-        if let Some(id) = self.unmarked.get(&jid).cloned()
+        if self.rooms.contains_key(&jid) {
+            self.mark_room_read(&jid).await?;
+        } else if let Some(id) = self.unmarked.get(&jid).cloned()
             && self.shares_presence(&jid)
         {
             // To the bare JID, so every client of the contact sees it.
@@ -2569,6 +2576,8 @@ impl Session {
         self.sent_states.insert(to.clone(), ChatState::Active);
         if !group {
             stanza.payloads.push(receipts::Request.into());
+        }
+        if self.wants_markers(&to) {
             stanza.payloads.push(Markable.into());
         }
 

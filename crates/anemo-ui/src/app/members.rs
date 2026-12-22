@@ -22,7 +22,7 @@ fn group_of(member: &Member) -> Option<usize> {
         Membership::Invited => Some(3),
         Membership::Joined if member.power >= 100 => Some(0),
         Membership::Joined if member.power >= 50 => Some(1),
-        Membership::Joined => Some(2),
+        Membership::Joined | Membership::AsksToWrite => Some(2),
     }
 }
 
@@ -39,7 +39,7 @@ impl AnemoApp {
         let members = chat.open_members();
         let joined = members.map_or(0, |all| {
             all.iter()
-                .filter(|m| m.membership == Membership::Joined)
+                .filter(|m| matches!(m.membership, Membership::Joined | Membership::AsksToWrite))
                 .count()
         });
         let mut list = div()

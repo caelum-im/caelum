@@ -111,6 +111,8 @@ modules:
     access_persistent: muc_create
     default_room_options:
       mam: true
+  # Occupant identifiers (XEP-0421).
+  mod_muc_occupantid: {}
   mod_offline: {}
   mod_ping: {}
   mod_privacy: {}

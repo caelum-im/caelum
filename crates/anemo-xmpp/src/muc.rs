@@ -6,14 +6,15 @@
 use std::collections::{HashMap, HashSet};
 
 use anemo_core::{
-    Conversation, ConversationId, ConversationKind, Invite, Member, NotifyLevel, RoomEvent,
-    best_members,
+    Conversation, ConversationId, ConversationKind, Invite, Member, Membership, NotifyLevel,
+    RoomEvent, best_members,
 };
 use anyhow::{Result, anyhow};
 use tokio_xmpp::jid::{BareJid, Jid};
 use tokio_xmpp::minidom::Element;
 use tokio_xmpp::minidom::rxml::xml_ncname;
 use tokio_xmpp::parsers::bookmarks2::Conference;
+use tokio_xmpp::parsers::data_forms::DataForm;
 use tokio_xmpp::parsers::disco::{DiscoInfoQuery, DiscoInfoResult};
 use tokio_xmpp::parsers::iq::Iq;
 use tokio_xmpp::parsers::message::{Lang, Message as XmppMessage, MessageType};
@@ -23,6 +24,7 @@ use tokio_xmpp::parsers::ns;
 use tokio_xmpp::parsers::presence::{Presence, Type as PresenceType};
 use tokio_xmpp::parsers::stanza_error::{DefinedCondition, StanzaError};
 
+use crate::parse::occupant_id;
 use crate::{Session, notify_sync};
 
 /// Advertised so the server pushes bookmark changes (XEP-0163).
@@ -73,6 +75,14 @@ pub struct Room {
     pub affiliation: Affiliation,
     /// The user is a moderator, who may change the subject.
     pub moderator: bool,
+    /// The user may only read, and whether they asked to write (see
+    /// `voice`).
+    pub visitor: bool,
+    pub asked_to_write: bool,
+    /// Others who ask to write, by nickname, when the user is a moderator.
+    pub asking_to_write: HashMap<String, DataForm>,
+    /// The user asked the room to close.
+    pub closing: bool,
     /// Only members may join.
     pub members_only: bool,
     /// The room gives each occupant a stable id (XEP-0421).
@@ -138,6 +148,10 @@ impl Room {
             preview: None,
             affiliation: Affiliation::None,
             moderator: false,
+            visitor: false,
+            asked_to_write: false,
+            asking_to_write: HashMap::new(),
+            closing: false,
             members_only: false,
             occupant_ids: false,
             own_occupant_id: None,
@@ -232,6 +246,8 @@ pub enum MucIq {
     },
     /// Making someone a member of a room, to invite them once done.
     Membership { room: BareJid, jid: BareJid },
+    /// Closing a room for everyone.
+    Destroy(BareJid),
 }
 
 #[derive(Default)]
@@ -444,12 +460,24 @@ fn occupant_item(payloads: &[Element]) -> (Option<BareJid>, Option<bool>) {
     (jid, member)
 }
 
-/// The id a room gives an occupant (XEP-0421).
-fn occupant_id(payloads: &[Element]) -> Option<&str> {
-    payloads
+/// What the owner said as they closed a room (XEP-0045 §10.9), if they did.
+fn closed(payloads: &[Element]) -> Option<String> {
+    let destroy = payloads
         .iter()
-        .find(|p| p.is("occupant-id", crate::parse::NS_OCCUPANT_ID))
-        .and_then(|p| p.attr("id"))
+        .filter(|p| p.is("x", ns::MUC_USER))
+        .find_map(|x| x.get_child("destroy", ns::MUC_USER))?;
+    let reason = destroy
+        .get_child("reason", ns::MUC_USER)
+        .map(|r| r.text().trim().to_owned())
+        .filter(|r| !r.is_empty())
+        .map(|r| format!(": {r}"))
+        .unwrap_or_default();
+    let instead = destroy
+        .attr("jid")
+        .filter(|jid| !jid.is_empty())
+        .map(|jid| format!(" (now at {jid})"))
+        .unwrap_or_default();
+    Some(format!("{instead}{reason}"))
 }
 
 /// Why a room did not let the user in (XEP-0045 §7.2), for the user.
@@ -611,6 +639,10 @@ impl Session {
                         },
                         false => Member {
                             power: room.powers.get(nick).copied().unwrap_or(0),
+                            membership: match room.asking_to_write.contains_key(nick) {
+                                true => Membership::AsksToWrite,
+                                false => Membership::Joined,
+                            },
                             ..Member::new(format!("{jid}/{nick}"), nick.clone())
                         },
                     })
@@ -621,7 +653,13 @@ impl Session {
             .ok()
             .and_then(|jid| self.rooms.get(&jid))
             .map(|room| room.nick.clone());
-        members.sort_by_key(|m| (Some(&m.name) != own.as_ref(), m.name.to_lowercase()));
+        members.sort_by_key(|m| {
+            (
+                m.membership != Membership::AsksToWrite,
+                Some(&m.name) != own.as_ref(),
+                m.name.to_lowercase(),
+            )
+        });
         if let Ok(room) = BareJid::new(&conversation.0) {
             members.extend(self.banned_members(&room));
         }
@@ -1002,10 +1040,14 @@ impl Session {
                 let rights_changed = match user.as_ref().and_then(|u| u.items.first()) {
                     Some(item) => {
                         let moderator = item.role == Role::Moderator;
-                        let changed =
-                            room.affiliation != item.affiliation || room.moderator != moderator;
+                        let visitor = item.role == Role::Visitor;
+                        let changed = room.affiliation != item.affiliation
+                            || room.moderator != moderator
+                            || room.visitor != visitor;
                         room.affiliation = item.affiliation.clone();
                         room.moderator = moderator;
+                        room.visitor = visitor;
+                        room.asked_to_write &= visitor;
                         changed
                     }
                     None => false,
@@ -1050,6 +1092,12 @@ impl Session {
                 if let Some(nick) = nick {
                     let power = crate::moderation::item_power(&presence.payloads);
                     room.powers.insert(nick.clone(), power);
+                    let writes = muc_user(&presence.payloads)
+                        .and_then(|user| user.items.into_iter().next())
+                        .is_some_and(|item| item.role != Role::Visitor);
+                    if writes {
+                        room.asking_to_write.remove(&nick);
+                    }
                     if let Some(id) = occupant_id(&presence.payloads) {
                         room.ids.insert(nick.clone(), id.to_owned());
                     }
@@ -1087,6 +1135,15 @@ impl Session {
             }
             PresenceType::Unavailable if is_self => {
                 room.joined = false;
+                if let Some(closed) = closed(&presence.payloads) {
+                    let name = room.name.clone().unwrap_or_else(|| bare.to_string());
+                    if !room.closing {
+                        self.ctx
+                            .events
+                            .error(format!("{name} was closed by its owner{closed}"));
+                    }
+                    return self.leave_room(bare).await;
+                }
                 // Sent away (XEP-0045 §8.2, §9.1, §9.4, §10.2): the room
                 // goes here and, through the bookmark, on other devices.
                 let removal = muc_user(&presence.payloads).and_then(|user| {
@@ -1123,6 +1180,7 @@ impl Session {
             }
             PresenceType::Unavailable => {
                 if let Some(nick) = &nick {
+                    room.asking_to_write.remove(nick);
                     room.occupants.remove(nick);
                     room.powers.remove(nick);
                     room.ids.remove(nick);
@@ -1324,6 +1382,7 @@ impl Session {
                 self.on_configured(room, from_form, password, result)
                     .await?
             }
+            MucIq::Destroy(room) => self.on_destroyed(room, result),
             MucIq::Membership { room, jid } => self.on_membership(room, jid, result).await?,
             MucIq::Bookmark {
                 room,

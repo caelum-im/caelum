@@ -284,10 +284,9 @@ impl Session {
     fn refresh_sender_avatars(&mut self, jid: &BareJid, avatar: Option<&str>) {
         let conversations: Vec<BareJid> = self.timelines.conversations().cloned().collect();
         for conversation in conversations {
-            let own_sender = self.own_sender(&conversation);
             let messages = if *jid == self.own {
                 self.timelines
-                    .set_sender_avatar(&conversation, |m| m.own, avatar, &own_sender)
+                    .set_sender_avatar(&conversation, |m| m.own, avatar)
             } else if self.rooms.contains_key(&conversation) {
                 let nicks: Vec<String> = self.rooms[&conversation]
                     .occupants
@@ -302,11 +301,10 @@ impl Session {
                     &conversation,
                     |m| !m.own && nicks.contains(&m.sender_id),
                     avatar,
-                    &own_sender,
                 )
             } else if conversation == *jid {
                 self.timelines
-                    .set_sender_avatar(&conversation, |m| !m.own, avatar, &own_sender)
+                    .set_sender_avatar(&conversation, |m| !m.own, avatar)
             } else {
                 continue;
             };

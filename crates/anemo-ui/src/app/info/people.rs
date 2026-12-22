@@ -45,7 +45,7 @@ impl AnemoApp {
                 } else {
                     MEMBERS_SHOWN
                 };
-                // Requests to join come first, then the members, then
+                // Requests to join or write come first, then the members, then
                 // those banned, each under its own heading but the
                 // members when nothing comes before them.
                 let mut heading = None;
@@ -227,6 +227,7 @@ fn people_title(members: Option<&[Member]>) -> String {
 fn heading_of(membership: Membership) -> &'static str {
     match membership {
         Membership::Knocking => "Requests to join",
+        Membership::AsksToWrite => "Requests to write",
         Membership::Banned => "Banned",
         _ => "Members",
     }
@@ -240,6 +241,7 @@ fn member_detail(member: &Member) -> Option<String> {
     let state = match member.membership {
         Membership::Invited => Some("Invited"),
         Membership::Knocking => Some("Asks to join"),
+        Membership::AsksToWrite => Some("Asks to write"),
         _ => None,
     };
     let parts: Vec<&str> = address.into_iter().chain(state).collect();

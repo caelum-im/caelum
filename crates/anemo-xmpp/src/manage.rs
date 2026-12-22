@@ -579,6 +579,40 @@ impl Session {
         self.send(Iq::from_set(id, roster).into()).await
     }
 
+    /// Closes a room for everyone, as its owner (XEP-0045 §10.9). The room
+    /// then sends all of them away.
+    pub(crate) async fn destroy_room(&mut self, jid: BareJid) -> Result<()> {
+        let Some(room) = self.rooms.get_mut(&jid).filter(|r| r.joined) else {
+            bail!("you are not in that room");
+        };
+        room.closing = true;
+        let iq = Iq::Set {
+            from: None,
+            to: Some(Jid::from(jid.clone())),
+            id: self.next_id("room-destroy"),
+            payload: Element::builder("query", NS_MUC_OWNER)
+                .append(Element::builder("destroy", NS_MUC_OWNER).build())
+                .build(),
+        };
+        self.send_muc_iq(iq, MucIq::Destroy(jid)).await
+    }
+
+    pub(crate) fn on_destroyed(
+        &mut self,
+        jid: BareJid,
+        result: Result<Option<Element>, StanzaError>,
+    ) {
+        if let Err(e) = result {
+            if let Some(room) = self.rooms.get_mut(&jid) {
+                room.closing = false;
+            }
+            let name = self.room_conversation(&jid).name;
+            self.ctx
+                .events
+                .error(format!("Could not close {name}: {}", reason(&e)));
+        }
+    }
+
     /// Sets a room's subject; the room answers with it to everyone.
     pub(crate) async fn set_subject(&mut self, room: &BareJid, subject: &str) -> Result<()> {
         if !self.rooms.get(room).is_some_and(|r| r.joined) {
@@ -631,34 +665,18 @@ impl Session {
                 can_invite: room.joined && (!room.members_only || room.is_admin()),
                 can_remove: false,
                 can_configure: room.joined && room.affiliation == Affiliation::Owner,
+                can_destroy: room.joined && room.affiliation == Affiliation::Owner,
                 nickname: room.joined.then(|| room.nick.clone()),
+                voice: room.voice(),
                 room: self.moderation_settings(jid),
             }
-        } else if self.subscriptions.contains_key(jid) {
-            ConversationDetails {
-                conversation,
-                topic: None,
-                can_rename: true,
-                can_set_topic: false,
-                can_set_avatar: false,
-                can_invite: false,
-                can_remove: true,
-                can_configure: false,
-                nickname: None,
-                room: None,
-            }
         } else {
+            let contact = self.subscriptions.contains_key(jid);
             ConversationDetails {
                 conversation,
-                topic: None,
-                can_rename: false,
-                can_set_topic: false,
-                can_set_avatar: false,
-                can_invite: false,
-                can_remove: false,
-                can_configure: false,
-                nickname: None,
-                room: None,
+                can_rename: contact,
+                can_remove: contact,
+                ..Default::default()
             }
         };
         self.ctx.events.send(RoomEvent::Details(details));

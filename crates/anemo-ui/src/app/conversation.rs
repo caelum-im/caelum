@@ -7,7 +7,7 @@ use super::info::Info;
 use super::open::Panel;
 use anemo_core::{
     ContactStatus, Conversation, ConversationDetails, ConversationKind, DeviceTrust, IdentityTrust,
-    Protocol,
+    Protocol, Voice,
 };
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -426,6 +426,7 @@ impl AnemoApp {
         let room = details
             .and_then(|d| d.room.as_ref())
             .filter(|_| !in_thread && !pending);
+        let voice = details.map(|d| d.voice).unwrap_or_default();
         let drop_wash = palette.brand_wash;
         div()
             .flex()
@@ -435,7 +436,7 @@ impl AnemoApp {
             .h_full()
             .bg(palette.background)
             // Files dragged here from the desktop are attached when dropped.
-            .when(!pending, |d| {
+            .when(!pending && voice == Voice::Granted, |d| {
                 d.drag_over::<gpui::ExternalPaths>(move |style, _, _, _| style.bg(drop_wash))
                     .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| {
                         this.attach_paths(paths.paths(), cx)
@@ -448,9 +449,50 @@ impl AnemoApp {
             .children(self.render_panels(conversation, own_verified, palette, cx))
             .child(self.render_timeline(conversation, palette, window, cx))
             .children(typing.map(|typing| self.render_typing(typing, palette, cx)))
-            .when(!pending, |d| {
-                d.child(self.render_composer(palette, window, cx))
+            .when(!pending, |d| match voice {
+                Voice::Granted => d.child(self.render_composer(palette, window, cx)),
+                _ => d.child(self.render_voiceless(voice, palette, cx)),
             })
+            .into_any_element()
+    }
+
+    /// In place of the composer where the user may only read, how to ask for
+    /// more.
+    fn render_voiceless(
+        &self,
+        voice: Voice,
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let asked = voice == Voice::Asked;
+        let text = if asked {
+            "You asked to write here. A moderator decides."
+        } else {
+            "You can only read in this room."
+        };
+        let ask = (!asked).then(|| {
+            button(
+                "ask-to-write",
+                "Ask to write",
+                ButtonKind::Secondary,
+                palette,
+                cx.listener(|this, _, _, cx| {
+                    this.chat.update(cx, |chat, _| {
+                        chat.send_open(anemo_core::RoomCommand::AskToWrite)
+                    });
+                }),
+            )
+            .into_any_element()
+        });
+        div()
+            .pb(px(self.hooks.keyboard_height()))
+            .child(notice(
+                Tone::Info,
+                Icon::Eye,
+                text.to_owned(),
+                ask.into_iter().collect(),
+                palette,
+            ))
             .into_any_element()
     }
 

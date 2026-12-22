@@ -640,8 +640,22 @@ pub enum Membership {
     /// Asked to join, and waits for a member to let them in (Matrix
     /// knock).
     Knocking,
+    /// Is there but may not write, and asks to (XMPP voice requests).
+    AsksToWrite,
     /// Banned: cannot join again until unbanned.
     Banned,
+}
+
+/// Whether the user may write in a room.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Voice {
+    #[default]
+    Granted,
+    /// They only read, and may ask a moderator to let them write (XMPP
+    /// visitors).
+    Missing,
+    /// They asked.
+    Asked,
 }
 
 /// An invitation to a conversation.
@@ -1356,9 +1370,12 @@ pub struct ConversationDetails {
     /// server offers its owners (XMPP), or what each thing in it takes and
     /// which servers take part, for all to read (Matrix).
     pub can_configure: bool,
+    /// The user may close the room for everyone (XMPP).
+    pub can_destroy: bool,
     /// The user's nickname in an XMPP room they are in, which they may
     /// change.
     pub nickname: Option<String>,
+    pub voice: Voice,
     /// The settings of a Matrix room.
     pub room: Option<RoomSettings>,
 }

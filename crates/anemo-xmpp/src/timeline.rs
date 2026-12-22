@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 
 use anemo_core::markup::Rich;
-use anemo_core::{Message, MessageKind, MessageState, Reaction, ReplyPreview};
+use anemo_core::{Message, MessageKind, MessageState, Reaction, Reader, ReplyPreview};
 use tokio_xmpp::jid::BareJid;
 
 use crate::index::Known;
@@ -38,6 +38,46 @@ struct Conversation {
     /// Where the files are of messages not seen yet, by the id they refer
     /// to.
     sources: HashMap<String, Vec<Parsed>>,
+    /// How far the others in a group chat read.
+    read: Vec<Read>,
+}
+
+/// Someone who writes, reacts or reads in a conversation.
+#[derive(Clone, Debug)]
+pub struct Author {
+    pub sender: String,
+    /// Their id in the room (XEP-0421), where the room sets it.
+    pub occupant_id: Option<String>,
+}
+
+impl Author {
+    /// The same person by their id in the room where it sets one, as a
+    /// nickname may change hands (XEP-0421), else by their address.
+    fn is(&self, sender: &str, occupant_id: Option<&str>) -> bool {
+        match (self.occupant_id.as_deref(), occupant_id) {
+            (Some(theirs), Some(id)) => theirs == id,
+            _ => self.sender == sender,
+        }
+    }
+}
+
+/// How far someone read.
+struct Read {
+    author: Author,
+    reader: Reader,
+    /// The id of the last message they saw; `None` where they wrote
+    /// something since, which shows that they read what came before.
+    target: Option<String>,
+    at: i64,
+}
+
+/// Someone's reactions to a message.
+struct Reacted {
+    author: Author,
+    own: bool,
+    keys: Vec<String>,
+    /// When they set them.
+    at: i64,
 }
 
 struct Record {
@@ -60,9 +100,8 @@ struct Record {
     links: Vec<Link>,
     /// When the correction now shown was sent.
     corrected_at: i64,
-    /// Each sender's reactions and when they set them, in the order the
-    /// senders first reacted.
-    reactions: Vec<(String, Vec<String>, i64)>,
+    /// Each person's reactions, in the order they first reacted.
+    reactions: Vec<Reacted>,
 }
 
 /// A message that shows as part of another.
@@ -74,8 +113,8 @@ struct Link {
 }
 
 struct Waiting {
-    sender: String,
-    occupant_id: Option<String>,
+    author: Author,
+    own: bool,
     at: i64,
     action: Action,
     body: String,
@@ -84,8 +123,8 @@ struct Waiting {
 
 impl Timelines {
     /// Applies a parsed message to its conversation and returns the
-    /// messages to show again. `own_sender` is our sender id there.
-    pub fn apply(&mut self, parsed: Parsed, own_sender: &str) -> Vec<Message> {
+    /// messages to show again.
+    pub fn apply(&mut self, parsed: Parsed) -> Vec<Message> {
         let conversation = self
             .conversations
             .entry(parsed.conversation.clone())
@@ -93,8 +132,8 @@ impl Timelines {
         let sender = parsed.message.sender_id.clone();
         let at = parsed.message.timestamp_ms;
         match parsed.action {
-            Action::New => conversation.add(parsed, own_sender),
-            Action::Source { .. } => conversation.attach(parsed, own_sender),
+            Action::New => conversation.add(parsed),
+            Action::Source { .. } => conversation.attach(parsed),
             action => {
                 let target = match &action {
                     Action::Correction { target }
@@ -104,8 +143,11 @@ impl Timelines {
                     Action::New | Action::Source { .. } => unreachable!(),
                 };
                 let waiting = Waiting {
-                    sender,
-                    occupant_id: parsed.occupant_id,
+                    author: Author {
+                        sender,
+                        occupant_id: parsed.occupant_id,
+                    },
+                    own: parsed.message.own,
                     at,
                     action,
                     body: parsed.message.body,
@@ -114,7 +156,7 @@ impl Timelines {
                 match conversation.ids.get(&target).cloned() {
                     Some(id) => {
                         if conversation.act(&id, waiting) {
-                            conversation.render_with_replies(&id, own_sender)
+                            conversation.render_with_replies(&id)
                         } else {
                             Vec::new()
                         }
@@ -139,7 +181,6 @@ impl Timelines {
         conversation: &BareJid,
         sent_by: impl Fn(&Message) -> bool,
         avatar: Option<&str>,
-        own_sender: &str,
     ) -> Vec<Message> {
         let Some(conversation) = self.conversations.get_mut(conversation) else {
             return Vec::new();
@@ -153,10 +194,7 @@ impl Timelines {
                 id.clone()
             })
             .collect();
-        changed
-            .iter()
-            .map(|id| conversation.render(id, own_sender))
-            .collect()
+        changed.iter().map(|id| conversation.render(id)).collect()
     }
 
     /// The conversations with messages this session.
@@ -170,11 +208,10 @@ impl Timelines {
         conversation: &BareJid,
         id: &str,
         state: MessageState,
-        own_sender: &str,
     ) -> Option<Message> {
         let conversation = self.conversations.get_mut(conversation)?;
         conversation.records.get_mut(id)?.message.state = state;
-        Some(conversation.render(id, own_sender))
+        Some(conversation.render(id))
     }
 
     /// Where a message's attachment can be downloaded.
@@ -259,12 +296,30 @@ impl Timelines {
             .unwrap_or_default()
     }
 
-    /// The reactions `sender` has on a message.
-    pub fn reactions_of(&self, conversation: &BareJid, id: &str, sender: &str) -> Vec<String> {
+    /// The user's reactions to a message.
+    pub fn own_reactions(&self, conversation: &BareJid, id: &str) -> Vec<String> {
         self.record(conversation, id)
-            .and_then(|r| r.reactions.iter().find(|(s, _, _)| s == sender))
-            .map(|(_, keys, _)| keys.clone())
+            .and_then(|r| r.reactions.iter().find(|r| r.own))
+            .map(|r| r.keys.clone())
             .unwrap_or_default()
+    }
+
+    /// Records that someone in a group chat read up to the message the room
+    /// knows as `target`. Returns the messages to show again.
+    pub fn read_up_to(
+        &mut self,
+        conversation: &BareJid,
+        author: Author,
+        reader: Reader,
+        target: String,
+        at: i64,
+    ) -> Vec<Message> {
+        self.conversations
+            .entry(conversation.clone())
+            .or_default()
+            .read_up_to(author, reader, Some(target), at)
+            .into_iter()
+            .collect()
     }
 
     /// The archive id of the latest message in a conversation that has
@@ -333,19 +388,14 @@ impl Timelines {
 }
 
 impl Record {
-    /// Whether it is by `sender`, whose id in the room is `occupant`: the
-    /// same person by that id where the room sets one, as a nickname may
-    /// change hands (XEP-0421), else by their address.
-    fn sent_by(&self, sender: &str, occupant: Option<&str>) -> bool {
-        match (self.occupant_id.as_deref(), occupant) {
-            (Some(theirs), Some(sender)) => theirs == sender,
-            _ => self.message.sender_id == sender,
-        }
+    /// Whether it is by `author`.
+    fn sent_by(&self, author: &Author) -> bool {
+        author.is(&self.message.sender_id, self.occupant_id.as_deref())
     }
 }
 
 impl Conversation {
-    fn add(&mut self, parsed: Parsed, own_sender: &str) -> Vec<Message> {
+    fn add(&mut self, parsed: Parsed) -> Vec<Message> {
         let ids: Vec<String> = [
             Some(parsed.message.id.clone()),
             parsed.stanza_id.clone(),
@@ -382,9 +432,21 @@ impl Conversation {
             for i in &ids {
                 self.ids.entry(i.clone()).or_insert_with(|| id.clone());
             }
-            return self.resolve(&ids, &id, own_sender);
+            return self.resolve(&ids, &id);
         }
 
+        let wrote = (parsed.group && !parsed.message.own).then(|| {
+            let author = Author {
+                sender: parsed.message.sender_id.clone(),
+                occupant_id: parsed.occupant_id.clone(),
+            };
+            let reader = Reader {
+                id: parsed.message.sender_id.clone(),
+                name: parsed.message.sender_name.clone(),
+                avatar: None,
+            };
+            (author, reader, parsed.message.timestamp_ms)
+        });
         let id = parsed.message.id.clone();
         if self.records.contains_key(&id) {
             // The same id from another sender: not a copy, and not ours to
@@ -417,12 +479,49 @@ impl Conversation {
         for i in &ids {
             self.ids.entry(i.clone()).or_insert_with(|| id.clone());
         }
-        self.resolve(&ids, &id, own_sender)
+        // Whoever writes has read what came before.
+        let read = wrote.map(|(author, reader, at)| self.read_up_to(author, reader, None, at));
+        let mut out = self.resolve(&ids, &id);
+        out.extend(read.into_iter().flatten().filter(|m| m.id != id));
+        out
+    }
+
+    /// Moves someone's marker to the message `target` names, or away.
+    /// Returns the messages to show again.
+    fn read_up_to(
+        &mut self,
+        author: Author,
+        reader: Reader,
+        target: Option<String>,
+        at: i64,
+    ) -> Vec<Message> {
+        let known = self
+            .read
+            .iter()
+            .position(|r| r.author.is(&author.sender, author.occupant_id.as_deref()));
+        // The archive brings older ones, when history is paged backwards.
+        if known.is_some_and(|ix| self.read[ix].at > at) {
+            return Vec::new();
+        }
+        let before = known.and_then(|ix| self.read.remove(ix).target);
+        let mut changed: Vec<String> = [&before, &target]
+            .into_iter()
+            .flatten()
+            .filter_map(|target| self.ids.get(target).cloned())
+            .collect();
+        changed.dedup();
+        self.read.push(Read {
+            author,
+            reader,
+            target,
+            at,
+        });
+        changed.iter().map(|id| self.render(id)).collect()
     }
 
     /// Applies the actions and replies that waited for message `id`, known
     /// by `ids`, and returns everything to show again.
-    fn resolve(&mut self, ids: &[String], id: &str, own_sender: &str) -> Vec<Message> {
+    fn resolve(&mut self, ids: &[String], id: &str) -> Vec<Message> {
         let mut waiting: Vec<Waiting> = ids
             .iter()
             .filter_map(|i| self.waiting.remove(i))
@@ -432,20 +531,20 @@ impl Conversation {
         for action in waiting {
             self.act(id, action);
         }
-        let mut out = vec![self.render(id, own_sender)];
+        let mut out = vec![self.render(id)];
         let replies: Vec<String> = ids
             .iter()
             .filter_map(|i| self.unresolved_replies.remove(i))
             .flatten()
             .collect();
-        out.extend(replies.iter().map(|reply| self.render(reply, own_sender)));
+        out.extend(replies.iter().map(|reply| self.render(reply)));
         let sources: Vec<Parsed> = ids
             .iter()
             .filter_map(|i| self.sources.remove(i))
             .flatten()
             .collect();
         for source in sources {
-            out.extend(self.attach(source, own_sender));
+            out.extend(self.attach(source));
         }
         out
     }
@@ -453,7 +552,7 @@ impl Conversation {
     /// Takes the address of a file from the message `parsed`, which then
     /// does not show by itself. It does when the file is not that of the
     /// message it names, as with the further files of one with several.
-    fn attach(&mut self, mut parsed: Parsed, own_sender: &str) -> Vec<Message> {
+    fn attach(&mut self, mut parsed: Parsed) -> Vec<Message> {
         let Action::Source { target, file } = &parsed.action else {
             return Vec::new();
         };
@@ -465,7 +564,11 @@ impl Conversation {
         let Some(record) = self.records.get_mut(&id) else {
             return Vec::new();
         };
-        if record.sent_by(&parsed.message.sender_id, parsed.occupant_id.as_deref()) {
+        let author = Author {
+            sender: parsed.message.sender_id.clone(),
+            occupant_id: parsed.occupant_id.clone(),
+        };
+        if record.sent_by(&author) {
             if record.message.kind == MessageKind::Redacted {
                 return Vec::new();
             }
@@ -477,13 +580,13 @@ impl Conversation {
                 let at = parsed.message.timestamp_ms;
                 self.link(&id, parsed.stanza_id, parsed.archive_id, at);
                 return match missing {
-                    true => vec![self.render(&id, own_sender)],
+                    true => vec![self.render(&id)],
                     false => Vec::new(),
                 };
             }
         }
         parsed.action = Action::New;
-        self.add(parsed, own_sender)
+        self.add(parsed)
     }
 
     /// Makes a message known by these ids part of message `id`.
@@ -516,7 +619,7 @@ impl Conversation {
         let Some(record) = self.records.get_mut(id) else {
             return false;
         };
-        let by_sender = record.sent_by(&action.sender, action.occupant_id.as_deref());
+        let by_sender = record.sent_by(&action.author);
         let retracted = record.message.kind == MessageKind::Redacted;
         match action.action {
             Action::Correction { .. } => {
@@ -548,7 +651,7 @@ impl Conversation {
                     .sender_id
                     .split_once('/')
                     .map(|(room, _)| room);
-                if retracted || room != Some(action.sender.as_str()) {
+                if retracted || room != Some(action.author.sender.as_str()) {
                     return false;
                 }
                 record.message.kind = MessageKind::Redacted;
@@ -567,19 +670,27 @@ impl Conversation {
                 if retracted {
                     return false;
                 }
+                let author = &action.author;
                 match record
                     .reactions
                     .iter_mut()
-                    .find(|(s, _, _)| *s == action.sender)
+                    .find(|r| r.author.is(&author.sender, author.occupant_id.as_deref()))
                 {
-                    Some(entry) if entry.2 > action.at => return false,
+                    Some(entry) if entry.at > action.at => return false,
                     Some(entry) => {
-                        entry.1 = keys;
-                        entry.2 = action.at;
+                        entry.keys = keys;
+                        entry.at = action.at;
+                        entry.own = action.own;
+                        entry.author = action.author;
                     }
-                    None => record.reactions.push((action.sender, keys, action.at)),
+                    None => record.reactions.push(Reacted {
+                        author: action.author,
+                        own: action.own,
+                        keys,
+                        at: action.at,
+                    }),
                 }
-                record.reactions.retain(|(_, keys, _)| !keys.is_empty());
+                record.reactions.retain(|r| !r.keys.is_empty());
             }
             Action::New | Action::Source { .. } => return false,
         }
@@ -587,8 +698,8 @@ impl Conversation {
     }
 
     /// Message `id` and the replies that quote it.
-    fn render_with_replies(&self, id: &str, own_sender: &str) -> Vec<Message> {
-        let mut out = vec![self.render(id, own_sender)];
+    fn render_with_replies(&self, id: &str) -> Vec<Message> {
+        let mut out = vec![self.render(id)];
         out.extend(
             self.records
                 .iter()
@@ -597,31 +708,44 @@ impl Conversation {
                         self.ids.get(&reply.id).map(String::as_str) == Some(id)
                     })
                 })
-                .map(|(reply, _)| self.render(reply, own_sender)),
+                .map(|(reply, _)| self.render(reply)),
         );
         out
     }
 
     /// The message as the UI shows it.
-    fn render(&self, id: &str, own_sender: &str) -> Message {
+    fn render(&self, id: &str) -> Message {
         let record = &self.records[id];
         let mut message = record.message.clone();
         message.reactions = Vec::new();
-        for (sender, keys, _) in &record.reactions {
-            for key in keys {
+        for reacted in &record.reactions {
+            for key in &reacted.keys {
                 match message.reactions.iter_mut().find(|r| &r.key == key) {
                     Some(reaction) => {
                         reaction.count += 1;
-                        reaction.own |= sender == own_sender;
+                        reaction.own |= reacted.own;
                     }
                     None => message.reactions.push(Reaction {
                         key: key.clone(),
                         count: 1,
-                        own: sender == own_sender,
+                        own: reacted.own,
                     }),
                 }
             }
         }
+        let mut readers: Vec<&Read> = self
+            .read
+            .iter()
+            .filter(|read| {
+                let target = read.target.as_ref().and_then(|t| self.ids.get(t));
+                target.is_some_and(|target| target == id)
+            })
+            .collect();
+        readers.sort_by_key(|read| read.at);
+        message.read_by = readers
+            .into_iter()
+            .map(|read| read.reader.clone())
+            .collect();
         message.reply_to = record.reply.as_ref().map(|reply| {
             let original = self.ids.get(&reply.id).and_then(|id| self.records.get(id));
             match (original, &reply.quote) {
@@ -666,36 +790,30 @@ mod tests {
     #[test]
     fn correction_from_the_sender_replaces_the_body() {
         let mut t = Timelines::default();
-        t.apply(parsed("m1", FRIEND, "helo", 1, Action::New), ME);
-        let out = t.apply(
-            parsed(
-                "m2",
-                FRIEND,
-                "hello",
-                2,
-                Action::Correction {
-                    target: "m1".into(),
-                },
-            ),
-            ME,
-        );
+        t.apply(parsed("m1", FRIEND, "helo", 1, Action::New));
+        let out = t.apply(parsed(
+            "m2",
+            FRIEND,
+            "hello",
+            2,
+            Action::Correction {
+                target: "m1".into(),
+            },
+        ));
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].id, "m1");
         assert_eq!(out[0].body, "hello");
         assert!(out[0].edited);
         // Someone else cannot correct it.
-        let out = t.apply(
-            parsed(
-                "m3",
-                ME,
-                "pwned",
-                3,
-                Action::Correction {
-                    target: "m1".into(),
-                },
-            ),
+        let out = t.apply(parsed(
+            "m3",
             ME,
-        );
+            "pwned",
+            3,
+            Action::Correction {
+                target: "m1".into(),
+            },
+        ));
         assert!(out.is_empty());
         assert_eq!(t.get(&room(), "m1").unwrap().body, "hello");
     }
@@ -704,32 +822,26 @@ mod tests {
     fn actions_wait_for_their_message() {
         let mut t = Timelines::default();
         // Paging backwards: the newer actions arrive first.
-        t.apply(
-            parsed(
-                "r1",
-                ME,
-                "",
-                3,
-                Action::Reactions {
-                    target: "m1".into(),
-                    keys: vec!["👍".into()],
-                },
-            ),
+        t.apply(parsed(
+            "r1",
             ME,
-        );
-        t.apply(
-            parsed(
-                "c1",
-                FRIEND,
-                "fixed",
-                2,
-                Action::Correction {
-                    target: "m1".into(),
-                },
-            ),
-            ME,
-        );
-        let out = t.apply(parsed("m1", FRIEND, "fxed", 1, Action::New), ME);
+            "",
+            3,
+            Action::Reactions {
+                target: "m1".into(),
+                keys: vec!["👍".into()],
+            },
+        ));
+        t.apply(parsed(
+            "c1",
+            FRIEND,
+            "fixed",
+            2,
+            Action::Correction {
+                target: "m1".into(),
+            },
+        ));
+        let out = t.apply(parsed("m1", FRIEND, "fxed", 1, Action::New));
         assert_eq!(out[0].body, "fixed");
         assert_eq!(
             out[0].reactions,
@@ -744,7 +856,7 @@ mod tests {
     #[test]
     fn reactions_replace_the_senders_previous_set() {
         let mut t = Timelines::default();
-        t.apply(parsed("m1", FRIEND, "hi", 1, Action::New), ME);
+        t.apply(parsed("m1", FRIEND, "hi", 1, Action::New));
         let react = |keys: &[&str], sender: &str, at| {
             parsed(
                 "x",
@@ -757,34 +869,31 @@ mod tests {
                 },
             )
         };
-        t.apply(react(&["👍", "🎉"], FRIEND, 2), ME);
-        let out = t.apply(react(&["👍"], ME, 3), ME);
+        t.apply(react(&["👍", "🎉"], FRIEND, 2));
+        let out = t.apply(react(&["👍"], ME, 3));
         assert_eq!(out[0].reactions.len(), 2);
         assert_eq!(out[0].reactions[0].count, 2);
         assert!(out[0].reactions[0].own);
-        let out = t.apply(react(&[], FRIEND, 4), ME);
+        let out = t.apply(react(&[], FRIEND, 4));
         assert_eq!(out[0].reactions.len(), 1);
-        assert_eq!(t.reactions_of(&room(), "m1", ME), vec!["👍".to_owned()]);
+        assert_eq!(t.own_reactions(&room(), "m1"), vec!["👍".to_owned()]);
     }
 
     #[test]
     fn retraction_deletes_and_copies_keep_changes() {
         let mut t = Timelines::default();
-        t.apply(parsed("m1", FRIEND, "oops", 1, Action::New), ME);
-        t.apply(
-            parsed(
-                "m2",
-                FRIEND,
-                "",
-                2,
-                Action::Retraction {
-                    target: "m1".into(),
-                },
-            ),
-            ME,
-        );
+        t.apply(parsed("m1", FRIEND, "oops", 1, Action::New));
+        t.apply(parsed(
+            "m2",
+            FRIEND,
+            "",
+            2,
+            Action::Retraction {
+                target: "m1".into(),
+            },
+        ));
         // The archive copy arrives later and must not bring the text back.
-        let out = t.apply(parsed("m1", FRIEND, "oops", 1, Action::New), ME);
+        let out = t.apply(parsed("m1", FRIEND, "oops", 1, Action::New));
         assert_eq!(out[0].kind, MessageKind::Redacted);
         assert_eq!(out[0].body, "Message deleted");
     }
@@ -797,11 +906,11 @@ mod tests {
             id: "m1".into(),
             quote: Some("lunch?".into()),
         });
-        let out = t.apply(reply, ME);
+        let out = t.apply(reply);
         assert_eq!(out[0].reply_to.as_ref().unwrap().body, "lunch?");
         let mut original = parsed("m1", FRIEND, "lunch at noon?", 1, Action::New);
         original.message.sender_name = "Friend".into();
-        let out = t.apply(original, ME);
+        let out = t.apply(original);
         assert_eq!(out.len(), 2);
         let preview = out[1].reply_to.clone().unwrap();
         assert_eq!(
@@ -816,13 +925,13 @@ mod tests {
         let mut echo = parsed("o1", "room@muc/me", "hi", 1, Action::New);
         echo.group = true;
         echo.message.state = MessageState::Sending;
-        t.apply(echo.clone(), "room@muc/me");
+        t.apply(echo.clone());
         assert_eq!(t.reference(&room(), "o1", true), None);
         // The room reflects it with its own stanza id.
         let mut reflected = echo;
         reflected.message.state = MessageState::Sent;
         reflected.room_id = Some("sid-9".into());
-        let out = t.apply(reflected, "room@muc/me");
+        let out = t.apply(reflected);
         assert_eq!(out[0].state, MessageState::Sent);
         assert_eq!(t.reference(&room(), "o1", true).as_deref(), Some("sid-9"));
         assert_eq!(t.correction_reference(&room(), "o1").as_deref(), Some("o1"));
@@ -838,19 +947,16 @@ mod tests {
             ..Default::default()
         });
         photo.media = Some(Remote::link("https://example.org/test.jpg"));
-        t.apply(photo, ME);
-        let out = t.apply(
-            parsed(
-                "m2",
-                FRIEND,
-                "",
-                2,
-                Action::Retraction {
-                    target: "m1".into(),
-                },
-            ),
-            ME,
-        );
+        t.apply(photo);
+        let out = t.apply(parsed(
+            "m2",
+            FRIEND,
+            "",
+            2,
+            Action::Retraction {
+                target: "m1".into(),
+            },
+        ));
         assert_eq!(out[0].kind, MessageKind::Redacted);
         assert_eq!(out[0].attachment, None);
         assert_eq!(t.media(&room(), "m1"), None);
@@ -878,25 +984,25 @@ mod tests {
             p
         };
         let mut t = Timelines::default();
-        t.apply(photo("m1"), ME);
+        t.apply(photo("m1"));
         // From someone else, it is a message of theirs.
         let mut theirs = source("x", ME, "m1");
         theirs.message.timestamp_ms = 1;
-        let out = t.apply(theirs, ME);
+        let out = t.apply(theirs);
         assert_eq!(out[0].id, "x");
         assert_eq!(t.media(&room(), "m1"), None);
-        let out = t.apply(source("s1", FRIEND, "m1"), ME);
+        let out = t.apply(source("s1", FRIEND, "m1"));
         assert_eq!((out.len(), out[0].id.as_str()), (1, "m1"));
         assert!(t.media(&room(), "m1").is_some());
-        assert!(t.apply(source("s1", FRIEND, "m1"), ME).is_empty());
+        assert!(t.apply(source("s1", FRIEND, "m1")).is_empty());
         // It is read, deleted and answered with the message.
         assert_eq!(t.latest_archive_id(&room()).as_deref(), Some("arch-s1"));
         assert_eq!(t.link_references(&room(), "m1", false), ["s1"]);
         assert_eq!(t.get(&room(), "s1").unwrap().id, "m1");
 
         // Paging backwards, the address comes first.
-        assert!(t.apply(source("s2", FRIEND, "m2"), ME).is_empty());
-        t.apply(photo("m2"), ME);
+        assert!(t.apply(source("s2", FRIEND, "m2")).is_empty());
+        t.apply(photo("m2"));
         assert!(t.media(&room(), "m2").is_some());
 
         // The second file of a message has no other place to show.
@@ -905,7 +1011,7 @@ mod tests {
             target: "m1".into(),
             file: Some("second".into()),
         };
-        assert_eq!(t.apply(second, ME)[0].id, "s3");
+        assert_eq!(t.apply(second)[0].id, "s3");
     }
 
     #[test]
@@ -919,7 +1025,6 @@ mod tests {
             p.occupant_id = occupant.map(str::to_owned);
             p
         };
-        let me = "room@muc.example.org/me";
         let mut t = Timelines::default();
         let mut message = group(
             "a1",
@@ -928,19 +1033,16 @@ mod tests {
             Action::New,
         );
         message.message.body = "hi".into();
-        t.apply(message, me);
+        t.apply(message);
         // Someone who took Alice's nickname is not Alice.
-        let out = t.apply(
-            group(
-                "x1",
-                "room@muc.example.org/alice",
-                Some("occ-m"),
-                Action::Retraction {
-                    target: "sid-a1".into(),
-                },
-            ),
-            me,
-        );
+        let out = t.apply(group(
+            "x1",
+            "room@muc.example.org/alice",
+            Some("occ-m"),
+            Action::Retraction {
+                target: "sid-a1".into(),
+            },
+        ));
         assert!(out.is_empty());
         // Alice under another nickname is.
         let mut correction = group(
@@ -953,7 +1055,7 @@ mod tests {
         );
         correction.message.body = "hello".into();
         correction.message.timestamp_ms = 2;
-        assert_eq!(t.apply(correction, me)[0].body, "hello");
+        assert_eq!(t.apply(correction)[0].body, "hello");
         // Only the room moderates.
         let mut fake = group(
             "f1",
@@ -964,7 +1066,7 @@ mod tests {
             },
         );
         fake.message.body = "no".into();
-        assert!(t.apply(fake, me).is_empty());
+        assert!(t.apply(fake).is_empty());
         let mut moderation = group(
             "m1",
             ROOM,
@@ -974,8 +1076,91 @@ mod tests {
             },
         );
         moderation.message.body = "Spam".into();
-        let out = t.apply(moderation, me);
+        let out = t.apply(moderation);
         assert_eq!(out[0].kind, MessageKind::Redacted);
         assert_eq!(out[0].body, "Removed by a moderator: Spam");
+    }
+
+    /// A room message from `nick`, whose id in the room is `occupant`.
+    fn said(id: &str, nick: &str, occupant: &str, at: i64, action: Action) -> Parsed {
+        let sender = format!("room@muc/{nick}");
+        let mut message = Message::text(id, sender, "hi", at);
+        message.sender_name = nick.to_owned();
+        message.own = occupant == "o-me";
+        Parsed {
+            occupant_id: Some(occupant.to_owned()),
+            room_id: Some(format!("sid-{id}")),
+            archive_id: Some(format!("sid-{id}")),
+            ..Parsed::own(room(), true, message, action)
+        }
+    }
+
+    #[test]
+    fn a_nickname_passed_on_keeps_reactions_apart() {
+        let mut t = Timelines::default();
+        t.apply(said("m1", "me", "o-me", 1, Action::New));
+        let react = |nick: &str, occupant: &str, keys: &[&str], at| {
+            let target = "sid-m1".to_owned();
+            let keys = keys.iter().map(|k| k.to_string()).collect();
+            said("x", nick, occupant, at, Action::Reactions { target, keys })
+        };
+        t.apply(react("ann", "o-ann", &["👍"], 2));
+        // Ann took another nickname, and Bob hers.
+        let out = t.apply(react("bob", "o-ann", &["👍", "🎉"], 3));
+        assert_eq!(out[0].reactions[0].count, 1);
+        let out = t.apply(react("ann", "o-bob", &["👍"], 4));
+        assert_eq!(out[0].reactions[0].count, 2);
+        assert!(!out[0].reactions[0].own);
+        // The user, under a nickname they have no more.
+        let out = t.apply(react("old-me", "o-me", &["👍"], 5));
+        assert!(out[0].reactions[0].own);
+        assert_eq!(t.own_reactions(&room(), "m1"), ["👍"]);
+    }
+
+    #[test]
+    fn readers_move_down_the_room() {
+        let mut t = Timelines::default();
+        for (id, at) in [("m1", 10), ("m2", 20)] {
+            t.apply(said(id, "me", "o-me", at, Action::New));
+        }
+        let mut read = |nick: &str, occupant: &str, target: &str, at| {
+            let sender = format!("room@muc/{nick}");
+            let reader = Reader {
+                id: sender.clone(),
+                name: nick.into(),
+                avatar: None,
+            };
+            let author = Author {
+                sender,
+                occupant_id: Some(occupant.into()),
+            };
+            t.read_up_to(&room(), author, reader, format!("sid-{target}"), at)
+                .into_iter()
+                .map(|m| {
+                    let names = m.read_by.into_iter().map(|r| r.name);
+                    (m.id, names.collect::<Vec<_>>())
+                })
+                .collect::<Vec<_>>()
+        };
+        let at = |id: &str, names: &[&str]| {
+            (
+                id.to_owned(),
+                names.iter().map(|n| n.to_string()).collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(read("ann", "o-ann", "m1", 11), [at("m1", &["ann"])]);
+        assert_eq!(read("bob", "o-bob", "m1", 12), [at("m1", &["ann", "bob"])]);
+        assert_eq!(
+            read("anna", "o-ann", "m2", 21),
+            [at("m1", &["bob"]), at("m2", &["anna"])]
+        );
+        // An older one, from the archive.
+        assert_eq!(read("ann", "o-ann", "m1", 11), []);
+        // One for a message that comes later.
+        assert_eq!(read("cho", "o-cho", "m3", 40), []);
+        // Whoever writes has read it all.
+        let out = t.apply(said("m3", "bob", "o-bob", 30, Action::New));
+        assert_eq!(out[0].read_by[0].name, "cho");
+        assert_eq!((out[1].id.as_str(), out[1].read_by.len()), ("m1", 0));
     }
 }

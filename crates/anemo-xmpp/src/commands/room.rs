@@ -92,6 +92,17 @@ impl Session {
                 query,
                 more,
             } => self.list_public_rooms(server, query, more).await?,
+            RoomCommand::DestroyRoom(conversation) => {
+                self.destroy_room(BareJid::new(&conversation.0)?).await?
+            }
+            RoomCommand::AskToWrite(conversation) => {
+                self.ask_to_write(BareJid::new(&conversation.0)?).await?
+            }
+            RoomCommand::AnswerAskToWrite {
+                conversation,
+                user,
+                allow,
+            } => self.answer_ask_to_write(conversation, user, allow).await?,
             RoomCommand::Kick {
                 conversation,
                 user,

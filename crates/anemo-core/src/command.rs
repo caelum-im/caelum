@@ -390,6 +390,17 @@ pub enum RoomCommand {
         user: String,
         reason: Option<String>,
     },
+    /// Close a room for everyone, for good, as its owner (XMPP).
+    DestroyRoom(ConversationId),
+    /// Ask a room's moderators to let the user write there (XMPP voice
+    /// requests).
+    AskToWrite(ConversationId),
+    /// Answer a member who asked that, as a moderator.
+    AnswerAskToWrite {
+        conversation: ConversationId,
+        user: String,
+        allow: bool,
+    },
     /// Remove someone from a room and keep them out.
     Ban {
         conversation: ConversationId,

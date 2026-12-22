@@ -159,8 +159,9 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     contacts with the person icon, and accept or decline requests from others in their chat.
     Rename or remove a contact from the details in their chat's header.
   - One-to-one chat, with typing notifications (XEP-0085), delivery
-    receipts (XEP-0184) and read markers (XEP-0333). What you read on one
-    device shows as read on your others (XEP-0490).
+    receipts (XEP-0184) and read markers (XEP-0333), which private group
+    chats have too. What you read on one device shows as read on your
+    others (XEP-0490).
   - Group chats (MUC): join by address, accept or decline invitations,
     and leave from the room's header. Create rooms on your server's group
     chat service, private (members only, encrypted) or public, and invite
@@ -168,7 +169,9 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     room's details, moderators remove people and delete their messages
     (XEP-0425), and admins ban and unban them and make them admins,
     moderators or members. Owners change any setting the server offers
-    for the room under **More settings**. Change your nickname in a
+    for the room under **More settings**, and can close the room for
+    everyone. Where only some may write, ask the moderators to let you, or
+    answer such requests in the member list. Change your nickname in a
     room's details, and message an occupant privately from the members
     list. **Browse public rooms** on your server's group chat service or
     another server's, and search them by name or description. Rooms are

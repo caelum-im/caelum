@@ -146,7 +146,11 @@ impl Session {
     }
 
     /// The room and nickname an occupant's id (`room/nick`) names.
-    fn occupant(&self, conversation: &ConversationId, user: &str) -> Result<(BareJid, String)> {
+    pub(crate) fn occupant(
+        &self,
+        conversation: &ConversationId,
+        user: &str,
+    ) -> Result<(BareJid, String)> {
         let room = BareJid::new(&conversation.0)?;
         if user == self.own.as_str()
             && let Some(own) = self.rooms.get(&room)

@@ -392,12 +392,7 @@ pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
     let archive_id = stanza_id.clone().or(archive_result_id.clone());
     let room_id = if group { archive_id.clone() } else { None };
     let occupant_id = if group {
-        message
-            .payloads
-            .iter()
-            .find(|p| p.is("occupant-id", NS_OCCUPANT_ID))
-            .and_then(|p| p.attr("id"))
-            .map(str::to_owned)
+        occupant_id(&message.payloads).map(str::to_owned)
     } else {
         None
     };
@@ -667,6 +662,14 @@ pub fn cut_fallback(body: &str, ranges: &[(usize, usize)]) -> (String, Option<St
         kept.trim().to_owned(),
         (!quote.is_empty()).then(|| quote.to_owned()),
     )
+}
+
+/// The id a room gives an occupant (XEP-0421).
+pub fn occupant_id(payloads: &[Element]) -> Option<&str> {
+    payloads
+        .iter()
+        .find(|p| p.is("occupant-id", NS_OCCUPANT_ID))
+        .and_then(|p| p.attr("id"))
 }
 
 /// What a message says besides its body.

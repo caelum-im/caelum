@@ -265,7 +265,9 @@ pub fn design_details() -> Vec<BackendEvent> {
             can_invite: true,
             can_remove: false,
             can_configure: false,
+            can_destroy: false,
             nickname: None,
+            voice: Default::default(),
             room: None,
         })),
         BackendEvent::Room(RoomEvent::Members {

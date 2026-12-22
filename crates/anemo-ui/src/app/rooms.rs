@@ -47,6 +47,8 @@ pub(super) enum Confirm {
     },
     Encrypt,
     Upgrade,
+    /// Closing the room for everyone.
+    Destroy,
 }
 
 /// What the details panel and dialogs for rooms keep between renders.
@@ -885,6 +887,34 @@ impl AnemoApp {
                             .flex_1(),
                         ),
                 );
+        }
+        // Someone who only reads asked a moderator to let them write.
+        if member.membership == Membership::AsksToWrite {
+            for (allow, label, glyph) in [
+                (true, "Let them write", Icon::Check),
+                (false, "Decline", Icon::X),
+            ] {
+                let user = user.clone();
+                actions = actions.child(
+                    action_chip(
+                        format!("member-write-{allow}-{user}"),
+                        label,
+                        Some(icon(glyph, 14., palette.foreground)),
+                        palette,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let user = user.clone();
+                        this.command(cx, |conversation| {
+                            anemo_core::RoomCommand::AnswerAskToWrite {
+                                conversation,
+                                user,
+                                allow,
+                            }
+                        });
+                        this.open.member = None;
+                    })),
+                );
+            }
         }
         // Someone asking to join is let in with an invitation, or
         // declined by removing them, which they may ask again after.
@@ -1889,7 +1919,7 @@ pub(super) fn field_row(
 }
 
 /// A question with a button that does what it asks and one that does not.
-fn confirm_box(
+pub(super) fn confirm_box(
     question: &'static str,
     action: &'static str,
     danger: bool,
