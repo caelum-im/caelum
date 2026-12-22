@@ -174,11 +174,12 @@ impl AnemoApp {
             .enumerate()
             .map(|(ix, message)| {
                 let tap = message.clone();
+                let text = message.open_text();
                 let image = account.and_then(|a| a.avatar_image(message.sender_avatar.as_deref()));
                 Button::new(("search-result", ix))
                     .accessibility_label(format!(
                         "{}: {}. Show in the conversation",
-                        message.sender_name, message.body
+                        message.sender_name, text
                     ))
                     .w_full()
                     .flex()
@@ -237,8 +238,8 @@ impl AnemoApp {
                             )
                             .child(
                                 div().w_full().t_small().line_clamp(3).child(
-                                    StyledText::new(message.body.clone()).with_highlights(
-                                        match_ranges(&message.body, &search.query)
+                                    StyledText::new(text.clone()).with_highlights(
+                                        match_ranges(&text, &search.query)
                                             .into_iter()
                                             .map(|range| (range, mark)),
                                     ),

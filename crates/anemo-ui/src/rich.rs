@@ -23,6 +23,25 @@ use crate::theme::{EMOTICON_FAMILY, Type as _};
 /// Opens a link's address.
 pub type LinkHandler = Rc<dyn Fn(&str, &mut Window, &mut App)>;
 
+/// Shows a message's hidden text.
+pub type RevealHandler = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// What clicking in a message's text calls.
+#[derive(Clone)]
+pub struct Clicks {
+    pub link: LinkHandler,
+    /// Where there is one, spoilers stay hidden until it is called.
+    pub reveal: Option<RevealHandler>,
+}
+
+/// What clicking part of a text does.
+#[derive(Clone)]
+enum Target {
+    Link(SharedString),
+    /// Hidden text: shows it.
+    Reveal,
+}
+
 /// The loaded pictures of custom emoji, by key.
 pub type Pictures = HashMap<String, Picture>;
 
@@ -41,18 +60,25 @@ pub struct RichColors {
 const SELECTABLE: bool = cfg!(not(target_os = "android"));
 
 /// `rich` as blocks one under another. Custom emoji whose picture is in
-/// `pictures` show as that picture. The blocks are at `order` and after
-/// among the texts a selection takes in (see
+/// `pictures` show as that picture. The blocks are at `order` and after among
+/// the texts a selection takes in (see
 /// [`selectable_in_order`](crate::widgets::selectable_in_order)).
 pub fn render(
     rich: &Rich,
     colors: RichColors,
     mono: SharedString,
     italic: bool,
-    on_link: LinkHandler,
+    mut clicks: Clicks,
     pictures: &Pictures,
     order: u64,
 ) -> gpui::Div {
+    let hidden = clicks
+        .reveal
+        .is_some()
+        .then(|| rich.has_spoilers().then(|| rich.with_hidden_spoilers()))
+        .flatten();
+    clicks.reveal = clicks.reveal.filter(|_| hidden.is_some());
+    let rich = hidden.as_ref().unwrap_or(rich);
     div()
         .flex()
         .flex_col()
@@ -64,7 +90,7 @@ pub fn render(
                 block,
                 colors,
                 italic,
-                on_link.clone(),
+                clicks.clone(),
                 pictures,
             )
             .in_order(order + ix as u64);
@@ -130,9 +156,9 @@ pub struct LinkText {
     id: ElementId,
     text: SharedString,
     styled: StyledText,
-    links: Vec<(Range<usize>, SharedString)>,
+    links: Vec<(Range<usize>, Target)>,
     emoticons: Vec<(Range<usize>, Picture)>,
-    on_link: LinkHandler,
+    clicks: Clicks,
     order: u64,
 }
 
@@ -142,12 +168,12 @@ impl LinkText {
         block: &Block,
         colors: RichColors,
         italic: bool,
-        on_link: LinkHandler,
+        clicks: Clicks,
         pictures: &Pictures,
     ) -> Self {
         let text: SharedString = block.text.clone().into();
         let emoticons = emoticons(block, pictures);
-        let mut highlights = highlights(block, colors);
+        let mut highlights = highlights(block, colors, clicks.reveal.is_some());
         if italic {
             if highlights.is_empty() {
                 highlights.push((0..text.len(), HighlightStyle::default()));
@@ -175,7 +201,10 @@ impl LinkText {
             .spans
             .iter()
             .filter_map(|s| match &s.style {
-                Style::Link(url) => Some((s.range.clone(), url.clone().into())),
+                Style::Link(url) => Some((s.range.clone(), Target::Link(url.clone().into()))),
+                Style::Spoiler if clicks.reveal.is_some() => {
+                    Some((s.range.clone(), Target::Reveal))
+                }
                 _ => None,
             })
             .collect();
@@ -187,7 +216,7 @@ impl LinkText {
             text,
             links,
             emoticons,
-            on_link,
+            clicks,
             order: 0,
         }
     }
@@ -201,8 +230,12 @@ impl LinkText {
 
 /// The spans of `block` as highlights that do not overlap, as
 /// [`StyledText`] needs: each piece between two span edges gets the styles
-/// of every span over it.
-fn highlights(block: &Block, colors: RichColors) -> Vec<(Range<usize>, HighlightStyle)> {
+/// of every span over it. Hidden spoilers are bars of the text's color.
+fn highlights(
+    block: &Block,
+    colors: RichColors,
+    hidden: bool,
+) -> Vec<(Range<usize>, HighlightStyle)> {
     let mut edges: Vec<usize> = block
         .spans
         .iter()
@@ -232,6 +265,11 @@ fn highlights(block: &Block, colors: RichColors) -> Vec<(Range<usize>, Highlight
                     })
                 }
                 Style::Code => style.background_color = Some(colors.code),
+                Style::Spoiler if hidden => {
+                    style.color = Some(gpui::transparent_black());
+                    style.background_color = Some(colors.text.opacity(0.7));
+                }
+                Style::Spoiler => style.background_color = Some(colors.code),
                 // See `LinkText`.
                 Style::Emoticon(_) => {}
                 Style::Link(_) => {
@@ -461,8 +499,8 @@ impl Element for LinkText {
             }
         });
         let pressed = state.pressed.clone();
-        let links: Vec<SharedString> = self.links.iter().map(|(_, url)| url.clone()).collect();
-        let on_link = self.on_link.clone();
+        let links: Vec<Target> = self.links.iter().map(|(_, to)| to.clone()).collect();
+        let clicks = self.clicks.clone();
         window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
             if !phase.bubble() || event.button != MouseButton::Left {
                 return;
@@ -473,7 +511,11 @@ impl Element for LinkText {
             if hovered(window) == Some(ix) && !gpui_base::TextSelection::has_selection(window, cx) {
                 // The bubble around the text must not also open its actions.
                 cx.stop_propagation();
-                on_link(&links[ix], window, cx);
+                match (&links[ix], &clicks.reveal) {
+                    (Target::Link(url), _) => (clicks.link)(url, window, cx),
+                    (Target::Reveal, Some(reveal)) => reveal(window, cx),
+                    (Target::Reveal, None) => {}
+                }
             }
         });
     }
@@ -534,12 +576,16 @@ mod tests {
         pictures: Pictures,
         clicked: Rc<Cell<bool>>,
         opened: Rc<RefCell<Option<String>>>,
+        revealed: Rc<Cell<bool>>,
     }
 
     impl Render for Bubble {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             let clicked = self.clicked.clone();
             let opened = self.opened.clone();
+            let revealed = self.revealed.clone();
+            let hide = (!revealed.get())
+                .then(|| Rc::new(move |_: &mut Window, _: &mut App| revealed.set(true)) as _);
             div()
                 .id("bubble")
                 .w(px(400.))
@@ -549,7 +595,10 @@ mod tests {
                     colors(),
                     "Mono".into(),
                     false,
-                    Rc::new(move |url, _, _| *opened.borrow_mut() = Some(url.to_owned())),
+                    Clicks {
+                        link: Rc::new(move |url, _, _| *opened.borrow_mut() = Some(url.to_owned())),
+                        reveal: hide,
+                    },
                     &self.pictures,
                     0,
                 ))
@@ -560,18 +609,21 @@ mod tests {
         cx: VisualTestContext,
         clicked: Rc<Cell<bool>>,
         opened: Rc<RefCell<Option<String>>>,
+        revealed: Rc<Cell<bool>>,
     }
 
     fn open(rich: Rich, pictures: Pictures, cx: &mut TestAppContext) -> Opened {
         cx.update(gpui_base::init);
         let clicked = Rc::new(Cell::new(false));
         let opened = Rc::new(RefCell::new(None));
+        let revealed = Rc::new(Cell::new(false));
         let window = cx.add_window(|window, cx| {
             let bubble = Bubble {
                 rich,
                 pictures,
                 clicked: clicked.clone(),
                 opened: opened.clone(),
+                revealed: revealed.clone(),
             };
             gpui_base::Root::new(cx.new(|_| bubble), window, cx)
         });
@@ -583,6 +635,7 @@ mod tests {
             cx,
             clicked,
             opened,
+            revealed,
         }
     }
 
@@ -603,6 +656,7 @@ mod tests {
             mut cx,
             clicked,
             opened,
+            ..
         } = open(rich, Pictures::default(), cx);
         // Inside the link.
         cx.simulate_click(point(px(90.), px(8.)), Modifiers::default());
@@ -616,6 +670,38 @@ mod tests {
         cx.simulate_click(point(px(2.), px(8.)), Modifiers::default());
         assert!(clicked.get());
         assert!(opened.borrow().is_none());
+    }
+
+    #[gpui::test]
+    fn a_spoiler_shows_when_clicked_and_not_before(cx: &mut TestAppContext) {
+        let secret = "https://example.org/a/long/page";
+        let mut rich = Rich::plain(&format!("go {secret} now"));
+        rich.blocks[0].spans.push(Span {
+            range: 3..3 + secret.len(),
+            style: Style::Spoiler,
+        });
+        let Opened {
+            mut cx,
+            clicked,
+            opened,
+            revealed,
+        } = open(rich, Pictures::default(), cx);
+        // Selecting it gives nothing away.
+        let copied = drag(&mut cx, (1., 8.), (399., 300.));
+        assert_eq!(copied, format!("go {} now", "•".repeat(secret.len())));
+        cx.simulate_click(point(px(390.), px(200.)), Modifiers::default());
+        clicked.set(false);
+        // The link inside does not open while it is hidden.
+        cx.simulate_click(point(px(60.), px(8.)), Modifiers::default());
+        assert!(revealed.get());
+        assert!(opened.borrow().is_none());
+        assert!(!clicked.get());
+        cx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        cx.simulate_click(point(px(60.), px(8.)), Modifiers::default());
+        assert_eq!(opened.borrow().as_deref(), Some(secret));
     }
 
     const WAVE: &str = "mxc://example.org/wave";
@@ -645,6 +731,7 @@ mod tests {
             mut cx,
             clicked,
             opened,
+            ..
         } = open(rich, pictures, cx);
         cx.simulate_click(point(px(150.), px(8.)), Modifiers::default());
         assert_eq!(
@@ -675,7 +762,10 @@ mod tests {
                         colors(),
                         "Mono".into(),
                         false,
-                        Rc::new(|_, _, _| {}),
+                        Clicks {
+                            link: Rc::new(|_, _, _| {}),
+                            reveal: None,
+                        },
                         &self.1,
                         order + 2,
                     ))
@@ -749,7 +839,7 @@ mod tests {
                 style: Style::Italic,
             },
         ];
-        let pieces: Vec<_> = highlights(&block, colors())
+        let pieces: Vec<_> = highlights(&block, colors(), false)
             .into_iter()
             .map(|(r, s)| (r, s.font_weight.is_some(), s.font_style.is_some()))
             .collect();

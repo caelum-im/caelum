@@ -29,6 +29,8 @@ use tokio_xmpp::parsers::reactions::Reactions;
 use tokio_xmpp::parsers::receipts;
 use tokio_xmpp::parsers::stanza_id::{OriginId, StanzaId};
 
+use crate::spoiler::Text;
+
 /// How a message reached us.
 #[derive(Debug, PartialEq)]
 pub enum Envelope {
@@ -141,6 +143,24 @@ pub struct Parsed {
     pub media_url: Option<String>,
 }
 
+impl Parsed {
+    /// A message or action of the user's own, as sent from here.
+    pub fn own(conversation: BareJid, group: bool, message: Message, action: Action) -> Self {
+        Self {
+            conversation,
+            group,
+            message,
+            action,
+            stanza_id: None,
+            room_id: None,
+            archive_id: None,
+            occupant_id: None,
+            reply: None,
+            media_url: None,
+        }
+    }
+}
+
 /// What a message does.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
@@ -215,11 +235,24 @@ pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
     };
     // An action, "/me waves" (XEP-0245), shows as one. A correction keeps
     // the command, for the message it changes to tell.
-    let (kind, body) = match action {
-        Action::New if tombstone => (MessageKind::Redacted, "Message deleted".to_owned()),
-        Action::New => text_kind(body),
-        _ => (MessageKind::Text, body),
+    // Hidden text (XEP-0382) shows its hint only.
+    let mut text = match action {
+        Action::New if tombstone => Text {
+            kind: MessageKind::Redacted,
+            body: "Message deleted".to_owned(),
+            formatted: None,
+        },
+        Action::New | Action::Correction { .. } => Text::received(&message.payloads, body),
+        _ => Text {
+            kind: MessageKind::Text,
+            body,
+            formatted: None,
+        },
     };
+    if text.kind == MessageKind::Emote && action != Action::New {
+        text.kind = MessageKind::Text;
+        text.body.insert_str(0, "/me ");
+    }
     let from = message.from.clone();
     let to = message.to.clone();
 
@@ -345,11 +378,11 @@ pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
             event_id: None,
             sender_id,
             sender_name,
-            body,
+            body: text.body,
             timestamp_ms,
             own,
             state: MessageState::Sent,
-            kind,
+            kind: text.kind,
             encrypted: false,
             edited: false,
             reactions: Vec::new(),
@@ -358,7 +391,7 @@ pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
             thread: None,
             sender_avatar: None,
             poll: None,
-            formatted: None,
+            formatted: text.formatted,
             read_by: Vec::new(),
         },
     })
@@ -855,6 +888,23 @@ mod tests {
         assert_eq!(parsed.message.body, "sighs");
         assert_eq!(text_kind("/meow".into()).0, MessageKind::Text);
         assert_eq!(text_kind("/me ".into()).0, MessageKind::Text);
+    }
+
+    #[test]
+    fn hidden_messages_show_their_hint_only() {
+        let parsed = run(
+            "<message xmlns='jabber:client' type='chat' from='friend@example.org/phone' id='s1'>
+               <body>> how does it end?\nthey win</body>
+               <spoiler xmlns='urn:xmpp:spoiler:0'>the end</spoiler>
+               <reply xmlns='urn:xmpp:reply:0' to='me@example.org' id='m1'/>
+               <fallback xmlns='urn:xmpp:fallback:0' for='urn:xmpp:reply:0'>
+                 <body start='0' end='19'/>
+               </fallback>
+             </message>",
+        )
+        .unwrap();
+        assert_eq!(parsed.message.body, "the end ||they win||");
+        assert_eq!(parsed.message.preview(), "the end\n[spoiler]");
     }
 
     #[test]

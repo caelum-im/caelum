@@ -170,14 +170,29 @@ pub(crate) async fn send_members(
 /// name becomes a link to the member, which clients show as a pill. A
 /// message starting with `/me ` goes as an action by the user (`m.emote`).
 pub fn text_message(body: String, mentions: &[Member]) -> RoomMessageEventContentWithoutRelation {
-    let mentioned: Vec<(OwnedUserId, &str)> = mentions
-        .iter()
-        .filter_map(|m| Some((UserId::parse(&m.id).ok()?, m.name.as_str())))
-        .collect();
     let (emote, body) = match emote_body(&body) {
         Some(action) => (true, action),
         None => (false, body),
     };
+    let (text, mentioned) = caption(body, mentions);
+    let message = match emote {
+        true => {
+            let mut emote = EmoteMessageEventContent::plain(text.body);
+            emote.formatted = text.formatted;
+            MessageType::Emote(emote)
+        }
+        false => MessageType::Text(text),
+    };
+    RoomMessageEventContentWithoutRelation::new(message).add_mentions(mentioned)
+}
+
+/// The text of a file's caption, or of a message, and whom it mentions: as
+/// [`text_message`], without its command.
+pub fn caption(body: String, mentions: &[Member]) -> (TextMessageEventContent, Mentions) {
+    let mentioned: Vec<(OwnedUserId, &str)> = mentions
+        .iter()
+        .filter_map(|m| Some((UserId::parse(&m.id).ok()?, m.name.as_str())))
+        .collect();
     let mut text = TextMessageEventContent::markdown(body);
     if !mentioned.is_empty() {
         let mut html = match text.formatted.take() {
@@ -193,26 +208,41 @@ pub fn text_message(body: String, mentions: &[Member]) -> RoomMessageEventConten
         }
         text.formatted = Some(FormattedBody::html(html));
     }
-    let users = mentioned.into_iter().map(|(user, _)| user);
-    let message = match emote {
-        true => {
-            let mut emote = EmoteMessageEventContent::plain(text.body);
-            emote.formatted = text.formatted;
-            MessageType::Emote(emote)
-        }
-        false => MessageType::Text(text),
-    };
-    RoomMessageEventContentWithoutRelation::new(message)
-        .add_mentions(Mentions::with_user_ids(users))
+    text.formatted = hide_marked(&text.body, text.formatted.take());
+    let all = Mentions::with_user_ids(mentioned.into_iter().map(|(user, _)| user));
+    (text, all)
 }
 
 /// The message type for the composer's Markdown, without mentions: an
 /// action (`m.emote`) for text starting with `/me `, else plain text. For
 /// edits, which keep what the message was.
 pub fn message_type(body: String) -> MessageType {
-    match emote_body(&body) {
-        Some(action) => MessageType::emote_markdown(action),
-        None => MessageType::text_markdown(body),
+    let (emote, body) = match emote_body(&body) {
+        Some(action) => (true, action),
+        None => (false, body),
+    };
+    let mut text = TextMessageEventContent::markdown(body);
+    text.formatted = hide_marked(&text.body, text.formatted.take());
+    match emote {
+        true => {
+            let mut emote = EmoteMessageEventContent::plain(text.body);
+            emote.formatted = text.formatted;
+            MessageType::Emote(emote)
+        }
+        false => MessageType::Text(text),
+    }
+}
+
+/// The formatting of `body` with what it marks `||like this||` hidden. The
+/// plain text keeps the marks, which tell those who only see that.
+pub(crate) fn hide_marked(body: &str, formatted: Option<FormattedBody>) -> Option<FormattedBody> {
+    let html = match &formatted {
+        Some(formatted) if formatted.format == MessageFormat::Html => formatted.body.clone(),
+        _ => escape(body).replace('\n', "<br>"),
+    };
+    match crate::html::hide_marked(&html) {
+        Some(hidden) => Some(FormattedBody::html(hidden)),
+        None => formatted,
     }
 }
 
@@ -315,6 +345,23 @@ mod tests {
         let (text, mentions) = sent("hi Ann", &[member("room@muc/Ann", "Ann")]);
         assert!(text.formatted.is_none());
         assert!(mentions.user_ids.is_empty());
+    }
+
+    #[test]
+    fn marked_text_is_sent_as_a_spoiler() {
+        let (text, _) = sent("so ||they win|| & go", &[]);
+        assert_eq!(text.body, "so ||they win|| & go");
+        assert_eq!(
+            text.formatted.unwrap().body,
+            "so <span data-mx-spoiler>they win</span> &amp; go"
+        );
+        let MessageType::Emote(emote) = message_type("/me ||*hides*||".into()) else {
+            panic!("an emote");
+        };
+        assert_eq!(
+            emote.formatted.unwrap().body,
+            "<span data-mx-spoiler><em>hides</em></span>"
+        );
     }
 
     #[test]

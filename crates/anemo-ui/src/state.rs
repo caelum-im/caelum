@@ -2365,9 +2365,10 @@ impl ChatState {
 }
 
 /// The link a message shows a preview of: the first in its text, unless it
-/// has an attachment.
+/// has an attachment or hides some of the text.
 pub fn message_link(message: &Message) -> Option<&str> {
     if message.attachment.is_some()
+        || message.formatted.as_ref().is_some_and(|r| r.has_spoilers())
         || message.poll.is_some()
         || !matches!(message.kind, MessageKind::Text | MessageKind::Notice)
     {

@@ -30,7 +30,7 @@ impl AnemoApp {
                 .messages
                 .shown
                 .iter()
-                .any(|m| m.id == id && m.body == body);
+                .any(|m| m.id == id && m.source() == body);
             if !unchanged {
                 self.chat.update(cx, |chat, _| chat.edit_message(id, body));
             }
@@ -140,8 +140,8 @@ impl AnemoApp {
         self.open.editing = Some(message.id.clone());
         // An action keeps its command, so it stays one.
         let body = match message.kind {
-            MessageKind::Emote => format!("/me {}", message.body),
-            _ => message.body.clone(),
+            MessageKind::Emote => format!("/me {}", message.source()),
+            _ => message.source(),
         };
         self.composer
             .update(cx, |s, cx| s.set_value(body, window, cx));
@@ -240,7 +240,7 @@ impl AnemoApp {
             message.id.clone(),
             ReplyPreview {
                 sender_name: message.sender_name.clone(),
-                body: message.body.clone(),
+                body: message.preview(),
             },
         ));
         self.close_message_menu(cx);

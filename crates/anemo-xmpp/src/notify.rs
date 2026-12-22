@@ -231,7 +231,7 @@ impl Session {
         let text = match message.kind {
             MessageKind::Undecryptable => "Encrypted message".to_owned(),
             // An action, under its sender's name.
-            MessageKind::Emote => format!("* {}", message.body),
+            MessageKind::Emote => format!("* {}", message.open_text()),
             _ => message.preview(),
         };
         let mention = group

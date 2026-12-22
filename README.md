@@ -41,6 +41,9 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
 - An emoji picker, by group or searched by name: the smiley after a
   message's quick reactions reacts with any emoji, and the smiley beside
   the composer writes one.
+- Spoilers: write `||like this||` to hide text until readers tap it. XMPP
+  hides a message as a whole, with what you write before the marks as the
+  hint.
 - Link previews: a message's first link shows the page's title,
   description and picture under it. Where loading the preview would tell
   someone about you, it waits until you tap **Preview**.

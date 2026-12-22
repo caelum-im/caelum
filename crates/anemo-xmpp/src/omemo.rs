@@ -47,11 +47,12 @@ const SERVER_NAMESPACES: [&str; 4] = [
 ];
 /// Elements about a message's content that OMEMO 2 encrypts with it:
 /// corrections (XEP-0308), replies (XEP-0461) and their fallback marker
-/// (XEP-0428).
-const CONTENT_NAMESPACES: [&str; 3] = [
+/// (XEP-0428) and what hides the text (XEP-0382).
+const CONTENT_NAMESPACES: [&str; 4] = [
     "urn:xmpp:message-correct:0",
     "urn:xmpp:reply:0",
     "urn:xmpp:fallback:0",
+    crate::spoiler::NS_SPOILER,
 ];
 /// How long an encrypted message waits for device lists and bundles.
 const KEY_WAIT: Duration = Duration::from_secs(15);
@@ -794,6 +795,14 @@ impl Session {
             // The envelope carries corrections and replies; without legacy
             // recipients they need not go in the clear.
             stanza.payloads.retain(|p| !is_content_element(p));
+        } else {
+            // Legacy recipients learn that the text is hidden, but the
+            // server does not learn from the hint what it is about.
+            for payload in &mut stanza.payloads {
+                if payload.is("spoiler", crate::spoiler::NS_SPOILER) {
+                    *payload = crate::spoiler::element("");
+                }
+            }
         }
         for element in &elements {
             stanza.payloads.push(oxml::encrypted_element(element));

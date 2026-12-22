@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use anemo_core::markup::Rich;
 use anemo_core::{
     Attachment, AttachmentKind, Conversation, ConversationKind, IdentityTrust, Invite, Message,
     MessageKind, MessageState, PeerIdentity, Poll, PollAnswer, Reaction, Reader, ReplyPreview,
@@ -272,6 +273,7 @@ fn summary(name: String, event: &TimelineItemContent) -> Option<Preview> {
         }) => about(format!("{name} shared their location")),
         _ => {
             let (kind, body, _, attachment) = content(event)?;
+            let body = open_text(body, formatted(event));
             match attachment {
                 Some(a) if body.is_empty() => by(a.summary()),
                 _ if kind == MessageKind::Emote => about(format!("{name} {body}")),
@@ -422,16 +424,21 @@ pub fn message(item: &TimelineItem, own: &UserId) -> Option<Message> {
     })
 }
 
-/// A text message's formatting, when it was sent as HTML.
-fn formatted(content: &TimelineItemContent) -> Option<anemo_core::markup::Rich> {
-    use matrix_sdk::ruma::events::room::message::MessageFormat;
+/// A message's formatting, when it was sent as HTML.
+fn formatted(content: &TimelineItemContent) -> Option<Rich> {
     let TimelineItemContent::MsgLike(msg_like) = content else {
         return None;
     };
     let MsgLikeKind::Message(message) = &msg_like.kind else {
         return None;
     };
-    let formatted = match message.msgtype() {
+    rich(message.msgtype())
+}
+
+/// The formatting of a message's text, or of its file's caption.
+pub fn rich(msgtype: &MessageType) -> Option<Rich> {
+    use matrix_sdk::ruma::events::room::message::MessageFormat;
+    let formatted = match msgtype {
         MessageType::Text(text) => text.formatted.as_ref(),
         MessageType::Notice(notice) => notice.formatted.as_ref(),
         MessageType::Emote(emote) => emote.formatted.as_ref(),
@@ -440,6 +447,15 @@ fn formatted(content: &TimelineItemContent) -> Option<anemo_core::markup::Rich> 
     (formatted.format == MessageFormat::Html)
         .then(|| crate::html::rich(&formatted.body))
         .flatten()
+}
+
+/// `body` for places that cannot reveal its hidden parts, by the message's
+/// formatting.
+pub fn open_text(body: String, rich: Option<Rich>) -> String {
+    match rich {
+        Some(rich) if rich.has_spoilers() => rich.masked_text(),
+        _ => body,
+    }
 }
 
 /// A poll as it stands, with the user's own votes.
@@ -474,7 +490,7 @@ fn quoted(event: &EmbeddedEvent) -> String {
     content(&event.content)
         .map(|(_, body, _, attachment)| match attachment {
             Some(a) if body.is_empty() => a.summary(),
-            _ => body,
+            _ => open_text(body, formatted(&event.content)),
         })
         .unwrap_or_else(|| "Message".to_owned())
 }

@@ -72,6 +72,7 @@ pub async fn search(room: &Room, query: &str, own: &UserId) -> anyhow::Result<Ve
         message.sender_name = sender_name;
         message.own = original.sender == own;
         message.kind = kind;
+        message.formatted = crate::convert::rich(&msgtype);
         message.event_id = Some(event_id.to_string());
         message.edited = !edits.is_empty();
         messages.push(message);

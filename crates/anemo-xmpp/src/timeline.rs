@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 
+use anemo_core::markup::Rich;
 use anemo_core::{Message, MessageKind, MessageState, Reaction, ReplyPreview};
 use tokio_xmpp::jid::BareJid;
 
@@ -57,6 +58,7 @@ struct Waiting {
     at: i64,
     action: Action,
     body: String,
+    formatted: Option<Rich>,
 }
 
 impl Timelines {
@@ -85,6 +87,7 @@ impl Timelines {
                     at,
                     action,
                     body: parsed.message.body,
+                    formatted: parsed.message.formatted,
                 };
                 match conversation.ids.get(&target).cloned() {
                     Some(id) => {
@@ -371,6 +374,7 @@ impl Conversation {
                 }
                 record.corrected_at = action.at;
                 (record.message.kind, record.message.body) = crate::parse::text_kind(action.body);
+                record.message.formatted = action.formatted;
                 record.message.edited = true;
             }
             Action::Retraction { .. } => {
@@ -379,6 +383,7 @@ impl Conversation {
                 }
                 record.message.kind = MessageKind::Redacted;
                 record.message.body = "Message deleted".to_owned();
+                record.message.formatted = None;
                 record.message.edited = false;
                 record.message.attachment = None;
                 record.media_url = None;
@@ -400,6 +405,7 @@ impl Conversation {
                     "" => "Removed by a moderator".to_owned(),
                     reason => format!("Removed by a moderator: {reason}"),
                 };
+                record.message.formatted = None;
                 record.message.edited = false;
                 record.message.attachment = None;
                 record.media_url = None;
@@ -498,16 +504,8 @@ mod tests {
         let mut message = Message::text(id, sender, body, at);
         message.own = sender == "me@example.org";
         Parsed {
-            conversation: room(),
-            group: false,
-            message,
-            action,
             stanza_id: Some(id.to_owned()),
-            room_id: None,
-            archive_id: None,
-            occupant_id: None,
-            reply: None,
-            media_url: None,
+            ..Parsed::own(room(), false, message, action)
         }
     }
 

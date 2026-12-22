@@ -470,7 +470,9 @@
     <implements>
       <xmpp:SupportedXep>
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0382.html"/>
-        <xmpp:status>planned</xmpp:status>
+        <xmpp:status>complete</xmpp:status>
+        <xmpp:since>0.1.0</xmpp:since>
+        <xmpp:note xml:lang="en">Hidden until tapped; the hint is left out for legacy OMEMO</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>

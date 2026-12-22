@@ -25,6 +25,113 @@ pub fn unescape(text: &str) -> String {
         .replace("&amp;", "&")
 }
 
+/// `html` with the text marked `||like this||` hidden until readers ask for
+/// it (`data-mx-spoiler`), or `None` when nothing in it is marked. Code
+/// keeps its marks.
+pub fn hide_marked(html: &str) -> Option<String> {
+    // The text outside tags and code, and where each byte of it is in
+    // `html`. Everything between two marks is hidden, whatever its tags.
+    let mut text = String::new();
+    let mut places = Vec::new();
+    let mut code = 0usize;
+    let mut at = 0;
+    while at < html.len() {
+        if html[at..].starts_with('<') {
+            let end = html[at..].find('>').map_or(html.len(), |e| at + e + 1);
+            match tag_name(&html[at..end]) {
+                ("code" | "pre", false) => code += 1,
+                ("code" | "pre", true) => code = code.saturating_sub(1),
+                _ => {}
+            }
+            at = end;
+            continue;
+        }
+        let end = html[at..].find('<').map_or(html.len(), |e| at + e);
+        // Code holds no marks, yet is there to be hidden.
+        let shown = match code {
+            0 => html[at..end].to_owned(),
+            _ => "x".repeat(end - at),
+        };
+        text.push_str(&shown);
+        places.extend(at..end);
+        at = end;
+    }
+    let marked = anemo_core::markup::marked_spoilers(&text);
+    if marked.is_empty() {
+        return None;
+    }
+    let mark = anemo_core::markup::SPOILER_MARK.len();
+    let mut out = String::new();
+    let mut from = 0;
+    for range in marked {
+        let (open, close) = (places[range.start], places[range.end - mark]);
+        out.push_str(&html[from..open]);
+        hide(&html[open + mark..close], &mut out);
+        from = close + mark;
+    }
+    out.push_str(&html[from..]);
+    Some(out)
+}
+
+/// Appends `html` hidden: in one piece where its tags are balanced, else
+/// each piece of text on its own, so that tags stay nested.
+fn hide(html: &str, out: &mut String) {
+    const OPEN: &str = "<span data-mx-spoiler>";
+    const CLOSE: &str = "</span>";
+    let mut pieces = Vec::new();
+    let mut at = 0;
+    while at < html.len() {
+        let end = if html[at..].starts_with('<') {
+            html[at..].find('>').map_or(html.len(), |e| at + e + 1)
+        } else {
+            html[at..].find('<').map_or(html.len(), |e| at + e)
+        };
+        pieces.push(&html[at..end]);
+        at = end;
+    }
+    let mut depth = 0i32;
+    let mut inline = true;
+    for piece in pieces.iter().filter(|p| p.starts_with('<')) {
+        let (name, closes) = tag_name(piece);
+        // A paragraph or list inside a span is not valid HTML.
+        inline &= matches!(
+            name,
+            "a" | "b" | "strong" | "i" | "em" | "del" | "s" | "code" | "br" | "img" | "span"
+        );
+        if !matches!(name, "br" | "img" | "hr") {
+            depth += if closes { -1 } else { 1 };
+        }
+        inline &= depth >= 0;
+    }
+    if inline && depth == 0 {
+        out.push_str(OPEN);
+        out.push_str(html);
+        out.push_str(CLOSE);
+        return;
+    }
+    for piece in pieces {
+        if piece.starts_with('<') || piece.trim().is_empty() {
+            out.push_str(piece);
+        } else {
+            out.push_str(OPEN);
+            out.push_str(piece);
+            out.push_str(CLOSE);
+        }
+    }
+}
+
+/// The name of a tag such as `<b>`, `</b>` or `<br />`, and whether it
+/// closes an element.
+fn tag_name(tag: &str) -> (&str, bool) {
+    let inner = tag.trim_start_matches('<');
+    let closes = inner.starts_with('/');
+    let inner = inner.trim_start_matches('/');
+    let end = inner
+        .find(|c: char| !c.is_ascii_alphanumeric())
+        .unwrap_or(inner.len());
+    (&inner[..end], closes)
+}
+
 /// `html` as rich text, or `None` when it has no text at all.
 pub fn rich(html: &str) -> Option<Rich> {
     let html = Html::parse(html);
@@ -228,6 +335,14 @@ impl Builder {
             "b" | "strong" => self.inline(Style::Bold, |b| b.children(node)),
             "i" | "em" => self.inline(Style::Italic, |b| b.children(node)),
             "del" | "s" | "strike" => self.inline(Style::Strike, |b| b.children(node)),
+            // Hidden text, under what it is about if the sender says so.
+            "span" if attr("data-mx-spoiler").is_some() => {
+                let reason = attr("data-mx-spoiler").unwrap_or_default();
+                if !reason.trim().is_empty() {
+                    self.push_text(&format!("({}) ", reason.trim()));
+                }
+                self.inline(Style::Spoiler, |b| b.children(node))
+            }
             "code" if self.pre == 0 => self.inline(Style::Code, |b| b.children(node)),
             "a" => match attr("href").filter(|h| is_web_link(h)) {
                 Some(href) => self.inline(Style::Link(href), |b| b.children(node)),
@@ -355,6 +470,47 @@ mod tests {
                 (BlockKind::Code, "fn main() {\n    run();\n}".to_owned()),
                 (BlockKind::Paragraph, "• one\n• two\n\n3. three".to_owned()),
             ]
+        );
+    }
+
+    #[test]
+    fn spoilers_are_hidden_with_their_reason_in_front() {
+        let rich = rich(
+            "So <span data-mx-spoiler=\"the end\">they <b>win</b></span> and \
+             <span data-mx-spoiler>leave</span>",
+        )
+        .unwrap();
+        assert_eq!(rich.blocks[0].text, "So (the end) they win and leave");
+        assert_eq!(rich.masked_text(), "So (the end) [spoiler] and [spoiler]");
+        assert!(!super::rich("<span>plain</span>").unwrap().has_spoilers());
+    }
+
+    #[test]
+    fn marked_text_becomes_a_spoiler() {
+        let hidden = |html| hide_marked(html);
+        assert_eq!(
+            hidden("so ||they <em>win</em>|| ok").as_deref(),
+            Some("so <span data-mx-spoiler>they <em>win</em></span> ok")
+        );
+        assert_eq!(hidden("a || b || c"), None);
+        // Code keeps its marks, but can be hidden.
+        assert_eq!(hidden("<code>a||b||c</code>"), None);
+        assert_eq!(
+            hidden("||<code>x</code>||").as_deref(),
+            Some("<span data-mx-spoiler><code>x</code></span>")
+        );
+        // Tags stay nested, and nothing between the marks shows.
+        for html in ["<p>||one</p>\n<p>two||</p>", "<b>||one</b> two||"] {
+            let html = hidden(html).unwrap();
+            let rich = super::rich(&html).unwrap();
+            let masked = rich.masked_text();
+            assert!(!masked.contains("one") && !masked.contains("two"), "{html}");
+        }
+        assert_eq!(
+            hidden("<p>||one</p>\n<p>two||</p>").as_deref(),
+            Some(
+                "<p><span data-mx-spoiler>one</span></p>\n<p><span data-mx-spoiler>two</span></p>"
+            )
         );
     }
 

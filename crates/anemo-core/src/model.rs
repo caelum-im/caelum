@@ -836,6 +836,28 @@ impl Message {
         }
         match &self.attachment {
             Some(attachment) if self.body.is_empty() => attachment.summary(),
+            _ => self.open_text(),
+        }
+    }
+
+    /// The text for places that cannot reveal its hidden parts, which
+    /// `[spoiler]` stands for.
+    pub fn open_text(&self) -> String {
+        match &self.formatted {
+            Some(rich) if rich.has_spoilers() => rich.masked_text(),
+            _ => self.body.clone(),
+        }
+    }
+
+    /// The text to correct in the composer: as it was written, with hidden
+    /// parts marked even where the sender's app left the marks out.
+    pub fn source(&self) -> String {
+        match &self.formatted {
+            Some(rich)
+                if rich.has_spoilers() && crate::markup::marked_spoilers(&self.body).is_empty() =>
+            {
+                rich.marked_text()
+            }
             _ => self.body.clone(),
         }
     }

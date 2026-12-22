@@ -32,6 +32,7 @@ mod presence;
 mod preview;
 mod push;
 mod search;
+mod spoiler;
 mod timeline;
 mod websocket;
 
@@ -84,6 +85,7 @@ use crate::omemo::{Incoming, OmemoSession, QueuedSend};
 use crate::parse::{
     Action, Envelope, NS_FALLBACK, NS_REPLY, NS_RETRACT, ParseContext, Parsed, ReplyRef,
 };
+use crate::spoiler::{Text, Written};
 use crate::timeline::Timelines;
 
 /// Messages requested per MAM page.
@@ -850,22 +852,21 @@ impl Session {
 
     /// Applies one of our own actions locally, as the server will not echo
     /// it outside rooms.
-    fn apply_own(&mut self, conversation: &BareJid, action: Action, body: String) {
+    fn apply_own(&mut self, conversation: &BareJid, action: Action, text: Option<Text>) {
         let own_sender = self.own_sender(conversation);
-        let mut message = Message::text(self.next_id("local"), own_sender, body, now_ms());
+        let mut message = Message::text(self.next_id("local"), own_sender, "", now_ms());
         message.own = true;
-        self.apply(Parsed {
-            conversation: conversation.clone(),
-            group: self.rooms.contains_key(conversation),
-            message,
-            action,
-            stanza_id: None,
-            room_id: None,
-            archive_id: None,
-            occupant_id: None,
-            reply: None,
-            media_url: None,
-        });
+        if let Some(text) = text {
+            // A correction keeps the command of an action, for the message
+            // it changes to tell.
+            message.body = match text.kind {
+                MessageKind::Emote => format!("/me {}", text.body),
+                _ => text.body,
+            };
+            message.formatted = text.formatted;
+        }
+        let group = self.rooms.contains_key(conversation);
+        self.apply(Parsed::own(conversation.clone(), group, message, action));
     }
 
     /// A message of ours that an edit or deletion may change.
@@ -950,7 +951,7 @@ impl Session {
         );
         stanza.payloads.push(hint("store"));
         self.send(stanza.into()).await?;
-        self.apply_own(&to, Action::Reactions { target, keys }, String::new());
+        self.apply_own(&to, Action::Reactions { target, keys }, None);
         Ok(())
     }
 
@@ -971,21 +972,27 @@ impl Session {
             }
             .into(),
         );
+        let Written {
+            wire,
+            spoiler,
+            shown,
+        } = Written::new(body);
+        stanza.payloads.extend(spoiler);
         if self.encryption_enabled(&to) {
-            self.apply_own(&to, Action::Correction { target }, body.clone());
+            self.apply_own(&to, Action::Correction { target }, Some(shown));
             return self
                 .queue_encrypted(QueuedSend {
                     to,
                     id,
                     stanza,
-                    body,
+                    body: wire,
                     deadline: Self::key_deadline(),
                 })
                 .await;
         }
-        stanza.bodies.insert(Lang(String::new()), body.clone());
+        stanza.bodies.insert(Lang(String::new()), wire);
         self.send(stanza.into()).await?;
-        self.apply_own(&to, Action::Correction { target }, body);
+        self.apply_own(&to, Action::Correction { target }, Some(shown));
         Ok(())
     }
 
@@ -1012,7 +1019,7 @@ impl Session {
         );
         stanza.payloads.push(hint("store"));
         self.send(stanza.into()).await?;
-        self.apply_own(&to, Action::Retraction { target }, String::new());
+        self.apply_own(&to, Action::Retraction { target }, None);
         Ok(())
     }
 
@@ -1253,7 +1260,7 @@ impl Session {
         let action = message.kind == anemo_core::MessageKind::Emote;
         let conversation = if group {
             let preview = match action {
-                true => format!("{} {}", message.sender_name, message.body),
+                true => format!("{} {}", message.sender_name, message.open_text()),
                 false => format!("{}: {}", message.sender_name, message.preview()),
             };
             if let Some(room) = self.rooms.get_mut(jid) {
@@ -1272,7 +1279,7 @@ impl Session {
             let entry = self.roster.entry(jid.clone()).or_insert(fresh);
             entry.encrypted = encrypted;
             entry.last_message = Some(match action {
-                true => format!("{} {}", message.sender_name, message.body),
+                true => format!("{} {}", message.sender_name, message.open_text()),
                 false => message.preview(),
             });
             if live && !message.own && !open {
@@ -1673,16 +1680,8 @@ impl Session {
         }
         self.touch_conversation(&to, group, &echo, false);
         self.apply(Parsed {
-            conversation: to.clone(),
-            group,
-            message: echo,
-            action: Action::New,
             stanza_id: Some(id.clone()),
-            room_id: None,
-            archive_id: None,
-            occupant_id: None,
-            reply: None,
-            media_url: None,
+            ..Parsed::own(to.clone(), group, echo, Action::New)
         });
         self.uploads.insert(id.clone(), path);
         let iq_id = self.next_id("slot");
@@ -2146,11 +2145,16 @@ impl Session {
             None => None,
         };
         let (id, mut stanza) = self.stanza_to(&to);
-        let mut wire_body = body.clone();
+        let Written {
+            wire,
+            spoiler,
+            shown,
+        } = Written::new(body);
+        let mut wire_body = wire.clone();
         if let Some((target, quoted)) = &reply {
             let quote = quote_fallback(&quoted.preview());
             let end = quote.chars().count();
-            wire_body = format!("{quote}{body}");
+            wire_body = format!("{quote}{wire}");
             stanza.payloads.push(
                 Element::builder("reply", NS_REPLY)
                     .attr(xml_ncname!("to").into(), quoted.sender_id.as_str())
@@ -2169,6 +2173,7 @@ impl Session {
                     .build(),
             );
         }
+        stanza.payloads.extend(spoiler);
         let encrypted = self.encryption_enabled(&to);
         if !encrypted {
             stanza.bodies.insert(Lang(String::new()), wire_body.clone());
@@ -2181,9 +2186,9 @@ impl Session {
         }
 
         let own_sender = self.own_sender(&to);
-        let (kind, body) = parse::text_kind(body);
-        let mut echo = Message::text(id.clone(), own_sender.as_str(), body, now_ms());
-        echo.kind = kind;
+        let mut echo = Message::text(id.clone(), own_sender.as_str(), shown.body, now_ms());
+        echo.kind = shown.kind;
+        echo.formatted = shown.formatted;
         echo.own = true;
         echo.state = MessageState::Sending;
         echo.encrypted = encrypted;
@@ -2192,19 +2197,12 @@ impl Session {
         }
         self.touch_conversation(&to, group, &echo, false);
         self.apply(Parsed {
-            conversation: to.clone(),
-            group,
-            message: echo,
-            action: Action::New,
             stanza_id: Some(id.clone()),
-            room_id: None,
-            archive_id: None,
-            occupant_id: None,
             reply: reply.map(|(target, quoted)| ReplyRef {
                 id: target,
                 quote: Some(quoted.preview()),
             }),
-            media_url: None,
+            ..Parsed::own(to.clone(), group, echo, Action::New)
         });
         if encrypted {
             return self
@@ -2569,6 +2567,7 @@ fn disco_info(node: Option<String>) -> DiscoInfoResult {
             NS_RETRACT,
             NS_REACTIONS,
             NS_REPLY,
+            spoiler::NS_SPOILER,
             omemo::DEVICE_LIST_NOTIFY,
             omemo::DEVICE_LIST_NOTIFY_2,
             muc::BOOKMARKS_NOTIFY,
@@ -2778,23 +2777,15 @@ mod tests {
         m.own = true;
         s.touch_conversation(&to, false, &m, false);
         s.apply(Parsed {
-            conversation: to.clone(),
-            group: false,
-            message: m,
-            action: Action::New,
             stanza_id: Some("msg-1".into()),
-            room_id: None,
-            archive_id: None,
-            occupant_id: None,
-            reply: None,
-            media_url: None,
+            ..Parsed::own(to.clone(), false, m, Action::New)
         });
         s.apply_own(
             &to,
             Action::Retraction {
                 target: "msg-1".into(),
             },
-            String::new(),
+            None,
         );
         assert_eq!(
             s.timelines.get(&to, "msg-1").unwrap().kind,

@@ -1,5 +1,6 @@
 //! What the app remembers about the conversation being shown.
 
+use std::collections::HashSet;
 use std::ops::Range;
 
 use anemo_core::{Member, ReplyPreview};
@@ -49,6 +50,8 @@ pub(super) struct OpenConversation {
     /// The message gone to from the pinned messages or a search, marked
     /// until clicked.
     pub jumped: Option<String>,
+    /// The messages whose hidden text the user asked to see.
+    pub revealed: HashSet<String>,
     /// The undecryptable message whose explanation shows.
     pub decryption_help: Option<String>,
     /// Searches again once older messages have loaded.

@@ -149,7 +149,9 @@ fn event_text(event: &AnySyncTimelineEvent) -> Option<String> {
             if matches!(message.content.relates_to, Some(Relation::Replacement(_))) {
                 return None;
             }
-            let (_, body, attachment) = convert::message_type(&message.content.msgtype);
+            let msgtype = &message.content.msgtype;
+            let (_, body, attachment) = convert::message_type(msgtype);
+            let body = convert::open_text(body, convert::rich(msgtype));
             match attachment {
                 Some(attachment) if body.is_empty() => attachment.summary(),
                 _ => body,

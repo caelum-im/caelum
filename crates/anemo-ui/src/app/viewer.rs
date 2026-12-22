@@ -1061,7 +1061,8 @@ impl AnemoApp {
         let playing = film.is_some_and(|film| film.playing());
         // The text sent with the picture, unless it is just its name.
         let caption = message.attachment.as_ref().and_then(|a| {
-            let body = message.body.trim();
+            let body = message.open_text();
+            let body = body.trim();
             (!body.is_empty() && a.name.trim() != body).then(|| body.to_owned())
         });
         let zoomed = viewer.zoomed();

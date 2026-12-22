@@ -37,6 +37,15 @@ pub(super) const STICKER_MAX: f32 = 160.;
 pub(super) const IMAGE_MAX: (f32, f32) = (260., 320.);
 
 impl AnemoApp {
+    /// Shows the hidden text of a message, until the conversation closes.
+    pub(super) fn reveal(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.open.revealed.insert(id.to_owned());
+        if let Some(ix) = self.messages.shown.iter().position(|m| m.id == id) {
+            self.messages.list.remeasure_items(ix..ix + 1);
+        }
+        cx.notify();
+    }
+
     pub(super) fn toggle_decryption_help(&mut self, id: &str, cx: &mut Context<Self>) {
         let previous = self.open.decryption_help.take();
         if previous.as_deref() != Some(id) {
@@ -387,6 +396,13 @@ impl AnemoApp {
                 .map(|(key, text)| (pictures.get(key).cloned(), text.to_owned()))
                 .collect::<Vec<_>>()
         });
+        let reveal = (!self.open.revealed.contains(&message.id)).then(|| {
+            let id = message.id.clone();
+            let app = cx.entity().downgrade();
+            std::rc::Rc::new(move |_: &mut Window, cx: &mut gpui::App| {
+                let _ = app.update(cx, |this, cx| this.reveal(&id, cx));
+            }) as crate::rich::RevealHandler
+        });
         // Focus lets Copy reach the selection even when the composer has
         // its own (see `selectable`).
         div()
@@ -411,7 +427,10 @@ impl AnemoApp {
                     colors,
                     gpui_base::Theme::global(cx).tokens.typography.mono.clone(),
                     italic,
-                    on_link.clone(),
+                    crate::rich::Clicks {
+                        link: on_link,
+                        reveal,
+                    },
                     &pictures,
                     order + 2,
                 )),
