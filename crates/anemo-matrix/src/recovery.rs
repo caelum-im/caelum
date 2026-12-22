@@ -13,9 +13,20 @@ use matrix_sdk::encryption::recovery::RecoveryError;
 
 use crate::{Session, recovery_error};
 
+/// A reset of the user's encryption identity that waits for authorization.
+pub(crate) struct PendingReset {
+    handle: Arc<matrix_sdk::encryption::recovery::IdentityResetHandle>,
+    /// What the user chose to unlock the new recovery with.
+    passphrase: Option<String>,
+}
+
 impl Session {
     /// Starts or continues a reset; `password` answers `ResetNeeds`.
-    pub(crate) async fn reset_recovery(&mut self, password: Option<String>) {
+    pub(crate) async fn reset_recovery(
+        &mut self,
+        password: Option<String>,
+        passphrase: Option<String>,
+    ) {
         let events = self.ctx.events.clone();
         let client = self.client.clone();
         let keeps_identity = self.reset.is_none()
@@ -26,7 +37,12 @@ impl Session {
                 .is_some_and(|status| status.is_complete());
         if keeps_identity {
             anemo_core::rt::spawn(async move {
-                match client.encryption().recovery().reset_key().await {
+                let recovery = client.encryption().recovery();
+                let mut reset = recovery.reset_key();
+                if let Some(passphrase) = &passphrase {
+                    reset = reset.with_passphrase(passphrase);
+                }
+                match reset.await {
                     Ok(key) => events.send(EncryptionEvent::RecoveryKey(key)),
                     Err(e) => {
                         log::warn!("resetting the recovery key failed: {e:#}");
@@ -36,13 +52,16 @@ impl Session {
             });
             return;
         }
-        let handle = match self.reset.take() {
-            Some(handle) => handle,
+        let reset = match self.reset.take() {
+            Some(reset) => reset,
             None => match client.encryption().recovery().reset_identity().await {
-                Ok(Some(handle)) => Arc::new(handle),
+                Ok(Some(handle)) => PendingReset {
+                    handle: Arc::new(handle),
+                    passphrase,
+                },
                 // The server asked for no authorization.
                 Ok(None) => {
-                    anemo_core::rt::spawn(set_up_again(client, events));
+                    anemo_core::rt::spawn(set_up(client, events, passphrase));
                     return;
                 }
                 Err(e) => {
@@ -52,24 +71,24 @@ impl Session {
                 }
             },
         };
-        match handle.auth_type().clone() {
+        match reset.handle.auth_type().clone() {
             CrossSigningResetAuthType::Uiaa(uiaa) => {
                 let (Some(password), Some(user)) = (password, client.user_id()) else {
-                    self.reset = Some(handle);
+                    self.reset = Some(reset);
                     events.send(EncryptionEvent::ResetNeeds(ResetAuth::Password {
                         retry: false,
                     }));
                     return;
                 };
                 let auth = uiaa.as_password_auth_data(user.to_owned().into(), password);
-                match handle.reset(auth).await {
+                match reset.handle.reset(auth).await {
                     Ok(()) => {
-                        anemo_core::rt::spawn(set_up_again(client, events));
+                        anemo_core::rt::spawn(set_up(client, events, reset.passphrase));
                     }
                     // The server refused the password: the reset can go on
                     // with another.
                     Err(RecoveryError::Sdk(e)) if e.as_uiaa_response().is_some() => {
-                        self.reset = Some(handle);
+                        self.reset = Some(reset);
                         events.send(EncryptionEvent::ResetNeeds(ResetAuth::Password {
                             retry: true,
                         }));
@@ -86,8 +105,8 @@ impl Session {
                 )));
                 // Waits for the approval, for up to two minutes.
                 anemo_core::rt::spawn(async move {
-                    match handle.reset(oauth.as_auth_data()).await {
-                        Ok(()) => set_up_again(client, events).await,
+                    match reset.handle.reset(oauth.as_auth_data()).await {
+                        Ok(()) => set_up(client, events, reset.passphrase).await,
                         Err(e) => {
                             log::warn!("approving the encryption reset failed: {e:#}");
                             events.send(EncryptionEvent::RecoveryFailed(
@@ -101,13 +120,18 @@ impl Session {
     }
 }
 
-/// After an identity reset: new secret storage and backup, and the key for
-/// the user to save.
-async fn set_up_again(client: Client, events: EventSink) {
-    match client.encryption().recovery().enable().await {
+/// Sets up secret storage and the key backup, and sends the key for the user
+/// to save. `passphrase` unlocks them too.
+pub(crate) async fn set_up(client: Client, events: EventSink, passphrase: Option<String>) {
+    let recovery = client.encryption().recovery();
+    let mut enable = recovery.enable();
+    if let Some(passphrase) = &passphrase {
+        enable = enable.with_passphrase(passphrase);
+    }
+    match enable.await {
         Ok(key) => events.send(EncryptionEvent::RecoveryKey(key)),
         Err(e) => {
-            log::warn!("setting up recovery after the reset failed: {e:#}");
+            log::warn!("setting up recovery failed: {e:#}");
             events.send(EncryptionEvent::RecoveryFailed(recovery_error(&e)))
         }
     };

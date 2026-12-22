@@ -66,7 +66,7 @@ impl Protocol {
                 room_previews: true,
                 spaces: true,
                 // The SDK leaves this out in the browser.
-                key_files: cfg!(not(target_family = "wasm")),
+                key_files: true,
                 linked_addresses: true,
             },
             Protocol::Xmpp => Capabilities {
@@ -1260,8 +1260,14 @@ impl Message {
 #[derive(Debug, Clone, PartialEq)]
 pub enum LoginGrant {
     Waiting,
-    Show { width: usize, modules: Vec<bool> },
+    Show {
+        width: usize,
+        modules: Vec<bool>,
+    },
     EnterCode,
+    /// This device scanned the new one's code: the new one asks for these
+    /// digits.
+    Digits(u8),
     Approve(String),
     Transferring,
     Done,
@@ -1270,10 +1276,23 @@ pub enum LoginGrant {
 
 #[derive(Debug, Clone)]
 pub enum GrantAction {
+    /// Show a code for the new device to scan.
     Start,
+    /// Go by the code the new device shows, as this device's camera read
+    /// it.
+    Scanned(Vec<u8>),
     Check(u8),
     Approved,
     Cancel,
+}
+
+/// How this device can sign in another one with a QR code (Matrix).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GrantWays {
+    /// By showing a code the new device scans.
+    pub show: bool,
+    /// By scanning a code the new device shows.
+    pub scan: bool,
 }
 
 /// Custom emoji and stickers that can be used in a conversation (Matrix
@@ -1314,6 +1333,20 @@ pub struct SignInCode {
     pub qr: Option<(usize, Vec<bool>)>,
 }
 
+/// Where signing in with a QR code this device shows stands: a device that
+/// is signed in scans it (Matrix).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SignInQr {
+    /// The code to scan: its width in modules, then the dark modules row
+    /// by row.
+    Show { width: usize, modules: Vec<bool> },
+    /// The other device scanned it and shows two digits, which prove that
+    /// it was that one; answer with `SignInDigits`.
+    EnterDigits,
+    /// Nothing for the user to do here for now.
+    Waiting,
+}
+
 /// What the user typed into the login form.
 #[derive(Clone, Debug)]
 pub struct LoginRequest {
@@ -1331,6 +1364,9 @@ pub struct LoginRequest {
     /// page (the OAuth 2.0 device authorization grant), for when the
     /// browser is elsewhere.
     pub code: bool,
+    /// Matrix: sign in with a QR code shown here, which a device that is
+    /// signed in scans.
+    pub qr: bool,
     /// Matrix: create the account rather than sign in to it.
     pub register: bool,
     /// Matrix: the registration token a server that asks for one gave the

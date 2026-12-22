@@ -3124,6 +3124,7 @@ mod tests {
             password: "secret".into(),
             browser: false,
             code: false,
+            qr: false,
             register: false,
             token: None,
         });

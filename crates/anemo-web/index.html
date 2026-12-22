@@ -35,6 +35,19 @@
   #lock button[type=button] { border-color: transparent; font-size: 14px; }
   #lock :focus-visible { outline: 2px solid #14b8a6; outline-offset: 2px; }
   #problem { min-height: 1.4em; }
+  #camera {
+    position: fixed; inset: 0; z-index: 1; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 16px; padding: 16px;
+    font: 16px Inter, system-ui, sans-serif; text-align: center;
+    background: #000000; color: #ffffff;
+  }
+  #camera p { margin: 0; max-width: 22rem; }
+  #camera video { min-height: 0; max-width: 100%; flex: 0 1 auto; border-radius: 12px; }
+  #camera button {
+    min-width: 10rem; min-height: 44px; padding: 0 12px; font: inherit; color: inherit;
+    border-radius: 10px; border: 1px solid #8a8a93; background: none; cursor: pointer;
+  }
+  #camera :focus-visible { outline: 2px solid #14b8a6; outline-offset: 2px; }
 </style>
 </head>
 <body>
@@ -48,6 +61,12 @@
   <p id="problem" role="alert"></p>
   <button type="button" id="forgot">Forgot the passphrase?</button>
 </form>
+<!-- Shows while a QR code is scanned (src/camera.rs). -->
+<div id="camera" role="dialog" aria-modal="true" aria-labelledby="camera-text" hidden>
+  <p id="camera-text" role="status"></p>
+  <video playsinline muted></video>
+  <button type="button">Cancel</button>
+</div>
 <script type="module">
   const status = document.getElementById('status');
   const lock = document.getElementById('lock');

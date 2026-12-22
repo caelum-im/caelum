@@ -214,8 +214,10 @@ matrix_authentication_service:
   enabled: true
   endpoint: http://localhost:8080/
   secret: $shared
-# Signing in other devices with a QR code.
+# Signing in other devices with a QR code, whose secure channel is at an
+# address made from the public one.
 experimental_features: {msc4108_enabled: true}
+public_baseurl: http://localhost:8018/
 YAML
   wait_for synapse-oauth curl -fsS http://localhost:8018/_matrix/client/versions
   "${podman[@]}" exec anemo-live-mas mas-cli manage register-user --yes \

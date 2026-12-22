@@ -1986,6 +1986,36 @@ impl Encryption {
         Ok(ret)
     }
 
+    /// The room keys, encrypted with the passphrase: what
+    /// `export_room_keys` writes to a file elsewhere.
+    ///
+    /// Anemo patch: the browser has no files, and upstream no other way to
+    /// the keys there.
+    #[cfg(target_family = "wasm")]
+    pub async fn room_key_export(&self, passphrase: &str) -> Result<String> {
+        let olm = self.client.olm_machine().await;
+        let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
+        let keys = olm.store().export_room_keys(|_| true).await?;
+        Ok(matrix_sdk_base::crypto::encrypt_room_key_export(&keys, passphrase, 500_000)?)
+    }
+
+    /// Imports what [`Self::room_key_export`] made.
+    ///
+    /// Anemo patch, as there.
+    #[cfg(target_family = "wasm")]
+    pub async fn import_room_key_export(
+        &self,
+        export: &[u8],
+        passphrase: &str,
+    ) -> Result<RoomKeyImportResult, RoomKeyImportError> {
+        let olm = self.client.olm_machine().await;
+        let olm = olm.as_ref().ok_or(RoomKeyImportError::StoreClosed)?;
+        let import = matrix_sdk_base::crypto::decrypt_room_key_export(export, passphrase)?;
+        let ret = olm.store().import_exported_room_keys(import, |_, _| {}).await?;
+        self.backups().maybe_trigger_backup();
+        Ok(ret)
+    }
+
     /// Receive notifications of room keys being received as a [`Stream`].
     ///
     /// Each time a room key is updated in any way, an update will be sent to

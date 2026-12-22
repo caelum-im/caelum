@@ -33,6 +33,9 @@ pub enum BackendCommand {
     /// A push for this account arrived with this content while the app ran
     /// in the background: notify what it is about.
     Pushed(Vec<u8>),
+    /// The digits the device that scanned this one's sign-in code shows,
+    /// answering `SignInQr::EnterDigits`. Means nothing once signed in.
+    SignInDigits(u8),
 }
 
 crate::backend::groups!(BackendCommand {
@@ -484,14 +487,19 @@ pub enum EncryptionCommand {
     /// Unlock secret storage with a recovery key or passphrase, which also
     /// verifies this device (Matrix).
     Recover(String),
-    /// Set up recovery; answered by `RecoveryKey` or `RecoveryFailed` (Matrix).
-    EnableRecovery,
+    /// Set up recovery; answered by `RecoveryKey` or `RecoveryFailed`. The
+    /// passphrase, if any, unlocks what the key does (Matrix).
+    EnableRecovery { passphrase: Option<String> },
     /// Make a new recovery key for a lost one; answered by `RecoveryKey`,
     /// `ResetNeeds` (then send this again, with the password if asked) or
     /// `RecoveryFailed`. On a verified device only the key changes; on an
     /// unverified one the user's whole encryption identity is reset, and
-    /// messages only the old one could read are lost (Matrix).
-    ResetRecovery { password: Option<String> },
+    /// messages only the old one could read are lost. The passphrase is as
+    /// for `EnableRecovery`, and counts when the reset starts (Matrix).
+    ResetRecovery {
+        password: Option<String>,
+        passphrase: Option<String>,
+    },
     /// Save the keys of every encrypted message this device can read to a
     /// file that a passphrase protects; answered by `KeysExported` (where
     /// [`Capabilities::key_files`](crate::Capabilities::key_files)).
@@ -516,7 +524,8 @@ pub enum EncryptionCommand {
     /// The QR code the other side of the verification shows, as this
     /// device's camera read it (Matrix).
     ScannedQr(Vec<u8>),
-    /// Show a sign-in code, check the digits, or continue after browser consent.
+    /// Show or go by a sign-in code, check the digits, or continue after
+    /// browser consent.
     GrantLogin(GrantAction),
     /// Decline or abandon the current verification (Matrix).
     CancelVerification,

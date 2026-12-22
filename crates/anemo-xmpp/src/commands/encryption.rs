@@ -24,7 +24,7 @@ impl Session {
             } => self.set_key_trust(BareJid::new(&conversation.0)?, &owner, &device, trust)?,
             // Matrix verification and recovery; OMEMO trust is per device.
             command @ (EncryptionCommand::Recover(_)
-            | EncryptionCommand::EnableRecovery
+            | EncryptionCommand::EnableRecovery { .. }
             | EncryptionCommand::ResetRecovery { .. }
             | EncryptionCommand::ExportKeys { .. }
             | EncryptionCommand::ImportKeys { .. }

@@ -24,7 +24,7 @@ use anemo_core::{
     Reaction, RecoveryStatus, ResetAuth, RoomCommand, RoomEvent, StartMode, ThreadCommand,
     TimelineEvent, VerificationPeer, VerificationStage,
 };
-use common::{STEP, login};
+use common::{STEP, login, read_qr};
 use futures_util::StreamExt as _;
 use matrix_sdk::Client;
 use matrix_sdk::config::SyncSettings;
@@ -479,7 +479,9 @@ async fn recovery_set_up_here_unlocks_a_second_device() {
     first
         .expect_trust(DeviceTrust::Verified, RecoveryStatus::Disabled)
         .await;
-    first.handle.send(EncryptionCommand::EnableRecovery);
+    first
+        .handle
+        .send(EncryptionCommand::EnableRecovery { passphrase: None });
     let key = first
         .expect("new recovery key", |e| match e {
             BackendEvent::Encryption(EncryptionEvent::RecoveryKey(key)) => Some(key.clone()),
@@ -2576,7 +2578,7 @@ async fn an_email_address_is_linked_and_removed() {
         step("the mail is sent").await,
         AddressStep::Confirm {
             address: address.clone(),
-            code: false
+            code: false,
         }
     );
     confirm(PASSWORD);
@@ -3698,15 +3700,17 @@ async fn a_lost_recovery_key_is_reset_on_a_new_device() {
     anemo
         .expect_trust(DeviceTrust::Unverified, RecoveryStatus::Incomplete)
         .await;
-    anemo
-        .handle
-        .send(EncryptionCommand::ResetRecovery { password: None });
+    anemo.handle.send(EncryptionCommand::ResetRecovery {
+        password: None,
+        passphrase: None,
+    });
     assert_eq!(
         reset_needs(&anemo, "the password asked for").await,
         ResetAuth::Password { retry: false }
     );
     anemo.handle.send(EncryptionCommand::ResetRecovery {
         password: Some("not the password".into()),
+        passphrase: None,
     });
     assert_eq!(
         reset_needs(&anemo, "a wrong password refused").await,
@@ -3714,6 +3718,7 @@ async fn a_lost_recovery_key_is_reset_on_a_new_device() {
     );
     anemo.handle.send(EncryptionCommand::ResetRecovery {
         password: Some(PASSWORD.into()),
+        passphrase: None,
     });
     let new_key = expect_recovery_key(&anemo).await;
     anemo
@@ -3736,11 +3741,16 @@ async fn a_verified_device_makes_a_new_recovery_key() {
     first
         .expect_trust(DeviceTrust::Verified, RecoveryStatus::Disabled)
         .await;
-    first.handle.send(EncryptionCommand::EnableRecovery);
+    // The passphrases chosen unlock what the keys do.
+    let (old, new) = ("an old sentence of words", "a new sentence of words");
+    first.handle.send(EncryptionCommand::EnableRecovery {
+        passphrase: Some(old.into()),
+    });
     let old_key = expect_recovery_key(&first).await;
-    first
-        .handle
-        .send(EncryptionCommand::ResetRecovery { password: None });
+    first.handle.send(EncryptionCommand::ResetRecovery {
+        password: None,
+        passphrase: Some(new.into()),
+    });
     let new_key = first
         .expect("a new key", |e| match e {
             BackendEvent::Encryption(EncryptionEvent::RecoveryKey(key)) => Some(key.clone()),
@@ -3757,6 +3767,7 @@ async fn a_verified_device_makes_a_new_recovery_key() {
     first.stop().await;
 
     expect_keys_on_a_new_device(&hs, &user, &old_key, &new_key).await;
+    expect_keys_on_a_new_device(&hs, &user, old, new).await;
 }
 
 async fn reset_needs(anemo: &Anemo, what: &str) -> ResetAuth {
@@ -4151,24 +4162,6 @@ async fn anemo_scans(other_scans: bool) {
         .expect_trust(DeviceTrust::Verified, RecoveryStatus::Disabled)
         .await;
     anemo.stop().await;
-}
-
-/// Reads a QR code from its modules, as a camera would from the screen.
-fn read_qr(width: usize, modules: &[bool]) -> Vec<u8> {
-    const SCALE: usize = 4;
-    const QUIET: usize = 4;
-    let side = (width + 2 * QUIET) * SCALE;
-    let mut image = rqrr::PreparedImage::prepare_from_bitmap(side, side, |x, y| {
-        let (x, y) = (x / SCALE, y / SCALE);
-        (QUIET..width + QUIET).contains(&x)
-            && (QUIET..width + QUIET).contains(&y)
-            && modules[(y - QUIET) * width + (x - QUIET)]
-    });
-    let grids = image.detect_grids();
-    assert_eq!(grids.len(), 1, "one QR code");
-    let mut bytes = Vec::new();
-    grids[0].decode_to(&mut bytes).expect("a readable QR code");
-    bytes
 }
 
 /// A Matrix push gateway on this machine, as a UnifiedPush server has: it

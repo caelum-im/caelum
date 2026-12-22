@@ -58,6 +58,11 @@ impl ChatState {
                     cx.emit(ChatEvent::SignInCode(code));
                 }
             }
+            BackendEvent::SignInQr(step) => {
+                if account.signing_in {
+                    cx.emit(ChatEvent::SignInQr(step));
+                }
+            }
             BackendEvent::Disconnected(reason) => account.connection = Connection::Offline(reason),
             BackendEvent::Error(message) => {
                 // A failed verification start leaves its dialog waiting.
@@ -497,7 +502,7 @@ impl ChatState {
             return;
         };
         match event {
-            EncryptionEvent::CanGrantLogin => account.can_grant_login = true,
+            EncryptionEvent::CanGrantLogin(ways) => account.grant_ways = ways,
             EncryptionEvent::LoginGrant(stage) => {
                 if matches!(account.recovery, RecoveryTask::Grant(_)) {
                     account.recovery = RecoveryTask::Grant(stage);

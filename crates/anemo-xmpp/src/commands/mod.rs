@@ -8,7 +8,7 @@ mod message;
 mod room;
 mod thread;
 
-use anemo_core::BackendCommand;
+use anemo_core::{BackendCommand, Protocol};
 use anyhow::Result;
 
 use crate::Session;
@@ -40,6 +40,9 @@ impl Session {
                 self.push.woken = true;
                 // Run for a push: what is not urgent may wait.
                 self.client.set_inactive(true);
+            }
+            command @ BackendCommand::SignInDigits(_) => {
+                anemo_core::unsupported(Protocol::Xmpp, &command)
             }
             BackendCommand::Logout | BackendCommand::Shutdown => unreachable!(),
         }

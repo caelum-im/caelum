@@ -12,8 +12,8 @@ use anemo_core::{
     EncryptionStatus, IdentityChange, ImagePack, KeyTrust, LinkedAddress, LoginRequest,
     MediaCommand, Member, Message, MessageCommand, MessageKind, MessageState, Notification,
     NotifyLevel, OwnPresence, Protocol, PushEndpoint, ResetAuth, RoomCommand, Runtime, SignInCode,
-    Space, SpaceChild, StartMode, Storage, ThreadCommand, Timeline, Timelines, VerificationPeer,
-    VerificationStage, account_channels,
+    SignInQr, Space, SpaceChild, StartMode, Storage, ThreadCommand, Timeline, Timelines,
+    VerificationPeer, VerificationStage, account_channels,
 };
 use async_channel::Sender;
 use gpui::{Context, EventEmitter, Task};
@@ -125,7 +125,8 @@ pub struct Account {
     pub status: String,
     /// `true` from login start until the first `LoggedIn`.
     pub signing_in: bool,
-    pub can_grant_login: bool,
+    /// How this device can sign in another one with a QR code (Matrix).
+    pub grant_ways: anemo_core::GrantWays,
     pub conversations: ConversationList,
     pub timelines: Timelines,
     /// `None` until the backend reports it, which only Matrix does: OMEMO's
@@ -391,6 +392,8 @@ pub enum ChatEvent {
     ContinueInBrowser(String),
     /// Sign-in continues on another device, with this code.
     SignInCode(SignInCode),
+    /// Signing in with a QR code shown here moved on.
+    SignInQr(SignInQr),
     /// Show a system notification for this conversation, replacing the one
     /// it has.
     Notify(AccountId, Notification),
@@ -731,6 +734,14 @@ impl ChatState {
         cx.notify();
     }
 
+    /// Passes on the digits that the device which scanned the sign-in code
+    /// shows.
+    pub fn sign_in_digits(&mut self, digits: u8) {
+        for account in self.accounts.iter().filter(|a| a.signing_in) {
+            account.send(BackendCommand::SignInDigits(digits));
+        }
+    }
+
     /// Stops the sign-in in progress, if any.
     pub fn cancel_sign_in(&mut self, cx: &mut Context<Self>) {
         let pending: Vec<AccountId> = self
@@ -770,7 +781,7 @@ impl ChatState {
             conversations: ConversationList::default(),
             timelines: Timelines::default(),
             encryption: None,
-            can_grant_login: false,
+            grant_ways: Default::default(),
             verification: None,
             verification_with: VerificationPeer::OwnDevice,
             recovery: RecoveryTask::Idle,
@@ -2443,11 +2454,17 @@ impl ChatState {
         );
     }
 
-    pub fn enable_recovery(&mut self, account: &AccountId, cx: &mut Context<Self>) {
+    /// Sets up recovery; `passphrase` unlocks it besides the key.
+    pub fn enable_recovery(
+        &mut self,
+        account: &AccountId,
+        passphrase: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         self.command(
             account,
             Some(BackendCommand::Encryption(
-                EncryptionCommand::EnableRecovery,
+                EncryptionCommand::EnableRecovery { passphrase },
             )),
             |a| a.recovery = RecoveryTask::Enabling,
             cx,
@@ -2455,17 +2472,22 @@ impl ChatState {
     }
 
     /// Resets a lost recovery key, or continues the reset with the
-    /// password it asked for.
+    /// password it asked for. `passphrase` is what the user chose to unlock
+    /// recovery with at the start.
     pub fn reset_recovery(
         &mut self,
         account: &AccountId,
         password: Option<String>,
+        passphrase: Option<String>,
         cx: &mut Context<Self>,
     ) {
         self.command(
             account,
             Some(BackendCommand::Encryption(
-                EncryptionCommand::ResetRecovery { password },
+                EncryptionCommand::ResetRecovery {
+                    password,
+                    passphrase,
+                },
             )),
             |a| a.recovery = RecoveryTask::Resetting,
             cx,
@@ -2701,7 +2723,7 @@ impl ChatState {
             conversations: ConversationList::default(),
             timelines: Timelines::default(),
             encryption: None,
-            can_grant_login: false,
+            grant_ways: Default::default(),
             verification: None,
             verification_with: VerificationPeer::OwnDevice,
             recovery: RecoveryTask::Idle,

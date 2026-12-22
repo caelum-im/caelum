@@ -10,7 +10,7 @@ mod audio;
 mod ime;
 #[cfg(target_os = "android")]
 mod keystore;
-#[cfg(any(target_os = "android", test))]
+#[cfg(target_os = "android")]
 mod qr;
 #[cfg(target_os = "android")]
 mod video;

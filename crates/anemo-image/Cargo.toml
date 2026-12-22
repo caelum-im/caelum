@@ -16,6 +16,11 @@ imagesize = "0.14"
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
 fast_image_resize = { version = "5.5", features = ["image", "only_u8x4"] }
 avif-rust = "0.3"
+# Reads QR codes from camera frames.
+rqrr = "0.11"
+
+[dev-dependencies]
+qrcode = { version = "0.15", default-features = false }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 web-time.workspace = true

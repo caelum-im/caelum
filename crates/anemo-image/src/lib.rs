@@ -9,6 +9,8 @@
 //! there is a future that pauses between frames and lets the page paint and
 //! take input. Elsewhere it runs on a background thread in one go.
 
+pub mod qr;
+
 use std::io::Cursor;
 
 use anyhow::{Context as _, Result, ensure};

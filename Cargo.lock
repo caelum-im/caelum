@@ -305,6 +305,7 @@ dependencies = [
  "android-activity",
  "android_logger",
  "anemo-core",
+ "anemo-image",
  "anemo-matrix",
  "anemo-ui",
  "anemo-xmpp",
@@ -392,6 +393,8 @@ dependencies = [
  "fast_image_resize",
  "image",
  "imagesize 0.14.0",
+ "qrcode",
+ "rqrr",
  "web-time",
 ]
 
@@ -503,6 +506,7 @@ name = "anemo-web"
 version = "0.1.0"
 dependencies = [
  "anemo-core",
+ "anemo-image",
  "anemo-ui",
  "async-channel",
  "base64 0.22.1",

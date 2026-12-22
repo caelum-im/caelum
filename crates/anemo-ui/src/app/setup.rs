@@ -468,7 +468,8 @@ impl AnemoApp {
             // The sign-in form follows these.
             ChatEvent::LoginFailed(_)
             | ChatEvent::ContinueInBrowser(_)
-            | ChatEvent::SignInCode(_) => {}
+            | ChatEvent::SignInCode(_)
+            | ChatEvent::SignInQr(_) => {}
             ChatEvent::Notify(account, notification) => {
                 if let Some(notifier) = self.hooks.notifier.clone() {
                     let tag = crate::notification_tag(

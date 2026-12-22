@@ -194,7 +194,9 @@ async fn connect(ctx: &BackendContext) -> Result<Client> {
             let oauth_signup = request.register
                 && !request.browser
                 && client.oauth().server_metadata().await.is_ok();
-            if request.code {
+            if request.qr {
+                qr_login::sign_in_showing(&client, ctx).await?;
+            } else if request.code {
                 code_login::sign_in(&client, ctx).await?;
             } else if request.browser || oauth_signup {
                 sign_in_with_browser(&client, ctx, request).await?;
@@ -584,7 +586,7 @@ struct Session {
     verification: Option<Flow>,
     /// A reset of the user's encryption identity waiting for the password
     /// or for approval in the browser.
-    reset: Option<Arc<matrix_sdk::encryption::recovery::IdentityResetHandle>>,
+    reset: Option<recovery::PendingReset>,
     /// The address being linked to the account.
     adding_address: Option<addresses::Adding>,
     /// Verification requests other devices sent to this one.
@@ -2216,6 +2218,7 @@ mod tests {
             password: String::new(),
             browser: false,
             code: false,
+            qr: false,
             register: false,
             token: None,
         }

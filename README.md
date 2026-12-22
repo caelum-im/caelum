@@ -54,11 +54,14 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     **Use a browser on another device**, open the page Anemo shows on any
     phone or computer, enter the code and approve the sign-in there. For
     devices whose own browser can't come back to Anemo.
-  - QR sign-in (MSC4108) on servers with OAuth device authorization. On
-    Android, choose **Sign in with a QR code** and scan the code on your
-    signed-in device. Enter the two digits there and approve the sign-in.
-    A verified Anemo device with recovery enabled can also show the
-    code from the key button.
+  - QR sign-in (MSC4108) on servers with OAuth device authorization, which
+    also passes on your encryption keys. Either device shows the code:
+    enter your homeserver and choose **Show a QR code to scan** on the new
+    device, or **Scan a QR code** there where it has a camera Anemo can use
+    (Android and the browser). The device that is signed in needs to be
+    verified, with recovery set up, and offers both in **Encryption and
+    recovery** from the key button. Type the two digits one device shows
+    on the other, and approve the sign-in in the browser.
   - Simplified Sliding Sync (MSC4186) room list.
   - Timelines with scroll-back.
   - Start direct chats by user ID, join rooms by alias or ID, and accept
@@ -134,10 +137,11 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
   - End-to-end encrypted rooms through matrix-sdk, with an encrypted SQLite
     store.
   - Device verification with another of your devices by QR code, which
-    either side scans (Anemo scans with the camera on Android), by
-    comparing emojis, or with your recovery key.
+    either side scans (Anemo scans with the camera on Android and in the
+    browser), by comparing emojis, or with your recovery key.
     Recovery setup and server-side key backup, so a new device can read
-    your earlier encrypted messages. A lost recovery key can be replaced
+    your earlier encrypted messages, with a recovery key and, if you like,
+    a passphrase of your own. A lost recovery key can be replaced
     from the key button, or, with no device left to unlock it, the
     encryption reset with your password or on your server's account page.
     **Account settings** also saves the keys of your messages to a file
@@ -683,7 +687,8 @@ device page, then allows or declines. To set it up with Podman:
    section with `enabled: true`, the MAS `endpoint` and the same `secret`,
    turn off `enable_registration`, and set
    `experimental_features: {msc4108_enabled: true}`, which signing in
-   other devices with a QR code needs.
+   other devices with a QR code needs, and `public_baseurl` to Synapse's
+   address, from which it makes that of the QR code's secure channel.
 4. Run `mas-cli database migrate`, then `mas-cli server`, both with
    `--network host`, then
    `mas-cli manage register-user --yes -p anemo-test-password oidcuser`.
@@ -699,11 +704,10 @@ that expects a refusal there.
 
 ## Known limitations
 
-- **Matrix encryption:** only Anemo on Android scans QR codes, so
-  verifying Anemo on a computer with another device that has no camera
-  means comparing emojis. A recovery passphrase cannot be chosen; Anemo
-  makes a recovery key. Message keys cannot be saved to a file or read
-  from one in the browser.
+- **Matrix encryption:** Anemo on a computer shows QR codes but does not
+  scan them, so verifying it with another device that has no camera means
+  comparing emojis. In the browser, scanning needs a page served over
+  HTTPS or from localhost.
 - **Matrix:** image packs cannot be made or changed. Search reaches
   back about three months, less in very busy rooms, and further only in
   what this device has loaded.

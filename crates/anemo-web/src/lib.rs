@@ -11,6 +11,7 @@
 //! open.
 #![cfg(target_family = "wasm")]
 
+mod camera;
 mod files;
 mod logging;
 mod notifications;
@@ -70,7 +71,8 @@ pub async fn run(passphrase: Option<String>) -> Result<bool, JsValue> {
     let Some(storage) = storage.map_err(|e| format!("cannot open storage: {e:#}"))? else {
         return Ok(false);
     };
-    let fonts = load_fonts().await?;
+    let (fonts, camera) = futures_util::join!(load_fonts(), camera::scanner());
+    let fonts = fonts?;
     gpui_platform::single_threaded_web()
         .with_assets(anemo_ui::Assets)
         .run(move |cx| {
@@ -81,7 +83,7 @@ pub async fn run(passphrase: Option<String>) -> Result<bool, JsValue> {
             if reduced_motion() {
                 cx.set_reduce_motion(true);
             }
-            let hooks = hooks(storage.root());
+            let hooks = hooks(storage.root(), camera);
             // The page is the window: the browser owns its size.
             anemo_ui::open_main_window(storage, hooks, true, cx).detach_and_log_err(cx);
         });
@@ -133,7 +135,7 @@ async fn load_fonts() -> Result<Vec<std::borrow::Cow<'static, [u8]>>, JsValue> {
     futures_util::future::try_join_all(fetches).await
 }
 
-fn hooks(root: &std::path::Path) -> anemo_ui::PlatformHooks {
+fn hooks(root: &std::path::Path, camera: Option<anemo_ui::QrScanner>) -> anemo_ui::PlatformHooks {
     let (act, actions) = async_channel::unbounded();
     if let Some(tag) = push::opened_with() {
         let _ = act.try_send((tag, anemo_ui::NotificationAction::Open));
@@ -147,6 +149,7 @@ fn hooks(root: &std::path::Path) -> anemo_ui::PlatformHooks {
         pick_file: Some(files::picker(root.join("media").join("uploads"))),
         save_download: Some(files::downloader()),
         open_file: Some(files::opener()),
+        qr_scanner: camera,
         video: Some(Rc::new(video::WebVideo)),
         passphrase_changed: Some(Rc::new(|| {
             let told = web_sys::BroadcastChannel::new(LOCK_CHANNEL)

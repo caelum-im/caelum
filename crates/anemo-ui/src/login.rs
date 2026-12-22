@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use crate::zoom::px;
-use anemo_core::{LoginRequest, Protocol, SignInCode};
+use anemo_core::{LoginRequest, Protocol, SignInCode, SignInQr};
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, FontWeight, Image, ImageFormat,
     InteractiveElement as _, IntoElement, ParentElement as _, Render,
@@ -62,6 +62,8 @@ enum Way {
     Browser,
     /// With a code entered on another device.
     Code,
+    /// With a QR code shown here, which a signed-in device scans.
+    Qr,
 }
 
 /// Anemo's mark: a Matrix and an XMPP speech bubble.
@@ -78,7 +80,12 @@ pub struct LoginView {
     /// The form creates a Matrix account rather than signing in.
     register: bool,
     pub pending: bool,
+    /// Signing in with a QR code, scanned here or shown.
     qr_login: bool,
+    /// Where that stands when it is shown here.
+    qr_step: Option<SignInQr>,
+    /// The digits the device that scanned it shows.
+    digits: Entity<InputState>,
     /// The sign-in page open in the browser, while the backend waits for it.
     browser_url: Option<String>,
     /// The code to enter on another device, while the backend waits for it.
@@ -109,6 +116,9 @@ impl LoginView {
         let token =
             cx.new(|cx| InputState::new(window, cx).placeholder("Only if your server asks"));
 
+        let digits = cx.new(|cx| InputState::new(window, cx).placeholder("00"));
+
+        hooks.bind_input(&digits, crate::ime::Field::Secret, window, cx);
         hooks.bind_input(&user, crate::ime::Field::Address, window, cx);
         hooks.bind_input(&server, crate::ime::Field::Address, window, cx);
         hooks.bind_input(&password, crate::ime::Field::Secret, window, cx);
@@ -120,6 +130,7 @@ impl LoginView {
                     ChatEvent::LoginFailed(reason) => {
                         this.pending = false;
                         this.qr_login = false;
+                        this.qr_step = None;
                         this.browser_url = None;
                         this.code = None;
                         this.error = Some(reason.clone());
@@ -128,6 +139,7 @@ impl LoginView {
                     ChatEvent::LoginSucceeded(_) => {
                         this.pending = false;
                         this.qr_login = false;
+                        this.qr_step = None;
                         this.browser_url = None;
                         this.code = None;
                         this.error = None;
@@ -146,6 +158,12 @@ impl LoginView {
                             cx.notify();
                         }
                     }
+                    ChatEvent::SignInQr(step) => {
+                        if this.pending {
+                            this.qr_step = Some(step.clone());
+                            cx.notify();
+                        }
+                    }
                     ChatEvent::TimelineChanged(..)
                     | ChatEvent::PreviewChanged(..)
                     | ChatEvent::LinkPreviewChanged(..)
@@ -161,6 +179,13 @@ impl LoginView {
                 cx.notify();
             }
         }));
+        subscriptions.push(
+            cx.subscribe(&digits, |this, _, event: &InputEvent, cx| match event {
+                InputEvent::PressEnter { .. } => this.send_digits(cx),
+                InputEvent::Change => cx.notify(),
+                _ => {}
+            }),
+        );
         for input in [&user, &server, &password, &token] {
             subscriptions.push(cx.subscribe_in(
                 input,
@@ -185,6 +210,8 @@ impl LoginView {
             register: false,
             pending: false,
             qr_login: false,
+            qr_step: None,
+            digits,
             browser_url: None,
             code: None,
             hooks,
@@ -202,13 +229,14 @@ impl LoginView {
 
     /// Clears the form for adding another account.
     pub fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        for input in [&self.user, &self.password, &self.token] {
+        for input in [&self.user, &self.password, &self.token, &self.digits] {
             input.update(cx, |s, cx| s.set_value("", window, cx));
         }
         self.register = false;
         self.error = None;
         self.pending = false;
         self.qr_login = false;
+        self.qr_step = None;
         self.browser_url = None;
         self.code = None;
         self.cancelled = false;
@@ -225,6 +253,7 @@ impl LoginView {
         }
         self.pending = false;
         self.qr_login = false;
+        self.qr_step = None;
         self.browser_url = None;
         self.code = None;
         cx.notify();
@@ -281,12 +310,30 @@ impl LoginView {
         cx.notify();
     }
 
+    /// Two digits, once they are typed.
+    fn typed_digits(&self, cx: &gpui::App) -> Option<u8> {
+        let typed = self.digits.read(cx).value();
+        let typed = typed.trim();
+        (typed.len() == 2 && typed.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| typed.parse().ok())
+            .flatten()
+    }
+
+    fn send_digits(&mut self, cx: &mut Context<Self>) {
+        if self.qr_step != Some(SignInQr::EnterDigits) {
+            return;
+        }
+        if let Some(digits) = self.typed_digits(cx) {
+            self.chat.update(cx, |chat, _| chat.sign_in_digits(digits));
+        }
+    }
+
     fn submit(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.sign_in(Way::Password, cx);
     }
 
-    /// Signs in with the password, on the homeserver's web page, or with a
-    /// code entered on another device.
+    /// Signs in with the password, on the homeserver's web page, with a
+    /// code entered on another device, or with a QR code scanned there.
     fn sign_in(&mut self, way: Way, cx: &mut Context<Self>) {
         if self.pending {
             return;
@@ -330,6 +377,7 @@ impl LoginView {
             password: if browser { String::new() } else { password },
             browser: way == Way::Browser,
             code: way == Way::Code,
+            qr: way == Way::Qr,
             register: self.register,
             token: (self.register
                 && self.protocol.capabilities().registration_tokens
@@ -337,6 +385,7 @@ impl LoginView {
             .then_some(token),
         };
         self.pending = true;
+        self.qr_login = way == Way::Qr;
         self.error = None;
         self.chat.update(cx, |chat, cx| chat.sign_in(request, cx));
         cx.notify();
@@ -356,6 +405,33 @@ impl Render for LoginView {
                 .map(|a| a.status.clone())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "Connecting to the other device…".into());
+            let (text, body, digits) = match self.qr_step.clone() {
+                Some(SignInQr::Show { width, modules }) => (
+                    "On the device where you’re signed in, choose to sign in a new device by \
+                     scanning a code: in Anemo, under “Encryption and recovery” in the account’s menu."
+                        .into(),
+                    Some(crate::security::qr_code(width, modules)),
+                    false,
+                ),
+                Some(SignInQr::EnterDigits) => (
+                    "Enter the two digits the other device shows now. Cancel if you didn’t scan \
+                     the code yourself."
+                        .into(),
+                    Some(
+                        text_field(
+                            "login-digits",
+                            "Two-digit code",
+                            &self.digits,
+                            &palette,
+                            window,
+                            cx,
+                        )
+                        .into_any_element(),
+                    ),
+                    true,
+                ),
+                Some(SignInQr::Waiting) | None => (status, None, false),
+            };
             return div()
                 .id("login-qr-wait")
                 .size_full()
@@ -383,19 +459,41 @@ impl Render for LoginView {
                                 .bg(palette.surface)
                                 .text_color(palette.foreground)
                                 .child(div().t_heading().child("Sign in with a QR code"))
-                                .child(div().t_small().child(status))
+                                .child(div().t_small().child(text))
+                                .children(body)
                                 .child(
-                                    div().flex().child(
-                                        button(
-                                            "qr-login-cancel",
-                                            "Cancel",
-                                            ButtonKind::Outline,
-                                            &palette,
-                                            cx.listener(|this, _, _, cx| this.cancel_pending(cx)),
+                                    div()
+                                        .flex()
+                                        .gap_2()
+                                        .child(
+                                            button(
+                                                "qr-login-cancel",
+                                                "Cancel",
+                                                ButtonKind::Outline,
+                                                &palette,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.cancel_pending(cx)
+                                                }),
+                                            )
+                                            .h(target_size(40.))
+                                            .flex_1(),
                                         )
-                                        .h(target_size(40.))
-                                        .flex_1(),
-                                    ),
+                                        .when(digits, |d| {
+                                            d.child(
+                                                button(
+                                                    "qr-login-digits",
+                                                    "Continue",
+                                                    ButtonKind::Primary,
+                                                    &palette,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.send_digits(cx)
+                                                    }),
+                                                )
+                                                .disabled(self.typed_digits(cx).is_none())
+                                                .h(target_size(40.))
+                                                .flex_1(),
+                                            )
+                                        }),
                                 ),
                         ),
                 )
@@ -714,6 +812,19 @@ impl Render for LoginView {
                                         .h(target_size(40.))
                                         .disabled(self.pending),
                                     )
+                                    .child(
+                                        // Close under the button it explains.
+                                        div()
+                                            .mt(px(-12.))
+                                            .t_meta()
+                                            .text_color(palette.muted_foreground)
+                                            .child(if register {
+                                                "For servers that make accounts on their own \
+                                                 site, or with single sign-on."
+                                            } else {
+                                                browser_sign_in::HINT
+                                            }),
+                                    )
                                     // A web page is a browser already.
                                     .when(!register && !cfg!(target_family = "wasm"), |d| {
                                         d.child(
@@ -725,6 +836,25 @@ impl Render for LoginView {
                                                 &palette,
                                                 cx.listener(|this, _, _, cx| {
                                                     this.sign_in(Way::Code, cx)
+                                                }),
+                                            )
+                                            .h(target_size(40.))
+                                            .disabled(self.pending),
+                                        )
+                                    })
+                                    .when(!register, |d| {
+                                        d.child(
+                                            icon_label_button(
+                                                "login-show-qr",
+                                                Icon::QrCode,
+                                                "Show a QR code to scan",
+                                                ButtonKind::Outline,
+                                                &palette,
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.digits.update(cx, |input, cx| {
+                                                        input.set_value("", window, cx)
+                                                    });
+                                                    this.sign_in(Way::Qr, cx)
                                                 }),
                                             )
                                             .h(target_size(40.))
@@ -745,19 +875,6 @@ impl Render for LoginView {
                                             .disabled(self.pending),
                                         )
                                     })
-                                    .child(
-                                        // Close under the buttons it explains.
-                                        div()
-                                            .mt(px(-12.))
-                                            .t_meta()
-                                            .text_color(palette.muted_foreground)
-                                            .child(if register {
-                                                "For servers that make accounts on their own \
-                                                 site, or with single sign-on."
-                                            } else {
-                                                browser_sign_in::HINT
-                                            }),
-                                    )
                             })
                             .child(
                                 link(

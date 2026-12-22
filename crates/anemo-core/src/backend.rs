@@ -228,9 +228,16 @@ mod tests {
         assert_eq!(name(EncryptionCommand::Recover("secret".into())), "Recover");
         let password = Some("secret".to_owned());
         assert_eq!(
-            name(EncryptionCommand::ResetRecovery { password }),
+            name(EncryptionCommand::ResetRecovery {
+                password,
+                passphrase: None
+            }),
             "ResetRecovery"
         );
-        assert_eq!(name(EncryptionCommand::EnableRecovery), "EnableRecovery");
+        let passphrase = Some("secret".to_owned());
+        assert_eq!(
+            name(EncryptionCommand::EnableRecovery { passphrase }),
+            "EnableRecovery"
+        );
     }
 }

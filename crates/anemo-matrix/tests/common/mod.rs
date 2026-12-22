@@ -28,6 +28,7 @@ pub fn login(server: &str, user: &str) -> LoginRequest {
         password: String::new(),
         browser: false,
         code: false,
+        qr: false,
         register: false,
         token: None,
     }
@@ -83,4 +84,22 @@ impl Anemo {
             .expect("backend did not stop")
             .unwrap();
     }
+}
+
+/// Reads a QR code from its modules, as a camera would from the screen.
+pub fn read_qr(width: usize, modules: &[bool]) -> Vec<u8> {
+    const SCALE: usize = 4;
+    const QUIET: usize = 4;
+    let side = (width + 2 * QUIET) * SCALE;
+    let mut image = rqrr::PreparedImage::prepare_from_bitmap(side, side, |x, y| {
+        let (x, y) = (x / SCALE, y / SCALE);
+        (QUIET..width + QUIET).contains(&x)
+            && (QUIET..width + QUIET).contains(&y)
+            && modules[(y - QUIET) * width + (x - QUIET)]
+    });
+    let grids = image.detect_grids();
+    assert_eq!(grids.len(), 1, "one QR code");
+    let mut bytes = Vec::new();
+    grids[0].decode_to(&mut bytes).expect("a readable QR code");
+    bytes
 }

@@ -57,6 +57,8 @@ impl Session {
             // Sliding sync has nothing to hold back: the app syncs only
             // while it runs, and push wakes it otherwise.
             BackendCommand::SetInForeground(_) => {}
+            // The sign-in they were for is over.
+            BackendCommand::SignInDigits(_) => {}
             BackendCommand::Logout | BackendCommand::Shutdown => unreachable!(),
         }
         Ok(())

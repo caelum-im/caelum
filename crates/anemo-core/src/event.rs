@@ -27,6 +27,8 @@ pub enum BackendEvent {
     /// Sign-in continues on another device, where the user enters this
     /// code. The backend waits until they approve or decline.
     SignInCode(SignInCode),
+    /// Signing in with a QR code shown here moved on.
+    SignInQr(SignInQr),
     /// The connection dropped; the backend keeps retrying.
     Disconnected(String),
     /// A non-fatal error worth showing to the user.
@@ -261,8 +263,9 @@ pub enum EncryptionEvent {
     Verification(VerificationStage),
     /// The existing device’s side of a Matrix QR sign-in.
     LoginGrant(LoginGrant),
-    /// The session uses Matrix OAuth and can offer sign-in to another device.
-    CanGrantLogin,
+    /// The session uses Matrix OAuth and can sign in another device in
+    /// these ways.
+    CanGrantLogin(GrantWays),
     /// Recovery was set up. Show this key once so the user can save it.
     RecoveryKey(String),
     /// The recovery key unlocked secret storage.

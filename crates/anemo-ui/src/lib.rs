@@ -195,7 +195,8 @@ pub struct PlatformHooks {
     /// Opens a downloaded image, video or audio file in another app, where
     /// GPUI's `open_with_system` cannot (Android).
     pub open_file: Option<FileOpener>,
-    /// Scans Matrix sign-in and device verification codes with the camera (Android).
+    /// Scans Matrix sign-in and device verification codes with the camera, where there is one (Android and the
+    /// browser).
     pub qr_scanner: Option<QrScanner>,
     /// Lets the user lock the accounts with a passphrase, where nothing else
     /// keeps the secrets (the browser); told when that changed.

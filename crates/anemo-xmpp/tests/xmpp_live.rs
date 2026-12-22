@@ -211,6 +211,7 @@ impl Anemo {
             password: PASSWORD.into(),
             browser: false,
             code: false,
+            qr: false,
             register: false,
             token: None,
         });
@@ -227,6 +228,7 @@ impl Anemo {
             password: PASSWORD.into(),
             browser: false,
             code: false,
+            qr: false,
             register: true,
             token: None,
         });
@@ -772,6 +774,7 @@ async fn a_session_replaced_on_its_resource_stays_off() {
         password: PASSWORD.into(),
         browser: false,
         code: false,
+        qr: false,
         register: false,
         token: None,
     });
@@ -3064,6 +3067,7 @@ async fn blocking_pictures_password_and_closing_the_account() {
             password: "a-new-password".into(),
             browser: false,
             code: false,
+            qr: false,
             register: false,
             token: None,
         }),

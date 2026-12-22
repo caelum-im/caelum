@@ -14,6 +14,7 @@ crate-type = ["cdylib", "rlib"]
 [target.'cfg(target_family = "wasm")'.dependencies]
 anemo-ui.workspace = true
 anemo-core.workspace = true
+anemo-image.workspace = true
 async-channel.workspace = true
 base64 = "0.22"
 futures-util.workspace = true
@@ -46,8 +47,15 @@ web-sys = { workspace = true, features = [
     "History",
     "ImageData",
     "Location",
+    "KeyboardEvent",
+    "MediaDeviceInfo",
+    "MediaDeviceKind",
+    "MediaDevices",
     "MediaError",
     "MediaQueryList",
+    "MediaStream",
+    "MediaStreamConstraints",
+    "MediaStreamTrack",
     "MessageEvent",
     "MessagePort",
     "Notification",

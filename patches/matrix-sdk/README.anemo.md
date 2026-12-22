@@ -13,7 +13,10 @@ The changes to the code, marked "Anemo patch" in the source:
   followed again at the next reply.
 - A poll by its name in the specification (`m.poll.start`) can be a room's
   latest event, as one by its unstable name can.
+- In the browser, `Encryption::room_key_export` and `import_room_key_export`
+  write and read what `export_room_keys` and `import_room_keys` do with files
+  elsewhere, which upstream leaves out there.
 
 The integration tests are left out, and with them their entry in `Cargo.toml`.
 
-Drop this patch once a matrix-sdk release does both.
+Drop this patch once a matrix-sdk release does all of it.

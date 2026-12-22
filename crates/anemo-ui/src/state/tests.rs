@@ -509,7 +509,7 @@ fn recovery_progress_is_tracked(cx: &mut TestAppContext) {
             cx,
         );
         assert_eq!(recovery(chat), RecoveryTask::Unlocked);
-        chat.enable_recovery(&id, cx);
+        chat.enable_recovery(&id, None, cx);
         assert_eq!(recovery(chat), RecoveryTask::Enabling);
         chat.apply(
             id.clone(),
@@ -518,12 +518,12 @@ fn recovery_progress_is_tracked(cx: &mut TestAppContext) {
         );
         assert_eq!(recovery(chat), RecoveryTask::NewKey("EsT".into()));
         // Resetting a lost key, with the password, then in the browser.
-        chat.reset_recovery(&id, None, cx);
+        chat.reset_recovery(&id, None, None, cx);
         assert_eq!(recovery(chat), RecoveryTask::Resetting);
         let needs = |auth| BackendEvent::Encryption(EncryptionEvent::ResetNeeds(auth));
         chat.apply(id.clone(), needs(ResetAuth::Password { retry: false }), cx);
         assert_eq!(recovery(chat), RecoveryTask::ResetPassword { retry: false });
-        chat.reset_recovery(&id, Some("pw".into()), cx);
+        chat.reset_recovery(&id, Some("pw".into()), None, cx);
         assert_eq!(recovery(chat), RecoveryTask::Resetting);
         let url = "https://auth.example.org/approve";
         chat.apply(id.clone(), needs(ResetAuth::Approve(url.into())), cx);

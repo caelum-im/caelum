@@ -1,14 +1,19 @@
 //! End-to-end encryption: turning it on, trust, verification and recovery.
 
+use std::path::{Path, PathBuf};
+
 use anemo_core::{EncryptionCommand, EncryptionEvent, Protocol};
 use anyhow::{Result, anyhow, bail};
+use matrix_sdk::Client;
+use matrix_sdk::encryption::RoomKeyImportError;
 use matrix_sdk::encryption::verification::{
     QrVerificationData, ScanError, VerificationRequestState,
 };
 use matrix_sdk::ruma::UserId;
+use matrix_sdk_crypto::RoomKeyImportResult;
 
 use crate::error::SdkResult as _;
-use crate::{Session, crypto, qr_login, recovery_error};
+use crate::{Session, crypto, qr_login, recovery, recovery_error};
 
 impl Session {
     pub(super) async fn encryption_command(&mut self, command: EncryptionCommand) -> Result<()> {
@@ -26,18 +31,12 @@ impl Session {
                     };
                 });
             }
-            EncryptionCommand::EnableRecovery => {
-                let client = self.client.clone();
-                let events = self.ctx.events.clone();
-                anemo_core::rt::spawn(async move {
-                    match client.encryption().recovery().enable().await {
-                        Ok(key) => events.send(EncryptionEvent::RecoveryKey(key)),
-                        Err(e) => {
-                            log::warn!("enabling recovery failed: {e:#}");
-                            events.send(EncryptionEvent::RecoveryFailed(recovery_error(&e)))
-                        }
-                    };
-                });
+            EncryptionCommand::EnableRecovery { passphrase } => {
+                anemo_core::rt::spawn(recovery::set_up(
+                    self.client.clone(),
+                    self.ctx.events.clone(),
+                    passphrase,
+                ));
             }
             EncryptionCommand::ExportKeys { path, passphrase } => {
                 self.export_keys(path, passphrase)
@@ -67,7 +66,10 @@ impl Session {
                     crypto::start_sas(&flow.request).await;
                 }
             }
-            EncryptionCommand::ResetRecovery { password } => self.reset_recovery(password).await,
+            EncryptionCommand::ResetRecovery {
+                password,
+                passphrase,
+            } => self.reset_recovery(password, passphrase).await,
             EncryptionCommand::AcceptVerification => {
                 if let Some(flow) = &self.verification {
                     flow.request
@@ -81,6 +83,14 @@ impl Session {
                     self.grant = Some(qr_login::Grant::start(
                         self.client.clone(),
                         self.ctx.events.clone(),
+                        None,
+                    ));
+                }
+                anemo_core::GrantAction::Scanned(code) => {
+                    self.grant = Some(qr_login::Grant::start(
+                        self.client.clone(),
+                        self.ctx.events.clone(),
+                        Some(code),
                     ));
                 }
                 anemo_core::GrantAction::Cancel => self.grant = None,
@@ -114,15 +124,11 @@ impl Session {
         Ok(())
     }
 
-    #[cfg(not(target_family = "wasm"))]
-    fn export_keys(&self, path: std::path::PathBuf, passphrase: String) {
+    fn export_keys(&self, path: PathBuf, passphrase: String) {
         let client = self.client.clone();
         let events = self.ctx.events.clone();
         anemo_core::rt::spawn(async move {
-            let encryption = client.encryption();
-            let result = encryption
-                .export_room_keys(path.clone(), &passphrase, |_| true)
-                .await;
+            let result = write_keys(&client, &path, &passphrase).await;
             events.send(EncryptionEvent::KeysExported(match result {
                 Ok(()) => Ok(path),
                 Err(e) => Err(format!("The keys could not be saved: {e}")),
@@ -130,16 +136,14 @@ impl Session {
         });
     }
 
-    #[cfg(not(target_family = "wasm"))]
-    fn import_keys(&self, path: std::path::PathBuf, passphrase: String) {
-        use matrix_sdk::encryption::RoomKeyImportError::Export;
+    fn import_keys(&self, path: PathBuf, passphrase: String) {
+        use RoomKeyImportError::Export;
         use matrix_sdk_crypto::KeyExportError as E;
 
         let client = self.client.clone();
         let events = self.ctx.events.clone();
         anemo_core::rt::spawn(async move {
-            let encryption = client.encryption();
-            let result = encryption.import_room_keys(path, &passphrase).await;
+            let result = read_keys(&client, &path, &passphrase).await;
             events.send(EncryptionEvent::KeysImported(match result {
                 Ok(keys) => Ok(keys.imported_count),
                 Err(Export(E::InvalidMac)) => {
@@ -152,12 +156,6 @@ impl Session {
             }));
         });
     }
-
-    /// The SDK reads and writes key files only outside the browser.
-    #[cfg(target_family = "wasm")]
-    fn export_keys(&self, _: std::path::PathBuf, _: String) {}
-    #[cfg(target_family = "wasm")]
-    fn import_keys(&self, _: std::path::PathBuf, _: String) {}
 
     async fn start_verification(&mut self) -> Result<()> {
         let encryption = self.client.encryption();
@@ -256,4 +254,57 @@ impl Session {
         }
         Ok(())
     }
+}
+
+/// Writes the account's message keys to the file at `path`, encrypted with
+/// `passphrase`.
+#[cfg(not(target_family = "wasm"))]
+async fn write_keys(client: &Client, path: &Path, passphrase: &str) -> matrix_sdk::Result<()> {
+    client
+        .encryption()
+        .export_room_keys(path.to_owned(), passphrase, |_| true)
+        .await
+}
+
+/// As above, to the page's own files, from where the browser downloads it.
+#[cfg(target_family = "wasm")]
+async fn write_keys(client: &Client, path: &Path, passphrase: &str) -> matrix_sdk::Result<()> {
+    drawn().await;
+    let export = client.encryption().room_key_export(passphrase).await?;
+    Ok(anemo_core::fs::write(path, export)?)
+}
+
+#[cfg(not(target_family = "wasm"))]
+async fn read_keys(
+    client: &Client,
+    path: &Path,
+    passphrase: &str,
+) -> Result<RoomKeyImportResult, RoomKeyImportError> {
+    client
+        .encryption()
+        .import_room_keys(path.to_owned(), passphrase)
+        .await
+}
+
+#[cfg(target_family = "wasm")]
+async fn read_keys(
+    client: &Client,
+    path: &Path,
+    passphrase: &str,
+) -> Result<RoomKeyImportResult, RoomKeyImportError> {
+    drawn().await;
+    let export = anemo_core::fs::read(path)?;
+    // The copy the file picker made for this.
+    let _ = anemo_core::fs::remove_file(path);
+    client
+        .encryption()
+        .import_room_key_export(&export, passphrase)
+        .await
+}
+
+/// Lets the page draw that work goes on, before making the file's key from
+/// the passphrase holds it up.
+#[cfg(target_family = "wasm")]
+async fn drawn() {
+    anemo_core::rt::time::sleep(std::time::Duration::from_millis(50)).await;
 }

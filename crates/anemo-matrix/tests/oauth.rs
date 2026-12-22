@@ -25,10 +25,14 @@ use std::time::Duration;
 
 use anemo_core::{
     AccountId, BackendCommand, BackendEvent, DeviceTrust, EncryptionCommand, EncryptionEvent,
-    LoginRequest, Protocol, RecoveryStatus, ResetAuth, RoomEvent, StartMode, Storage, secret_keys,
+    GrantAction, LoginGrant, LoginRequest, Protocol, RecoveryStatus, ResetAuth, RoomEvent,
+    SignInQr, StartMode, Storage, secret_keys,
 };
 
-use common::{Anemo, STEP, login};
+use common::{Anemo, STEP, login, read_qr};
+
+/// Held by the tests that reset the encryption of the one user they share.
+static IDENTITY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn homeserver() -> String {
     let _ = env_logger::builder().is_test(true).try_init();
@@ -313,13 +317,14 @@ async fn sign_in_with_the_browser_refresh_restore_and_log_out() {
     };
     let first = saved();
 
-    // Outlive the access token: syncing refreshes it, and the new tokens are
-    // saved, as the old refresh token is spent.
+    // Outlive the access token, and a sync request waiting since before it ran
+    // out: syncing refreshes it, and the new tokens are saved, as the old
+    // refresh token is spent.
     let ttl: u64 = std::env::var("ANEMO_TEST_OAUTH_TOKEN_TTL")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(60);
-    tokio::time::sleep(Duration::from_secs(ttl + 15)).await;
+    tokio::time::sleep(Duration::from_secs(ttl + 35)).await;
     assert_ne!(saved(), first, "the refreshed tokens were not saved");
     anemo.stop().await;
     let restored = start(dir.path(), account.id.clone(), StartMode::Restore);
@@ -400,7 +405,10 @@ async fn sign_in_with_a_code_entered_on_another_device() {
         anemo
             .expect("the room list and the offer to sign in others", |e| {
                 synced |= matches!(e, BackendEvent::Room(RoomEvent::ConversationsReset(_)));
-                can_grant |= matches!(e, BackendEvent::Encryption(EncryptionEvent::CanGrantLogin));
+                can_grant |= matches!(
+                    e,
+                    BackendEvent::Encryption(EncryptionEvent::CanGrantLogin(_))
+                );
                 (synced && can_grant).then_some(())
             })
             .await;
@@ -461,6 +469,7 @@ async fn a_full_user_id_is_passed_as_a_hint_and_cancelling_stops() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs ANEMO_TEST_OAUTH_HOMESERVER"]
 async fn resetting_the_encryption_is_approved_in_the_browser() {
+    let _alone = IDENTITY.lock().await;
     let hs = homeserver();
     let (user, password) = user();
     // A first device gives the account an encryption identity, if it has
@@ -481,9 +490,16 @@ async fn resetting_the_encryption_is_approved_in_the_browser() {
             _ => None,
         })
         .await;
-    anemo
-        .handle
-        .send(EncryptionCommand::ResetRecovery { password: None });
+    reset_encryption(&anemo, &user, &password).await;
+    log_out(anemo).await;
+}
+
+/// Resets the encryption, allowing it on the account page.
+async fn reset_encryption(anemo: &Anemo, user: &str, password: &str) {
+    anemo.handle.send(EncryptionCommand::ResetRecovery {
+        password: None,
+        passphrase: None,
+    });
     let url = anemo
         .expect("the approval page", |e| match e {
             BackendEvent::Encryption(EncryptionEvent::ResetNeeds(ResetAuth::Approve(url))) => {
@@ -498,7 +514,7 @@ async fn resetting_the_encryption_is_approved_in_the_browser() {
             _ => None,
         })
         .await;
-    approve_on_the_web(&url, &user, &password).await;
+    approve_on_the_web(&url, user, password).await;
     anemo
         .expect("a new recovery key", |e| match e {
             BackendEvent::Encryption(EncryptionEvent::RecoveryKey(_)) => Some(()),
@@ -518,7 +534,152 @@ async fn resetting_the_encryption_is_approved_in_the_browser() {
             _ => None,
         })
         .await;
-    log_out(anemo).await;
+}
+
+/// A device that is signed in signs in another with a QR code, which either
+/// of them shows, and passes on the encryption keys.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ANEMO_TEST_OAUTH_HOMESERVER"]
+async fn a_qr_code_on_either_device_signs_in_the_new_one() {
+    let _alone = IDENTITY.lock().await;
+    let hs = homeserver();
+    let (user, password) = user();
+    let dir = tempfile::tempdir().unwrap();
+    let old = signed_in(dir.path(), &hs, &user, &password).await;
+    reset_encryption(&old, &user, &password).await;
+
+    // The new device shows the code, and asks for the digits.
+    for right_digits in [false, true] {
+        let new_dir = tempfile::tempdir().unwrap();
+        let new = sign_in(
+            new_dir.path(),
+            LoginRequest {
+                qr: true,
+                ..login(&hs, "")
+            },
+        );
+        let code = new
+            .expect("the new device's code", |e| match e {
+                BackendEvent::SignInQr(SignInQr::Show { width, modules }) => {
+                    Some(read_qr(*width, modules))
+                }
+                _ => None,
+            })
+            .await;
+        old.handle
+            .send(EncryptionCommand::GrantLogin(GrantAction::Scanned(code)));
+        let digits = grant_step(&old, "the digits", |stage| match stage {
+            LoginGrant::Digits(digits) => Some(*digits),
+            _ => None,
+        })
+        .await;
+        new.expect("the digits asked for", |e| {
+            matches!(e, BackendEvent::SignInQr(SignInQr::EnterDigits)).then_some(())
+        })
+        .await;
+        if !right_digits {
+            new.handle
+                .send(BackendCommand::SignInDigits((digits + 1) % 100));
+            let reason = new
+                .expect("the wrong digits refused", |e| match e {
+                    BackendEvent::LoginFailed(reason) => Some(reason.clone()),
+                    _ => None,
+                })
+                .await;
+            assert!(reason.contains("digits"), "{reason}");
+            old.handle
+                .send(EncryptionCommand::GrantLogin(GrantAction::Cancel));
+            continue;
+        }
+        new.handle.send(BackendCommand::SignInDigits(digits));
+        allow_new_device(&old, &new, &user, &password).await;
+        verified(&new).await;
+        log_out(new).await;
+    }
+
+    // The old device shows it, and asks for the digits.
+    old.handle
+        .send(EncryptionCommand::GrantLogin(GrantAction::Start));
+    let code = grant_step(&old, "the old device's code", |stage| match stage {
+        LoginGrant::Show { width, modules } => Some(read_qr(*width, modules)),
+        _ => None,
+    })
+    .await;
+    let new_dir = tempfile::tempdir().unwrap();
+    let account = AccountId::generate(Protocol::Matrix);
+    let new = start(new_dir.path(), account, StartMode::QrLogin(code));
+    let digits = new
+        .expect("the digits", |e| match e {
+            BackendEvent::Status(text) => text
+                .strip_prefix("Enter ")
+                .and_then(|text| text.get(..2)?.parse().ok()),
+            _ => None,
+        })
+        .await;
+    grant_step(&old, "the digits asked for", |stage| {
+        (*stage == LoginGrant::EnterCode).then_some(())
+    })
+    .await;
+    old.handle
+        .send(EncryptionCommand::GrantLogin(GrantAction::Check(digits)));
+    allow_new_device(&old, &new, &user, &password).await;
+    verified(&new).await;
+    log_out(new).await;
+    log_out(old).await;
+}
+
+async fn grant_step<T>(
+    anemo: &Anemo,
+    what: &str,
+    mut want: impl FnMut(&LoginGrant) -> Option<T>,
+) -> T {
+    anemo
+        .expect(what, |e| match e {
+            BackendEvent::Encryption(EncryptionEvent::LoginGrant(LoginGrant::Failed(reason))) => {
+                panic!("{what}: {reason}")
+            }
+            BackendEvent::Encryption(EncryptionEvent::LoginGrant(stage)) => want(stage),
+            _ => None,
+        })
+        .await
+}
+
+/// Allows the new device on the page `old` opens, and waits until it is
+/// signed in.
+async fn allow_new_device(old: &Anemo, new: &Anemo, user: &str, password: &str) {
+    let url = grant_step(old, "the approval page", |stage| match stage {
+        LoginGrant::Approve(url) => Some(url.clone()),
+        _ => None,
+    })
+    .await;
+    let code = new
+        .expect("the code for the page", |e| match e {
+            BackendEvent::Status(text) => text
+                .split_once("it is ")
+                .map(|(_, code)| code.trim_end_matches('.').to_owned()),
+            _ => None,
+        })
+        .await;
+    enter_code_on_the_web(&url, &code, user, password, true).await;
+    old.handle
+        .send(EncryptionCommand::GrantLogin(GrantAction::Approved));
+    grant_step(old, "the new device signed in", |stage| {
+        (*stage == LoginGrant::Done).then_some(())
+    })
+    .await;
+}
+
+async fn verified(anemo: &Anemo) {
+    anemo
+        .expect("the encryption keys passed on", |e| match e {
+            BackendEvent::Encryption(EncryptionEvent::Encryption(s))
+                if s.device == DeviceTrust::Verified =>
+            {
+                Some(())
+            }
+            _ => None,
+        })
+        .await;
 }
 
 /// Signs `user` in with the browser in `dir`, once the room list is synced.
