@@ -48,11 +48,15 @@ impl Session {
                 _ => self.list_space(space).await?,
             },
             RoomCommand::Join(target) => self.join(target).await?,
-            // Room nicknames are not offered, and settings have their own
-            // commands.
-            command @ (RoomCommand::SetNickname { .. }
-            | RoomCommand::FetchSettingsForm(_)
-            | RoomCommand::SaveSettingsForm { .. }) => {
+            RoomCommand::FetchSettingsForm(conversation) => {
+                self.fetch_permissions(conversation).await?
+            }
+            RoomCommand::SaveSettingsForm {
+                conversation,
+                changes,
+            } => self.save_permissions(conversation, changes).await?,
+            // Room nicknames are not offered.
+            command @ RoomCommand::SetNickname { .. } => {
                 anemo_core::unsupported(Protocol::Matrix, &command)
             }
             RoomCommand::SetRoomAvatar { conversation, path } => {

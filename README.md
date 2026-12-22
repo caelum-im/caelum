@@ -126,8 +126,9 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
   - Room management from a room's details, where your power level
     allows: the picture, addresses, the room directory, who can join and
     read the history, turning on encryption, upgrading the room, members'
-    roles, removing and banning, and deleting others' messages. Report
-    messages, rooms and people to your server.
+    roles, removing and banning, and deleting others' messages.
+    **Permissions** shows and sets the level each of these takes, and which
+    servers may take part. Report messages, rooms and people to your server.
   - End-to-end encrypted rooms through matrix-sdk, with an encrypted SQLite
     store.
   - Device verification with another of your devices by QR code, which

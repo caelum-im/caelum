@@ -643,7 +643,11 @@ impl AnemoApp {
                 div().flex().ml(px(-8.)).child(
                     action_chip(
                         "info-room-form".into(),
-                        "More settings",
+                        if details.room.is_some() {
+                            "Permissions"
+                        } else {
+                            "More settings"
+                        },
                         Some(icon(Icon::Settings, 14., palette.foreground)),
                         palette,
                     )

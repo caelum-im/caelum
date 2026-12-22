@@ -69,6 +69,8 @@ enum Security {
     Viewer,
     /// Not a prompt: the account's settings.
     Settings,
+    /// Not a prompt: what each thing in the room takes.
+    Permissions,
     /// Not a prompt: the room's threads.
     Threads,
     /// Not a prompt: answering a message, which has a picture that failed.
@@ -387,6 +389,24 @@ const SHOTS: &[Shot] = &[
         security: Security::Settings,
     },
     Shot {
+        name: "permissions",
+        width: 1100.,
+        height: 900.,
+        dark: false,
+        demo: true,
+        open: true,
+        security: Security::Permissions,
+    },
+    Shot {
+        name: "phone-permissions",
+        width: 390.,
+        height: 800.,
+        dark: true,
+        demo: true,
+        open: true,
+        security: Security::Permissions,
+    },
+    Shot {
         name: "threads",
         width: 1100.,
         height: 700.,
@@ -482,6 +502,7 @@ fn security_events(security: Security) -> Vec<BackendEvent> {
         | Security::EmptySearch
         | Security::SpaceRooms
         | Security::Switcher
+        | Security::Permissions
         | Security::Threads
         | Security::Reply
         | Security::Grant => vec![],
@@ -707,6 +728,9 @@ fn main() -> anyhow::Result<()> {
                     let status = BackendEvent::Encryption(EncryptionEvent::Encryption(status));
                     chat.demo_event(Protocol::Matrix, status, cx)
                 });
+            }
+            if shot.security == Security::Permissions {
+                view.update(cx, |view, cx| view.demo_permissions(window, cx));
             }
             if shot.security == Security::Threads {
                 chat.update(cx, |chat, cx| {

@@ -7,7 +7,8 @@ use anemo_core::{
     ConversationId, ConversationKind, ConversationSecurity, DeviceKey, EncryptionEvent,
     IdentityTrust, Invite, KeyTrust, LinkPreview, LinkPreviewResult, MediaEvent, Message,
     MessageKind, MessageState, PeerIdentity, Poll, PollAnswer, Presence, Protocol, Reaction,
-    Reader, ReplyPreview, RoomEvent, Space, SpaceChild, TimelineEvent, now_ms,
+    Reader, ReplyPreview, RoomEvent, SettingsField, SettingsForm, SettingsInput, Space, SpaceChild,
+    TimelineEvent, now_ms,
 };
 use gpui::{App, Entity};
 
@@ -278,6 +279,46 @@ pub fn design_details() -> Vec<BackendEvent> {
             ],
         }),
     ]
+}
+
+/// What each thing in the design review room takes, for a moderator.
+pub fn permissions() -> BackendEvent {
+    let field = |name: &str, input: SettingsInput| SettingsField {
+        name: name.into(),
+        label: name.into(),
+        help: None,
+        input,
+    };
+    BackendEvent::Room(RoomEvent::SettingsForm {
+        conversation: ConversationId("!design:example.org".into()),
+        result: Ok(SettingsForm {
+            instructions: Some(
+                "Moderators usually have level 50, admins 100 and everyone else 0. \
+                 Each of these takes the level beside it, or a higher one."
+                    .into(),
+            ),
+            fields: vec![
+                field("Send messages", SettingsInput::Level(0)),
+                field("Invite people", SettingsInput::Level(0)),
+                field("Remove people", SettingsInput::Level(50)),
+                field("Ban people", SettingsInput::Level(50)),
+                field("Upgrade the room", SettingsInput::Fixed("100".into())),
+                field("Servers", SettingsInput::Note),
+                field(
+                    "Servers that may take part",
+                    SettingsInput::Lines(vec!["*".into()]),
+                ),
+                field(
+                    "Servers kept out",
+                    SettingsInput::Fixed("spam.example, *.spam.example".into()),
+                ),
+                field(
+                    "Let in servers that are only an IP address",
+                    SettingsInput::Switch(false),
+                ),
+            ],
+        }),
+    })
 }
 
 /// The account's sessions, as the backend lists them for the settings.

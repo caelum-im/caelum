@@ -4639,6 +4639,134 @@ async fn moderators_manage_members_addresses_and_access() {
     bob_anemo.stop().await;
 }
 
+/// A room's permissions, as its form has them.
+async fn permissions(anemo: &Anemo, room: &ConversationId) -> anemo_core::SettingsForm {
+    anemo
+        .handle
+        .send(RoomCommand::FetchSettingsForm(room.clone()));
+    anemo
+        .expect("the room's permissions", |e| match e {
+            BackendEvent::Room(RoomEvent::SettingsForm {
+                conversation,
+                result,
+            }) if conversation == room => Some(result.clone().unwrap()),
+            _ => None,
+        })
+        .await
+}
+
+async fn set_permissions(
+    anemo: &Anemo,
+    room: &ConversationId,
+    changes: &[(&str, &str)],
+) -> Result<(), String> {
+    anemo.handle.send(RoomCommand::SaveSettingsForm {
+        conversation: room.clone(),
+        changes: changes
+            .iter()
+            .map(|(name, value)| ((*name).into(), vec![(*value).into()]))
+            .collect(),
+    });
+    anemo
+        .expect("the answer to new permissions", |e| match e {
+            BackendEvent::Room(RoomEvent::SettingsSaved {
+                conversation,
+                result,
+            }) if conversation == room => Some(result.clone()),
+            _ => None,
+        })
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ANEMO_TEST_HOMESERVER"]
+async fn permissions_and_servers_of_a_room_are_shown_and_changed() {
+    use anemo_core::{SettingsForm, SettingsInput};
+    let hs = homeserver();
+    let (alice, bob) = (unique("alice"), unique("bob"));
+    for user in [&alice, &bob] {
+        register(&hs, user).await;
+    }
+    let server = hs_name(&hs).await;
+    let bob_id = format!("@{bob}:{server}");
+    let alice_anemo = Anemo::sign_in(&hs, &alice);
+    let bob_anemo = Anemo::sign_in(&hs, &bob);
+    alice_anemo.handle.send(RoomCommand::CreateRoom {
+        name: "Council".into(),
+        private: false,
+        invite: Vec::new(),
+        space: None,
+    });
+    let room = alice_anemo.ready("the new room").await;
+    alice_anemo
+        .handle
+        .send(ConversationCommand::OpenConversation(room.clone()));
+    expect_details(&alice_anemo, "permissions to show", &room, |d| {
+        d.can_configure
+    })
+    .await;
+    bob_anemo.handle.send(RoomCommand::Join(room.0.clone()));
+    assert_eq!(bob_anemo.ready("the room joined").await, room);
+
+    let input = |form: &SettingsForm, name: &str| {
+        let field = form.fields.iter().find(|f| f.name == name);
+        field.map(|f| f.input.clone()).unwrap()
+    };
+    let form = permissions(&alice_anemo, &room).await;
+    assert_eq!(input(&form, "messages"), SettingsInput::Level(0));
+    assert_eq!(input(&form, "ban"), SettingsInput::Level(50));
+    assert_eq!(
+        input(&form, "acl_allow"),
+        SettingsInput::Lines(vec!["*".into()])
+    );
+    assert_eq!(input(&form, "acl_deny"), SettingsInput::Lines(Vec::new()));
+
+    // A level nobody has a name for, and what it is enough for.
+    alice_anemo.handle.send(RoomCommand::SetPowerLevel {
+        conversation: room.clone(),
+        user: bob_id.clone(),
+        level: 30,
+    });
+    let changes = [
+        ("topic", "30"),
+        ("kick", "60"),
+        ("acl_deny", "spam.example"),
+    ];
+    set_permissions(&alice_anemo, &room, &changes)
+        .await
+        .unwrap();
+    bob_anemo
+        .handle
+        .send(ConversationCommand::OpenConversation(room.clone()));
+    expect_details(&bob_anemo, "Bob's rights", &room, |d| {
+        let own = d.room.as_ref().map(|r| (r.own_power, r.kick_power));
+        d.can_set_topic && !d.can_rename && own == Some((30, 60))
+    })
+    .await;
+
+    // Bob sees all of it, and changes none.
+    let form = permissions(&bob_anemo, &room).await;
+    let fixed = |text: &str| SettingsInput::Fixed(text.into());
+    assert_eq!(input(&form, "topic"), fixed("30"));
+    assert_eq!(input(&form, "kick"), fixed("60"));
+    assert_eq!(input(&form, "name"), fixed("50"));
+    assert_eq!(input(&form, "acl_deny"), fixed("spam.example"));
+    set_permissions(&bob_anemo, &room, &[("topic", "0")])
+        .await
+        .unwrap_err();
+
+    // Nobody shuts themselves out.
+    let refused = set_permissions(&alice_anemo, &room, &[("acl_deny", &server)]).await;
+    assert!(refused.unwrap_err().contains(&server));
+    let form = permissions(&alice_anemo, &room).await;
+    assert_eq!(
+        input(&form, "acl_deny"),
+        SettingsInput::Lines(vec!["spam.example".into()])
+    );
+    alice_anemo.stop().await;
+    bob_anemo.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs ANEMO_TEST_HOMESERVER"]
 async fn upgrading_a_room_points_its_members_to_the_new_one() {

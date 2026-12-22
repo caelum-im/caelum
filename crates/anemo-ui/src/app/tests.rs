@@ -1547,6 +1547,93 @@ fn only_changed_room_settings_are_saved(cx: &mut TestAppContext) {
     assert!(app.read_with(&cx, |app, _| app.rooms.form.is_none()));
 }
 
+#[gpui::test]
+fn levels_are_set_up_to_ones_own(cx: &mut TestAppContext) {
+    let (mut cx, app, chat, rx, _dir, id) = chat_fixture(cx);
+    let room = ConversationId("!a:example.org".into());
+    let ana = "@ana:example.org";
+    let event = |cx: &mut VisualTestContext, event: RoomEvent| {
+        chat.update(cx, |chat, cx| {
+            chat.apply_test_event(id.clone(), BackendEvent::Room(event), cx);
+        });
+        draw(cx);
+    };
+    // The room's levels: what the user may not change has no field.
+    let field = |name: &str, input: SettingsInput| SettingsField {
+        name: name.into(),
+        label: name.into(),
+        help: None,
+        input,
+    };
+    let form = |fields| RoomEvent::SettingsForm {
+        conversation: room.clone(),
+        result: Ok(SettingsForm {
+            instructions: None,
+            fields,
+        }),
+    };
+    chat.update(&mut cx, |chat, cx| chat.open_room_form(cx));
+    event(
+        &mut cx,
+        form(vec![
+            field("ban", SettingsInput::Fixed("100".into())),
+            field("kick", SettingsInput::Level(50)),
+            field("invite", SettingsInput::Level(0)),
+        ]),
+    );
+    room_commands(&rx);
+    app.update_in(&mut cx, |app, window, cx| {
+        app.set_room_test_text(1, " 50 ", window, cx);
+        app.set_room_test_text(2, "25", window, cx);
+        app.save_room_form(cx);
+    });
+    let sent = room_commands(&rx);
+    let [RoomCommand::SaveSettingsForm { changes, .. }] = &sent[..] else {
+        panic!("{sent:?}");
+    };
+    assert_eq!(changes[..], [("invite".to_owned(), vec!["25".to_owned()])]);
+    chat.update(&mut cx, |chat, cx| chat.close_room_form(cx));
+
+    // A member's own level.
+    event(
+        &mut cx,
+        RoomEvent::Details(anemo_core::ConversationDetails {
+            conversation: room.clone(),
+            topic: None,
+            can_rename: true,
+            can_set_topic: true,
+            can_set_avatar: true,
+            can_invite: true,
+            can_remove: false,
+            can_configure: true,
+            nickname: None,
+            room: Some(anemo_core::RoomSettings {
+                own_power: 50,
+                change_power: 50,
+                ..Default::default()
+            }),
+        }),
+    );
+    let mut type_level = |level: &'static str| {
+        app.update_in(&mut cx, |app, window, cx| {
+            app.open.confirm = Some(rooms::Confirm::SetLevel { user: ana.into() });
+            app.rooms
+                .level
+                .update(cx, |input, cx| input.set_value(level, window, cx));
+            app.set_member_level(cx);
+            app.open.confirm.is_none()
+        })
+    };
+    for wrong in ["", "some", "51"] {
+        assert!(!type_level(wrong), "{wrong}");
+    }
+    assert!(type_level("30"));
+    assert!(matches!(
+        &room_commands(&rx)[..],
+        [RoomCommand::SetPowerLevel { user, level: 30, .. }] if user == ana
+    ));
+}
+
 /// Staying connected is asked about once, and only where nothing else wakes
 /// the app.
 #[gpui::test]

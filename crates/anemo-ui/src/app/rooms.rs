@@ -33,8 +33,18 @@ const PINNED_SHOWN: usize = 3;
 /// An action that waits for the user to confirm it.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Confirm {
-    Kick { user: String, name: String },
-    Ban { user: String, name: String },
+    Kick {
+        user: String,
+        name: String,
+    },
+    Ban {
+        user: String,
+        name: String,
+    },
+    /// A power level of the user's choosing for a member.
+    SetLevel {
+        user: String,
+    },
     Encrypt,
     Upgrade,
 }
@@ -43,6 +53,8 @@ pub(super) enum Confirm {
 pub(super) struct RoomUi {
     /// Why a member is removed or banned.
     pub reason: Entity<InputState>,
+    /// The power level to give a member.
+    pub level: Entity<InputState>,
     pub alias: Entity<InputState>,
     pub tag: Entity<InputState>,
     /// What the report dialog is about, and how it names it, while shown.
@@ -69,6 +81,7 @@ impl RoomUi {
             cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
         };
         let reason = new("Reason (optional)", window, cx);
+        let level = new("", window, cx);
         let alias = new("#name:server, or just a name", window, cx);
         let tag = new("Work, Family…", window, cx);
         let report_reason = new("What is wrong", window, cx);
@@ -79,11 +92,12 @@ impl RoomUi {
         for input in [&reason, &tag, &report_reason, &space_name, &directory_query] {
             hooks.bind_input(input, crate::ime::Field::Prose, window, cx);
         }
-        for input in [&alias, &space_invite, &directory_server] {
+        for input in [&level, &alias, &space_invite, &directory_server] {
             hooks.bind_input(input, crate::ime::Field::Address, window, cx);
         }
         Self {
             reason,
+            level,
             alias,
             tag,
             report: None,
@@ -106,6 +120,11 @@ impl RoomUi {
         cx: &mut Context<AnemoApp>,
     ) -> Vec<Subscription> {
         let mut subscriptions = vec![
+            cx.subscribe_in(&self.level, window, |this, _, event: &InputEvent, _, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    this.set_member_level(cx);
+                }
+            }),
             cx.subscribe_in(
                 &self.alias,
                 window,
@@ -649,6 +668,85 @@ impl AnemoApp {
         .detach();
     }
 
+    /// The level typed for a member, if the user may give it.
+    fn typed_level(&self, cx: &gpui::App) -> Option<i64> {
+        let own = self.chat.read(cx).open_details()?.room.as_ref()?.own_power;
+        let level = self.rooms.level.read(cx).value().trim().parse().ok()?;
+        (level <= own).then_some(level)
+    }
+
+    /// Gives the member being changed the level typed for them.
+    pub(super) fn set_member_level(&mut self, cx: &mut Context<Self>) {
+        let Some(level) = self.typed_level(cx) else {
+            return;
+        };
+        let Some(Confirm::SetLevel { user }) = self.open.confirm.take() else {
+            return;
+        };
+        self.command(cx, |conversation| anemo_core::RoomCommand::SetPowerLevel {
+            conversation,
+            user,
+            level,
+        });
+        cx.notify();
+    }
+
+    /// Asks which level a member gets.
+    fn render_level_entry(
+        &self,
+        palette: &Palette,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_3()
+            .rounded(px(10.))
+            .bg(palette.muted)
+            .child(text_field(
+                "member-level",
+                "Level",
+                &self.rooms.level,
+                palette,
+                window,
+                cx,
+            ))
+            .child(div().t_meta().text_color(palette.muted_foreground).child(
+                "A whole number, up to your own level. Moderators usually have 50, admins 100.",
+            ))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        button(
+                            "member-level-cancel",
+                            "Cancel",
+                            ButtonKind::Outline,
+                            palette,
+                            cx.listener(|this, _, _, cx| {
+                                this.open.confirm = None;
+                                cx.notify();
+                            }),
+                        )
+                        .flex_1(),
+                    )
+                    .child(
+                        button(
+                            "member-level-set",
+                            "Set level",
+                            ButtonKind::Primary,
+                            palette,
+                            cx.listener(|this, _, _, cx| this.set_member_level(cx)),
+                        )
+                        .disabled(self.typed_level(cx).is_none())
+                        .flex_1(),
+                    ),
+            )
+    }
+
     /// What the user may do about a member of the room: write to them,
     /// ignore or report them, and, as a moderator, change their role,
     /// remove or ban them.
@@ -669,6 +767,13 @@ impl AnemoApp {
         let name = member.name.clone();
         // The labels under the member's name, not the chips' edges.
         let mut actions = div().flex().flex_wrap().gap_2().ml(px(-8.));
+        if self.open.confirm
+            == Some(Confirm::SetLevel {
+                user: member.id.clone(),
+            })
+        {
+            return self.render_level_entry(palette, window, cx);
+        }
         let confirming = self.open.confirm.clone().filter(|c| match c {
             Confirm::Kick { user, .. } | Confirm::Ban { user, .. } => user == &member.id,
             _ => false,
@@ -943,6 +1048,28 @@ impl AnemoApp {
                                 }
                             })
                         })),
+                    );
+                }
+                // An XMPP room has only its ranks.
+                if can.room_settings {
+                    let (user, power) = (member.id.clone(), member.power);
+                    actions = actions.child(
+                        action_chip(
+                            format!("member-level-{user}"),
+                            "Other level",
+                            Some(icon(Icon::UserCog, 14., palette.foreground)),
+                            palette,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.open.confirm = Some(Confirm::SetLevel { user: user.clone() });
+                                this.rooms.level.update(cx, |input, cx| {
+                                    input.set_value(power.to_string(), window, cx);
+                                    input.focus(window, cx);
+                                });
+                                cx.notify();
+                            },
+                        )),
                     );
                 }
             }

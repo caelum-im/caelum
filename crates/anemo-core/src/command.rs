@@ -356,7 +356,7 @@ pub enum RoomCommand {
         conversation: ConversationId,
         path: Option<std::path::PathBuf>,
     },
-    /// The settings a room's server offers its owners; answered by
+    /// A room's settings that come as a form; answered by
     /// `SettingsForm`. Only where the room's details say `can_configure`.
     FetchSettingsForm(ConversationId),
     /// Change some of those settings, given by name with their values: a

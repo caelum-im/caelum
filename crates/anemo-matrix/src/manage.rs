@@ -4,6 +4,7 @@
 //! (tags, marked unread) and reports to the server's administrators.
 
 use crate::error::SdkResult as _;
+use crate::permissions::current_levels;
 use anemo_core::{
     AccountEvent, BackendEvent, ConversationDetails, ConversationId, ConversationTag,
     HistoryVisibility, JoinRule, JoinSpace, MessageLifetime, OWNER_POWER, ReportTarget, RoomEvent,
@@ -20,7 +21,9 @@ use matrix_sdk::ruma::events::room::history_visibility::HistoryVisibility as MxH
 use matrix_sdk::ruma::events::room::join_rules::{
     AllowRule, JoinRule as MxJoinRule, Restricted, RoomJoinRulesEventContent,
 };
-use matrix_sdk::ruma::events::room::power_levels::{RoomPowerLevels, UserPowerLevel};
+use matrix_sdk::ruma::events::room::power_levels::{
+    RoomPowerLevels, RoomPowerLevelsEventContent, UserPowerLevel,
+};
 use matrix_sdk::ruma::events::room::tombstone::RoomTombstoneEventContent;
 use matrix_sdk::ruma::events::space::child::SpaceChildEventContent;
 use matrix_sdk::ruma::events::space::parent::SpaceParentEventContent;
@@ -185,7 +188,7 @@ impl Session {
                 can_set_avatar: levels.user_can_send_state(own, StateEventType::RoomAvatar),
                 can_invite: group && levels.user_can_invite(own),
                 can_remove: false,
-                can_configure: false,
+                can_configure: group && room.state() == RoomState::Joined,
                 nickname: None,
                 room: (room.state() == RoomState::Joined)
                     .then(|| settings(room, own, &levels, published, default_version, lifetime)),
@@ -265,7 +268,13 @@ impl Session {
         let room = self.room(conversation)?;
         let user = user_id(user)?;
         let level = Int::try_from(level).map_err(|_| anyhow!("that power level is too large"))?;
-        room.update_power_levels(vec![(&user, level)])
+        let mut levels = current_levels(&room).await?;
+        if level == levels.users_default {
+            levels.users.remove(&user);
+        } else {
+            levels.users.insert(user.clone(), level);
+        }
+        room.send_state_event(RoomPowerLevelsEventContent::try_from(levels)?)
             .await
             .into_anyhow()
             .with_context(|| format!("changing the power level of {user}"))?;

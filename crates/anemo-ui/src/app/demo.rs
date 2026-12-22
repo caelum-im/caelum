@@ -15,6 +15,15 @@ impl AnemoApp {
             .update(cx, |chat, cx| chat.demo_previews(&image, cx));
     }
 
+    /// Shows what each thing in the design review room takes.
+    pub fn demo_permissions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.chat.update(cx, |chat, cx| {
+            chat.open_room_form(cx);
+            chat.demo_event(anemo_core::Protocol::Matrix, crate::demo::permissions(), cx)
+        });
+        self.follow_room_form(window, cx);
+    }
+
     /// Opens an XMPP demo conversation, optionally showing encryption details.
     pub fn demo_xmpp(&mut self, address: &str, encryption: bool, cx: &mut Context<Self>) {
         let account = self

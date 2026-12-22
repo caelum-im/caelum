@@ -1,5 +1,5 @@
-//! The settings an XMPP room's server offers its owners, as a form the
-//! server describes.
+//! A room's settings that come as a form: what an XMPP room's server
+//! offers its owners, or what each thing in a Matrix room takes.
 
 use anemo_core::{RoomCommand, SettingsField, SettingsForm, SettingsInput, SettingsOption};
 use gpui::{
@@ -15,7 +15,8 @@ use crate::icons::{Icon, icon};
 use crate::ime::Field;
 use crate::theme::{Palette, Type as _};
 use crate::widgets::{
-    ButtonKind, button, icon_button_in, radio_list, radio_row, text_area, text_field_with,
+    ButtonKind, bare_text_field, button, icon_button_in, radio_list, radio_row, text_area,
+    text_field_with,
 };
 use crate::zoom::px;
 
@@ -27,9 +28,11 @@ pub(super) struct RoomFormUi {
 }
 
 enum Entry {
+    /// Nothing to set.
     Note,
     Switch(bool),
     Text(Entity<InputState>),
+    Level(Entity<InputState>),
     /// A text to hide unless `shown`.
     Secret {
         input: Entity<InputState>,
@@ -48,12 +51,17 @@ impl Entry {
         cx: &mut Context<AnemoApp>,
     ) -> Self {
         match input {
-            SettingsInput::Note => Entry::Note,
+            SettingsInput::Note | SettingsInput::Fixed(_) => Entry::Note,
             SettingsInput::Switch(on) => Entry::Switch(*on),
             SettingsInput::Text(text) => {
                 let input = new_field("", Field::Prose, &app.hooks, window, cx);
                 input.update(cx, |s, cx| s.set_value(text.clone(), window, cx));
                 Entry::Text(input)
+            }
+            SettingsInput::Level(level) => {
+                let input = new_field("", Field::Address, &app.hooks, window, cx);
+                input.update(cx, |s, cx| s.set_value(level.to_string(), window, cx));
+                Entry::Level(input)
             }
             SettingsInput::Secret(text) => {
                 let input = cx.new(|cx| InputState::new(window, cx).masked(true));
@@ -88,6 +96,10 @@ impl Entry {
                 let now = input.read(cx).value().to_string();
                 (now != *was).then(|| vec![now])
             }
+            (Entry::Level(input), SettingsInput::Level(was)) => {
+                let now = input.read(cx).value().trim().to_owned();
+                (now != was.to_string()).then(|| vec![now])
+            }
             (Entry::Lines(input), SettingsInput::Lines(was)) => {
                 let now: Vec<String> = input
                     .read(cx)
@@ -112,6 +124,11 @@ impl Entry {
 }
 
 impl RoomFormUi {
+    /// Whether the user may set anything in it.
+    fn editable(&self) -> bool {
+        self.entries.iter().any(|e| !matches!(e, Entry::Note))
+    }
+
     fn changes(&self, cx: &gpui::App) -> Vec<(String, Vec<String>)> {
         self.form
             .fields
@@ -157,7 +174,9 @@ impl AnemoApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(Entry::Text(input)) = self.rooms.form.as_ref().map(|f| &f.entries[ix]) {
+        if let Some(Entry::Text(input) | Entry::Level(input)) =
+            self.rooms.form.as_ref().map(|f| &f.entries[ix])
+        {
             input.update(cx, |s, cx| s.set_value(text, window, cx));
         }
     }
@@ -233,7 +252,11 @@ impl AnemoApp {
                 palette.muted_foreground,
             )),
         };
-        let ready = self.rooms.form.is_some();
+        let title = match chat.capabilities().room_settings {
+            true => format!("Permissions in {name}"),
+            false => format!("Settings of {name}"),
+        };
+        let ready = self.rooms.form.as_ref().is_some_and(|f| f.editable());
         let saving = state.saving;
         let overlay = div()
             .id("room-form-overlay")
@@ -266,7 +289,7 @@ impl AnemoApp {
                                 .flex_none()
                                 .t_title()
                                 .text_color(palette.foreground)
-                                .child(format!("Settings of {name}")),
+                                .child(title),
                         )
                         .child(
                             div()
@@ -334,6 +357,21 @@ impl AnemoApp {
                 .text_color(muted)
                 .child(text)
         };
+        let beside = |label: String, control: AnyElement| {
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .t_small()
+                        .text_color(palette.foreground)
+                        .child(label),
+                )
+                .child(div().flex_none().child(control))
+        };
         let control =
             match (entry, &field.input) {
                 (Entry::Switch(on), _) => {
@@ -352,26 +390,45 @@ impl AnemoApp {
                                 this.set_room_field(ix, Entry::Switch(side), cx)
                             }))
                     };
+                    beside(
+                        label,
+                        div()
+                            .flex()
+                            .gap_1()
+                            .child(side(true, "On"))
+                            .child(side(false, "Off"))
+                            .into_any_element(),
+                    )
+                }
+                (Entry::Level(input), _) => beside(
+                    label.clone(),
                     div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .t_small()
-                                .text_color(palette.foreground)
-                                .child(label),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_none()
-                                .gap_1()
-                                .child(side(true, "On"))
-                                .child(side(false, "Off")),
-                        )
+                        .w(px(72.))
+                        .child(bare_text_field(
+                            ("room-field", ix),
+                            label,
+                            input,
+                            None,
+                            false,
+                            palette,
+                            window,
+                            cx,
+                        ))
+                        .into_any_element(),
+                ),
+                (_, SettingsInput::Fixed(value)) => {
+                    let value = div().t_small().text_color(muted).child(value.clone());
+                    // A long one, such as a list of servers, goes under it.
+                    if matches!(&field.input, SettingsInput::Fixed(v) if v.len() > 16) {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(caption(label))
+                            .child(value)
+                    } else {
+                        beside(label, value.whitespace_nowrap().into_any_element())
+                    }
                 }
                 (Entry::Text(input), _) => div().child(text_field_with(
                     ("room-field", ix),

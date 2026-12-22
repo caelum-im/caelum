@@ -734,18 +734,10 @@ pub fn text_field_with(
     cx: &App,
 ) -> impl IntoElement {
     let label = label.into();
-    let focused = state.read(cx).focus_handle(cx).is_focused(window);
-    let ring = if invalid {
-        palette.destructive
-    } else {
-        palette.ring
-    };
     div()
-        .relative()
         .flex()
         .flex_col()
         .gap_1()
-        .when(focused, |d| d.child(note_focused_field()))
         .child(
             div()
                 .t_meta()
@@ -757,9 +749,36 @@ pub fn text_field_with(
                 })
                 .child(label.clone()),
         )
+        .child(bare_text_field(
+            id, label, state, suffix, invalid, palette, window, cx,
+        ))
+}
+
+/// The field of [`text_field_with`] alone, for where its label stands
+/// beside it.
+#[allow(clippy::too_many_arguments)]
+pub fn bare_text_field(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    state: &Entity<InputState>,
+    suffix: Option<AnyElement>,
+    invalid: bool,
+    palette: &Palette,
+    window: &Window,
+    cx: &App,
+) -> impl IntoElement {
+    let focused = state.read(cx).focus_handle(cx).is_focused(window);
+    let ring = if invalid {
+        palette.destructive
+    } else {
+        palette.ring
+    };
+    div()
+        .relative()
+        .when(focused, |d| d.child(note_focused_field()))
         .child(
             InputBase::new(id)
-                .accessibility_label(label)
+                .accessibility_label(label.into())
                 .focused(focused)
                 .flex()
                 .items_center()

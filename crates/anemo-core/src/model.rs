@@ -1274,8 +1274,9 @@ pub struct ConversationDetails {
     pub can_invite: bool,
     /// A contact the user may remove from the roster (XMPP).
     pub can_remove: bool,
-    /// The user may change the settings the room's server offers (XMPP):
-    /// see [`SettingsForm`].
+    /// The room has settings to show as a [`SettingsForm`]: those its
+    /// server offers its owners (XMPP), or what each thing in it takes and
+    /// which servers take part, for all to read (Matrix).
     pub can_configure: bool,
     /// The user's nickname in an XMPP room they are in, which they may
     /// change.
@@ -1334,8 +1335,8 @@ pub struct RoomSettings {
     pub message_lifetime: Option<MessageLifetime>,
 }
 
-/// Settings as a server describes them (XMPP data forms, XEP-0004), which
-/// the UI shows without knowing what they mean.
+/// Settings the UI shows without knowing what they mean, such as those a
+/// server describes (XMPP data forms, XEP-0004).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SettingsForm {
     pub instructions: Option<String>,
@@ -1357,7 +1358,11 @@ pub struct SettingsField {
 pub enum SettingsInput {
     /// Nothing: the label is a text for the user, such as a heading.
     Note,
+    /// A value the user may only read.
+    Fixed(String),
     Switch(bool),
+    /// The power level something takes, as a number.
+    Level(i64),
     Text(String),
     /// A text not to show, such as a password.
     Secret(String),
