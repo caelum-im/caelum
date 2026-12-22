@@ -3,6 +3,8 @@
 Upstream: <https://gitlab.com/xmpp-rs/xmpp-rs> (`tokio-xmpp`, MPL-2.0; each
 file keeps its license header). The workspace uses this copy through
 `[patch.crates-io]`.
+Every change is in `patches/tokio-xmpp.patch`, which `scripts/vendor.py` checks and
+applies.
 
 Anemo keeps an XMPP session open on the server while it isn't running,
 so the server can wake it with a push for every message, group chats

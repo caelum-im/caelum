@@ -2,6 +2,8 @@
 
 Upstream: <https://github.com/matrix-org/matrix-rust-sdk> (`matrix-sdk-common`,
 Apache-2.0). The workspace uses this copy through `[patch.crates-io]`.
+Every change is in `patches/matrix-sdk-common.patch`, which `scripts/vendor.py` checks and
+applies.
 
 One change, marked "Anemo patch" in the source:
 

@@ -3,6 +3,8 @@
 Upstream: <https://crates.io/crates/gpui_renderer_wgpu> (Apache-2.0). The workspace
 uses this copy through `[patch.crates-io]`; it must stay at the version the
 other GPUI crates pin.
+Every change is in `patches/gpui_renderer_wgpu.patch`, which `scripts/vendor.py` checks and
+applies.
 
 The patch lets an emoji font be a font fallback. `load_family` skips every
 face without a glyph for `m`, so that the editor can measure with it, and the

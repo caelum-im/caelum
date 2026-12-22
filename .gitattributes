@@ -1,0 +1,4 @@
+# Copies of upstream crates, not counted as our code.
+# What Anemo changes in them is in patches/*.patch.
+patches/*/** linguist-vendored
+patches/*.patch -text

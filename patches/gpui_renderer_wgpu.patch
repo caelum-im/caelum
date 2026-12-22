@@ -1,0 +1,172 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 6d39194..2bb0ae3 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -135,6 +135,12 @@ default-features = false
+ [dependencies.unicode-segmentation]
+ version = "1.10"
+ 
++# Anemo patch: emoji presentation, see `wants_emoji_presentation`.
++[dependencies.unicode-properties]
++version = "0.1"
++default-features = false
++features = ["emoji"]
++
+ [dev-dependencies.criterion]
+ version = "0.8.2"
+ features = ["html_reports"]
+diff --git a/src/cosmic_text_system.rs b/src/cosmic_text_system.rs
+index cbd6475..8ba530a 100644
+--- a/src/cosmic_text_system.rs
++++ b/src/cosmic_text_system.rs
+@@ -198,7 +198,7 @@ impl PlatformTextSystem for CosmicTextSystem {
+             font_ids.as_slice()
+         } else {
+             let font_ids =
+-                state.load_family(&font.family, &font.features, font.fallbacks.as_ref())?;
++                state.load_family(&font.family, &font.features, font.fallbacks.as_ref(), true)?;
+             state.font_ids_by_family_cache.insert(key.clone(), font_ids);
+             state.font_ids_by_family_cache[&key].as_ref()
+         };
+@@ -341,6 +341,7 @@ impl CosmicTextSystemState {
+         name: &str,
+         features: &FontFeatures,
+         fallbacks: Option<&FontFallbacks>,
++        primary: bool,
+     ) -> Result<SmallVec<[FontId; 4]>> {
+         let loaded_font_key = FontKey::new(
+             SharedString::from(name.to_owned()),
+@@ -363,7 +364,9 @@ impl CosmicTextSystemState {
+                     let fb_ids = if let Some(cached) = self.font_ids_by_family_cache.get(&fb_key) {
+                         cached.clone()
+                     } else {
+-                        let loaded = self.load_family(fallback_name, features, None)?;
++                        // Anemo: a fallback needs no Latin; emoji fonts
++                        // have none.
++                        let loaded = self.load_family(fallback_name, features, None, false)?;
+                         self.font_ids_by_family_cache.insert(fb_key, loaded.clone());
+                         loaded
+                     };
+@@ -425,7 +428,8 @@ impl CosmicTextSystemState {
+             // and emoji fonts often have no Latin glyphs, and they are exactly
+             // what cosmic-text falls back to when the primary font lacks a
+             // glyph.
+-            if font.as_swash().charmap().map('m') == 0
++            if primary
++                && font.as_swash().charmap().map('m') == 0
+                 && !allowed_bad_font_names.contains(&postscript_name.as_str())
+             {
+                 continue;
+@@ -713,13 +717,19 @@ impl CosmicTextSystemState {
+             } else {
+                 let loaded_fonts = &self.loaded_fonts;
+                 let covers = |id: FontId, ch: char| charmap_covers(loaded_fonts, id, ch);
+-                compute_run_spans(
++                let colored = |id: FontId| {
++                    loaded_fonts
++                        .get(id.0)
++                        .is_some_and(|loaded| loaded.has_color_glyphs)
++                };
++                compute_run_spans_with_emoji(
+                     text,
+                     offs,
+                     run.len,
+                     run.font_id,
+                     &properties.fallback_chain,
+                     &covers,
++                    &colored,
+                 )
+             };
+ 
+@@ -1033,6 +1043,7 @@ struct RunSpan {
+ /// walks `text[run_offset..run_offset + run_len]` and groups codepoints into
+ /// spans. inheriting codepoints stay in the current span so shaping clusters
+ /// like emoji zwj sequences and combining marks are not torn apart.
++#[cfg(test)]
+ fn compute_run_spans(
+     text: &str,
+     run_offset: usize,
+@@ -1040,6 +1051,30 @@ fn compute_run_spans(
+     primary: FontId,
+     fallback_chain: &[(FontId, SharedString)],
+     covers: &impl Fn(FontId, char) -> bool,
++) -> SmallVec<[RunSpan; 4]> {
++    compute_run_spans_with_emoji(
++        text,
++        run_offset,
++        run_len,
++        primary,
++        fallback_chain,
++        covers,
++        &|_| false,
++    )
++}
++
++/// As `compute_run_spans`, but a grapheme shown as emoji (see
++/// `wants_emoji_presentation`) goes to the first fallback with color glyphs
++/// that has it, even when the primary font has a plain glyph for it: Inter
++/// draws ❤ (U+2764), so ❤️ came out as a black heart. (Anemo patch.)
++fn compute_run_spans_with_emoji(
++    text: &str,
++    run_offset: usize,
++    run_len: usize,
++    primary: FontId,
++    fallback_chain: &[(FontId, SharedString)],
++    covers: &impl Fn(FontId, char) -> bool,
++    colored: &impl Fn(FontId) -> bool,
+ ) -> SmallVec<[RunSpan; 4]> {
+     let mut spans = SmallVec::new();
+     let run_end = run_offset + run_len;
+@@ -1062,7 +1097,16 @@ fn compute_run_spans(
+     for (grapheme_idx, grapheme) in run_text.grapheme_indices(true) {
+         let abs = run_offset + grapheme_idx;
+         let ch = grapheme.chars().next().unwrap_or('\0');
+-        let next_slot = pick_covering_slot(ch, span_slot, primary, fallback_chain, covers);
++        let emoji_slot = if wants_emoji_presentation(grapheme) {
++            fallback_chain
++                .iter()
++                .position(|&(id, _)| colored(id) && covers(id, ch))
++        } else {
++            None
++        };
++        let next_slot = emoji_slot.or_else(|| {
++            pick_covering_slot(ch, span_slot, primary, fallback_chain, covers)
++        });
+         if next_slot == span_slot {
+             continue;
+         }
+@@ -1089,6 +1133,34 @@ fn compute_run_spans(
+     spans
+ }
+ 
++/// Whether `grapheme` is shown as an emoji rather than as text: it asks for
++/// emoji presentation with U+FE0F, is a keycap, or has a character that is
++/// an emoji by default (UTS #51), and does not ask for text with U+FE0E.
++fn wants_emoji_presentation(grapheme: &str) -> bool {
++    use unicode_properties::{EmojiStatus, UnicodeEmoji as _};
++    // Most text is ASCII letters, none of them emoji on their own.
++    if grapheme.len() == 1 {
++        return false;
++    }
++    let mut emoji = false;
++    for ch in grapheme.chars() {
++        match ch {
++            '\u{FE0E}' => return false,
++            '\u{FE0F}' | '\u{20E3}' => emoji = true,
++            _ => {
++                emoji |= matches!(
++                    ch.emoji_status(),
++                    EmojiStatus::EmojiPresentation
++                        | EmojiStatus::EmojiPresentationAndModifierBase
++                        | EmojiStatus::EmojiPresentationAndEmojiComponent
++                        | EmojiStatus::EmojiPresentationAndModifierAndEmojiComponent
++                )
++            }
++        }
++    }
++    emoji
++}
++
+ fn slot_font_id(
+     slot: Option<usize>,
+     primary: FontId,

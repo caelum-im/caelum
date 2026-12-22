@@ -1,0 +1,1102 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index c3dd5d7..b7f53f9 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -187,13 +187,27 @@ version = "2.0"
+ [dependencies.tokio]
+ version = "1"
+ features = [
+-    "net",
+     "rt",
+-    "rt-multi-thread",
+     "macros",
+     "io-util",
++    "sync",
++]
++
++# Anemo patch: no sockets or tokio timers in the browser (see src/rt.rs).
++[target.'cfg(not(target_family = "wasm"))'.dependencies.tokio]
++version = "1"
++features = [
++    "net",
++    "rt-multi-thread",
++    "time",
+ ]
+ 
++[target.'cfg(target_family = "wasm")'.dependencies.wasmtimer]
++version = "0.4"
++
++[target.'cfg(target_family = "wasm")'.dependencies.wasm-bindgen-futures]
++version = "0.4"
++
+ [dependencies.tokio-native-tls]
+ version = "0.3"
+ optional = true
+diff --git a/src/client/mod.rs b/src/client/mod.rs
+index 72f9b34..a314218 100644
+--- a/src/client/mod.rs
++++ b/src/client/mod.rs
+@@ -14,7 +14,7 @@ use crate::Stanza;
+ use std::io;
+ use std::sync::Arc;
+ use tokio::sync::{mpsc, oneshot, Mutex};
+-use tokio::task::JoinHandle;
++use crate::rt::JoinHandle;
+ use xmpp_parsers::{
+     jid::{FullJid, Jid},
+     stream_features::StreamFeatures,
+@@ -272,7 +272,7 @@ impl Client {
+         let (worker, shutdown_tx, stanza_rx) =
+             worker::ClientWorker::new(stream_rx, iq_response_tracker.clone(), 16);
+ 
+-        let worker = tokio::task::spawn(async move { worker.run().await });
++        let worker = crate::rt::spawn(async move { worker.run().await });
+ 
+         Self {
+             stream_tx,
+diff --git a/src/client/worker.rs b/src/client/worker.rs
+index ca35765..f727a4b 100644
+--- a/src/client/worker.rs
++++ b/src/client/worker.rs
+@@ -80,6 +80,7 @@ impl ClientWorker {
+             StanzaStreamEvent::Stream(StreamEvent::Reset {
+                 bound_jid,
+                 features,
++                ..
+             }) => {
+                 // This unwrap() will never fail, because the server always uses our own bound JID.
+                 self.bound_jid = Some(bound_jid.try_as_full().unwrap().clone());
+@@ -99,6 +100,10 @@ impl ClientWorker {
+                 resumed: true,
+             },
+             StanzaStreamEvent::Stream(StreamEvent::Suspended) => return,
++            // Anemo patch.
++            StanzaStreamEvent::Stream(StreamEvent::Error(error)) => {
++                Event::Disconnected(crate::Error::StreamError(error))
++            }
+         };
+ 
+         let Ok(()) = self.stanza_w2f_tx.send(send_event).await else {
+diff --git a/src/connect/dns.rs b/src/connect/dns.rs
+index dbe0ff7..4ff9032 100644
+--- a/src/connect/dns.rs
++++ b/src/connect/dns.rs
+@@ -1,4 +1,6 @@
+-use core::{fmt, net::SocketAddr};
++use core::fmt;
++#[cfg(not(target_family = "wasm"))]
++use core::net::SocketAddr;
+ #[cfg(feature = "dns")]
+ use futures::{future::select_ok, FutureExt};
+ #[cfg(feature = "dns")]
+@@ -7,8 +9,11 @@ use hickory_resolver::{
+ };
+ #[cfg(feature = "dns")]
+ use log::debug;
++// Anemo patch: the browser has no TCP; streams there come from elsewhere.
++#[cfg(not(target_family = "wasm"))]
+ use tokio::net::TcpStream;
+ 
++#[cfg(not(target_family = "wasm"))]
+ use crate::Error;
+ 
+ /// XMPP server connection configuration
+@@ -125,6 +130,7 @@ impl DnsConfig {
+     }
+ 
+     /// Try resolve the DnsConfig to a TcpStream
++    #[cfg(not(target_family = "wasm"))]
+     pub async fn resolve(&self) -> Result<TcpStream, Error> {
+         match self {
+             #[cfg(feature = "dns")]
+@@ -148,7 +154,7 @@ impl DnsConfig {
+         }
+     }
+ 
+-    #[cfg(feature = "dns")]
++    #[cfg(all(feature = "dns", not(target_family = "wasm")))]
+     async fn resolve_srv(
+         host: &str,
+         srv: &str,
+@@ -192,7 +198,7 @@ impl DnsConfig {
+         }
+     }
+ 
+-    #[cfg(feature = "dns")]
++    #[cfg(all(feature = "dns", not(target_family = "wasm")))]
+     async fn resolve_no_srv(
+         host: &str,
+         port: u16,
+diff --git a/src/connect/tls_common.rs b/src/connect/tls_common.rs
+index bcf4dd6..61231dd 100644
+--- a/src/connect/tls_common.rs
++++ b/src/connect/tls_common.rs
+@@ -120,6 +120,21 @@ pub async fn establish_tls_connection<S: TlsAsyncStream>(
+     Ok((tls_stream, ChannelBinding::None))
+ }
+ 
++/// The TLS client configuration set for the whole process, if any
++/// (Anemo patch).
++#[cfg(all(feature = "rustls-any-backend", not(feature = "native-tls")))]
++static CLIENT_CONFIG: std::sync::OnceLock<Arc<ClientConfig>> = std::sync::OnceLock::new();
++
++/// Sets the TLS client configuration every connection of this process
++/// uses from now on, instead of one built from the root certificates the
++/// crate's features name; for example one with the platform's verifier
++/// (Anemo patch). Only the first call counts; returns whether it was
++/// this one.
++#[cfg(all(feature = "rustls-any-backend", not(feature = "native-tls")))]
++pub fn set_client_config(config: Arc<ClientConfig>) -> bool {
++    CLIENT_CONFIG.set(config).is_ok()
++}
++
+ /// Establish TLS connection using rustls
+ #[cfg(all(feature = "rustls-any-backend", not(feature = "native-tls")))]
+ pub async fn establish_tls_connection<S: TlsAsyncStream>(
+@@ -128,22 +143,30 @@ pub async fn establish_tls_connection<S: TlsAsyncStream>(
+ ) -> Result<(TlsStream<S>, ChannelBinding), Error> {
+     let domain =
+         ServerName::try_from(domain.to_owned()).map_err(TlsConnectorError::DnsNameError)?;
+-    let mut root_store = RootCertStore::empty();
+-
+-    #[cfg(feature = "webpki-roots")]
+-    {
+-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+-    }
+-
+-    #[cfg(feature = "rustls-native-certs")]
+-    {
+-        root_store.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+-    }
+ 
+     #[allow(unused_mut, reason = "This config is mutable when using ktls")]
+-    let mut config = ClientConfig::builder()
+-        .with_root_certificates(root_store)
+-        .with_no_client_auth();
++    let mut config = match CLIENT_CONFIG.get() {
++        Some(config) => ClientConfig::clone(config),
++        None => {
++            #[allow(unused_mut, reason = "Unchanged without root certificate features")]
++            let mut root_store = RootCertStore::empty();
++
++            #[cfg(feature = "webpki-roots")]
++            {
++                root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
++            }
++
++            #[cfg(feature = "rustls-native-certs")]
++            {
++                root_store
++                    .add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
++            }
++
++            ClientConfig::builder()
++                .with_root_certificates(root_store)
++                .with_no_client_auth()
++        }
++    };
+ 
+     #[cfg(feature = "ktls")]
+     let stream = {
+diff --git a/src/lib.rs b/src/lib.rs
+index 58de281..b825738 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -120,6 +120,8 @@ pub mod connect;
+ /// Detailed error types
+ pub mod error;
+ mod event;
++// Anemo patch: tasks and timers that also run in the browser.
++mod rt;
+ pub mod stanzastream;
+ pub mod xmlstream;
+ 
+diff --git b/src/rt.rs b/src/rt.rs
+new file mode 100644
+index 0000000..da83db2
+--- /dev/null
++++ b/src/rt.rs
+@@ -0,0 +1,58 @@
++// Copyright (c) 2026 Anemo contributors
++//
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at http://mozilla.org/MPL/2.0/.
++
++//! Anemo patch: tasks and timers that also run in the browser
++//! (`wasm32-unknown-unknown`), where tokio has no runtime. There, tasks run
++//! on the browser's event loop and timers are `wasmtimer`'s, which are
++//! `Send` like tokio's.
++
++#[cfg(not(target_family = "wasm"))]
++pub(crate) use tokio::{spawn, task::JoinHandle, time};
++
++#[cfg(target_family = "wasm")]
++pub(crate) mod time {
++    pub(crate) use wasmtimer::{
++        std::Instant,
++        tokio::{sleep, sleep_until, timeout, timeout_at, Sleep},
++    };
++}
++
++#[cfg(target_family = "wasm")]
++pub(crate) use web::{spawn, JoinHandle};
++
++#[cfg(target_family = "wasm")]
++mod web {
++    use core::future::Future;
++    use core::pin::Pin;
++    use core::task::{Context, Poll};
++
++    use tokio::sync::oneshot;
++
++    /// A task's result, as tokio's `JoinHandle` gives it.
++    #[derive(Debug)]
++    pub(crate) struct JoinHandle<T>(oneshot::Receiver<T>);
++
++    impl<T> Future for JoinHandle<T> {
++        type Output = Result<T, oneshot::error::RecvError>;
++
++        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
++            Pin::new(&mut self.0).poll(cx)
++        }
++    }
++
++    /// Runs `future` on the browser's event loop.
++    pub(crate) fn spawn<F>(future: F) -> JoinHandle<F::Output>
++    where
++        F: Future + 'static,
++        F::Output: 'static,
++    {
++        let (tx, rx) = oneshot::channel();
++        wasm_bindgen_futures::spawn_local(async move {
++            let _ = tx.send(future.await);
++        });
++        JoinHandle(rx)
++    }
++}
+diff --git a/src/stanzastream/connected.rs b/src/stanzastream/connected.rs
+index f9648f4..10afc1c 100644
+--- a/src/stanzastream/connected.rs
++++ b/src/stanzastream/connected.rs
+@@ -84,7 +84,7 @@ pub(super) enum ConnectedState {
+ 
+         /// Deadline until which the error must've been sent and the stream
+         /// must've been shut down.
+-        deadline: Pin<Box<tokio::time::Sleep>>,
++        deadline: Pin<Box<crate::rt::time::Sleep>>,
+     },
+ 
+     Failed {
+@@ -104,7 +104,7 @@ pub(super) enum ConnectedState {
+         /// Deadline until which graceful shutdown must complete; if the
+         /// deadline is exceeded (i.e. the contained Sleep future returns
+         /// ready), the streams will be dropped (and thus closed by the OS).
+-        deadline: Pin<Box<tokio::time::Sleep>>,
++        deadline: Pin<Box<crate::rt::time::Sleep>>,
+     },
+ 
+     /// The remote side closed the stream.
+@@ -148,10 +148,15 @@ impl ConnectedState {
+         *self = Self::SendStreamError {
+             stream_error: Some(stream_error),
+             io_error: None,
+-            deadline: Box::pin(tokio::time::sleep(LOCAL_SHUTDOWN_TIMEOUT)),
++            deadline: Box::pin(crate::rt::time::sleep(LOCAL_SHUTDOWN_TIMEOUT)),
+         };
+     }
+ 
++    /// Negotiation is done and the stream is in use (Anemo patch).
++    pub(super) fn is_ready(&self) -> bool {
++        matches!(self, Self::Ready { .. })
++    }
++
+     fn to_failed_state(&mut self, error: io::Error, sm_state: Option<SmState>) {
+         *self = Self::Failed {
+             error: Some(error),
+@@ -400,10 +405,15 @@ impl ConnectedState {
+                         sm_state,
+                         bound_jid,
+                     }) => {
++                        let resumable = sm_state
++                            .as_ref()
++                            .and_then(|sm| sm.resume_info())
++                            .map(|(id, _)| id.to_owned());
+                         *self = Self::Ready { sm_state };
+                         Poll::Ready(Some(ConnectedEvent::Worker(WorkerEvent::Reset {
+                             bound_jid,
+                             features: features.clone(),
++                            resumable,
+                         })))
+                     }
+                     Break(NegotiationResult::StreamResumed { sm_state }) => {
+@@ -517,7 +527,7 @@ impl ConnectedState {
+                         *self = Self::LocalShutdown {
+                             rx_state: RxShutdownState::AwaitingFooter,
+                             tx_closed: false,
+-                            deadline: Box::pin(tokio::time::sleep(LOCAL_SHUTDOWN_TIMEOUT)),
++                            deadline: Box::pin(crate::rt::time::sleep(LOCAL_SHUTDOWN_TIMEOUT)),
+                         };
+                         return Poll::Ready(Some(ConnectedEvent::LocalShutdownRequested));
+                     }
+@@ -588,6 +598,16 @@ impl ConnectedState {
+                         Poll::Ready(None)
+                     }
+ 
++                    // Anemo patch: the peer ended the stream with an error.
++                    // It closes the stream after it, so there is nothing
++                    // to answer; the error goes to the frontend.
++                    Ok(FallibleStreamElement::Ok(XmppStreamElement::StreamError(error))) => {
++                        log::debug!("Received stream error: {error}");
++                        let sm_state = sm_state.take();
++                        self.to_failed_state(io::Error::other(error), sm_state);
++                        Poll::Ready(None)
++                    }
++
+                     Ok(FallibleStreamElement::Ok(other)) => {
+                         log::warn!(
+                             "Received unsupported stream element: {other:?}. Emitting stream error.",
+@@ -684,7 +704,7 @@ impl ConnectedState {
+                     *self = Self::LocalShutdown {
+                         rx_state: RxShutdownState::AwaitingFooter,
+                         tx_closed: false,
+-                        deadline: Box::pin(tokio::time::sleep(LOCAL_SHUTDOWN_TIMEOUT)),
++                        deadline: Box::pin(crate::rt::time::sleep(LOCAL_SHUTDOWN_TIMEOUT)),
+                     };
+                 }
+ 
+@@ -700,7 +720,7 @@ impl ConnectedState {
+                     *self = Self::LocalShutdown {
+                         rx_state: RxShutdownState::AwaitingFooter,
+                         tx_closed: false,
+-                        deadline: Box::pin(tokio::time::sleep(LOCAL_SHUTDOWN_TIMEOUT)),
++                        deadline: Box::pin(crate::rt::time::sleep(LOCAL_SHUTDOWN_TIMEOUT)),
+                     };
+                 }
+ 
+@@ -823,7 +843,7 @@ impl ConnectedState {
+         }
+ 
+         *self = Self::SendStreamError {
+-            deadline: Box::pin(tokio::time::sleep(LOCAL_SHUTDOWN_TIMEOUT)),
++            deadline: Box::pin(crate::rt::time::sleep(LOCAL_SHUTDOWN_TIMEOUT)),
+             stream_error: Some(error),
+             io_error: None,
+         };
+diff --git a/src/stanzastream/mod.rs b/src/stanzastream/mod.rs
+index 91fb5c5..cd6b948 100644
+--- a/src/stanzastream/mod.rs
++++ b/src/stanzastream/mod.rs
+@@ -30,10 +30,11 @@ use core::time::Duration;
+ // meant for that stream, replacing it is racy.
+ 
+ use futures::{SinkExt, Stream};
++use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::Arc;
+ use tokio::sync::Mutex;
+-use tokio::sync::{mpsc, oneshot};
+-use xmpp_parsers::{jid::Jid, stream_features::StreamFeatures};
++use tokio::sync::{mpsc, oneshot, watch};
++use xmpp_parsers::{jid::Jid, stream_error::ReceivedStreamError, stream_features::StreamFeatures};
+ 
+ use crate::connect::ServerConnector;
+ use crate::xmlstream::Timeouts;
+@@ -50,6 +51,7 @@ mod worker;
+ 
+ use self::queue::QueueEntry;
+ pub use self::queue::{StanzaStage, StanzaState, StanzaToken};
++use self::stream_management::SmState;
+ pub use self::worker::{Connection, XmppStream};
+ use self::worker::{StanzaStreamWorker, LOCAL_SHUTDOWN_TIMEOUT};
+ 
+@@ -63,6 +65,10 @@ pub enum StreamEvent {
+ 
+         /// The features reported by the stream.
+         features: StreamFeatures,
++
++        /// The XEP-0198 id to resume this stream with, if the peer allows
++        /// resuming it (Anemo patch).
++        resumable: Option<String>,
+     },
+ 
+     /// The stream is currently inactive because a connection was lost.
+@@ -72,6 +78,12 @@ pub enum StreamEvent {
+     /// user that the connection is currently unstable.
+     Suspended,
+ 
++    /// The peer ended the stream with this error (Anemo patch). `Suspended`
++    /// follows. After a `conflict` (another connection bound the same
++    /// resource) the stream does not reconnect, as that would push the
++    /// other connection off in turn; it stays down until closed.
++    Error(ReceivedStreamError),
++
+     /// The stream was reestablished **without** loss of state.
+     ///
+     /// This is merely informative. Potentially useful to prolong timeouts.
+@@ -91,11 +103,27 @@ pub enum Event {
+     Stanza(Stanza),
+ }
+ 
++/// What resuming a stream (XEP-0198) in a later process takes (Anemo
++/// patch): its id, from [`StreamEvent::Reset`], and how many stanzas were
++/// received on it.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Resumption {
++    /// The stream's XEP-0198 id.
++    pub id: String,
++
++    /// Stanzas received and handled since the stream was reset.
++    pub inbound: u32,
++}
++
+ /// Frontend interface to a reliable, always-online stanza stream.
+ #[derive(Debug)]
+ pub struct StanzaStream {
+     rx: mpsc::Receiver<Event>,
+     tx: mpsc::Sender<QueueEntry>,
++    /// Whether the client is inactive (XEP-0352).
++    inactive: watch::Sender<bool>,
++    /// Leave the stream to the peer to resume instead of closing it.
++    hibernate: Arc<AtomicBool>,
+ }
+ 
+ impl StanzaStream {
+@@ -123,13 +151,27 @@ impl StanzaStream {
+         password: String,
+         timeouts: Timeouts,
+         queue_depth: usize,
++    ) -> Self {
++        Self::new_c2s_resuming(server, jid, password, timeouts, queue_depth, None)
++    }
++
++    /// Like [`Self::new_c2s`], but first tries to resume a stream an earlier
++    /// process left (Anemo patch). If the peer refuses, a new stream is
++    /// set up as usual, with a [`StreamEvent::Reset`].
++    pub fn new_c2s_resuming<C: ServerConnector>(
++        server: C,
++        jid: Jid,
++        password: String,
++        timeouts: Timeouts,
++        queue_depth: usize,
++        resumption: Option<Resumption>,
+     ) -> Self {
+         let reconnector = Box::new(
+             move |_preferred_location: Option<String>, slot: oneshot::Sender<Connection>| {
+                 let jid = jid.clone();
+                 let server = server.clone();
+                 let password = password.clone();
+-                tokio::spawn(async move {
++                crate::rt::spawn(async move {
+                     const MAX_DELAY: Duration = Duration::new(30, 0);
+                     let mut delay = Duration::new(1, 0);
+                     loop {
+@@ -160,7 +202,7 @@ impl StanzaStream {
+                                 // We don't care whether that works, though, we
+                                 // just want to release the resources after a
+                                 // defined amount of time.
+-                                let _: Result<_, _> = tokio::time::timeout(
++                                let _: Result<_, _> = crate::rt::time::timeout(
+                                     LOCAL_SHUTDOWN_TIMEOUT,
+                                     <XmppStream as SinkExt<&Stanza>>::close(&mut conn.stream),
+                                 )
+@@ -170,7 +212,7 @@ impl StanzaStream {
+                             Err(e) => {
+                                 // TODO: auth errors should probably be fatal??
+                                 log::error!("Failed to connect: {}. Retrying in {:?}.", e, delay);
+-                                tokio::time::sleep(delay).await;
++                                crate::rt::time::sleep(delay).await;
+                                 delay *= 2;
+                                 if delay > MAX_DELAY {
+                                     delay = MAX_DELAY;
+@@ -181,7 +223,7 @@ impl StanzaStream {
+                 });
+             },
+         );
+-        Self::new(reconnector, queue_depth)
++        Self::spawn(reconnector, queue_depth, resumption.map(SmState::restored))
+     }
+ 
+     /// Create a new stanza stream.
+@@ -217,11 +259,50 @@ impl StanzaStream {
+         connector: Box<dyn FnMut(Option<String>, oneshot::Sender<Connection>) + Send + 'static>,
+         queue_depth: usize,
+     ) -> Self {
++        Self::spawn(connector, queue_depth, None)
++    }
++
++    fn spawn(
++        connector: Box<dyn FnMut(Option<String>, oneshot::Sender<Connection>) + Send + 'static>,
++        queue_depth: usize,
++        sm_state: Option<SmState>,
++    ) -> Self {
++        let (inactive, inactive_rx) = watch::channel(false);
++        let hibernate = Arc::new(AtomicBool::new(false));
+         // c2f = core to frontend, f2c = frontend to core
+-        let (f2c_tx, c2f_rx) = StanzaStreamWorker::spawn(connector, queue_depth);
++        let (f2c_tx, c2f_rx) = StanzaStreamWorker::spawn(
++            connector,
++            queue_depth,
++            sm_state,
++            inactive_rx,
++            hibernate.clone(),
++        );
+         Self {
+             tx: f2c_tx,
+             rx: c2f_rx,
++            inactive,
++            hibernate,
++        }
++    }
++
++    /// Tell the peer whether the client is inactive (XEP-0352), if it
++    /// supports that, now and on every new or resumed stream (Anemo
++    /// patch). Inactive, the peer holds back what is not urgent.
++    pub fn set_inactive(&self, inactive: bool) {
++        self.inactive.send_replace(inactive);
++    }
++
++    /// Stop using the stream without closing it, so that the peer keeps
++    /// the session for a later [`Self::new_c2s_resuming`] (Anemo patch).
++    /// Stanzas already sent are written out first, then the client is
++    /// marked inactive (XEP-0352) if the peer supports that. Without stream
++    /// management, the peer ends the session anyway.
++    pub async fn hibernate(mut self) {
++        self.inactive.send_replace(true);
++        self.hibernate.store(true, Ordering::Release);
++        drop(self.tx);
++        while let Some(ev) = self.rx.recv().await {
++            log::trace!("discarding event {:?} after hibernation", ev);
+         }
+     }
+ 
+diff --git a/src/stanzastream/negotiation.rs b/src/stanzastream/negotiation.rs
+index 52f703d..29df0a6 100644
+--- a/src/stanzastream/negotiation.rs
++++ b/src/stanzastream/negotiation.rs
+@@ -20,7 +20,7 @@ use xmpp_parsers::{
+     stream_features::StreamFeatures,
+ };
+ 
+-use crate::xmlstream::{ReadError, XmppStreamElement};
++use crate::xmlstream::{ReadError, SmFailed, XmppStreamElement};
+ use crate::Stanza;
+ 
+ use super::queue::{QueueEntry, TransmitQueue};
+@@ -451,10 +451,14 @@ impl NegotiationState {
+                         }
+                     },
+ 
+-                    Ok(XmppStreamElement::SM(sm::Nonza::Failed(failed))) => match sm_state {
++                    Ok(
++                        XmppStreamElement::SM(sm::Nonza::Failed(sm::Failed { h, .. }))
++                        // Anemo patch: also without `h`.
++                        | XmppStreamElement::SmFailed(SmFailed { h }),
++                    ) => match sm_state {
+                         Some(sm_state) => {
+                             log::debug!("Received <sm:failed/> in response to resumption request. Discarding SM data and attempting to renegotiate.");
+-                            if let Some(h) = failed.h {
++                            if let Some(h) = h {
+                                 // This is only an optimization anyway, so
+                                 // we can also just ignore this.
+                                 let _: Result<_, _> = sm_state.remote_acked(h);
+diff --git a/src/stanzastream/queue.rs b/src/stanzastream/queue.rs
+index 7ba2227..f6f2126 100644
+--- a/src/stanzastream/queue.rs
++++ b/src/stanzastream/queue.rs
+@@ -357,4 +357,15 @@ impl TransmitQueue<QueueEntry> {
+         }
+         self.peek.shrink_to(1);
+     }
++
++    /// Fails every item queued now or later with `error`, until the
++    /// sending side closes (Anemo patch).
++    pub async fn fail_until_closed(&mut self, error: &OpaqueIoError) {
++        self.fail(error);
++        while let Some(item) = self.inner.recv().await {
++            item.token.send_replace(StanzaState::Failed {
++                error: error.clone(),
++            });
++        }
++    }
+ }
+diff --git a/src/stanzastream/stream_management.rs b/src/stanzastream/stream_management.rs
+index 9ca601b..3e1cc7a 100644
+--- a/src/stanzastream/stream_management.rs
++++ b/src/stanzastream/stream_management.rs
+@@ -47,6 +47,11 @@ pub(super) struct SmState {
+     /// Information about resumability of the stream
+     resumption: SmResumeInfo,
+ 
++    /// Restored from a [`Resumption`][`super::Resumption`] (Anemo patch):
++    /// the stanzas sent before were not kept, so whatever count the peer
++    /// reports on resumption is taken as is.
++    restored: bool,
++
+     /// Unacked stanzas in the order they were sent
+     // We use a VecDeque here because that has better performance
+     // characteristics with the ringbuffer-type usage we're seeing here:
+@@ -162,6 +167,9 @@ impl SmState {
+     /// Returns an iterator which yields the queue entries which need to be
+     /// retransmitted.
+     pub fn resume(&mut self, h: u32) -> Result<vec_deque::Drain<'_, QueueEntry>, SmError> {
++        if core::mem::take(&mut self.restored) {
++            self.outbound_base = h;
++        }
+         self.remote_acked(h)?;
+         // Return the entire leftover queue. We cannot receive acks for them,
+         // unless they are retransmitted, because the peer has not seen them
+@@ -231,6 +239,24 @@ impl SmState {
+     }
+ }
+ 
++impl SmState {
++    /// State to resume a stream of an earlier process with (Anemo patch).
++    pub(super) fn restored(resumption: super::Resumption) -> Self {
++        Self {
++            outbound_base: 0,
++            inbound_ctr: resumption.inbound,
++            pending_acks: 0,
++            pending_req: false,
++            resumption: SmResumeInfo::Resumable {
++                id: resumption.id,
++                location: None,
++            },
++            restored: true,
++            unacked_stanzas: VecDeque::new(),
++        }
++    }
++}
++
+ /// Initialize stream management state
+ impl From<sm::Enabled> for SmState {
+     fn from(other: sm::Enabled) -> Self {
+@@ -255,6 +281,7 @@ impl From<sm::Enabled> for SmState {
+             pending_acks: 0,
+             pending_req: false,
+             resumption,
++            restored: false,
+             unacked_stanzas: VecDeque::new(),
+         }
+     }
+diff --git a/src/stanzastream/worker.rs b/src/stanzastream/worker.rs
+index a214bf4..635fec2 100644
+--- a/src/stanzastream/worker.rs
++++ b/src/stanzastream/worker.rs
+@@ -9,24 +9,26 @@ use core::pin::Pin;
+ use core::task::{Context, Poll};
+ use core::time::Duration;
+ use std::io;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::Arc;
+ 
+ use futures::{ready, SinkExt, StreamExt};
+ 
+-use tokio::{
+-    sync::{mpsc, oneshot},
+-    time::Instant,
+-};
++use tokio::sync::{mpsc, oneshot, watch};
++
++// Anemo patch: timers that also run in the browser.
++use crate::rt::time::Instant;
+ 
+ use xmpp_parsers::{
+-    iq,
++    csi, iq,
+     jid::Jid,
+     ping,
+-    stream_error::{DefinedCondition, StreamError},
++    stream_error::{DefinedCondition, ReceivedStreamError, StreamError},
+     stream_features::StreamFeatures,
+ };
+ 
+ use crate::connect::AsyncReadAndWrite;
+-use crate::xmlstream::{FallibleStreamElement, ReadError};
++use crate::xmlstream::{FallibleStreamElement, ReadError, XmppStreamElement};
+ use crate::Stanza;
+ 
+ use super::connected::{ConnectedEvent, ConnectedState};
+@@ -70,6 +72,7 @@ pub(super) enum WorkerEvent {
+     Reset {
+         bound_jid: Jid,
+         features: StreamFeatures,
++        resumable: Option<String>,
+     },
+ 
+     /// The stream has been resumed successfully.
+@@ -229,7 +232,7 @@ impl WorkerStream {
+                             core::mem::swap(this, &mut new_state);
+                             match new_state {
+                                 Self::Connected { stream, .. } => {
+-                                    tokio::spawn(shutdown_stream_by_remote_choice(
++                                    crate::rt::spawn(shutdown_stream_by_remote_choice(
+                                         stream,
+                                         REMOTE_SHUTDOWN_TIMEOUT,
+                                     ));
+@@ -410,8 +413,17 @@ pub(super) struct StanzaStreamWorker {
+     frontend_tx: mpsc::Sender<Event>,
+     stream: WorkerStream,
+     transmit_queue: TransmitQueue<QueueEntry>,
++    /// Whether the frontend wants the client marked inactive (XEP-0352).
++    inactive: watch::Receiver<bool>,
++    /// What the peer was last told on this stream; `None` if unknown.
++    inactive_told: Option<bool>,
++    /// Leave the stream to the peer instead of closing it.
++    hibernate: Arc<AtomicBool>,
+ }
+ 
++/// How long hibernation may take to write out what is left.
++static HIBERNATE_TIMEOUT: Duration = Duration::new(2, 0);
++
+ macro_rules! send_or_break {
+     ($value:expr => $permit:ident in $ch:expr, $txq:expr => $stream:expr$(,)?) => {
+         if let Some(permit) = $permit.take() {
+@@ -439,6 +451,9 @@ impl StanzaStreamWorker {
+             dyn FnMut(Option<String>, oneshot::Sender<Connection>) + Send + 'static,
+         >,
+         queue_depth: usize,
++        sm_state: Option<SmState>,
++        inactive: watch::Receiver<bool>,
++        hibernate: Arc<AtomicBool>,
+     ) -> (mpsc::Sender<QueueEntry>, mpsc::Receiver<Event>) {
+         let (conn_tx, conn_rx) = oneshot::channel();
+         reconnector(None, conn_tx);
+@@ -451,15 +466,68 @@ impl StanzaStreamWorker {
+             frontend_tx: c2f_tx,
+             stream: WorkerStream::Connecting {
+                 slot: conn_rx,
+-                sm_state: None,
++                sm_state,
+                 notify: None,
+             },
+             transmit_queue,
++            inactive,
++            inactive_told: None,
++            hibernate,
+         };
+-        tokio::spawn(async move { worker.run().await });
++        crate::rt::spawn(async move { worker.run().await });
+         (f2c_tx, c2f_rx)
+     }
+ 
++    /// Tells the peer whether the client is inactive (XEP-0352) if that
++    /// changed and the stream supports it (Anemo patch). Only on a
++    /// negotiated stream, unless `any_state` (hibernation, when the stream
++    /// is no longer used otherwise). Write errors show on the next read.
++    async fn tell_inactive(
++        stream: &mut WorkerStream,
++        wanted: &mut watch::Receiver<bool>,
++        told: &mut Option<bool>,
++        any_state: bool,
++    ) {
++        let inactive = *wanted.borrow_and_update();
++        if *told == Some(inactive) {
++            return;
++        }
++        let WorkerStream::Connected {
++            stream,
++            substate,
++            features,
++            ..
++        } = stream
++        else {
++            return;
++        };
++        if !any_state && !substate.is_ready() {
++            return;
++        }
++        if !features
++            .others
++            .iter()
++            .any(|e| e.is("csi", xmpp_parsers::ns::CSI))
++        {
++            return;
++        }
++        let element = if inactive {
++            XmppStreamElement::CsiInactive(csi::Inactive)
++        } else {
++            XmppStreamElement::CsiActive(csi::Active)
++        };
++        let sent = crate::rt::time::timeout(
++            HIBERNATE_TIMEOUT,
++            <XmppStream as SinkExt<&XmppStreamElement>>::send(stream, &element),
++        )
++        .await;
++        if matches!(sent, Ok(Ok(()))) {
++            *told = Some(inactive);
++        } else {
++            log::debug!("Could not tell the peer whether the client is inactive");
++        }
++    }
++
+     pub async fn run(&mut self) {
+         // TODO: consider moving this into SmState somehow, i.e. run a kind
+         // of fake stream management exploiting the sequentiality requirement
+@@ -480,8 +548,14 @@ impl StanzaStreamWorker {
+         // service stream writes in parallel (putting backpressure on the
+         // sender while not blocking writes on our end).
+         let mut permit = None;
++        let mut inactive_open = true;
+         loop {
+             tokio::select! {
++                changed = self.inactive.changed(), if inactive_open => match changed {
++                    Ok(()) => Self::tell_inactive(&mut self.stream, &mut self.inactive, &mut self.inactive_told, false).await,
++                    // The frontend is gone; the stream closes soon.
++                    Err(_) => inactive_open = false,
++                },
+                 new_permit = self.frontend_tx.reserve(), if permit.is_none() && !self.frontend_tx.is_closed() => match new_permit {
+                     Ok(new_permit) => permit = Some(new_permit),
+                     // Receiver side dropped… That is stream closure, so we
+@@ -494,11 +568,32 @@ impl StanzaStreamWorker {
+                         break;
+                     };
+                     match ev {
+-                        WorkerEvent::Reset { bound_jid, features } => send_or_break!(
+-                            Event::Stream(StreamEvent::Reset { bound_jid, features }) => permit in self.frontend_tx,
+-                            self.transmit_queue => self.stream,
+-                        ),
++                        WorkerEvent::Reset { bound_jid, features, resumable } => {
++                            send_or_break!(
++                                Event::Stream(StreamEvent::Reset { bound_jid, features, resumable }) => permit in self.frontend_tx,
++                                self.transmit_queue => self.stream,
++                            );
++                            // A new session starts out active.
++                            self.inactive_told = Some(false);
++                            Self::tell_inactive(&mut self.stream, &mut self.inactive, &mut self.inactive_told, false).await;
++                        }
+                         WorkerEvent::Disconnected { slot, error } => {
++                            // Anemo patch: tell the frontend what the peer
++                            // ended the stream with.
++                            let received = error
++                                .as_ref()
++                                .and_then(|e| e.get_ref())
++                                .and_then(|e| e.downcast_ref::<ReceivedStreamError>())
++                                .map(|e| ReceivedStreamError(e.0.clone()));
++                            let replaced = received
++                                .as_ref()
++                                .is_some_and(|e| e.0.condition == DefinedCondition::Conflict);
++                            if let Some(received) = received {
++                                send_or_break!(
++                                    Event::Stream(StreamEvent::Error(received)) => permit in self.frontend_tx,
++                                    self.transmit_queue => self.stream,
++                                );
++                            }
+                             send_or_break!(
+                                 Event::Stream(StreamEvent::Suspended) => permit in self.frontend_tx,
+                                 self.transmit_queue => self.stream,
+@@ -512,12 +607,31 @@ impl StanzaStreamWorker {
+                                 log::debug!("Immediately aborting reconnect because the frontend is gone.");
+                                 break;
+                             }
++                            if replaced {
++                                // Stay down: what is sent fails at once, until
++                                // the frontend closes the stream. Holding the
++                                // slot keeps the worker from taking it for a
++                                // failed reconnect.
++                                log::info!("Another connection bound this resource; not reconnecting.");
++                                let _slot = slot;
++                                let error = io::Error::new(
++                                    io::ErrorKind::ConnectionAborted,
++                                    "another connection took over this session",
++                                );
++                                self.transmit_queue.fail_until_closed(&error.into()).await;
++                                break;
++                            }
+                             (self.reconnector)(None, slot);
+                         }
+-                        WorkerEvent::Resumed => send_or_break!(
+-                            Event::Stream(StreamEvent::Resumed) => permit in self.frontend_tx,
+-                            self.transmit_queue => self.stream,
+-                        ),
++                        WorkerEvent::Resumed => {
++                            send_or_break!(
++                                Event::Stream(StreamEvent::Resumed) => permit in self.frontend_tx,
++                                self.transmit_queue => self.stream,
++                            );
++                            // Maybe resumed from another process.
++                            self.inactive_told = None;
++                            Self::tell_inactive(&mut self.stream, &mut self.inactive, &mut self.inactive_told, false).await;
++                        }
+                         WorkerEvent::Stanza(stanza) => send_or_break!(
+                             Event::Stanza(stanza) => permit in self.frontend_tx,
+                             self.transmit_queue => self.stream,
+@@ -552,6 +666,30 @@ impl StanzaStreamWorker {
+                 },
+             }
+         }
++        if self.hibernate.load(Ordering::Acquire) {
++            // Write out what is left, then drop the connection without
++            // closing the stream: the peer keeps the session.
++            Self::tell_inactive(
++                &mut self.stream,
++                &mut self.inactive,
++                &mut self.inactive_told,
++                true,
++            )
++            .await;
++            if let WorkerStream::Connected { stream, .. } = &mut self.stream {
++                let flushed = crate::rt::time::timeout(
++                    HIBERNATE_TIMEOUT,
++                    <XmppStream as SinkExt<&XmppStreamElement>>::flush(stream),
++                )
++                .await;
++                if !matches!(flushed, Ok(Ok(()))) {
++                    log::debug!("Could not flush the stream before hibernating");
++                }
++            }
++            self.stream = WorkerStream::Terminated;
++            log::debug!("Stream left for the peer to resume");
++            return;
++        }
+         match self.stream.close().await {
+             Ok(()) => log::debug!("Stream closed successfully"),
+             Err(e) => log::debug!("Stream closure failed: {e}"),
+@@ -561,7 +699,7 @@ impl StanzaStreamWorker {
+ 
+ async fn shutdown_stream_by_remote_choice(mut stream: XmppStream, timeout: Duration) {
+     let deadline = Instant::now() + timeout;
+-    match tokio::time::timeout_at(
++    match crate::rt::time::timeout_at(
+         deadline,
+         <XmppStream as SinkExt<&Stanza>>::close(&mut stream),
+     )
+@@ -575,7 +713,7 @@ async fn shutdown_stream_by_remote_choice(mut stream: XmppStream, timeout: Durat
+             return;
+         }
+     }
+-    let timeout = tokio::time::sleep_until(deadline);
++    let timeout = crate::rt::time::sleep_until(deadline);
+     tokio::pin!(timeout);
+     loop {
+         tokio::select! {
+diff --git a/src/xmlstream/common.rs b/src/xmlstream/common.rs
+index 47a5c10..67501b9 100644
+--- a/src/xmlstream/common.rs
++++ b/src/xmlstream/common.rs
+@@ -17,10 +17,10 @@ use futures::{ready, Sink, SinkExt, Stream, StreamExt};
+ 
+ use bytes::{Buf, BytesMut};
+ 
+-use tokio::{
+-    io::{AsyncBufRead, AsyncWrite},
+-    time::Instant,
+-};
++use tokio::io::{AsyncBufRead, AsyncWrite};
++
++// Anemo patch: timers that also run in the browser.
++use crate::rt::time::Instant;
+ 
+ use xso::{
+     exports::rxml::{
+@@ -122,13 +122,13 @@ struct TimeoutState {
+     // RawXmlStream, we really can't: box_stream for example needs it,
+     // but also all the typestate around the initial stream setup needs
+     // to be able to move the stream around.
+-    deadline: Pin<Box<tokio::time::Sleep>>,
++    deadline: Pin<Box<crate::rt::time::Sleep>>,
+ }
+ 
+ impl TimeoutState {
+     fn new(timeouts: Timeouts) -> Self {
+         Self {
+-            deadline: Box::pin(tokio::time::sleep(timeouts.data_to_soft())),
++            deadline: Box::pin(crate::rt::time::sleep(timeouts.data_to_soft())),
+             level: TimeoutLevel::Soft,
+             timeouts,
+         }
+diff --git a/src/xmlstream/initiator.rs b/src/xmlstream/initiator.rs
+index 24f8790..3d003a0 100644
+--- a/src/xmlstream/initiator.rs
++++ b/src/xmlstream/initiator.rs
+@@ -20,6 +20,8 @@ use xmpp_parsers::{
+ 
+ use xso::FromXml;
+ 
++use crate::connect::AsyncReadAndWrite;
++
+ use super::{
+     common::{RawXmlStream, ReadXso, ReadXsoError, StreamHeader},
+     XmlStream,
+@@ -112,6 +114,18 @@ impl<Io> PendingFeaturesRecv<Io> {
+     pub fn take_header(&mut self) -> StreamHeader<'static> {
+         self.header.take()
+     }
++
++    /// Box the underlying transport stream, so that connectors with
++    /// different transports can return one type (Anemo patch).
++    pub fn box_stream(self) -> PendingFeaturesRecv<Box<dyn AsyncReadAndWrite + Send + 'static>>
++    where
++        Io: AsyncReadAndWrite + Send + 'static,
++    {
++        PendingFeaturesRecv {
++            stream: self.stream.box_stream(),
++            header: self.header,
++        }
++    }
+ }
+ 
+ impl<Io: AsyncBufRead + AsyncWrite + Unpin> PendingFeaturesRecv<Io> {
+diff --git a/src/xmlstream/mod.rs b/src/xmlstream/mod.rs
+index 3f9b60d..40fdd2a 100644
+--- a/src/xmlstream/mod.rs
++++ b/src/xmlstream/mod.rs
+@@ -86,7 +86,7 @@ pub use self::common::{StreamHeader, Timeouts};
+ pub use self::initiator::{InitiatingStream, PendingFeaturesRecv, RecvFeaturesError};
+ pub use self::responder::{AcceptedStream, PendingFeaturesSend};
+ pub use self::xmpp::{
+-    FallibleStreamElement, RawStanzaHeader, StreamElementError, XmppStreamElement,
++    FallibleStreamElement, RawStanzaHeader, SmFailed, StreamElementError, XmppStreamElement,
+ };
+ 
+ #[cfg(feature = "syntax-highlighting")]
+diff --git a/src/xmlstream/xmpp.rs b/src/xmlstream/xmpp.rs
+index 1836416..c5c61da 100644
+--- a/src/xmlstream/xmpp.rs
++++ b/src/xmlstream/xmpp.rs
+@@ -11,7 +11,7 @@ use rxml::NcNameStr;
+ 
+ use xso::{error::Error, fromxml::FallibleBuilder, AsXml, FromEventsBuilder, FromXml};
+ 
+-use xmpp_parsers::{component, sasl, sm, starttls, stream_error::ReceivedStreamError};
++use xmpp_parsers::{component, csi, sasl, sm, starttls, stream_error::ReceivedStreamError};
+ 
+ use crate::Stanza;
+ 
+@@ -41,9 +41,37 @@ pub enum XmppStreamElement {
+     #[xml(transparent)]
+     StreamError(ReceivedStreamError),
+ 
++    /// XEP-0198 `<failed/>`, also without `h` (Anemo patch)
++    #[xml(transparent)]
++    SmFailed(SmFailed),
++
+     /// XEP-0198 nonzas
+     #[xml(transparent)]
+     SM(sm::Nonza),
++
++    /// XEP-0352 `<active/>` (Anemo patch)
++    #[xml(transparent)]
++    CsiActive(csi::Active),
++
++    /// XEP-0352 `<inactive/>` (Anemo patch)
++    #[xml(transparent)]
++    CsiInactive(csi::Inactive),
++}
++
++/// XEP-0198 `<failed/>`, whose `h` is optional (Anemo patch).
++/// xmpp-parsers 0.23 requires it, so a server's `<failed/>` without one
++/// broke the stream, and the next connection tried to resume again.
++#[derive(FromXml, AsXml, Debug, PartialEq, Clone)]
++#[xml(
++    namespace = xmpp_parsers::ns::SM,
++    name = "failed",
++    on_unknown_child = Discard,
++    on_unknown_attribute = Discard
++)]
++pub struct SmFailed {
++    /// The last handled stanza, if the server says.
++    #[xml(attribute(default))]
++    pub h: Option<u32>,
+ }
+ 
+ #[derive(Debug)]

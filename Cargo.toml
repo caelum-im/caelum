@@ -172,7 +172,7 @@ inherits = "dev"
 debug = false
 
 [patch.crates-io]
-# ndk-context may be set more than once: see patches/ndk-context/README.md.
+# ndk-context may be set more than once: see patches/ndk-context/README.anemo.md.
 ndk-context = { path = "patches/ndk-context" }
 # Streams left for the server to resume: see patches/tokio-xmpp/README.anemo.md.
 tokio-xmpp = { path = "patches/tokio-xmpp" }

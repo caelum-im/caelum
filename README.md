@@ -466,7 +466,8 @@ crates/
   anemo-web/      the browser build (wasm32-unknown-unknown) and its index.html
 android/            Gradle project that packages the APK
 docs/               compatibility lists and screenshots
-patches/            crates patched for Anemo; each has a README on why
+patches/            crates patched for Anemo; each has a README on why, and a
+                    `.patch` with every change
 ```
 
 Each account's backend runs on a shared tokio runtime and talks to the UI
@@ -474,6 +475,15 @@ over channels: commands go in and events come out. GPUI never blocks on the
 network. In the browser, where there are no threads, the backends run as
 tasks on the page's event loop; `anemo_core::rt` and `anemo_core::fs`
 give both builds the same tasks, timers and files.
+
+### Vendored crates
+
+`patches/NAME/` is what Cargo builds: the upstream release named in
+`patches/upstream.json`, less the files Anemo does not build, with
+`patches/NAME.patch` applied. `scripts/vendor.py check` tells whether that
+holds, and CI runs it. To change a crate, edit its tree and run
+`scripts/vendor.py diff NAME`; to move to another version, set it in
+`upstream.json` and run `scripts/vendor.py apply NAME`.
 
 ### Why the GPUI versions are pinned
 

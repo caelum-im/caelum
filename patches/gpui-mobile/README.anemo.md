@@ -3,11 +3,15 @@
 Upstream: <https://github.com/itsbalamurali/gpui-mobile> at commit
 fc9bd578b6e8966955b5888e8544bb3822b90701 (GPL-3.0-or-later OR
 AGPL-3.0-or-later OR Apache-2.0; Anemo uses it under AGPL-3.0-or-later).
-Only `src/`, `Cargo.toml` and the licenses are copied. The workspace uses this
+Only what Anemo builds is copied: `Cargo.toml`, the licenses and `src/`, less
+`src/ios`, `src/components` (the widgets, whose `mod` line is taken out of
+`src/lib.rs`) and the packages under `src/packages` other than `clipboard`.
+The workspace uses this
 copy through `[patch."https://github.com/itsbalamurali/gpui-mobile"]`, so it
 must stay at the rev the workspace pins (see the GPUI pins in `Cargo.toml`).
 
-There are two patches.
+Every change is in `patches/gpui-mobile.patch`, which `scripts/vendor.py` checks and
+applies. Besides leaving out `components`, there are two.
 
 ## Text fields after the app was in the background
 

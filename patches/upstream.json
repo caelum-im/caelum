@@ -1,0 +1,62 @@
+{
+  "gpui-mobile": {
+    "git": "https://github.com/itsbalamurali/gpui-mobile",
+    "rev": "fc9bd578b6e8966955b5888e8544bb3822b90701",
+    "omit": [
+      "*.md",
+      ".*",
+      "example",
+      "screenshots",
+      "src/ios",
+      "src/components",
+      "src/packages/*"
+    ],
+    "keep": [
+      "src/packages/mod.rs",
+      "src/packages/clipboard"
+    ]
+  },
+  "gpui_renderer_wgpu": {
+    "version": "0.3.0",
+    "sha256": "4e18c61ed6fc8c58788a14d847138a601f80e35298c7a51c03e5063624ab1a60",
+    "omit": [
+      ".cargo_vcs_info.json",
+      "Cargo.toml.orig",
+      "Cargo.lock"
+    ]
+  },
+  "matrix-sdk-common": {
+    "version": "0.21.0",
+    "sha256": "c115a4fed5b3942b16f54588c5d377e1cf7ab87f65e6504b962d512f30968ebb",
+    "omit": [
+      ".cargo_vcs_info.json",
+      "Cargo.toml.orig",
+      "Cargo.lock",
+      "CHANGELOG.md",
+      "changelog.d"
+    ]
+  },
+  "ndk-context": {
+    "version": "0.1.1",
+    "sha256": "27b02d87554356db9e9a873add8782d4ea6e3e58ea071a9adb9a2e8ddb884a8b",
+    "omit": [
+      ".cargo_vcs_info.json",
+      "Cargo.toml.orig",
+      "Cargo.lock",
+      "CHANGELOG.md",
+      "README.md"
+    ]
+  },
+  "tokio-xmpp": {
+    "version": "6.0.0",
+    "sha256": "8921a165ab1eefd447cb1661423c582ac77b9c6960e123a71c8ad9cebc40b026",
+    "omit": [
+      ".cargo_vcs_info.json",
+      "Cargo.toml.orig",
+      "Cargo.lock",
+      "ChangeLog",
+      ".gitignore",
+      "logo.svg"
+    ]
+  }
+}
