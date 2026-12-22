@@ -219,6 +219,13 @@ pub enum ThreadCommand {
         root: String,
     },
     CloseThread(ConversationId),
+    /// Get notified of replies in the open thread, or no longer; answered
+    /// by `ThreadFollowed`.
+    FollowThread {
+        conversation: ConversationId,
+        root: String,
+        follow: bool,
+    },
     /// Load earlier replies of the open thread, answered by
     /// `ThreadExhausted` once its first message is there.
     LoadOlderInThread(ConversationId),
@@ -530,6 +537,20 @@ pub enum AccountCommand {
     SetPresence(OwnPresence),
     /// Keep read receipts to the user's own devices, or show them to all.
     SetPrivateReceipts(bool),
+    /// Set what notifies the user in conversations without a level of
+    /// their own: those of two people if `direct`, else larger rooms. The
+    /// level is every message or mentions only; answered by
+    /// `NotifyDefaults`.
+    SetNotifyDefault {
+        direct: bool,
+        level: NotifyLevel,
+    },
+    /// Have a word notify the user, or no longer; answered by
+    /// `NotifyDefaults`.
+    SetKeyword {
+        keyword: String,
+        on: bool,
+    },
     /// List the account's sessions; answered by `Devices`.
     ListDevices,
     RenameDevice {

@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use crate::zoom::px;
 use anemo_core::{
-    AccountCommand, AccountId, BackendCommand, Device, OwnPresence, Presence, Protocol, ResetAuth,
+    AccountCommand, AccountId, BackendCommand, Device, NotifyDefaults, NotifyLevel, OwnPresence,
+    Presence, Protocol, ResetAuth,
 };
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
@@ -73,6 +74,8 @@ pub struct SettingsPanel {
     key_passphrase: Entity<InputState>,
     key_repeat: Entity<InputState>,
     key_problem: Option<&'static str>,
+    /// A word to be notified of.
+    keyword: Entity<InputState>,
     _subscriptions: Vec<gpui::Subscription>,
 }
 
@@ -94,7 +97,8 @@ impl SettingsPanel {
         let delete_password = cx.new(|cx| InputState::new(window, cx).masked(true));
         let key_passphrase = cx.new(|cx| InputState::new(window, cx).masked(true));
         let key_repeat = cx.new(|cx| InputState::new(window, cx).masked(true));
-        for input in [&name, &status, &device_name] {
+        let keyword = cx.new(|cx| InputState::new(window, cx).placeholder("A word or a name"));
+        for input in [&name, &status, &device_name, &keyword] {
             hooks.bind_input(input, crate::ime::Field::Prose, window, cx);
         }
         for input in [
@@ -151,6 +155,15 @@ impl SettingsPanel {
                     this.save_device_name(cx);
                 }
             }),
+            cx.subscribe_in(
+                &keyword,
+                window,
+                |this, _, event: &InputEvent, window, cx| {
+                    if let InputEvent::PressEnter { .. } = event {
+                        this.add_keyword(window, cx);
+                    }
+                },
+            ),
             cx.subscribe(&password, |this, _, event: &InputEvent, cx| {
                 if let InputEvent::PressEnter { .. } = event {
                     this.sign_out_with_password(cx);
@@ -217,6 +230,7 @@ impl SettingsPanel {
             key_passphrase,
             key_repeat,
             key_problem: None,
+            keyword,
             _subscriptions: subscriptions,
         }
     }
@@ -255,6 +269,7 @@ impl SettingsPanel {
             &self.new_password,
             &self.repeat_password,
             &self.delete_password,
+            &self.keyword,
         ];
         for input in fields.into_iter().chain(&self.lock) {
             input.update(cx, |input, cx| input.set_value("", window, cx));
@@ -307,6 +322,24 @@ impl SettingsPanel {
                 cx,
             );
         }
+    }
+
+    fn add_keyword(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let keyword = self.keyword.read(cx).value().trim().to_owned();
+        if keyword.is_empty() {
+            return;
+        }
+        self.send(AccountCommand::SetKeyword { keyword, on: true }, cx);
+        self.keyword
+            .update(cx, |input, cx| input.set_value("", window, cx));
+    }
+
+    #[cfg(test)]
+    pub fn try_keyword(&mut self, keyword: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let keyword = keyword.to_owned();
+        self.keyword
+            .update(cx, |input, cx| input.set_value(keyword, window, cx));
+        self.add_keyword(window, cx);
     }
 
     fn save_presence(&mut self, cx: &mut Context<Self>) {
@@ -1028,6 +1061,118 @@ impl SettingsPanel {
         list
     }
 
+    /// What notifies where a chat has no setting of its own, and the words
+    /// that always do.
+    fn render_notifications(
+        &self,
+        defaults: &NotifyDefaults,
+        palette: &Palette,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let label = |text: &'static str| {
+            div()
+                .t_small()
+                .text_color(palette.muted_foreground)
+                .child(text)
+        };
+        let mut section = div().flex().flex_col().gap_3();
+        for (direct, title, chosen) in [
+            (true, "Chats with one person", defaults.direct),
+            (false, "Rooms", defaults.groups),
+        ] {
+            let mut list = crate::widgets::radio_list();
+            for (level, name, meaning) in [
+                (NotifyLevel::All, "All messages", "Every new message"),
+                (
+                    NotifyLevel::Mentions,
+                    "Mentions only",
+                    "Messages that mention you or one of your keywords",
+                ),
+            ] {
+                let on = chosen == Some(level);
+                list = list.child(
+                    crate::widgets::radio_row(
+                        gpui::ElementId::Name(format!("notify-{direct}-{name}").into()),
+                        name,
+                        meaning,
+                        on,
+                        palette,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !on {
+                            this.send(AccountCommand::SetNotifyDefault { direct, level }, cx);
+                        }
+                    })),
+                );
+            }
+            section = section.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(label(title))
+                    .child(list),
+            );
+        }
+        let keywords = defaults.keywords.iter().map(|keyword| {
+            let word = keyword.clone();
+            crate::widgets::Button::new(gpui::ElementId::Name(format!("keyword-{keyword}").into()))
+                .accessibility_label(format!("Remove the keyword {keyword}"))
+                .flex()
+                .items_center()
+                .gap_1()
+                .max_w_full()
+                .h(px(28.))
+                .pl_3()
+                .pr_2()
+                .rounded_full()
+                .cursor_pointer()
+                .hover_fade(palette.muted, palette.fill_hover)
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .t_small()
+                        .text_color(palette.foreground)
+                        .child(keyword.clone()),
+                )
+                .child(icon(Icon::X, 14., palette.muted_foreground))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let keyword = word.clone();
+                    this.send(AccountCommand::SetKeyword { keyword, on: false }, cx);
+                }))
+        });
+        section
+            .child(
+                div()
+                    .flex()
+                    .items_end()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().child(text_field(
+                        "keyword",
+                        "Keywords that notify you",
+                        &self.keyword,
+                        palette,
+                        window,
+                        cx,
+                    )))
+                    .child(
+                        button(
+                            "keyword-submit",
+                            "Add",
+                            ButtonKind::Secondary,
+                            palette,
+                            cx.listener(|this, _, window, cx| this.add_keyword(window, cx)),
+                        )
+                        .min_w(px(crate::widgets::FIELD_ACTION_WIDTH)),
+                    ),
+            )
+            .when(!defaults.keywords.is_empty(), |d| {
+                d.child(div().flex().flex_wrap().gap_2().children(keywords))
+            })
+    }
+
     /// Staying connected while the app is closed, for every account on the
     /// device.
     /// Saving the keys of encrypted messages to a file, and reading one.
@@ -1707,6 +1852,10 @@ impl Render for SettingsPanel {
                 .unwrap_or(sections.len());
             let keys = self.render_keys(account, &palette, window, cx);
             sections.insert(place, ("Message keys", keys));
+        }
+        if let Some(defaults) = &account.notify_defaults {
+            let notifications = self.render_notifications(defaults, &palette, window, cx);
+            sections.insert(1, ("Notifications", notifications));
         }
         if let Some(state) = chat.background {
             sections.insert(

@@ -52,6 +52,19 @@ impl Session {
                 }
             }
             ThreadCommand::CloseThread(id) => self.close_thread(&id),
+            ThreadCommand::FollowThread {
+                conversation,
+                root,
+                follow,
+            } => {
+                let room = self.room(&conversation)?;
+                threads::set_followed(&room, &root, follow).await?;
+                self.ctx.events.send(TimelineEvent::ThreadFollowed {
+                    conversation,
+                    root,
+                    followed: follow,
+                });
+            }
         }
         Ok(())
     }

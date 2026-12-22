@@ -122,6 +122,9 @@ pub struct Account {
     pub presence: Option<OwnPresence>,
     /// Read receipts go only to the user's own devices (Matrix).
     pub private_receipts: bool,
+    /// What notifies where a conversation does not say, once known, for
+    /// accounts that can change it (Matrix).
+    pub notify_defaults: Option<anemo_core::NotifyDefaults>,
     /// The pinned messages of open rooms (Matrix).
     pub pinned: HashMap<ConversationId, Vec<Message>>,
     /// The last people found in the user directory: for what, who, and any
@@ -390,6 +393,8 @@ pub struct OpenThread {
     /// The Matrix event ID of the thread root.
     pub root: String,
     pub timeline: Timeline,
+    /// Whether its replies notify the user, where the server keeps that.
+    pub followed: Option<bool>,
 }
 
 #[derive(Default)]
@@ -729,6 +734,7 @@ impl ChatState {
             key_file: None,
             presence: None,
             private_receipts: false,
+            notify_defaults: None,
             pinned: HashMap::new(),
             user_matches: None,
             handle,
@@ -818,7 +824,11 @@ impl ChatState {
         if self.window_active {
             self.dismiss_notification(&account_id, &conversation, Some(root.clone()), cx);
         }
-        self.thread = Some(OpenThread { root, timeline });
+        self.thread = Some(OpenThread {
+            root,
+            timeline,
+            followed: None,
+        });
         self.marked_read = None;
         self.previews.clear();
         self.downloads.clear();
@@ -862,6 +872,17 @@ impl ChatState {
             self.dismiss_notification(&account_id, &conversation, None, cx);
         }
         cx.notify();
+    }
+
+    /// Has the open thread's replies notify the user, or no longer.
+    pub fn follow_thread(&self, follow: bool) {
+        if let Some(root) = self.thread_root() {
+            self.send_to_open(|conversation| ThreadCommand::FollowThread {
+                conversation,
+                root,
+                follow,
+            });
+        }
     }
 
     /// The open thread's first message, to send in it.
@@ -2565,6 +2586,7 @@ impl ChatState {
             key_file: None,
             presence: None,
             private_receipts: false,
+            notify_defaults: None,
             pinned: HashMap::new(),
             user_matches: None,
             handle,

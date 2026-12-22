@@ -35,6 +35,8 @@ impl Session {
             | AccountCommand::RenameDevice { .. }
             | AccountCommand::SignOutDevices { .. }
             | AccountCommand::SetPrivateReceipts(_)
+            | AccountCommand::SetNotifyDefault { .. }
+            | AccountCommand::SetKeyword { .. }
             | AccountCommand::SearchUsers(_)
             | AccountCommand::ListMutualRooms(_)) => {
                 anemo_core::unsupported(Protocol::Xmpp, &command)

@@ -345,6 +345,21 @@ pub enum NotifyLevel {
     Off,
 }
 
+/// What notifies the user where a conversation has no level of its own, for
+/// the whole account: Matrix push rules, which the user's other clients
+/// follow too.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NotifyDefaults {
+    /// In conversations of two people: every message or mentions only, or
+    /// `None` if encrypted ones and others differ, which another client may
+    /// have set.
+    pub direct: Option<NotifyLevel>,
+    /// In larger rooms, likewise.
+    pub groups: Option<NotifyLevel>,
+    /// Words that notify the user even where only mentions do.
+    pub keywords: Vec<String>,
+}
+
 /// Where pushes for an account go: a UnifiedPush endpoint.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PushEndpoint {

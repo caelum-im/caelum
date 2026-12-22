@@ -185,6 +185,8 @@ tokio-xmpp = { path = "patches/tokio-xmpp" }
 gpui_renderer_wgpu = { path = "patches/gpui_renderer_wgpu" }
 # "The chunk is not found" panics: see patches/matrix-sdk-common/README.anemo.md.
 matrix-sdk-common = { path = "patches/matrix-sdk-common" }
+# Threads followed again at any reply: see patches/matrix-sdk/README.anemo.md.
+matrix-sdk = { path = "patches/matrix-sdk" }
 
 [patch."https://github.com/itsbalamurali/gpui-mobile"]
 # Text fields dead after the app was in the background, and two-finger pinches:

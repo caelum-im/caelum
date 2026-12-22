@@ -13,6 +13,7 @@ impl Session {
             | ThreadCommand::ListThreads { .. }
             | ThreadCommand::OpenThread { .. }
             | ThreadCommand::CloseThread(_)
+            | ThreadCommand::FollowThread { .. }
             | ThreadCommand::LoadOlderInThread(_)) => {
                 anemo_core::unsupported(Protocol::Xmpp, &command)
             }

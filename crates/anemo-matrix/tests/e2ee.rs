@@ -20,9 +20,9 @@ use anemo_core::{
     AccountCommand, AccountEvent, AccountId, AttachmentKind, BackendCommand, BackendEvent,
     ConversationCommand, ConversationId, DeviceTrust, EncryptionCommand, EncryptionEvent,
     IdentityChange, IdentityTrust, LoginRequest, MediaCommand, MediaEvent, Message, MessageCommand,
-    MessageKind, MessageState, Notification, NotifyLevel, Protocol, PushEndpoint, Reaction,
-    RecoveryStatus, ResetAuth, RoomCommand, RoomEvent, StartMode, ThreadCommand, TimelineEvent,
-    VerificationPeer, VerificationStage,
+    MessageKind, MessageState, Notification, NotifyDefaults, NotifyLevel, Protocol, PushEndpoint,
+    Reaction, RecoveryStatus, ResetAuth, RoomCommand, RoomEvent, StartMode, ThreadCommand,
+    TimelineEvent, VerificationPeer, VerificationStage,
 };
 use common::{STEP, login};
 use futures_util::StreamExt as _;
@@ -2334,6 +2334,197 @@ async fn notifications_follow_push_rules() {
 
     alice_anemo.stop().await;
     bob_anemo.stop().await;
+}
+
+/// With rooms set to mentions only for the whole account, a keyword still
+/// notifies, until it is removed.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ANEMO_TEST_HOMESERVER"]
+async fn account_defaults_and_keywords_decide_what_notifies() {
+    let hs = homeserver();
+    let alice = unique("alice");
+    let carol = unique("carol");
+    register(&hs, &alice).await;
+    register(&hs, &carol).await;
+    let carol_client = OtherDevice::sign_in(&hs, &carol).await.client;
+    let server = carol_client.user_id().unwrap().server_name().to_owned();
+    let alice_id = format!("@{alice}:{server}");
+    let anemo = Anemo::sign_in(&hs, &alice);
+    let defaults = async |what: &str, want: &dyn Fn(&NotifyDefaults) -> bool| {
+        anemo
+            .expect(what, |e| match e {
+                BackendEvent::Account(AccountEvent::NotifyDefaults(d)) => want(d).then_some(()),
+                _ => None,
+            })
+            .await
+    };
+    defaults("the server's defaults", &|d| {
+        d.direct == Some(NotifyLevel::All) && d.groups == Some(NotifyLevel::All)
+    })
+    .await;
+    anemo.handle.send(AccountCommand::SetNotifyDefault {
+        direct: false,
+        level: NotifyLevel::Mentions,
+    });
+    defaults("rooms on mentions only", &|d| {
+        d.direct == Some(NotifyLevel::All) && d.groups == Some(NotifyLevel::Mentions)
+    })
+    .await;
+    let keyword = |on| {
+        anemo.handle.send(AccountCommand::SetKeyword {
+            keyword: "sea anemone".into(),
+            on,
+        })
+    };
+    keyword(true);
+    defaults("the keyword", &|d| d.keywords == ["sea anemone"]).await;
+
+    let mut create = create_room::v3::Request::new();
+    create.name = Some("Tide pool".into());
+    create.invite = vec![alice_id.as_str().try_into().unwrap()];
+    let room = carol_client.create_room(create).await.unwrap();
+    let id = ConversationId(room.room_id().to_string());
+    // A room of two takes the rules for one-to-one chats: Bob makes three.
+    let bob = unique("bob");
+    register(&hs, &bob).await;
+    let bob_client = OtherDevice::sign_in(&hs, &bob).await.client;
+    room.invite_user_by_id(bob_client.user_id().unwrap())
+        .await
+        .unwrap();
+    bob_client.join_room_by_id(room.room_id()).await.unwrap();
+    expect_notification(&anemo, "the invitation", &id, None).await;
+    anemo.handle.send(ConversationCommand::AnswerInvite {
+        conversation: id.clone(),
+        accept: true,
+    });
+    expect_listed(&anemo, "joined", &id, Some(&|c| c.invite.is_none())).await;
+    let say = async |body: &str| {
+        room.send(RoomMessageEventContent::text_plain(body))
+            .await
+            .unwrap();
+    };
+    say("Low tide at noon").await;
+    say("Look, a sea anemone!").await;
+    let n = expect_notification(&anemo, "the keyword", &id, Some("Low tide at noon")).await;
+    assert_eq!(n.text, "Look, a sea anemone!");
+
+    keyword(false);
+    defaults("no keyword", &|d| d.keywords.is_empty()).await;
+    anemo.handle.send(AccountCommand::SetNotifyDefault {
+        direct: false,
+        level: NotifyLevel::All,
+    });
+    defaults("rooms on all messages", &|d| {
+        d.groups == Some(NotifyLevel::All)
+    })
+    .await;
+    say("Another sea anemone").await;
+    let n = expect_notification(&anemo, "any message", &id, None).await;
+    assert_eq!(n.text, "Another sea anemone");
+    anemo.stop().await;
+}
+
+/// A server that knows about following threads: replies in one the user
+/// does not follow stay quiet, and writing in it follows it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ANEMO_TEST_HOMESERVER with msc4306_enabled"]
+async fn followed_threads_notify() {
+    let hs = homeserver();
+    let me = unique("me");
+    let friend = unique("friend");
+    register(&hs, &me).await;
+    register(&hs, &friend).await;
+    let other = OtherDevice::sign_in(&hs, &friend).await;
+    let my_id = format!("@{me}:{}", other.client.user_id().unwrap().server_name());
+    let mut create = create_room::v3::Request::new();
+    create.invite = vec![my_id.as_str().try_into().unwrap()];
+    let room = other.client.create_room(create).await.unwrap();
+    let id = ConversationId(room.room_id().to_string());
+    let anemo = Anemo::sign_in(&hs, &me);
+    anemo.handle.send(RoomCommand::Join(id.0.clone()));
+    expect_listed(&anemo, "joined", &id, Some(&|c| c.invite.is_none())).await;
+    let root = room
+        .send(RoomMessageEventContent::text_plain("a topic"))
+        .await
+        .unwrap()
+        .response
+        .event_id;
+    let reply = async |body: &str| {
+        let mut content = RoomMessageEventContent::text_plain(body);
+        content.relates_to = Some(Relation::Thread(Thread::plain(root.clone(), root.clone())));
+        room.send(content).await.unwrap();
+    };
+    let followed = async |what: &str, want: bool| {
+        anemo
+            .expect(what, |e| match e {
+                BackendEvent::Timeline(TimelineEvent::ThreadFollowed {
+                    conversation,
+                    followed,
+                    ..
+                }) if *conversation == id => (*followed == want).then_some(()),
+                _ => None,
+            })
+            .await
+    };
+    reply("nobody asked").await;
+    room.send(RoomMessageEventContent::text_plain("back to the room"))
+        .await
+        .unwrap();
+    // The topic itself may still notify.
+    let quiet = async |what: &str, unheard: &str, text: &str| {
+        anemo
+            .expect(what, |e| match e {
+                BackendEvent::Notify(n) => {
+                    assert_ne!(n.text, unheard, "{n:?}");
+                    (n.text == text).then_some(())
+                }
+                _ => None,
+            })
+            .await
+    };
+    quiet(
+        "only the room's message",
+        "nobody asked",
+        "back to the room",
+    )
+    .await;
+
+    anemo.handle.send(ThreadCommand::OpenThread {
+        conversation: id.clone(),
+        root: root.to_string(),
+    });
+    followed("not followed", false).await;
+    let follow = |follow| {
+        anemo.handle.send(ThreadCommand::FollowThread {
+            conversation: id.clone(),
+            root: root.to_string(),
+            follow,
+        })
+    };
+    follow(true);
+    followed("followed", true).await;
+    reply("you asked for it").await;
+    quiet("a reply", "", "you asked for it").await;
+    follow(false);
+    followed("no longer followed", false).await;
+    reply("quiet again").await;
+    room.send(RoomMessageEventContent::text_plain("the room again"))
+        .await
+        .unwrap();
+    quiet("only the room", "quiet again", "the room again").await;
+
+    // Writing in it follows it.
+    anemo.handle.send(MessageCommand::SendText {
+        conversation: id.clone(),
+        body: "let me add".into(),
+        reply_to: None,
+        mentions: Vec::new(),
+        thread: Some(root.to_string()),
+    });
+    followed("followed by writing", true).await;
+    reply("thanks").await;
+    quiet("the answer", "", "thanks").await;
+    anemo.stop().await;
 }
 
 /// Waits for a room list in which `room`'s other person has `trust`.

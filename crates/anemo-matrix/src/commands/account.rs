@@ -3,7 +3,7 @@
 use anemo_core::{AccountCommand, Protocol};
 use anyhow::Result;
 
-use crate::Session;
+use crate::{Session, notify};
 
 impl Session {
     pub(super) async fn account_command(&mut self, command: AccountCommand) -> Result<()> {
@@ -33,6 +33,14 @@ impl Session {
             }
             AccountCommand::Report { target, reason } => self.report(target, reason).await?,
             AccountCommand::SetPrivateReceipts(private) => self.set_private_receipts(private)?,
+            AccountCommand::SetNotifyDefault { direct, level } => {
+                notify::set_default(&self.notify_settings, direct, level).await?;
+                self.send_notify_defaults().await;
+            }
+            AccountCommand::SetKeyword { keyword, on } => {
+                notify::set_keyword(&self.notify_settings, &keyword, on).await?;
+                self.send_notify_defaults().await;
+            }
             AccountCommand::SearchUsers(query) => self.search_users(query),
             AccountCommand::ListMutualRooms(user) => self.list_mutual_rooms(user)?,
         }

@@ -1758,6 +1758,84 @@ fn a_passphrase_locks_the_accounts_from_the_settings(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn keywords_and_notification_defaults_are_set_from_the_settings(cx: &mut TestAppContext) {
+    cx.update(gpui_base::init);
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::new(dir.path(), false).unwrap();
+    let chat = cx.new(|cx| ChatState::new(storage, cx));
+    let (account, rx) = chat.update(cx, |chat, cx| {
+        let defaults = anemo_core::NotifyDefaults {
+            direct: Some(anemo_core::NotifyLevel::All),
+            groups: None,
+            keywords: vec!["garden".into()],
+        };
+        let defaults = BackendEvent::Account(anemo_core::AccountEvent::NotifyDefaults(defaults));
+        chat.add_offline_account(Protocol::Matrix, "@me:example.org", vec![defaults], cx)
+    });
+    let mut panel = None;
+    let window = cx.add_window(|window, cx| {
+        let settings = cx.new(|cx| {
+            crate::settings::SettingsPanel::new(chat.clone(), Default::default(), window, cx)
+        });
+        panel = Some(settings.clone());
+        gpui_base::Root::new(settings, window, cx)
+    });
+    let panel = panel.unwrap();
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    panel.update_in(&mut cx, |panel, window, cx| {
+        panel.open(&account, window, cx)
+    });
+    draw(&mut cx);
+    let keywords = || {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|c| match c {
+                BackendCommand::Account(anemo_core::AccountCommand::SetKeyword { keyword, on }) => {
+                    Some((keyword, on))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    for typed in ["  ", " sea anemone "] {
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.try_keyword(typed, window, cx)
+        });
+    }
+    assert_eq!(keywords(), [("sea anemone".to_owned(), true)]);
+}
+
+#[gpui::test]
+fn an_open_thread_is_followed_where_the_server_can(cx: &mut TestAppContext) {
+    let (mut cx, app, chat, rx, _dir, id) = chat_fixture(cx);
+    app.update_in(&mut cx, |app, window, cx| {
+        app.open_thread("$one".into(), window, cx)
+    });
+    let followed = |chat: &ChatState| chat.thread.as_ref().unwrap().followed;
+    assert_eq!(chat.update(&mut cx, |chat, _| followed(chat)), None);
+    for (root, now) in [("$one", Some(true)), ("$other", Some(true))] {
+        chat.update(&mut cx, |chat, cx| {
+            chat.apply_test_event(
+                id.clone(),
+                BackendEvent::Timeline(TimelineEvent::ThreadFollowed {
+                    conversation: ConversationId("!a:example.org".into()),
+                    root: root.into(),
+                    followed: root == "$one",
+                }),
+                cx,
+            );
+            assert_eq!(followed(chat), now);
+        });
+        draw(&mut cx);
+    }
+    chat.update(&mut cx, |chat, _| chat.follow_thread(false));
+    assert!(std::iter::from_fn(|| rx.try_recv().ok()).any(|c| matches!(
+        c,
+        BackendCommand::Thread(ThreadCommand::FollowThread { root, follow: false, .. })
+            if root == "$one"
+    )));
+}
+
+#[gpui::test]
 fn message_keys_are_saved_under_a_passphrase_typed_twice(cx: &mut TestAppContext) {
     cx.update(gpui_base::init);
     let dir = tempfile::tempdir().unwrap();

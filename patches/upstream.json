@@ -25,6 +25,18 @@
       "Cargo.lock"
     ]
   },
+  "matrix-sdk": {
+    "version": "0.21.0",
+    "sha256": "48b2589a660de0aa75c36938000b19f598491ffe29ed42c7de90855f06691c81",
+    "omit": [
+      ".cargo",
+      ".cargo_vcs_info.json",
+      "Cargo.toml.orig",
+      "Cargo.lock",
+      "CHANGELOG.md",
+      "tests"
+    ]
+  },
   "matrix-sdk-common": {
     "version": "0.21.0",
     "sha256": "c115a4fed5b3942b16f54588c5d377e1cf7ab87f65e6504b962d512f30968ebb",

@@ -4,17 +4,19 @@
 
 use std::collections::{HashMap, HashSet};
 
-use anemo_core::{ConversationId, Notification, NotifyLevel};
+use anemo_core::{ConversationId, Notification, NotifyDefaults, NotifyLevel};
 use matrix_sdk::deserialized_responses::RawAnySyncOrStrippedTimelineEvent;
-use matrix_sdk::notification_settings::{NotificationSettings, RoomNotificationMode};
+use matrix_sdk::notification_settings::{
+    IsEncrypted, IsOneToOne, NotificationSettings, RoomNotificationMode,
+};
 use matrix_sdk::ruma::events::room::member::MembershipState;
 use matrix_sdk::ruma::events::room::message::Relation;
 use matrix_sdk::ruma::events::{
     AnyStrippedStateEvent, AnySyncMessageLikeEvent, AnySyncTimelineEvent,
 };
 use matrix_sdk::ruma::serde::Raw;
-use matrix_sdk::ruma::{OwnedRoomId, RoomId, UserId};
-use matrix_sdk::{Room, RoomState};
+use matrix_sdk::ruma::{OwnedEventId, OwnedRoomId, RoomId, UserId};
+use matrix_sdk::{Client, Room, RoomState};
 
 use crate::convert;
 
@@ -67,6 +69,112 @@ pub async fn set_level(
         None => settings.delete_user_defined_room_rules(room).await?,
     }
     Ok(())
+}
+
+/// What notifies in rooms without a level of their own, and the keywords.
+pub async fn defaults(settings: &NotificationSettings) -> NotifyDefaults {
+    let mut levels = [None; 2];
+    for (level, one_to_one) in levels.iter_mut().zip([IsOneToOne::Yes, IsOneToOne::No]) {
+        let [plain, encrypted] = [IsEncrypted::No, IsEncrypted::Yes]
+            .map(|encrypted| settings.get_default_room_notification_mode(encrypted, one_to_one));
+        let (plain, encrypted) = (plain.await, encrypted.await);
+        // The rules a room falls back to either notify or do not: a mention
+        // has rules of its own.
+        *level = (plain == encrypted).then_some(match plain {
+            RoomNotificationMode::AllMessages => NotifyLevel::All,
+            _ => NotifyLevel::Mentions,
+        });
+    }
+    let mut keywords: Vec<String> = settings.enabled_keywords().await.into_iter().collect();
+    keywords.sort_by_key(|k| k.to_lowercase());
+    NotifyDefaults {
+        direct: levels[0],
+        groups: levels[1],
+        keywords,
+    }
+}
+
+/// Sets what notifies in rooms without a level of their own, encrypted or
+/// not: the push rules tell those apart, which means nothing to people.
+pub async fn set_default(
+    settings: &NotificationSettings,
+    direct: bool,
+    level: NotifyLevel,
+) -> anyhow::Result<()> {
+    let one_to_one = if direct {
+        IsOneToOne::Yes
+    } else {
+        IsOneToOne::No
+    };
+    let mode = match level {
+        NotifyLevel::All => RoomNotificationMode::AllMessages,
+        _ => RoomNotificationMode::MentionsAndKeywordsOnly,
+    };
+    for encrypted in [IsEncrypted::No, IsEncrypted::Yes] {
+        let set = settings
+            .set_default_room_notification_mode(encrypted, one_to_one, mode)
+            .await;
+        // After the rule for messages the SDK sets one for polls, which not
+        // every server has.
+        let now = settings.get_default_room_notification_mode(encrypted, one_to_one);
+        match set {
+            Err(e) if now.await == mode => log::debug!("setting a push rule: {e}"),
+            set => set?,
+        }
+    }
+    Ok(())
+}
+
+/// Has a word notify the user, or no longer.
+pub async fn set_keyword(
+    settings: &NotificationSettings,
+    keyword: &str,
+    on: bool,
+) -> anyhow::Result<()> {
+    if on {
+        settings.add_keyword(keyword.to_owned()).await?;
+    } else {
+        settings.remove_keyword(keyword).await?;
+    }
+    Ok(())
+}
+
+/// Whether the server knows which threads the user follows. The SDK decides
+/// what notifies from the sync without that, so then replies in threads are
+/// left to [`thread_replies`].
+pub async fn follows_threads(client: &Client) -> bool {
+    client.enabled_thread_subscriptions().await.unwrap_or(false)
+}
+
+/// What the user should be told about new replies in threads of a room: the
+/// push rules tell threads the user follows from others.
+pub async fn thread_replies(
+    room: &Room,
+    replies: &[Raw<AnySyncTimelineEvent>],
+    own: &UserId,
+    started_ms: i64,
+) -> Vec<(OwnedEventId, Notification)> {
+    let mut described = Vec::new();
+    for raw in replies {
+        let actions = match room.event_push_actions(raw).await {
+            Ok(actions) => actions.unwrap_or_default(),
+            Err(e) => {
+                log::warn!("push rules for a reply in a thread: {e}");
+                continue;
+            }
+        };
+        if !actions.iter().any(|a| a.should_notify()) {
+            continue;
+        }
+        let mention = actions.iter().any(|a| a.is_highlight());
+        let since = started_ms - CATCH_UP_GRACE_MS;
+        if let Some(id) = raw.get_field("event_id").ok().flatten()
+            && let Some(notification) = describe_event(raw, mention, room, own, since).await
+        {
+            described.push((id, notification));
+        }
+    }
+    described
 }
 
 /// What the user should be told about an event the push rules say notifies.

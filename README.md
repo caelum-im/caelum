@@ -107,6 +107,9 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     the thread, where everything sent goes into it. The threads button
     (two speech bubbles) in the room header lists its threads. Unread replies count
     toward the room total, and a reply notification opens its thread.
+    Where the server lets you follow threads (MSC4306), only replies in
+    those you follow notify you: ones you wrote in, were mentioned in, or
+    turned on with the bell in the thread's header.
   - Read receipts, shown as ticks on your messages, or kept private
     (`m.read.private`), and typing notifications.
   - Create an account from the sign-in form, and sign in through a
@@ -216,7 +219,8 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
   reading the chat, here or on another device, removes it. The bell in a
   chat's header sets what notifies you there: the default, every message,
   only mentions, or nothing. On Matrix these are the account's push rules,
-  which your other clients share; on XMPP those of group chats are shared
+  which your other clients share, and the account's settings change its
+  defaults and the keywords that notify you; on XMPP those of group chats are shared
   through their bookmarks (XEP-0492) and those of one-to-one chats kept on
   this device, and the default is every message in one-to-one chats and
   private group chats, and messages mentioning you in public rooms.
@@ -562,7 +566,8 @@ scripts/check-android-java.py   # Java and Rust agree on the native methods
 scripts/test-live.sh            # or some of: matrix oauth xmpp omemo
 # By hand, Matrix tests against a server need one with open registration, such as a
 # local Synapse with enable_registration_without_verification (and, for the
-# push test's gateway on this machine, ip_range_whitelist: ["127.0.0.0/8"]):
+# push test's gateway on this machine, ip_range_whitelist: ["127.0.0.0/8"],
+# and for following threads experimental_features: {msc4306_enabled: true}):
 ANEMO_TEST_HOMESERVER=http://localhost:8008 cargo test -p anemo-matrix --test e2ee -- --ignored
 # OMEMO interop tests against python-omemo (legacy OMEMO and OMEMO 2), from a
 # Python with `pip install 'oldmemo[xml]' 'twomemo[xml]'`

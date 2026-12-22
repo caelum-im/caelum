@@ -150,6 +150,8 @@ start_matrix() {
   synapse synapse 8008 <<YAML
 enable_registration: true
 enable_registration_without_verification: true
+# Following threads.
+experimental_features: {msc4306_enabled: true}
 YAML
   wait_for synapse curl -fsS http://localhost:8008/_matrix/client/versions
   export ANEMO_TEST_HOMESERVER=http://localhost:8008

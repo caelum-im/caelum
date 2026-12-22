@@ -185,6 +185,16 @@ impl ChatState {
                     cx.emit(ChatEvent::TimelineChanged(id, conversation));
                 }
             }
+            TimelineEvent::ThreadFollowed {
+                conversation,
+                root,
+                followed,
+            } => {
+                let open = is_active && active_conversation.as_ref() == Some(&conversation);
+                if let Some(thread) = self.thread.as_mut().filter(|t| open && t.root == root) {
+                    thread.followed = Some(followed);
+                }
+            }
             TimelineEvent::HistoryExhausted(conversation) => {
                 let timeline = account.timelines.entry(conversation.clone());
                 timeline.at_start = true;
@@ -568,6 +578,7 @@ impl ChatState {
                 account.mutual_rooms.insert(user, rooms);
             }
             AccountEvent::OwnPresence(presence) => account.presence = Some(presence),
+            AccountEvent::NotifyDefaults(defaults) => account.notify_defaults = Some(defaults),
             AccountEvent::PrivateReceipts(private) => account.private_receipts = private,
             AccountEvent::AccountPage(page) => account.account_page = Some(page),
             AccountEvent::OpenPage(url) => account.open_page = Some(url),

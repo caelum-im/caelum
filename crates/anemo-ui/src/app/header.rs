@@ -170,6 +170,30 @@ impl AnemoApp {
                     cx.listener(|this, _, window, cx| this.open_search(window, cx)),
                 ))
             })
+            .when_some(
+                chat.thread.as_ref().and_then(|t| t.followed),
+                |d, followed| {
+                    d.child(icon_button_in(
+                        "follow-thread",
+                        if followed { Icon::Bell } else { Icon::BellOff },
+                        18.,
+                        if followed {
+                            palette.foreground
+                        } else {
+                            palette.muted_foreground
+                        },
+                        if followed {
+                            "Stop notifications for this thread"
+                        } else {
+                            "Notify me of replies in this thread"
+                        },
+                        palette,
+                        cx.listener(move |this, _, _, cx| {
+                            this.chat.read(cx).follow_thread(!followed);
+                        }),
+                    ))
+                },
+            )
             .when(!pending && !in_thread, |d| {
                 let anchor = menu_anchor.clone();
                 d.child(

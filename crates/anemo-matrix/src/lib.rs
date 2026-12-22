@@ -67,11 +67,11 @@ use matrix_sdk::encryption::{BackupDownloadStrategy, EncryptionSettings};
 use matrix_sdk::event_handler::EventHandlerHandle;
 use matrix_sdk::media::MediaRequestParameters;
 use matrix_sdk::ruma::api::client::receipt::create_receipt::v3::ReceiptType;
-use matrix_sdk::ruma::events::AnySyncMessageLikeEvent;
 use matrix_sdk::ruma::events::key::verification::request::ToDeviceKeyVerificationRequestEvent;
 use matrix_sdk::ruma::events::room::message::{
     MessageType, OriginalSyncRoomMessageEvent, RoomMessageEventContentWithoutRelation,
 };
+use matrix_sdk::ruma::events::{AnySyncMessageLikeEvent, AnySyncTimelineEvent};
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UInt, UserId};
 use matrix_sdk::utils::UrlOrQuery;
@@ -495,9 +495,10 @@ async fn build_client(server: &str, store_dir: &Path, passphrase: &str) -> Resul
     builder
         .server_name_or_homeserver_url(server)
         .handle_refresh_tokens()
-        // Thread summaries, and timelines of one thread.
+        // Thread summaries, timelines of one thread, and following threads
+        // where the server knows about that.
         .with_threading_support(ThreadingSupport::Enabled {
-            with_subscriptions: false,
+            with_subscriptions: true,
         })
         // Set up cross-signing and key backup for accounts that lack them,
         // and fetch keys from the backup for messages that fail to decrypt.
@@ -557,6 +558,8 @@ struct OpenThread {
     // Dropping this timeline cancels its outstanding pagination.
     history: anemo_core::rt::JoinSet<()>,
     task: JoinHandle<()>,
+    /// Tells the UI whether the user follows it.
+    follow: JoinHandle<()>,
 }
 
 /// A device verification in progress and the task reporting its stages.
@@ -586,6 +589,8 @@ struct Session {
     open_invites: HashSet<ConversationId>,
     /// The push rules, read for each room's notification level.
     notify_settings: matrix_sdk::notification_settings::NotificationSettings,
+    /// When the session started: older events notify no one.
+    started_ms: i64,
     /// Events notified, from the sync or from pushes.
     notified: push::Notified,
     /// The spaces the user joined, and the rooms in them.
@@ -717,6 +722,12 @@ impl Session {
                 let known_invites = known_invites.clone();
                 let notified = handler_notified.clone();
                 async move {
+                    if let RawAnySyncOrStrippedTimelineEvent::Sync(raw) = &notification.event
+                        && matrix_sdk_common::serde_helpers::extract_thread_root(raw).is_some()
+                        && notify::follows_threads(&room.client()).await
+                    {
+                        return;
+                    }
                     let described =
                         notify::describe(&notification, &room, &own, started_ms, &known_invites)
                             .await;
@@ -764,6 +775,7 @@ impl Session {
             incoming_handlers,
             open_invites: HashSet::new(),
             notify_settings,
+            started_ms,
             notified,
             spaces,
             space_listing: None,
@@ -871,6 +883,7 @@ impl Session {
         let mut levels: HashMap<OwnedRoomId, NotifyLevel> = HashMap::new();
         let mut rule_changes = self.notify_settings.subscribe_to_changes();
         let mut rules_open = true;
+        self.send_notify_defaults().await;
         // Each room's latest message. The SDK works one out only for the
         // rooms it is told to watch, and updates the room list when it does.
         let mut previews = convert::Previews::default();
@@ -889,10 +902,15 @@ impl Session {
                     match update {
                         Ok(update) => {
                             for (room, changes) in update.joined {
+                                let mut replies = Vec::new();
                                 for event in changes.timeline.events {
                                     if let Some(root) = matrix_sdk_common::serde_helpers::extract_thread_root(event.raw()) {
                                         unread.watch(&self.client, &room, root).await;
+                                        replies.push(event.raw().clone());
                                     }
+                                }
+                                if !replies.is_empty() {
+                                    self.notify_thread_replies(&room, replies);
                                 }
                             }
                         }
@@ -974,6 +992,7 @@ impl Session {
                     }
                     let listed: Vec<OwnedRoomId> = rooms.iter().map(|r| r.room_id().to_owned()).collect();
                     levels = notify::levels(&self.notify_settings, &listed).await;
+                    self.send_notify_defaults().await;
                     events.send(RoomEvent::ConversationsReset(conversations(&rooms, &invites, &peers, &levels, &unread, &previews, &tags, &presence)));
                 }
                 Some(updates) = identity_updates.next() => {
@@ -1552,6 +1571,7 @@ impl Session {
         }
         for (_, thread) in self.threads.drain() {
             thread.task.abort();
+            thread.follow.abort();
         }
     }
 
@@ -1672,7 +1692,9 @@ impl Session {
             .to_owned();
         let timeline = Arc::new(
             room.timeline_builder()
-                .with_focus(TimelineFocus::Thread { thread_id })
+                .with_focus(TimelineFocus::Thread {
+                    thread_id: thread_id.clone(),
+                })
                 .with_internal_id_prefix(format!(
                     "{THREAD_IDS}{}:",
                     matrix_sdk::ruma::TransactionId::new()
@@ -1723,10 +1745,13 @@ impl Session {
                 }
             }
         });
+        let follow =
+            threads::watch_followed(room, timeline.clone(), thread_id, self.ctx.events.clone());
         self.threads.insert(
             conversation,
             OpenThread {
                 root,
+                follow,
                 timeline,
                 history: Default::default(),
                 task,
@@ -1738,7 +1763,35 @@ impl Session {
     fn close_thread(&mut self, conversation: &ConversationId) {
         if let Some(thread) = self.threads.remove(conversation) {
             thread.task.abort();
+            thread.follow.abort();
         }
+    }
+
+    /// Notifies the user of new replies in the threads of a room, where the
+    /// server knows which they follow.
+    fn notify_thread_replies(&self, room: &RoomId, replies: Vec<Raw<AnySyncTimelineEvent>>) {
+        let Some(room) = self.client.get_room(room) else {
+            return;
+        };
+        let (events, notified) = (self.ctx.events.clone(), self.notified.clone());
+        let started_ms = self.started_ms;
+        anemo_core::rt::spawn(async move {
+            if !notify::follows_threads(&room.client()).await {
+                return;
+            }
+            let own = room.own_user_id();
+            for (id, reply) in notify::thread_replies(&room, &replies, own, started_ms).await {
+                if notified.first_time(&id) {
+                    events.send(BackendEvent::Notify(reply));
+                }
+            }
+        });
+    }
+
+    /// Tells the UI what notifies the user where a room does not say.
+    async fn send_notify_defaults(&self) {
+        let defaults = notify::defaults(&self.notify_settings).await;
+        self.ctx.events.send(AccountEvent::NotifyDefaults(defaults));
     }
 
     /// Tells the UI the account's own picture.

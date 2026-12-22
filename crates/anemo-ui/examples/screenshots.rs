@@ -692,6 +692,14 @@ fn main() -> anyhow::Result<()> {
                 view.update(cx, |view, cx| view.demo_settings(window, cx));
                 chat.update(cx, |chat, cx| {
                     chat.demo_event(Protocol::Matrix, anemo_ui::demo::devices(), cx);
+                    let defaults = anemo_core::NotifyDefaults {
+                        direct: Some(anemo_core::NotifyLevel::All),
+                        groups: Some(anemo_core::NotifyLevel::Mentions),
+                        keywords: vec!["anemone".into(), "release".into()],
+                    };
+                    let defaults =
+                        BackendEvent::Account(anemo_core::AccountEvent::NotifyDefaults(defaults));
+                    chat.demo_event(Protocol::Matrix, defaults, cx);
                     let status = EncryptionStatus {
                         device: DeviceTrust::Verified,
                         recovery: RecoveryStatus::Enabled,

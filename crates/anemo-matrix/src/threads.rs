@@ -1,21 +1,25 @@
 //! Room thread directory and unread counts. The SDK maintains receipts
 //! separately for each thread, even when no timeline is open.
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
 
 use anemo_core::{Conversation, ConversationId, EventSink};
 use anemo_core::{TimelineEvent, rt::JoinHandle};
 use futures_util::{
-    StreamExt as _,
+    FutureExt as _, StreamExt as _,
     stream::{self, BoxStream, SelectAll},
 };
 use matrix_sdk::{
     Client, Room,
     ruma::{OwnedEventId, OwnedRoomId, RoomId},
 };
+use matrix_sdk_ui::timeline::Timeline;
 use matrix_sdk_ui::timeline::thread_list_service::{ThreadListPaginationState, ThreadListService};
 use tokio::sync::mpsc;
 
 use crate::convert;
+use crate::error::SdkResult as _;
 
 pub struct List {
     pub conversation: ConversationId,
@@ -70,6 +74,61 @@ impl List {
     pub fn more(&self) {
         let _ = self.pages.try_send(());
     }
+}
+
+/// How long after a change in a thread the SDK has had the user follow it,
+/// if it does.
+const FOLLOW_DELAY: Duration = Duration::from_secs(2);
+
+/// Tells the UI whether the user follows the thread `root` starts. The SDK
+/// has them follow one they wrote in or were mentioned in, without saying
+/// so: whether they do is read again when `timeline`, the thread's, changes.
+/// Says nothing where the server does not keep that.
+pub fn watch_followed(
+    room: Room,
+    timeline: Arc<Timeline>,
+    root: OwnedEventId,
+    events: EventSink,
+) -> JoinHandle<()> {
+    anemo_core::rt::spawn(async move {
+        match room.client().enabled_thread_subscriptions().await {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(e) => return log::warn!("thread subscriptions: {e}"),
+        }
+        let (_, mut changes) = timeline.subscribe().await;
+        loop {
+            match room.load_or_fetch_thread_subscription(&root).await {
+                Ok(subscription) => {
+                    let sent = events.send(TimelineEvent::ThreadFollowed {
+                        conversation: ConversationId(room.room_id().to_string()),
+                        root: root.to_string(),
+                        followed: subscription.is_some(),
+                    });
+                    if !sent {
+                        break;
+                    }
+                }
+                Err(e) => log::warn!("subscription to {root}: {e}"),
+            }
+            if changes.next().await.is_none() {
+                break;
+            }
+            anemo_core::rt::time::sleep(FOLLOW_DELAY).await;
+            while changes.next().now_or_never().flatten().is_some() {}
+        }
+    })
+}
+
+/// Has the replies in a thread notify the user, or no longer.
+pub async fn set_followed(room: &Room, root: &str, follow: bool) -> anyhow::Result<()> {
+    let root = OwnedEventId::try_from(root)?;
+    if follow {
+        room.subscribe_thread(root, None).await.into_anyhow()?;
+    } else {
+        room.unsubscribe_thread(root).await.into_anyhow()?;
+    }
+    Ok(())
 }
 
 type Key = (OwnedRoomId, OwnedEventId);

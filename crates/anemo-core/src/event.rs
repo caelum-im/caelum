@@ -96,6 +96,13 @@ pub enum TimelineEvent {
         root: String,
         messages: Vec<Message>,
     },
+    /// Whether the user follows the open thread, whose replies then notify
+    /// them. Never sent where the server knows no such thing.
+    ThreadFollowed {
+        conversation: ConversationId,
+        root: String,
+        followed: bool,
+    },
     /// The open thread's timeline holds all of it.
     ThreadExhausted {
         conversation: ConversationId,
@@ -284,6 +291,9 @@ pub enum AccountEvent {
     /// Whether read receipts are private (`m.read.private`): others do not
     /// see how far the user read.
     PrivateReceipts(bool),
+    /// What notifies the user where a conversation does not say. Never
+    /// sent for accounts whose defaults cannot be changed.
+    NotifyDefaults(NotifyDefaults),
     /// The public key the account's push app server signs pushes with
     /// (VAPID, base64url), for the platform to give its push distributor,
     /// or `None` if it signs none. Only XMPP accounts have one: Matrix push
