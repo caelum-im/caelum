@@ -16,6 +16,7 @@ use anemo_core::{Message, MessageKind, MessageState, Reaction, ReplyPreview};
 use tokio_xmpp::jid::BareJid;
 
 use crate::parse::{Action, Parsed, ReplyRef};
+use crate::sharing::Remote;
 
 #[derive(Default)]
 pub struct Timelines {
@@ -44,7 +45,7 @@ struct Record {
     occupant_id: Option<String>,
     reply: Option<ReplyRef>,
     /// Where the attachment can be downloaded.
-    media_url: Option<String>,
+    media: Option<Remote>,
     /// When the correction now shown was sent.
     corrected_at: i64,
     /// Each sender's reactions and when they set them, in the order the
@@ -156,19 +157,19 @@ impl Timelines {
     }
 
     /// Where a message's attachment can be downloaded.
-    pub fn media_url(&self, conversation: &BareJid, id: &str) -> Option<String> {
-        self.record(conversation, id)?.media_url.clone()
+    pub fn media(&self, conversation: &BareJid, id: &str) -> Option<Remote> {
+        self.record(conversation, id)?.media.clone()
     }
 
     /// Records where an own upload can be downloaded once it is sent.
-    pub fn set_media_url(&mut self, conversation: &BareJid, id: &str, url: String) {
+    pub fn set_media(&mut self, conversation: &BareJid, id: &str, media: Remote) {
         if let Some(record) = self
             .conversations
             .get_mut(conversation)
             .and_then(|c| c.records.get_mut(id))
             && record.message.kind != MessageKind::Redacted
         {
-            record.media_url = Some(url);
+            record.media = Some(media);
         }
     }
 
@@ -287,7 +288,7 @@ impl Conversation {
             record.archive_id = record.archive_id.take().or(parsed.archive_id);
             record.occupant_id = record.occupant_id.take().or(parsed.occupant_id);
             if record.message.kind != MessageKind::Redacted {
-                record.media_url = record.media_url.take().or(parsed.media_url);
+                record.media = record.media.take().or(parsed.media);
             }
             if matches!(
                 record.message.state,
@@ -322,7 +323,7 @@ impl Conversation {
                 archive_id: parsed.archive_id,
                 occupant_id: parsed.occupant_id,
                 reply: parsed.reply,
-                media_url: parsed.media_url,
+                media: parsed.media,
                 corrected_at: i64::MIN,
                 reactions: Vec::new(),
             },
@@ -386,7 +387,7 @@ impl Conversation {
                 record.message.formatted = None;
                 record.message.edited = false;
                 record.message.attachment = None;
-                record.media_url = None;
+                record.media = None;
                 record.reply = None;
                 record.reactions.clear();
             }
@@ -408,7 +409,7 @@ impl Conversation {
                 record.message.formatted = None;
                 record.message.edited = false;
                 record.message.attachment = None;
-                record.media_url = None;
+                record.media = None;
                 record.reply = None;
                 record.reactions.clear();
             }
@@ -686,7 +687,7 @@ mod tests {
             name: "test.jpg".into(),
             ..Default::default()
         });
-        photo.media_url = Some("https://example.org/test.jpg".into());
+        photo.media = Some(Remote::link("https://example.org/test.jpg"));
         t.apply(photo, ME);
         let out = t.apply(
             parsed(
@@ -702,9 +703,9 @@ mod tests {
         );
         assert_eq!(out[0].kind, MessageKind::Redacted);
         assert_eq!(out[0].attachment, None);
-        assert_eq!(t.media_url(&room(), "m1"), None);
-        t.set_media_url(&room(), "m1", "https://example.org/late.jpg".into());
-        assert_eq!(t.media_url(&room(), "m1"), None);
+        assert_eq!(t.media(&room(), "m1"), None);
+        t.set_media(&room(), "m1", Remote::link("https://example.org/late.jpg"));
+        assert_eq!(t.media(&room(), "m1"), None);
     }
 
     #[test]

@@ -33,6 +33,7 @@ mod presence;
 mod preview;
 mod push;
 mod search;
+mod sharing;
 mod spoiler;
 mod timeline;
 mod websocket;
@@ -64,6 +65,7 @@ use tokio_xmpp::parsers::disco::{
     DiscoInfoQuery, DiscoInfoResult, DiscoItemsQuery, DiscoItemsResult, Identity,
 };
 use tokio_xmpp::parsers::displayed_markers::{Displayed, Markable};
+use tokio_xmpp::parsers::hashes::Algo;
 use tokio_xmpp::parsers::http_upload::{SlotRequest, SlotResult};
 use tokio_xmpp::parsers::iq::Iq;
 use tokio_xmpp::parsers::mam;
@@ -87,6 +89,7 @@ use crate::omemo::{Incoming, OmemoSession, QueuedSend};
 use crate::parse::{
     Action, Envelope, NS_FALLBACK, NS_REPLY, NS_RETRACT, ParseContext, Parsed, ReplyRef,
 };
+use crate::sharing::{Remote, Share};
 use crate::spoiler::{Text, Written};
 use crate::timeline::Timelines;
 
@@ -168,7 +171,9 @@ struct PendingUpload {
     /// The id of its local echo, which the sent message keeps.
     id: String,
     file: LocalFile,
-    /// Encrypt the file and share it in an OMEMO message (XEP-0454).
+    duration_ms: Option<u64>,
+    /// Encrypt the file and share it in an OMEMO message (XEP-0454,
+    /// XEP-0448).
     encrypt: bool,
 }
 
@@ -176,17 +181,18 @@ struct PendingUpload {
 enum MediaSource {
     /// An own upload, still on disk.
     Local(PathBuf),
-    Url(String),
+    Remote(Remote),
 }
+
+/// How long a voice message is, in milliseconds, and its waveform.
+type Recording = (u64, Vec<u16>);
 
 /// Results of work the session spawned.
 enum Internal {
     Uploaded {
         conversation: BareJid,
         id: String,
-        url: String,
-        /// The key of an encrypted upload, for its `aesgcm://` link.
-        fragment: Option<String>,
+        share: Share,
     },
     UploadFailed {
         conversation: BareJid,
@@ -231,6 +237,8 @@ struct Session {
     upload_probes: HashSet<String>,
     /// The server has not yet said what services it offers.
     awaiting_items: bool,
+    /// Files to send once the server's upload service is known.
+    waiting_files: Vec<(BareJid, PathBuf, Option<Recording>)>,
     /// Uploads waiting for a slot, by IQ id.
     slots: HashMap<String, PendingUpload>,
     /// The local file of each own upload, by message id, so it shows
@@ -351,6 +359,7 @@ impl Session {
             upload: None,
             upload_probes: HashSet::new(),
             awaiting_items: false,
+            waiting_files: Vec::new(),
             slots: HashMap::new(),
             uploads: HashMap::new(),
             internal_tx,
@@ -1496,6 +1505,11 @@ impl Session {
         if !self.discovering() {
             self.create_waiting_rooms().await?;
             self.push_services_found().await;
+            for (to, path, voice) in std::mem::take(&mut self.waiting_files) {
+                if let Err(e) = self.send_file(to, path, voice).await {
+                    self.ctx.events.error(format!("{e:#}"));
+                }
+            }
         }
         Ok(())
     }
@@ -1566,24 +1580,41 @@ impl Session {
                 .collect();
             let result = async {
                 let path = upload.file.path.clone();
-                let body =
-                    anemo_core::rt::spawn_blocking(move || anemo_core::fs::read(path)).await?;
-                if upload.encrypt {
-                    let (body, fragment) = anemo_omemo::payload::seal_file(&body);
-                    media::upload(&http, &slot.put.url, &headers, body, ENCRYPTED_MIME).await?;
-                    anyhow::Ok(Some(fragment))
-                } else {
-                    media::upload(&http, &slot.put.url, &headers, body, &upload.file.mime).await?;
-                    Ok(None)
-                }
+                let encrypt = upload.encrypt;
+                let (body, size, hash, key) = anemo_core::rt::spawn_blocking(move || {
+                    let body = anemo_core::fs::read(path)?;
+                    let size = body.len() as u64;
+                    let hash = sharing::hash(&body, &Algo::Sha_256);
+                    std::io::Result::Ok(if encrypt {
+                        let (sealed, key) = anemo_omemo::payload::seal_file(&body);
+                        (sealed, size, hash, Some(key))
+                    } else {
+                        (body, size, hash, None)
+                    })
+                })
+                .await?;
+                let mime = match key {
+                    Some(_) => ENCRYPTED_MIME,
+                    None => &upload.file.mime,
+                };
+                media::upload(&http, &slot.put.url, &headers, body, mime).await?;
+                anyhow::Ok(Share {
+                    name: upload.file.name.clone(),
+                    mime: upload.file.mime.clone(),
+                    size,
+                    hash,
+                    dimensions: upload.file.dimensions,
+                    duration_ms: upload.duration_ms,
+                    url: slot.get.url,
+                    key,
+                })
             }
             .await;
             let _ = done.send(match result {
-                Ok(fragment) => Internal::Uploaded {
+                Ok(share) => Internal::Uploaded {
                     conversation: upload.conversation,
                     id: upload.id,
-                    url: slot.get.url,
-                    fragment,
+                    share,
                 },
                 Err(e) => Internal::UploadFailed {
                     conversation: upload.conversation,
@@ -1600,10 +1631,11 @@ impl Session {
             Internal::Uploaded {
                 conversation,
                 id,
-                url,
-                fragment: Some(fragment),
+                share: share @ Share { key: Some(_), .. },
             } => {
-                let link = match media::encrypted_link(&url, &fragment) {
+                let fragment = share.key.as_ref().map(|key| key.fragment());
+                let fragment = fragment.unwrap_or_default();
+                let link = match media::encrypted_link(&share.url, &fragment) {
                     Ok(link) => link,
                     Err(e) => {
                         self.upload_failed(&conversation, &id, &format!("{e:#}"));
@@ -1614,8 +1646,9 @@ impl Session {
                 stanza.payloads.push(ChatState::Active.into());
                 stanza.payloads.push(receipts::Request.into());
                 stanza.payloads.push(Markable.into());
+                stanza.payloads.extend(share.elements());
                 self.timelines
-                    .set_media_url(&conversation, &id, link.clone());
+                    .set_media(&conversation, &id, Remote::link(link.clone()));
                 self.queue_encrypted(QueuedSend {
                     to: conversation,
                     id,
@@ -1628,9 +1661,9 @@ impl Session {
             Internal::Uploaded {
                 conversation,
                 id,
-                url,
-                fragment: None,
+                share,
             } => {
+                let url = share.url.clone();
                 let group = self.rooms.contains_key(&conversation);
                 let mut stanza = self.stanza_with_id(&conversation, &id);
                 stanza.bodies.insert(Lang(String::new()), url.clone());
@@ -1641,12 +1674,14 @@ impl Session {
                     }
                     .into(),
                 );
+                stanza.payloads.extend(share.elements());
                 stanza.payloads.push(ChatState::Active.into());
                 if !group {
                     stanza.payloads.push(receipts::Request.into());
                     stanza.payloads.push(Markable.into());
                 }
-                self.timelines.set_media_url(&conversation, &id, url);
+                self.timelines
+                    .set_media(&conversation, &id, Remote::link(url));
                 let state = match self.send(stanza.into()).await {
                     Ok(()) => {
                         self.pending.insert(id.clone(), conversation.clone());
@@ -1693,9 +1728,13 @@ impl Session {
         &mut self,
         to: BareJid,
         path: PathBuf,
-        voice: Option<(u64, Vec<u16>)>,
+        voice: Option<Recording>,
     ) -> Result<()> {
         self.require_encryption_state()?;
+        if self.upload.is_none() && self.discovering() {
+            self.waiting_files.push((to, path, voice));
+            return Ok(());
+        }
         let file = LocalFile::read(&path)?;
         let service = self
             .upload
@@ -1774,6 +1813,7 @@ impl Session {
                 conversation: to,
                 id,
                 file,
+                duration_ms,
                 encrypt,
             },
         );
@@ -1791,7 +1831,7 @@ impl Session {
         thumbnail: bool,
     ) -> Result<()> {
         let source = self.media_source(&conversation, &message_id)?;
-        if thumbnail && let MediaSource::Url(_) = source {
+        if thumbnail && let MediaSource::Remote(_) = source {
             let jid = BareJid::new(&conversation.0)?;
             let trusted = self.rooms.contains_key(&jid)
                 || self.roster.contains_key(&jid) && self.subscriptions.contains_key(&jid);
@@ -1817,8 +1857,8 @@ impl Session {
                         .await
                         .map_err(Into::into)
                 }
-                MediaSource::Url(url) => {
-                    media::download(&http, &url, thumbnail.then_some(PREVIEW_LIMIT)).await
+                MediaSource::Remote(remote) => {
+                    media::download(&http, &remote, thumbnail.then_some(PREVIEW_LIMIT)).await
                 }
             };
             // XMPP files have no thumbnails: a preview is the whole file.
@@ -1848,8 +1888,8 @@ impl Session {
                         })
                         .await?;
                     }
-                    MediaSource::Url(url) => {
-                        let bytes = media::download(&http, &url, None).await?;
+                    MediaSource::Remote(remote) => {
+                        let bytes = media::download(&http, &remote, None).await?;
                         anemo_core::media::save_attachment(&path, move |file| {
                             std::io::Write::write_all(file, &bytes)
                         })
@@ -1898,9 +1938,9 @@ impl Session {
             };
             return self.send_text(to, body, None, &[]).await;
         };
-        let url = match self.media_source(&from, &message_id)? {
+        let remote = match self.media_source(&from, &message_id)? {
             MediaSource::Local(path) => return self.send_file(to, path, None).await,
-            MediaSource::Url(url) => url,
+            MediaSource::Remote(remote) => remote,
         };
         // Kept with the account, as the copy's own upload is shown from it.
         let name = std::path::Path::new(&attachment.name)
@@ -1920,7 +1960,7 @@ impl Session {
         let events = self.ctx.events.clone();
         anemo_core::rt::spawn(async move {
             let downloaded = async {
-                let bytes = media::download(&http, &url, None).await?;
+                let bytes = media::download(&http, &remote, None).await?;
                 let path = dir.join(&name);
                 anemo_core::fs::create_dir_all(&dir)?;
                 anemo_core::fs::write(&path, bytes)?;
@@ -1944,8 +1984,8 @@ impl Session {
         }
         let jid = BareJid::new(&conversation.0)?;
         self.timelines
-            .media_url(&jid, message_id)
-            .map(MediaSource::Url)
+            .media(&jid, message_id)
+            .map(MediaSource::Remote)
             .ok_or_else(|| anyhow!("that message has no attachment"))
     }
 
@@ -2638,6 +2678,8 @@ fn disco_info(node: Option<String>) -> DiscoInfoResult {
             NS_RETRACT,
             NS_REACTIONS,
             NS_REPLY,
+            sharing::NS_SHARING,
+            sharing::NS_ENCRYPTED,
             spoiler::NS_SPOILER,
             mention::NS_MENTIONS,
             mention::NS_MENTIONS_CHANNEL,

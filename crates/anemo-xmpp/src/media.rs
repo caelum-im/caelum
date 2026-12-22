@@ -1,9 +1,13 @@
 //! HTTP for shared files: downloading the links of Out of Band Data
 //! (XEP-0066) messages and uploading to HTTP File Upload (XEP-0363) slots.
 //! Files shared in encrypted chats are encrypted before upload and shared
-//! as `aesgcm://` links whose fragment holds the key (XEP-0454).
+//! as `aesgcm://` links whose fragment holds the key (XEP-0454), and with
+//! what is known about them (see `sharing`).
 
+use anemo_omemo::payload::{FileKey, open_file};
 use anyhow::{Result, anyhow, bail};
+
+use crate::sharing::{self, Remote};
 
 /// The HTTP client for one account.
 #[cfg(not(target_family = "wasm"))]
@@ -64,18 +68,52 @@ impl Chunks {
     }
 }
 
-/// Downloads a shared file, decrypting an `aesgcm://` one. With a
-/// `limit`, larger files fail early.
-pub async fn download(client: &reqwest::Client, url: &str, limit: Option<u64>) -> Result<Vec<u8>> {
-    if let Some(rest) = url.strip_prefix("aesgcm://") {
+/// Downloads a shared file, decrypts an encrypted one, and checks that it
+/// is the one shared, where that can be told. With a `limit`, larger files
+/// fail early.
+pub async fn download(
+    client: &reqwest::Client,
+    remote: &Remote,
+    limit: Option<u64>,
+) -> Result<Vec<u8>> {
+    if remote.size.zip(limit).is_some_and(|(size, max)| size > max) {
+        bail!("the file is too large to preview");
+    }
+    let data = if let Some(rest) = remote.url.strip_prefix("aesgcm://") {
         let (location, fragment) = rest
             .split_once('#')
             .ok_or_else(|| anyhow!("the encrypted file's link has no key"))?;
+        let key = FileKey::from_fragment(fragment)
+            .map_err(|_| anyhow!("the encrypted file's link has no key"))?;
         let data = fetch(client, &format!("https://{location}"), limit).await?;
-        return anemo_omemo::payload::open_file(&data, fragment)
-            .map_err(|_| anyhow!("the file could not be decrypted"));
+        decrypt(&data, &key, None)?
+    } else {
+        let data = fetch(client, &remote.url, limit).await?;
+        match &remote.key {
+            Some(key) => decrypt(&data, key, remote.size)?,
+            None => data,
+        }
+    };
+    check(&data, remote)?;
+    Ok(data)
+}
+
+/// Decrypts a file and cuts what its sender added to hide its size.
+fn decrypt(data: &[u8], key: &FileKey, size: Option<u64>) -> Result<Vec<u8>> {
+    let mut file = open_file(data, key).map_err(|_| anyhow!("the file could not be decrypted"))?;
+    if let Some(size) = size.and_then(|size| usize::try_from(size).ok()) {
+        file.truncate(size);
     }
-    fetch(client, url, limit).await
+    Ok(file)
+}
+
+fn check(data: &[u8], remote: &Remote) -> Result<()> {
+    if let Some(expected) = &remote.hash
+        && sharing::hash(data, &expected.algo).is_some_and(|hash| hash != *expected)
+    {
+        bail!("the file is not the one that was shared");
+    }
+    Ok(())
 }
 
 /// The `aesgcm://` link for an encrypted upload at `get_url`.
@@ -145,5 +183,19 @@ mod tests {
             "aesgcm://up.example.org/a/b%20c.png#00ff"
         );
         assert!(encrypted_link("http://up.example.org/a", "00").is_err());
+    }
+
+    #[test]
+    fn a_file_is_checked_and_loses_its_padding() {
+        let algo = tokio_xmpp::parsers::hashes::Algo::Sha_256;
+        let remote = Remote {
+            hash: sharing::hash(b"contents", &algo),
+            ..Remote::link("https://up.example.org/a")
+        };
+        assert!(check(b"contents", &remote).is_ok());
+        assert!(check(b"other contents", &remote).is_err());
+        let (data, key) = anemo_omemo::payload::seal_file(b"contents\0\0\0");
+        assert_eq!(decrypt(&data, &key, Some(8)).unwrap(), b"contents");
+        assert_eq!(decrypt(&data, &key, Some(100)).unwrap().len(), 11);
     }
 }

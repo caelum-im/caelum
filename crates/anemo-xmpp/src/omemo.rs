@@ -47,15 +47,16 @@ const SERVER_NAMESPACES: [&str; 4] = [
 ];
 /// Elements about a message's content that OMEMO 2 encrypts with it:
 /// corrections (XEP-0308), replies (XEP-0461) and their fallback marker
-/// (XEP-0428), what hides the text (XEP-0382) and whom it mentions
-/// (XEP-0513, XEP-0372).
-const CONTENT_NAMESPACES: [&str; 6] = [
+/// (XEP-0428), what hides the text (XEP-0382), whom it mentions
+/// (XEP-0513, XEP-0372) and the file it shares (XEP-0447).
+const CONTENT_NAMESPACES: [&str; 7] = [
     "urn:xmpp:message-correct:0",
     "urn:xmpp:reply:0",
     "urn:xmpp:fallback:0",
     crate::spoiler::NS_SPOILER,
     crate::mention::NS_MARKUP,
     crate::mention::NS_REFERENCE,
+    crate::sharing::NS_SHARING,
 ];
 /// How long an encrypted message waits for device lists and bundles.
 const KEY_WAIT: Duration = Duration::from_secs(15);
@@ -371,6 +372,9 @@ fn show_plaintext(
     plaintext: String,
     sender: Option<&BareJid>,
 ) -> Incoming {
+    // A file in the clear is not from inside: anyone on the way could have
+    // put it there.
+    message.payloads.retain(|p| !crate::sharing::is_sharing(p));
     match version {
         Version::Legacy => {
             message.bodies.clear();
@@ -802,7 +806,10 @@ impl Session {
             // Legacy recipients learn that the text is hidden, but the
             // server does not learn from the hint what it is about, nor
             // whom it mentions: they find their nickname in the text.
-            stanza.payloads.retain(|p| !crate::mention::is_mention(p));
+            // Nor does it get a file's key, which they find in the link.
+            stanza
+                .payloads
+                .retain(|p| !crate::mention::is_mention(p) && !crate::sharing::is_sharing(p));
             for payload in &mut stanza.payloads {
                 if payload.is("spoiler", crate::spoiler::NS_SPOILER) {
                     *payload = crate::spoiler::element("");

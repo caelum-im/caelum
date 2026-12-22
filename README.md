@@ -164,14 +164,16 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
   - Reactions (XEP-0444), replies (XEP-0461), corrections (XEP-0308) and
     retractions (XEP-0424), from a message's actions.
   - Shared images in the timeline, and sending files through HTTP File
-    Upload (XEP-0363).
+    Upload (XEP-0363), with their name, size and hash (XEP-0447), which
+    received files are checked against.
   - OMEMO end-to-end encryption in one-to-one chats and private group
     chats (members-only rooms that show members' addresses): OMEMO 2
     with devices that speak it, and legacy OMEMO, as Conversations, Dino,
     Gajim and Monal use it, with the others. Both share one identity, so a
     fingerprint verified once holds for both. It turns on by
     itself once a contact, or a room member, has OMEMO devices, and never
-    falls back to sending unencrypted. Files are encrypted too (XEP-0454).
+    falls back to sending unencrypted. Files are encrypted too (XEP-0448,
+    XEP-0454).
     The lock in a chat's header shows fingerprints to verify, and turns
     encryption off or on for that chat.
   - Message Carbons, so messages sent from other clients show up too.

@@ -1,0 +1,373 @@
+//! Files shared with what there is to know about them (Stateless File
+//! Sharing, XEP-0447), and with their key in encrypted chats (XEP-0448).
+//!
+//! Anemo sends such an element along with the link that older clients
+//! read, both for the same upload.
+
+use anemo_core::{Attachment, AttachmentKind};
+use anemo_omemo::payload::{FileCipher, FileKey};
+use base64::Engine as _;
+use base64::prelude::BASE64_STANDARD;
+use tokio_xmpp::minidom::Element;
+use tokio_xmpp::minidom::rxml::xml_ncname;
+use tokio_xmpp::parsers::caps::hash_caps;
+use tokio_xmpp::parsers::hashes::{Algo, Hash};
+use tokio_xmpp::parsers::ns;
+
+use crate::parse::{NS_FALLBACK, cut_fallback};
+
+pub const NS_SHARING: &str = "urn:xmpp:sfs:0";
+pub const NS_ENCRYPTED: &str = "urn:xmpp:esfs:0";
+const NS_METADATA: &str = "urn:xmpp:file:metadata:0";
+const NS_URL_DATA: &str = "http://jabber.org/protocol/url-data";
+
+const CIPHERS: [(&str, FileCipher); 3] = [
+    (
+        "urn:xmpp:ciphers:aes-128-gcm-nopadding:0",
+        FileCipher::Aes128Gcm,
+    ),
+    (
+        "urn:xmpp:ciphers:aes-256-gcm-nopadding:0",
+        FileCipher::Aes256Gcm,
+    ),
+    (
+        "urn:xmpp:ciphers:aes-256-cbc-pkcs7:0",
+        FileCipher::Aes256Cbc,
+    ),
+];
+
+/// Where a shared file can be downloaded, and how to tell it is the one
+/// that was shared.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Remote {
+    /// An `https://`, `http://` or `aesgcm://` address.
+    pub url: String,
+    /// Decrypts it. (An `aesgcm://` address holds its own.)
+    pub key: Option<FileKey>,
+    /// Of the file itself, decrypted.
+    pub hash: Option<Hash>,
+    pub size: Option<u64>,
+}
+
+impl Remote {
+    /// A file of which only the link is known.
+    pub fn link(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            key: None,
+            hash: None,
+            size: None,
+        }
+    }
+}
+
+/// The hash of a file, `None` for algorithms Anemo does not know or trust.
+pub fn hash(data: &[u8], algo: &Algo) -> Option<Hash> {
+    if *algo == Algo::Sha_1 {
+        return None;
+    }
+    // Hashes any data, whatever its name.
+    hash_caps(data, algo.clone()).ok()
+}
+
+/// A file of the user's, uploaded.
+#[derive(Debug)]
+pub struct Share {
+    pub name: String,
+    pub mime: String,
+    pub size: u64,
+    pub hash: Option<Hash>,
+    pub dimensions: Option<(u32, u32)>,
+    pub duration_ms: Option<u64>,
+    pub url: String,
+    pub key: Option<FileKey>,
+}
+
+fn text(name: &str, ns: &str, text: impl ToString) -> Element {
+    Element::builder(name, ns).append(text.to_string()).build()
+}
+
+impl Share {
+    /// The elements that share it: the file, and that the message's body is
+    /// only for clients that do not know them.
+    pub fn elements(&self) -> [Element; 2] {
+        let meta = |name: &str, value: &dyn ToString| text(name, NS_METADATA, value.to_string());
+        let mut file = Element::builder("file", NS_METADATA)
+            .append(meta("media-type", &self.mime))
+            .append(meta("name", &self.name))
+            .append(meta("size", &self.size));
+        if let Some(hash) = &self.hash {
+            file = file.append(Element::from(hash.clone()));
+        }
+        if let Some((width, height)) = self.dimensions {
+            file = file
+                .append(meta("width", &width))
+                .append(meta("height", &height));
+        }
+        if let Some(length) = self.duration_ms {
+            file = file.append(meta("length", &length));
+        }
+        let url = Element::builder("url-data", NS_URL_DATA)
+            .attr(xml_ncname!("target").into(), self.url.as_str())
+            .build();
+        let source = match &self.key {
+            None => url,
+            Some(key) => Element::builder("encrypted", NS_ENCRYPTED)
+                .attr(xml_ncname!("cipher").into(), cipher_name(key.cipher))
+                .append(text("key", NS_ENCRYPTED, BASE64_STANDARD.encode(&*key.key)))
+                .append(text("iv", NS_ENCRYPTED, BASE64_STANDARD.encode(&key.iv)))
+                .append(Element::builder("sources", NS_SHARING).append(url).build())
+                .build(),
+        };
+        let disposition = match AttachmentKind::from_mime(&self.mime) {
+            AttachmentKind::File => "attachment",
+            _ => "inline",
+        };
+        let sharing = Element::builder("file-sharing", NS_SHARING)
+            .attr(xml_ncname!("disposition").into(), disposition)
+            .append(file.build())
+            .append(
+                Element::builder("sources", NS_SHARING)
+                    .append(source)
+                    .build(),
+            )
+            .build();
+        let fallback = Element::builder("fallback", NS_FALLBACK)
+            .attr(xml_ncname!("for").into(), NS_SHARING)
+            .append(Element::builder("body", NS_FALLBACK).build())
+            .build();
+        [sharing, fallback]
+    }
+}
+
+fn cipher_name(cipher: FileCipher) -> &'static str {
+    CIPHERS
+        .iter()
+        .find(|(_, c)| *c == cipher)
+        .map_or("", |(name, _)| name)
+}
+
+/// Whether an element shares a file, or says that the body stands in for
+/// one. In an encrypted message these hold the file's key.
+pub fn is_sharing(element: &Element) -> bool {
+    element.is("file-sharing", NS_SHARING) || is_fallback(element)
+}
+
+fn is_fallback(element: &Element) -> bool {
+    element.is("fallback", NS_FALLBACK) && element.attr("for") == Some(NS_SHARING)
+}
+
+/// The file a message shares, where it is, and what else its body says.
+pub fn received(payloads: &[Element], body: &str) -> Option<(String, Remote, Attachment)> {
+    let sharing = payloads.iter().find(|p| p.is("file-sharing", NS_SHARING))?;
+    let file = sharing.get_child("file", NS_METADATA)?;
+    let meta = |name: &str| {
+        file.get_child(name, NS_METADATA)
+            .map(|e| e.text().trim().to_owned())
+            .filter(|text| !text.is_empty())
+    };
+    let size = meta("size").and_then(|s| s.parse().ok());
+    // The first hash Anemo can check.
+    let hash = file
+        .children()
+        .filter_map(|c| Hash::try_from(c.clone()).ok())
+        .find(|h| self::hash(&[], &h.algo).is_some());
+    let sources = sharing.get_child("sources", NS_SHARING)?;
+    let (url, key) = sources
+        .children()
+        .find_map(|source| usable(source, hash.is_some()))?;
+
+    let name = meta("name")
+        .map(|name| safe_name(&name))
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| crate::parse::name_in_url(&url));
+    let mime = meta("media-type").or_else(|| anemo_core::media::guess_mime(&name));
+    let number = |name: &str| meta(name).and_then(|n| n.parse::<u32>().ok());
+    let attachment = Attachment {
+        kind: mime
+            .as_deref()
+            .map_or(AttachmentKind::File, AttachmentKind::from_mime),
+        name,
+        mime,
+        size,
+        dimensions: number("width")
+            .zip(number("height"))
+            .filter(|(w, h)| *w > 0 && *h > 0),
+        duration_ms: meta("length").and_then(|l| l.parse().ok()),
+        ..Default::default()
+    };
+    let rest = besides(payloads, body, &url);
+    let remote = Remote {
+        url,
+        key,
+        hash,
+        size,
+    };
+    Some((rest, remote, attachment))
+}
+
+/// The address and key a source gives, if Anemo can use it and tell that
+/// what it gets there is the file: from its hash, or else from where or how
+/// it is kept.
+fn usable(source: &Element, hashed: bool) -> Option<(String, Option<FileKey>)> {
+    let address = |source: &Element, secure: bool| {
+        let url = source
+            .is("url-data", NS_URL_DATA)
+            .then(|| source.attr("target"))??
+            .trim();
+        (url.starts_with("https://") || !secure && url.starts_with("http://"))
+            .then(|| url.to_owned())
+    };
+    if !source.is("encrypted", NS_ENCRYPTED) {
+        return Some((address(source, !hashed)?, None));
+    }
+    let (_, cipher) = *CIPHERS
+        .iter()
+        .find(|(name, _)| source.attr("cipher") == Some(*name))?;
+    if cipher == FileCipher::Aes256Cbc && !hashed {
+        return None;
+    }
+    let bytes = |name: &str| {
+        let text = source.get_child(name, NS_ENCRYPTED)?.text();
+        BASE64_STANDARD
+            .decode(text.split_whitespace().collect::<String>())
+            .ok()
+    };
+    let key = FileKey::new(cipher, bytes("key")?, bytes("iv")?);
+    let url = source
+        .get_child("sources", NS_SHARING)?
+        .children()
+        .find_map(|source| address(source, false))?;
+    Some((url, Some(key)))
+}
+
+/// The body without what stands in for the file.
+fn besides(payloads: &[Element], body: &str, url: &str) -> String {
+    let ranges: Vec<(usize, usize)> = payloads
+        .iter()
+        .filter(|p| is_fallback(p))
+        .flat_map(|p| p.children().filter(|c| c.name() == "body"))
+        .map(|range| {
+            let at = |name: &str| range.attr(name).and_then(|n| n.parse().ok());
+            (at("start").unwrap_or(0), at("end").unwrap_or(usize::MAX))
+        })
+        .collect();
+    let rest = cut_fallback(body, &ranges).0;
+    let lone = rest.trim();
+    let link = lone == url
+        || lone.starts_with("aesgcm://") && !lone.contains(char::is_whitespace)
+        || payloads
+            .iter()
+            .filter(|p| p.is("x", ns::OOB))
+            .filter_map(|p| p.get_child("url", ns::OOB))
+            .any(|oob| oob.text().trim() == lone);
+    if link { String::new() } else { rest }
+}
+
+/// A file name that names no other folder.
+fn safe_name(name: &str) -> String {
+    let name: String = name
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    match name.trim() {
+        "." | ".." => String::new(),
+        name => name.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn share(key: Option<FileKey>) -> Share {
+        Share {
+            name: "summit.jpg".into(),
+            mime: "image/jpeg".into(),
+            size: 7,
+            hash: hash(b"picture", &Algo::Sha_256),
+            dimensions: Some((4, 3)),
+            duration_ms: None,
+            url: "https://up.example.org/a/x.jpg".into(),
+            key,
+        }
+    }
+
+    #[test]
+    fn a_shared_file_comes_with_what_is_known_about_it() {
+        let share = share(None);
+        let (rest, remote, attachment) = received(&share.elements(), &share.url).unwrap();
+        assert_eq!(rest, "");
+        assert_eq!(remote.url, share.url);
+        assert_eq!((remote.hash, remote.size), (share.hash, Some(7)));
+        assert_eq!(attachment.name, "summit.jpg");
+        assert_eq!(attachment.kind, AttachmentKind::Image);
+        assert_eq!(attachment.dimensions, Some((4, 3)));
+    }
+
+    #[test]
+    fn an_encrypted_file_comes_with_its_key() {
+        let (_, key) = anemo_omemo::payload::seal_file(b"picture");
+        let elements = share(Some(key.clone())).elements();
+        assert!(elements.iter().all(is_sharing));
+        let link = format!("aesgcm://up.example.org/a/x.jpg#{}", key.fragment());
+        // The body is for older clients, also where nothing says so.
+        for payloads in [&elements[..], &elements[..1]] {
+            let (rest, remote, _) = received(payloads, &link).unwrap();
+            assert_eq!(rest, "");
+            assert_eq!(remote.key.as_ref(), Some(&key));
+        }
+    }
+
+    /// A share with these sources, and with the hash of its file or not.
+    fn from(sources: &str, hashed: bool, body: &str) -> Option<(String, Remote, Attachment)> {
+        let hash = match hashed {
+            true => String::from(&Element::from(hash(b"x", &Algo::Sha_256).unwrap())),
+            false => "<hash xmlns='urn:xmpp:hashes:2' algo='sha-1'>AAAA</hash>".to_owned(),
+        };
+        let sharing = format!(
+            "<file-sharing xmlns='{NS_SHARING}'><file xmlns='{NS_METADATA}'>\
+             <name>../../etc/x.ogg</name><length>1500</length>{hash}</file>\
+             <sources>{sources}</sources></file-sharing>"
+        );
+        received(&[sharing.parse().unwrap()], body)
+    }
+
+    #[test]
+    fn only_sources_that_can_be_trusted_are_used() {
+        let url = |url: &str| format!("<url-data xmlns='{NS_URL_DATA}' target='{url}'/>");
+        let http = url("http://example.org/x");
+        assert!(from(&http, false, "").is_none());
+        assert!(from(&http, true, "").is_some());
+        let both = format!("{}{http}{}", url("ftp://x"), url("https://example.org/y"));
+        let (_, remote, attachment) = from(&both, false, "").unwrap();
+        assert_eq!(remote.url, "https://example.org/y");
+        assert_eq!(attachment.name, ".._.._etc_x.ogg");
+        assert_eq!(attachment.kind, AttachmentKind::Audio);
+        assert_eq!(attachment.duration_ms, Some(1500));
+
+        let encrypted = |cipher: &str| {
+            format!(
+                "<encrypted xmlns='{NS_ENCRYPTED}' cipher='{cipher}'><key>AAAA</key>\
+                 <iv>AAAA</iv><sources xmlns='{NS_SHARING}'>{http}</sources></encrypted>"
+            )
+        };
+        let [_, (gcm, _), (cbc, _)] = CIPHERS;
+        assert!(from(&encrypted(gcm), false, "").is_some());
+        assert!(from(&encrypted(cbc), false, "").is_none(), "unchecked");
+        assert!(from(&encrypted(cbc), true, "").is_some());
+        assert!(from(&encrypted("rot13"), true, "").is_none());
+    }
+
+    #[test]
+    fn other_text_stays_with_the_file() {
+        let source = format!("<url-data xmlns='{NS_URL_DATA}' target='https://example.org/x'/>");
+        let rest = |body: &str| from(&source, false, body).unwrap().0;
+        assert_eq!(rest("Look at this"), "Look at this");
+        assert_eq!(rest("https://example.org/x"), "");
+    }
+}

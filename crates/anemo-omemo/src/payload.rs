@@ -1,6 +1,6 @@
 //! Symmetric encryption of what the ratchet protects: message bodies
 //! (AES-128-GCM, legacy OMEMO), OMEMO 2 payloads (AES-256-CBC with
-//! HMAC-SHA-256) and shared files (AES-256-GCM, XEP-0454).
+//! HMAC-SHA-256) and shared files (XEP-0454, XEP-0448).
 
 use aes_gcm::aead::array::Array;
 use aes_gcm::aead::consts::{U12, U16};
@@ -128,48 +128,121 @@ pub fn open_2(key_material: &[u8], payload: &[u8]) -> Result<Vec<u8>, Error> {
         .map_err(|_| Error::Payload)
 }
 
-/// Encrypts a file for upload (XEP-0454). Returns the data to upload and
-/// the URL fragment that carries the IV and key.
-pub fn seal_file(plaintext: &[u8]) -> (Vec<u8>, String) {
+/// How a shared file is encrypted (XEP-0448 §4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileCipher {
+    Aes128Gcm,
+    Aes256Gcm,
+    /// With PKCS#7 padding. Nothing in it tells whether the data was
+    /// changed: the file's hash has to.
+    Aes256Cbc,
+}
+
+/// What decrypts a shared file.
+#[derive(Clone, PartialEq, Eq)]
+pub struct FileKey {
+    pub cipher: FileCipher,
+    pub key: Zeroizing<Vec<u8>>,
+    pub iv: Vec<u8>,
+}
+
+impl std::fmt::Debug for FileKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileKey")
+            .field("cipher", &self.cipher)
+            .finish_non_exhaustive()
+    }
+}
+
+impl FileKey {
+    pub fn new(cipher: FileCipher, key: Vec<u8>, iv: Vec<u8>) -> Self {
+        Self {
+            cipher,
+            key: Zeroizing::new(key),
+            iv,
+        }
+    }
+
+    /// The fragment of an `aesgcm://` link (XEP-0454): the IV and the key
+    /// in hex.
+    pub fn fragment(&self) -> String {
+        self.iv
+            .iter()
+            .chain(self.key.iter())
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    /// Reads such a fragment, whose IV has 12 or 16 bytes and whose key 32.
+    pub fn from_fragment(fragment: &str) -> Result<Self, Error> {
+        if !fragment.is_ascii() || !fragment.len().is_multiple_of(2) {
+            return Err(Error::Payload);
+        }
+        let bytes: Zeroizing<Vec<u8>> = Zeroizing::new(
+            (0..fragment.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&fragment[i..i + 2], 16))
+                .collect::<Result<_, _>>()
+                .map_err(|_| Error::Payload)?,
+        );
+        let (iv, key) = match bytes.len() {
+            44 | 48 => bytes.split_at(bytes.len() - 32),
+            _ => return Err(Error::Payload),
+        };
+        Ok(Self {
+            cipher: FileCipher::Aes256Gcm,
+            key: Zeroizing::new(key.to_vec()),
+            iv: iv.to_vec(),
+        })
+    }
+}
+
+/// Encrypts a file for upload with AES-256-GCM, its tag at the end, as both
+/// XEP-0454 and XEP-0448 have it. Returns the data to upload.
+pub fn seal_file(plaintext: &[u8]) -> (Vec<u8>, FileKey) {
     let key: Zeroizing<[u8; 32]> = Zeroizing::new(random_array());
     let iv: [u8; 12] = random_array();
     let data = AesGcm::<Aes256, U12>::new(&Array::from(*key))
         .encrypt(&Array::from(iv), plaintext)
         .expect("in-memory encryption does not fail");
-    let fragment = iv
-        .iter()
-        .chain(key.iter())
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    (data, fragment)
+    let key = FileKey {
+        cipher: FileCipher::Aes256Gcm,
+        key: Zeroizing::new(key.to_vec()),
+        iv: iv.to_vec(),
+    };
+    (data, key)
 }
 
-/// Decrypts a downloaded file shared with an `aesgcm://` link (XEP-0454).
-/// The fragment is the IV (12 or 16 bytes) and the 32-byte key in hex.
-pub fn open_file(data: &[u8], fragment: &str) -> Result<Vec<u8>, Error> {
-    if !fragment.is_ascii() || !fragment.len().is_multiple_of(2) {
-        return Err(Error::Payload);
+/// Decrypts a downloaded file.
+pub fn open_file(data: &[u8], key: &FileKey) -> Result<Vec<u8>, Error> {
+    use cbc::cipher::block_padding::Pkcs7;
+    use cbc::cipher::{BlockModeDecrypt as _, KeyIvInit as _};
+    /// AES-GCM with either length of IV in use.
+    macro_rules! gcm {
+        ($aes:ty) => {{
+            let aes_key = Array::try_from(&key.key[..]).map_err(|_| Error::Payload)?;
+            match key.iv.len() {
+                12 => AesGcm::<$aes, U12>::new(&aes_key).decrypt(
+                    &Array::<u8, U12>::try_from(&key.iv[..]).expect("12 bytes"),
+                    data,
+                ),
+                16 => AesGcm::<$aes, U16>::new(&aes_key).decrypt(
+                    &Array::<u8, U16>::try_from(&key.iv[..]).expect("16 bytes"),
+                    data,
+                ),
+                _ => return Err(Error::Payload),
+            }
+            .map_err(|_| Error::Payload)
+        }};
     }
-    let bytes: Zeroizing<Vec<u8>> = Zeroizing::new(
-        (0..fragment.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&fragment[i..i + 2], 16))
-            .collect::<Result<_, _>>()
-            .map_err(|_| Error::Payload)?,
-    );
-    let (iv, key) = match bytes.len() {
-        44 | 48 => bytes.split_at(bytes.len() - 32),
-        _ => return Err(Error::Payload),
-    };
-    let key: [u8; 32] = key.try_into().expect("32 bytes");
-    let result = if iv.len() == 12 {
-        AesGcm::<Aes256, U12>::new(&Array::from(key))
-            .decrypt(&Array::<u8, U12>::try_from(iv).expect("12 bytes"), data)
-    } else {
-        AesGcm::<Aes256, U16>::new(&Array::from(key))
-            .decrypt(&Array::<u8, U16>::try_from(iv).expect("16 bytes"), data)
-    };
-    result.map_err(|_| Error::Payload)
+    match key.cipher {
+        FileCipher::Aes128Gcm => gcm!(Aes128),
+        FileCipher::Aes256Gcm => gcm!(Aes256),
+        FileCipher::Aes256Cbc => cbc::Decryptor::<Aes256>::new_from_slices(&key.key, &key.iv)
+            .map_err(|_| Error::Payload)?
+            .decrypt_padded_vec::<Pkcs7>(data)
+            .map_err(|_| Error::Payload),
+    }
 }
 
 /// Encrypts the state files with a key the platform's secret store keeps.
@@ -238,10 +311,43 @@ mod tests {
 
     #[test]
     fn files_round_trip() {
-        let (data, fragment) = seal_file(b"file contents");
+        let (data, key) = seal_file(b"file contents");
+        let fragment = key.fragment();
         assert_eq!(fragment.len(), 88);
-        assert_eq!(open_file(&data, &fragment).unwrap(), b"file contents");
-        assert!(open_file(&data, &fragment[2..]).is_err());
-        assert!(open_file(&data, "zz").is_err());
+        assert_eq!(FileKey::from_fragment(&fragment).unwrap(), key);
+        assert_eq!(open_file(&data, &key).unwrap(), b"file contents");
+        assert!(FileKey::from_fragment(&fragment[2..]).is_err());
+        assert!(FileKey::from_fragment("zz").is_err());
+        let other = seal_file(b"").1;
+        assert!(open_file(&data, &other).is_err());
+        assert!(!format!("{key:?}").contains(&fragment[24..32]));
+    }
+
+    #[test]
+    fn files_from_other_ciphers_open() {
+        use cbc::cipher::block_padding::Pkcs7;
+        use cbc::cipher::{BlockModeEncrypt as _, KeyIvInit as _};
+        let data = cbc::Encryptor::<Aes256>::new(&[1; 32].into(), &[2; 16].into())
+            .encrypt_padded_vec::<Pkcs7>(b"file contents");
+        let key = |cipher, key: &[u8], iv: &[u8]| FileKey {
+            cipher,
+            key: Zeroizing::new(key.to_vec()),
+            iv: iv.to_vec(),
+        };
+        let cbc = key(FileCipher::Aes256Cbc, &[1; 32], &[2; 16]);
+        assert_eq!(open_file(&data, &cbc).unwrap(), b"file contents");
+        let data = AesGcm::<Aes128, U12>::new(&Array::from([1; 16]))
+            .encrypt(&Array::from([2; 12]), &b"file contents"[..])
+            .unwrap();
+        let gcm = key(FileCipher::Aes128Gcm, &[1; 16], &[2; 12]);
+        assert_eq!(open_file(&data, &gcm).unwrap(), b"file contents");
+        // Keys and IVs of the wrong length are refused, not a panic.
+        for bad in [
+            key(FileCipher::Aes128Gcm, &[1; 32], &[2; 12]),
+            key(FileCipher::Aes256Gcm, &[1; 32], &[2; 8]),
+            key(FileCipher::Aes256Cbc, &[1; 32], &[2; 12]),
+        ] {
+            assert!(open_file(&data, &bad).is_err());
+        }
     }
 }

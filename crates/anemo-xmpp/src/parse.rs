@@ -29,6 +29,7 @@ use tokio_xmpp::parsers::reactions::Reactions;
 use tokio_xmpp::parsers::receipts;
 use tokio_xmpp::parsers::stanza_id::{OriginId, StanzaId};
 
+use crate::sharing::{self, Remote};
 use crate::spoiler::Text;
 
 /// How a message reached us.
@@ -139,8 +140,8 @@ pub struct Parsed {
     /// (XEP-0421). Only to be trusted where the room says it sets it.
     pub occupant_id: Option<String>,
     pub reply: Option<ReplyRef>,
-    /// Where the attachment can be downloaded (XEP-0066).
-    pub media_url: Option<String>,
+    /// Where the attachment can be downloaded.
+    pub media: Option<Remote>,
     /// Whom it says it mentions; empty when it does not say.
     pub mentions: Vec<crate::mention::Target>,
 }
@@ -158,7 +159,7 @@ impl Parsed {
             archive_id: None,
             occupant_id: None,
             reply: None,
-            media_url: None,
+            media: None,
             mentions: Vec::new(),
         }
     }
@@ -228,13 +229,20 @@ pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
         }
         _ => (body, None),
     };
-    // A file shared by URL (XEP-0066), as HTTP File Upload senders do: the
-    // body repeats the URL for clients that cannot show the file.
-    let (body, media) = match media(&message.payloads, &body) {
-        Some((url, attachment)) if action == Action::New => {
-            (String::new(), Some((url, attachment)))
-        }
-        _ => (body, None),
+    // A file, described (XEP-0447) or shared by URL alone (XEP-0066), as
+    // HTTP File Upload senders do: the body repeats the URL for clients
+    // that cannot show the file.
+    let shared = (action == Action::New)
+        .then(|| {
+            sharing::received(&message.payloads, &body).or_else(|| {
+                let (url, attachment) = media(&message.payloads, &body)?;
+                Some((String::new(), Remote::link(url), attachment))
+            })
+        })
+        .flatten();
+    let (body, media, attachment) = match shared {
+        Some((body, remote, attachment)) => (body, Some(remote), Some(attachment)),
+        None => (body, None, None),
     };
     // An action, "/me waves" (XEP-0245), shows as one. A correction keeps
     // the command, for the message it changes to tell.
@@ -376,7 +384,7 @@ pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
         archive_id,
         occupant_id,
         reply,
-        media_url: media.as_ref().map(|(url, _)| url.clone()),
+        media,
         mentions,
         message: Message {
             id,
@@ -392,7 +400,7 @@ pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
             edited: false,
             reactions: Vec::new(),
             reply_to: None,
-            attachment: media.map(|(_, attachment)| attachment),
+            attachment,
             thread: None,
             sender_avatar: None,
             poll: None,
@@ -428,21 +436,14 @@ fn media(payloads: &[Element], body: &str) -> Option<(String, Attachment)> {
         }
         url
     };
-    let url = url.as_str();
-    let path = url.split(['?', '#']).next().unwrap_or(url);
-    let name = path
-        .rsplit('/')
-        .next()
-        .filter(|n| !n.is_empty())
-        .map(percent_decode)
-        .unwrap_or_else(|| "file".to_owned());
+    let name = name_in_url(&url);
     let mime = anemo_core::media::guess_mime(&name);
     let kind = mime
         .as_deref()
         .map(AttachmentKind::from_mime)
         .unwrap_or(AttachmentKind::File);
     Some((
-        url.to_owned(),
+        url,
         Attachment {
             kind,
             name,
@@ -450,6 +451,16 @@ fn media(payloads: &[Element], body: &str) -> Option<(String, Attachment)> {
             ..Default::default()
         },
     ))
+}
+
+/// The file name a URL ends with.
+pub fn name_in_url(url: &str) -> String {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    path.rsplit('/')
+        .next()
+        .filter(|n| !n.is_empty())
+        .map(percent_decode)
+        .unwrap_or_else(|| "file".to_owned())
 }
 
 /// Decodes `%XX` escapes in a URL path segment, keeping invalid ones.
@@ -1037,7 +1048,7 @@ mod tests {
         assert_eq!(attachment.name, "My Cat.jpg");
         assert_eq!(parsed.message.body, "");
         assert_eq!(
-            parsed.media_url.as_deref(),
+            parsed.media.as_ref().map(|m| m.url.as_str()),
             Some("https://upload.example.org/abc/My%20Cat.jpg")
         );
         // A link with other text is just a link.
@@ -1060,7 +1071,7 @@ mod tests {
         assert_eq!(attachment.name, "photo.png");
         assert_eq!(attachment.kind, AttachmentKind::Image);
         assert_eq!(
-            encrypted.media_url.as_deref(),
+            encrypted.media.as_ref().map(|m| m.url.as_str()),
             Some("aesgcm://upload.example.org/x/photo.png#00112233")
         );
     }

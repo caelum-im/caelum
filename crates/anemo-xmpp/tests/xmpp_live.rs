@@ -764,6 +764,7 @@ async fn forwarding_messages() {
                     .is_some_and(|a| a.name.ends_with(".txt"))
         })
         .await;
+    assert!(shared.body.is_empty(), "{shared:?}");
 
     for message in [&text, &shared] {
         alice.send(MessageCommand::Forward {
@@ -1005,8 +1006,8 @@ async fn omemo_between_anemo_users() {
     })
     .await;
 
-    // Files are encrypted before upload and shared as aesgcm:// links,
-    // under a random name that keeps only the extension.
+    // Files are encrypted before upload, under a random name. Bob learns
+    // the real one, inside the encrypted message.
     let file = alice.dir.path().join("notes.txt");
     let contents = b"OMEMO media sharing works\n".repeat(100);
     std::fs::write(&file, &contents).unwrap();
@@ -1017,13 +1018,13 @@ async fn omemo_between_anemo_users() {
     });
     let shared = bob
         .message("the shared file", &alice_jid, |m| {
-            !m.own
-                && m.attachment
-                    .as_ref()
-                    .is_some_and(|a| a.name.ends_with(".txt"))
+            !m.own && m.attachment.is_some()
         })
         .await;
     assert!(shared.encrypted);
+    let attachment = shared.attachment.as_ref().unwrap();
+    assert_eq!(attachment.name, "notes.txt");
+    assert_eq!(attachment.size, Some(contents.len() as u64));
     bob.send(MediaCommand::FetchMedia {
         conversation: conversation(&alice_jid),
         message_id: shared.id.clone(),
