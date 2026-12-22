@@ -5,6 +5,10 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
 <meta name="color-scheme" content="light dark">
 <title>Anemo</title>
+<!-- The Matrix push gateway for messages that come while Anemo is closed:
+     the anemo-push server's HTTPS address. Without one, Matrix accounts
+     have no push. XMPP accounts find their app server themselves. -->
+<meta name="anemo-push-gateway" content="https://push.anemo.im">
 <link rel="icon" type="image/svg+xml" href="favicon.svg">
 <style>
   @font-face {
@@ -94,6 +98,13 @@
 
   // Deletes what Anemo keeps here, before anything of it is open.
   async function reset() {
+    // Accounts that are gone need no push.
+    const workers = await navigator.serviceWorker?.getRegistrations() ?? [];
+    const ours = new URL('push/', location.href).href;
+    await Promise.all(workers.filter((w) => w.scope.startsWith(ours)).map(async (worker) => {
+      await (await worker.pushManager?.getSubscription())?.unsubscribe();
+      await worker.unregister();
+    }));
     const databases = (await indexedDB.databases()).map((d) => d.name)
       .filter((name) => name.startsWith('anemo-') || name.startsWith('/anemo/'));
     await Promise.all(databases.map((name) => new Promise((resolve, reject) => {

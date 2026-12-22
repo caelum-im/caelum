@@ -504,6 +504,7 @@ dependencies = [
  "anemo-core",
  "anemo-ui",
  "async-channel",
+ "base64 0.22.1",
  "console_error_panic_hook",
  "futures-util",
  "gpui",

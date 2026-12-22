@@ -2,8 +2,9 @@
 //!
 //! Browsers let a page ask to notify only while the user does something on
 //! it, so permission is asked at the first click or key press. Clicking a
-//! notification brings the tab forward and opens its conversation; the
-//! browser offers no Reply or Mark as read buttons outside a service worker.
+//! notification brings the tab forward and opens its conversation. An
+//! account's service worker shows them where it has one (push.rs), as on
+//! phones the page itself may not.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -13,7 +14,10 @@ use anemo_ui::{NotificationAction, NotificationResponse, Notifier};
 use wasm_bindgen::JsCast as _;
 use wasm_bindgen::prelude::*;
 
+use crate::push::{self, WebPush};
+
 pub struct WebNotifier {
+    push: Option<WebPush>,
     shown: RefCell<HashMap<String, Shown>>,
     actions: async_channel::Sender<NotificationResponse>,
 }
@@ -25,15 +29,24 @@ struct Shown {
 }
 
 impl WebNotifier {
-    /// The notifier, and what the user does with its notifications.
-    pub fn start() -> (Self, async_channel::Receiver<NotificationResponse>) {
-        ask_permission_on_first_gesture();
-        let (actions, rx) = async_channel::unbounded();
-        let notifier = Self {
+    /// The notifier, which tells `actions` what the user does with its
+    /// notifications.
+    pub fn start(
+        push: Option<WebPush>,
+        actions: async_channel::Sender<NotificationResponse>,
+    ) -> Self {
+        ask_permission_on_first_gesture(push.clone());
+        Self {
+            push,
             shown: RefCell::default(),
             actions,
-        };
-        (notifier, rx)
+        }
+    }
+
+    /// The service worker that shows the notifications under `tag`.
+    fn worker(&self, tag: &str) -> Option<web_sys::ServiceWorkerRegistration> {
+        let (account, _) = tag.split_once('\n')?;
+        self.push.as_ref()?.registration(account)
     }
 }
 
@@ -42,8 +55,8 @@ fn granted() -> bool {
 }
 
 /// Asks for permission to notify when the user first clicks or types on
-/// the page, if the browser has not been told yet.
-fn ask_permission_on_first_gesture() {
+/// the page, if the browser has not been told yet. `push` waits for it.
+fn ask_permission_on_first_gesture(push: Option<WebPush>) {
     if !notifications_supported()
         || web_sys::Notification::permission() != web_sys::NotificationPermission::Default
     {
@@ -58,7 +71,15 @@ fn ask_permission_on_first_gesture() {
             return;
         }
         match web_sys::Notification::request_permission() {
-            Ok(promise) => drop(wasm_bindgen_futures::JsFuture::from(promise)),
+            Ok(promise) => {
+                let push = push.clone();
+                wasm_bindgen_futures::spawn_local(async move {
+                    let answered = wasm_bindgen_futures::JsFuture::from(promise).await;
+                    if let (Ok(_), Some(push)) = (answered, push) {
+                        push.permission_changed();
+                    }
+                });
+            }
             Err(e) => log::warn!("cannot ask to notify: {e:?}"),
         }
     });
@@ -84,6 +105,19 @@ impl Notifier for WebNotifier {
         let options = web_sys::NotificationOptions::new();
         options.set_body(&notification.body());
         options.set_tag(tag);
+        if let Some(worker) = self.worker(tag) {
+            match worker.show_notification_with_options(&notification.title, &options) {
+                Ok(shown) => wasm_bindgen_futures::spawn_local(async move {
+                    if let Err(e) = wasm_bindgen_futures::JsFuture::from(shown).await {
+                        log::warn!("cannot notify: {e:?}");
+                    }
+                    // This says more than that a message waits.
+                    push::close(worker, None).await;
+                }),
+                Err(e) => log::warn!("cannot notify: {e:?}"),
+            }
+            return;
+        }
         let shown = match web_sys::Notification::new_with_options(&notification.title, &options) {
             Ok(shown) => shown,
             Err(e) => {
@@ -118,6 +152,9 @@ impl Notifier for WebNotifier {
         if let Some(shown) = self.shown.borrow_mut().remove(tag) {
             shown.notification.set_onclick(None);
             shown.notification.close();
+        }
+        if let Some(worker) = self.worker(tag) {
+            wasm_bindgen_futures::spawn_local(push::close(worker, Some(tag.to_owned())));
         }
     }
 }

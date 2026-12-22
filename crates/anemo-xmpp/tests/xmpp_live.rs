@@ -2465,6 +2465,7 @@ async fn push_wakes_for_messages_that_wait() {
             p256dh: "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4".into(),
             auth: "BTBZMqHH6r4Tts7J_aSIgg".into(),
         }),
+        gateway: None,
     };
     alice.send(BackendCommand::SetPush(Some(endpoint.clone())));
     assert_eq!(
@@ -2570,6 +2571,7 @@ async fn sessions_left_to_the_server_push_for_group_chats() {
             p256dh: "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4".into(),
             auth: "BTBZMqHH6r4Tts7J_aSIgg".into(),
         }),
+        gateway: None,
     };
     alice.send(BackendCommand::SetPush(Some(endpoint.clone())));
     app_server.registered().await;

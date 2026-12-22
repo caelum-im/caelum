@@ -3,6 +3,9 @@
 //! device's UnifiedPush endpoint; the push then wakes the app, which fetches
 //! the event it names and notifies it. Pushes carry only the event's ID
 //! (`event_id_only`), so no message content passes through the gateway.
+//!
+//! In the browser the gateway is anemo-push, which encrypts and signs each
+//! push as browsers want them (Web Push).
 
 use crate::error::SdkResult as _;
 use std::collections::VecDeque;
@@ -11,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anemo_core::BackendEvent;
-use anemo_core::EventSink;
+use anemo_core::{EventSink, PushEndpoint, PushKeys};
 use anyhow::{Context as _, Result};
 use matrix_sdk::Client;
 use matrix_sdk::ruma::api::client::push::{PusherIds, PusherInit, PusherKind};
@@ -22,15 +25,20 @@ use serde::Deserialize;
 
 use crate::notify;
 
-/// The app ID of the pushers Anemo sets, its Android application ID.
-const APP_ID: &str = "im.anemo.app";
+/// The app ID of the pushers Anemo sets: its Android application ID, or
+/// the web app's.
+const APP_ID: &str = if cfg!(target_family = "wasm") {
+    "im.anemo.web"
+} else {
+    "im.anemo.app"
+};
 /// Where a Matrix push gateway listens, on the push server's own host when
 /// it has one.
 const GATEWAY_PATH: &str = "/_matrix/push/v1/notify";
 /// UnifiedPush's public Matrix gateway, for push servers without their own.
 const DEFAULT_GATEWAY: &str = "https://matrix.gateway.unifiedpush.org/_matrix/push/v1/notify";
-/// A file in the account's directory naming the endpoint of the pusher set
-/// last, to remove it once the endpoint changes.
+/// A file in the account's directory naming the pushkey of the pusher set
+/// last, to remove it once that changes.
 const PUSHKEY_FILE: &str = "pushkey";
 /// How often to look again for an event a push named that this device
 /// cannot read yet, as the sync may still be bringing its room or its key.
@@ -42,19 +50,25 @@ const FETCH_RETRY: Duration = Duration::from_secs(2);
 pub async fn set_pusher(
     client: &Client,
     account_dir: &Path,
-    endpoint: Option<String>,
+    endpoint: Option<PushEndpoint>,
 ) -> Result<()> {
     let file = account_dir.join(PUSHKEY_FILE);
     let previous = anemo_core::fs::read_to_string(&file)
         .ok()
         .filter(|p| !p.is_empty());
-    if let Some(endpoint) = &endpoint {
-        let gateway = gateway(client, endpoint).await;
-        log::info!("pushing through the gateway {gateway}");
-        let mut data = HttpPusherData::new(gateway);
+    let mut pushkey = None;
+    if let Some(endpoint) = endpoint {
+        let (key, mut data) = match (endpoint.gateway, endpoint.keys) {
+            (Some(gateway), Some(keys)) => web_push(gateway, endpoint.url, keys),
+            _ => {
+                let gateway = gateway(client, &endpoint.url).await;
+                (endpoint.url, HttpPusherData::new(gateway))
+            }
+        };
+        log::info!("pushing through the gateway {}", data.url);
         data.format = Some(PushFormat::EventIdOnly);
         let pusher = PusherInit {
-            ids: PusherIds::new(endpoint.clone(), APP_ID.to_owned()),
+            ids: PusherIds::new(key.clone(), APP_ID.to_owned()),
             kind: PusherKind::Http(data),
             app_display_name: "Anemo".to_owned(),
             device_display_name: crate::DEVICE_NAME.to_owned(),
@@ -68,20 +82,30 @@ pub async fn set_pusher(
             .await
             .into_anyhow()
             .context("setting the pusher")?;
-        anemo_core::fs::write(&file, endpoint).context("saving the pusher")?;
+        anemo_core::fs::write(&file, &key).context("saving the pusher")?;
+        pushkey = Some(key);
     }
-    if let Some(previous) = previous.filter(|p| Some(p) != endpoint.as_ref()) {
+    if let Some(previous) = previous.filter(|p| Some(p) != pushkey.as_ref()) {
         client
             .pusher()
             .delete(PusherIds::new(previous, APP_ID.to_owned()))
             .await
             .into_anyhow()
             .context("removing the earlier pusher")?;
-        if endpoint.is_none() {
+        if pushkey.is_none() {
             let _ = anemo_core::fs::remove_file(&file);
         }
     }
     Ok(())
+}
+
+/// The pushkey and data of a pusher for a browser: all a gateway needs to
+/// send it Web Push messages, laid out as in Sygnal.
+fn web_push(gateway: String, endpoint: String, keys: PushKeys) -> (String, HttpPusherData) {
+    let mut data = HttpPusherData::new(gateway);
+    data.data.insert("endpoint".into(), endpoint.into());
+    data.data.insert("auth".into(), keys.auth.into());
+    (keys.p256dh, data)
 }
 
 /// The Matrix gateway for an endpoint: the push server's own, if it says it

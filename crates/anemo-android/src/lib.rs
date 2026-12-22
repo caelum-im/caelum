@@ -582,7 +582,11 @@ mod android {
                     (Some(p256dh), Some(auth)) => Some(PushKeys { p256dh, auth }),
                     _ => None,
                 };
-                Some(PushEndpoint { url, keys })
+                Some(PushEndpoint {
+                    url,
+                    keys,
+                    gateway: None,
+                })
             }
         };
         Ok((account.try_to_string(env)?, endpoint))

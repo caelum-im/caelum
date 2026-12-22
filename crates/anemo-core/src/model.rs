@@ -360,13 +360,17 @@ pub struct NotifyDefaults {
     pub keywords: Vec<String>,
 }
 
-/// Where pushes for an account go: a UnifiedPush endpoint.
+/// Where pushes for an account go: a UnifiedPush endpoint, or a browser's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PushEndpoint {
     pub url: String,
     /// The Web Push keys to encrypt pushes for the endpoint (RFC 8291),
     /// when the distributor gave them.
     pub keys: Option<PushKeys>,
+    /// The Matrix push gateway that sends pushes to a browser, which takes
+    /// them only encrypted and signed. Without it, one for UnifiedPush is
+    /// looked for.
+    pub gateway: Option<String>,
 }
 
 /// A UnifiedPush receiver's Web Push keys, base64url as UnifiedPush gives

@@ -7,11 +7,14 @@
 //! too: Matrix keeps its stores in IndexedDB, and XMPP connects over
 //! WebSocket or BOSH. What the UI needs from the platform (picking, saving
 //! and opening files, notifications) goes through the browser's own APIs.
+//! `sw.js` is its service worker, for the messages that come while no tab is
+//! open.
 #![cfg(target_family = "wasm")]
 
 mod files;
 mod logging;
 mod notifications;
+mod push;
 mod video;
 
 use std::rc::Rc;
@@ -131,10 +134,16 @@ async fn load_fonts() -> Result<Vec<std::borrow::Cow<'static, [u8]>>, JsValue> {
 }
 
 fn hooks(root: &std::path::Path) -> anemo_ui::PlatformHooks {
-    let (notifier, actions) = notifications::WebNotifier::start();
+    let (act, actions) = async_channel::unbounded();
+    if let Some(tag) = push::opened_with() {
+        let _ = act.try_send((tag, anemo_ui::NotificationAction::Open));
+    }
+    let (web_push, push_hooks) = push::WebPush::start(act.clone()).unzip();
+    let notifier = notifications::WebNotifier::start(web_push, act);
     anemo_ui::PlatformHooks {
         notifier: Some(Rc::new(notifier)),
         notification_actions: Some(actions),
+        push: push_hooks,
         pick_file: Some(files::picker(root.join("media").join("uploads"))),
         save_download: Some(files::downloader()),
         open_file: Some(files::opener()),

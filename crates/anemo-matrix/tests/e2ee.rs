@@ -3985,6 +3985,69 @@ async fn expect_pusher(client: &Client, endpoint: Option<&str>) -> Option<serde_
     .expect("the pusher")
 }
 
+/// A browser's pusher names its gateway and carries the keys to encrypt
+/// pushes with, which the homeserver hands to the gateway each time.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ANEMO_TEST_HOMESERVER"]
+async fn a_browsers_pusher_carries_its_keys() {
+    let hs = homeserver();
+    let (alice, bob) = (unique("alice"), unique("bob"));
+    for user in [&alice, &bob] {
+        register(&hs, user).await;
+    }
+    let (gateway, mut pushes) = push_gateway().await;
+    let alice_anemo = Anemo::sign_in(&hs, &alice);
+    let alice_other = Client::builder().homeserver_url(&hs).build().await.unwrap();
+    alice_other
+        .matrix_auth()
+        .login_username(&alice, PASSWORD)
+        .await
+        .unwrap();
+    let endpoint = |name: &str| PushEndpoint {
+        url: format!("https://push.example.org/{name}"),
+        keys: Some(anemo_core::PushKeys {
+            p256dh: format!("public-{name}"),
+            auth: format!("auth-{name}"),
+        }),
+        gateway: Some(format!("{gateway}/_matrix/push/v1/notify")),
+    };
+    let set = |endpoint| {
+        let command = BackendCommand::SetPush(endpoint);
+        alice_anemo.handle.send(command);
+    };
+    set(Some(endpoint("one")));
+    expect_pusher(&alice_other, Some("public-one")).await;
+    // Subscribed anew, the earlier pusher goes.
+    set(Some(endpoint("two")));
+    let pusher = expect_pusher(&alice_other, Some("public-two")).await;
+    let data = &pusher.unwrap()["data"];
+    assert_eq!(data["endpoint"], "https://push.example.org/two");
+    assert_eq!(data["auth"], "auth-two");
+    assert_eq!(data["format"], "event_id_only");
+
+    // The gateway gets them with each push.
+    let bob_anemo = Anemo::sign_in(&hs, &bob);
+    bob_anemo.handle.send(RoomCommand::CreateRoom {
+        name: "Browsers".into(),
+        private: true,
+        invite: vec![alice_other.user_id().unwrap().to_string()],
+        space: None,
+    });
+    let push = tokio::time::timeout(STEP, pushes.recv())
+        .await
+        .expect("a push for the invitation")
+        .unwrap();
+    let device = &push["notification"]["devices"][0];
+    assert_eq!(device["pushkey"], "public-two", "{push}");
+    assert_eq!(device["data"]["endpoint"], data["endpoint"], "{push}");
+    assert_eq!(device["data"]["auth"], data["auth"], "{push}");
+
+    set(None);
+    expect_pusher(&alice_other, None).await;
+    alice_anemo.stop().await;
+    bob_anemo.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs ANEMO_TEST_HOMESERVER"]
 async fn pushes_name_what_notified_while_away() {
@@ -4004,6 +4067,7 @@ async fn pushes_name_what_notified_while_away() {
         .send(BackendCommand::SetPush(Some(PushEndpoint {
             url: endpoint.clone(),
             keys: None,
+            gateway: None,
         })));
     // Another of Alice's devices lists her pushers.
     let alice_other = Client::builder().homeserver_url(&hs).build().await.unwrap();

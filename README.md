@@ -245,6 +245,12 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     it takes pushes for the account from that app server only. Group chats
     push too: closing Anemo leaves the session
     on the server, still in its rooms, and the next run resumes it.
+- Push notifications in the browser, for messages that come while no Anemo
+  tab is open, through the browser's own push service (Web Push). A
+  service worker shows them. It cannot read the messages, so it says only
+  that there is a new one; clicking it opens Anemo, on Matrix in the room
+  the message is in. Pushes say no more than those on Android, encrypted.
+  For both Matrix and XMPP accounts they come through `anemo-push`.
 - Sessions persist. Passwords, tokens and store keys go in the OS keyring:
   Secret Service on Linux, Keychain on macOS and Credential Manager on
   Windows. On Android they are
@@ -443,6 +449,15 @@ HTTP upload service; WebSocket needs none. ejabberd sends it for BOSH and
 host-meta, and for uploads with `custom_headers` under `mod_http_upload`
 (as in `crates/anemo-xmpp/tests/ejabberd.yml`).
 
+For push, Anemo registers a service worker (`sw.js`, next to the page) for
+each account, at `push/<account>/`. Serve `sw.js` as JavaScript from the
+page's own origin. Matrix accounts push through the gateway that
+`index.html` names in `<meta name="anemo-push-gateway">`: an `anemo-push`
+server with `ANEMO_PUSH_HTTP` set, reachable over https, by default
+`https://push.anemo.im`. Without that line, Matrix accounts have no push.
+XMPP accounts use the same app server as on Android (see
+[Running](#running)).
+
 ## Running
 
 - Data lives in the platform data directory:
@@ -496,6 +511,9 @@ host-meta, and for uploads with `custom_headers` under `mod_http_upload`
   `mod_unified_push`, renew them daily). While Anemo is closed, it then
   starts the account in the background to tell its server.
 
+- For push in the browser, allow notifications when it asks, at the first
+  click in Anemo. There is no distributor to install.
+
 ## Project layout
 
 ```
@@ -510,7 +528,7 @@ crates/
   anemo-ui/       GPUI views and app state; `--features demo` adds sample data
   anemo-desktop/  the `anemo` binary for Linux, macOS and Windows
   anemo-android/  the Android cdylib (android_main)
-  anemo-web/      the browser build (wasm32-unknown-unknown) and its index.html
+  anemo-web/      the browser build (wasm32-unknown-unknown), its index.html and service worker
 android/            Gradle project that packages the APK
 docs/               compatibility lists and screenshots
 patches/            crates patched for Anemo; each has a README on why, and a
@@ -718,8 +736,13 @@ that expects a refusal there.
   apps; use the Send button to send.
 - **Android debug builds:** wgpu's debug object labels are switched off
   (see `Cargo.toml`), because they crash the emulator's Vulkan driver.
-- **Web:** notifications come only while the tab is open; there is no
-  push. Unless you set a passphrase, passwords, tokens and store keys are
+- **Web:** while no tab is open, notifications say only that there is a
+  message, not from whom or what it says. They come only while the browser
+  runs, which on phones is up to the system. Browsers without service
+  workers or push, and some private windows, notify only while a tab is
+  open. Safari on iPhone and iPad gives push only to web apps on the Home
+  Screen, which Anemo is not set up to be yet. Push has been tried in
+  Firefox only. Unless you set a passphrase, passwords, tokens and store keys are
   kept unencrypted in the site's IndexedDB, where anyone with the browser
   profile can read them. The passphrase does not cover the addresses of
   your accounts and unsent drafts, nor does it keep out scripts running on

@@ -28,8 +28,7 @@ pub enum BackendCommand {
     /// not urgent, such as presence and typing (XMPP Client State
     /// Indication); messages still come at once.
     SetInForeground(bool),
-    /// Have the server wake this device through this UnifiedPush endpoint
-    /// when something notifies, or stop with `None`.
+    /// Have the server wake this device through this push endpoint when something notifies, or stop with `None`.
     SetPush(Option<PushEndpoint>),
     /// A push for this account arrived with this content while the app ran
     /// in the background: notify what it is about.

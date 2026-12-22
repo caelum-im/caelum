@@ -15,6 +15,7 @@ crate-type = ["cdylib", "rlib"]
 anemo-ui.workspace = true
 anemo-core.workspace = true
 async-channel.workspace = true
+base64 = "0.22"
 futures-util.workspace = true
 log.workspace = true
 gpui.workspace = true
@@ -42,14 +43,27 @@ web-sys = { workspace = true, features = [
     "HtmlInputElement",
     "HtmlMediaElement",
     "HtmlVideoElement",
+    "History",
     "ImageData",
+    "Location",
     "MediaError",
     "MediaQueryList",
+    "MessageEvent",
+    "MessagePort",
     "Notification",
     "NotificationOptions",
     "Navigator",
     "NotificationPermission",
+    "PushEncryptionKeyName",
+    "PushManager",
+    "PushSubscription",
+    "PushSubscriptionOptions",
+    "PushSubscriptionOptionsInit",
+    "RegistrationOptions",
     "Response",
+    "ServiceWorker",
+    "ServiceWorkerContainer",
+    "ServiceWorkerRegistration",
     "StorageManager",
     "Url",
     "Window",

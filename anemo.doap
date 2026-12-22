@@ -320,7 +320,7 @@
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0357.html"/>
         <xmpp:status>complete</xmpp:status>
         <xmpp:since>0.1.0</xmpp:since>
-        <xmpp:note xml:lang="en">On Android with a UnifiedPush distributor, through a anemo-push app server; group chats too, as the session stays on the server</xmpp:note>
+        <xmpp:note xml:lang="en">On Android with a UnifiedPush distributor, and in the browser with its own push service, through an anemo-push app server; group chats too, as the session stays on the server</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>

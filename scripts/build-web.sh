@@ -41,7 +41,7 @@ if [[ "$profile" == release ]] && command -v wasm-opt >/dev/null; then
     wasm-opt -O2 --enable-bulk-memory --enable-nontrapping-float-to-int \
         "$out/anemo_web_bg.wasm" -o "$out/anemo_web_bg.wasm"
 fi
-cp crates/anemo-web/index.html "$out/"
+cp crates/anemo-web/index.html crates/anemo-web/sw.js "$out/"
 cp crates/anemo-ui/assets/logo.svg "$out/favicon.svg"
 
 # Serve the same Inter faces as the native builds.
