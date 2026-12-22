@@ -209,8 +209,12 @@ impl AnemoApp {
         let notifications = info
             .section("Notifications".into())
             .child(self.notify_choices(conversation, info.protocol, palette, cx));
-        let organize = (can.organize && !conversation.pending()).then(|| {
-            info.section("Organize".into()).child(self.render_organize(
+        // Contacts are in the roster's groups; rooms are not in it.
+        let grouped = can.groups_rooms || info.details.is_some_and(|d| d.can_remove);
+        let organize = (grouped && !conversation.pending()).then(|| {
+            let title = if can.organize { "Organize" } else { "Groups" };
+            info.section(title.into()).child(self.render_organize(
+                can.organize,
                 conversation,
                 palette,
                 window,

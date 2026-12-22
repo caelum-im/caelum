@@ -29,9 +29,10 @@ impl Session {
             }
             AccountCommand::DeleteAccount { password } => self.delete_account(&password).await?,
             AccountCommand::SetOwnAvatar(path) => self.set_own_avatar(path).await?,
+            AccountCommand::SetDisplayName(name) => self.set_display_name(&name).await?,
+            AccountCommand::SearchUsers(query) => self.search_users(query).await?,
             AccountCommand::SetPresence(own) => self.set_presence(own).await?,
-            command @ (AccountCommand::SetDisplayName(_)
-            | AccountCommand::ListDevices
+            command @ (AccountCommand::ListDevices
             | AccountCommand::RenameDevice { .. }
             | AccountCommand::SignOutDevices { .. }
             | AccountCommand::SetPrivateReceipts(_)
@@ -43,7 +44,6 @@ impl Session {
             | AccountCommand::ConfirmAddress { .. }
             | AccountCommand::CancelAddress
             | AccountCommand::RemoveAddress(_)
-            | AccountCommand::SearchUsers(_)
             | AccountCommand::ListMutualRooms(_)) => {
                 anemo_core::unsupported(Protocol::Xmpp, &command)
             }

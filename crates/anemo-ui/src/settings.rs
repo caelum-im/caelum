@@ -355,12 +355,10 @@ impl SettingsPanel {
 
     fn save_name(&mut self, cx: &mut Context<Self>) {
         let name = self.name.read(cx).value().trim().to_owned();
-        if !name.is_empty() {
-            self.send(
-                BackendCommand::Account(AccountCommand::SetDisplayName(name)),
-                cx,
-            );
-        }
+        self.send(
+            BackendCommand::Account(AccountCommand::SetDisplayName(name)),
+            cx,
+        );
     }
 
     fn add_keyword(&mut self, window: &mut Window, cx: &mut Context<Self>) {

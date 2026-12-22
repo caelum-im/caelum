@@ -1,5 +1,6 @@
 //! Opening, reading and filing conversations.
 
+use anemo_core::ConversationTag;
 use anemo_core::{ConversationCommand, ConversationId, Protocol, TimelineEvent};
 use anyhow::Result;
 use tokio_xmpp::jid::BareJid;
@@ -93,6 +94,14 @@ impl Session {
                 conversation,
                 query,
             } => self.search(BareJid::new(&conversation.0)?, query).await?,
+            ConversationCommand::SetTag {
+                conversation,
+                tag: ConversationTag::User(group),
+                on,
+            } => {
+                self.set_group(&BareJid::new(&conversation.0)?, group, on)
+                    .await?
+            }
             command @ (ConversationCommand::SetMarkedUnread { .. }
             | ConversationCommand::SetTag { .. }) => {
                 anemo_core::unsupported(Protocol::Xmpp, &command)

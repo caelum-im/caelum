@@ -911,6 +911,129 @@ async fn shown_until(who: &Anemo, peer: &str, last: &str) -> BTreeMap<String, Me
     shown
 }
 
+/// People share a name with their contacts, are found in the server's
+/// directory, and are listed in groups.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a test XMPP server; see the module docs"]
+async fn names_groups_and_finding_people() {
+    let server = server();
+    let alice_jid = server.register("alice").await;
+    let bob_jid = server.register("bob").await;
+    let (user, host) = bob_jid.split_once('@').unwrap();
+    // A family name of its own, as earlier runs left people there.
+    let family = user.trim_start_matches("bob").to_owned();
+    server
+        .api(
+            "set_vcard",
+            serde_json::json!({
+                "user": user, "host": host, "name": "FN",
+                "content": format!("{family} Robert"),
+            }),
+        )
+        .await;
+    let mut alice = Anemo::sign_in(&server, &alice_jid);
+    let bob = Anemo::sign_in(&server, &bob_jid);
+    alice.online().await;
+    bob.online().await;
+
+    // The directory is found while signing in.
+    let found = async |query: &str| {
+        for _ in 0..20 {
+            alice.send(AccountCommand::SearchUsers(query.to_owned()));
+            let users = alice
+                .expect("an answer", |e| match e {
+                    BackendEvent::Account(AccountEvent::UserMatches {
+                        query: q, users, ..
+                    }) if q == query => Some(users.clone()),
+                    _ => None,
+                })
+                .await;
+            if !users.is_empty() {
+                return users;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        panic!("nobody found for {query}");
+    };
+    for query in [&format!("{family} robert"), user] {
+        let users = found(query).await;
+        assert_eq!(users.len(), 1, "{users:?}");
+        assert_eq!(users[0].id, bob_jid);
+        assert_eq!(users[0].name, format!("{family} Robert"));
+    }
+
+    // A request comes with the name, next to the address of someone the
+    // user does not know.
+    alice.send(AccountCommand::SetDisplayName("Alice L.".into()));
+    alice
+        .expect("the name", |e| match e {
+            BackendEvent::Account(AccountEvent::OwnName(Some(name))) => {
+                (name == "Alice L.").then_some(())
+            }
+            _ => None,
+        })
+        .await;
+    alice.send(AccountCommand::AddContact(bob_jid.clone()));
+    let request = bob
+        .contact("the request", &alice_jid, |c| c.contact_request)
+        .await;
+    assert_eq!(request.name, format!("Alice L. ({alice_jid})"));
+    bob.send(AccountCommand::AnswerContactRequest {
+        conversation: conversation(&alice_jid),
+        accept: true,
+    });
+    bob.contact("the contact", &alice_jid, |c| c.name == "Alice L.")
+        .await;
+    bob.send(AccountCommand::SetDisplayName("Bob".into()));
+    alice
+        .contact("Bob's name", &bob_jid, |c| c.name == "Bob")
+        .await;
+
+    // Two changes at once both last, and the name stays theirs.
+    for group in ["Friends", "Chess"] {
+        alice.send(ConversationCommand::SetTag {
+            conversation: conversation(&bob_jid),
+            tag: anemo_core::ConversationTag::User(group.into()),
+            on: true,
+        });
+    }
+    let grouped = |c: &Conversation| {
+        let mut tags = c.tags.clone();
+        tags.sort();
+        tags == ["Chess", "Friends"] && c.name == "Bob"
+    };
+    alice.contact("the groups", &bob_jid, grouped).await;
+    alice = alice.restart().await;
+    alice.contact("them again", &bob_jid, grouped).await;
+    alice.send(ConversationCommand::SetTag {
+        conversation: conversation(&bob_jid),
+        tag: anemo_core::ConversationTag::User("Chess".into()),
+        on: false,
+    });
+    alice
+        .contact("one group", &bob_jid, |c| c.tags == ["Friends"])
+        .await;
+    // Taken back, the name is gone for contacts.
+    bob.send(AccountCommand::SetDisplayName(String::new()));
+    alice
+        .contact("the address", &bob_jid, |c| c.name == bob_jid)
+        .await;
+    // The user's own name for someone goes first.
+    bob.send(AccountCommand::SetDisplayName("Bob".into()));
+    alice.send(RoomCommand::Rename {
+        conversation: conversation(&bob_jid),
+        name: "Bobby".into(),
+    });
+    alice
+        .contact("the user's name for Bob", &bob_jid, |c| {
+            c.name == "Bobby" && c.tags == ["Friends"]
+        })
+        .await;
+    for session in [alice, bob] {
+        session.shutdown().await;
+    }
+}
+
 /// A picture larger than a thumbnail: a gradient, as BMP.
 fn large_picture() -> Vec<u8> {
     let (width, height) = (800u32, 600u32);
@@ -950,21 +1073,31 @@ async fn pictures_come_with_a_small_copy() {
             conversation: conversation(&bob_jid),
             enabled: encrypted,
         });
-        alice.send(MessageCommand::SendFile {
-            conversation: conversation(&bob_jid),
-            path: path.clone(),
-            caption: String::new(),
-            reply_to: None,
-            mentions: Vec::new(),
-            thread: None,
-        });
-        let shared = bob
-            .message("the picture", &alice_jid, |m| {
-                !m.own && m.attachment.is_some() && m.encrypted == encrypted
-            })
-            .await;
+        // The first message may go before Bob's OMEMO 2 keys are there,
+        // with legacy OMEMO, which carries nothing beside the link.
+        let mut seen: Vec<String> = Vec::new();
+        let shared = loop {
+            alice.send(MessageCommand::SendFile {
+                conversation: conversation(&bob_jid),
+                path: path.clone(),
+                caption: String::new(),
+                reply_to: None,
+                mentions: Vec::new(),
+                thread: None,
+            });
+            let shared = bob
+                .message("the picture", &alice_jid, |m| {
+                    m.attachment.is_some() && m.encrypted == encrypted && !seen.contains(&m.id)
+                })
+                .await;
+            if shared.attachment.as_ref().unwrap().has_thumbnail {
+                break shared;
+            }
+            seen.push(shared.id);
+            assert!(encrypted && seen.len() < 5, "{seen:?}");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        };
         let attachment = shared.attachment.as_ref().unwrap();
-        assert!(attachment.has_thumbnail, "{attachment:?}");
         assert_eq!(attachment.dimensions, Some((800, 600)));
         let load = |thumbnail| {
             bob.send(MediaCommand::FetchMedia {
@@ -3182,13 +3315,14 @@ async fn readers_and_reactions_in_a_room() {
     bob.online().await;
     let alice = Anemo::sign_in(&server, &alice_jid);
     alice.online().await;
-    for (who, other) in [(&bob, &alice_jid), (&alice, &bob_jid)] {
+    // Alice first, as Bob's keys are published by now.
+    for (who, other) in [(&alice, &bob_jid), (&bob, &alice_jid)] {
         who.send(RoomCommand::Join(room.clone()));
         who.expect("the room joined", ready(&room)).await;
         who.open(&room);
         // By then the room is known to be private.
         who.security("encryption", &room, |s| {
-            s.enabled && (other == &alice_jid || !Anemo::devices(s, other).is_empty())
+            s.enabled && !Anemo::devices(s, other).is_empty()
         })
         .await;
     }

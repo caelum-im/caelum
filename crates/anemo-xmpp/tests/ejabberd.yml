@@ -77,6 +77,7 @@ api_permissions:
       - set_room_affiliation
       - send_direct_invitation
       - get_roster
+      - set_vcard
 modules:
   mod_admin_extra: {}
   # Tokens to sign in with instead of the password (XEP-0484).
@@ -136,4 +137,6 @@ modules:
     # Messages a session left to the server held when it timed out are
     # delivered later rather than dropped.
     resend_on_timeout: if_offline
-  mod_vcard: {}
+  # With the directory of people (XEP-0055).
+  mod_vcard:
+    search: true

@@ -6,7 +6,7 @@ use anemo_core::{
     ConversationDetails, ConversationId, RoomEvent, SettingsField, SettingsForm, SettingsInput,
     SettingsOption,
 };
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context as _, Result, anyhow, bail};
 use tokio_xmpp::jid::{BareJid, Jid};
 use tokio_xmpp::minidom::Element;
 use tokio_xmpp::minidom::rxml::xml_ncname;
@@ -15,11 +15,11 @@ use tokio_xmpp::parsers::iq::Iq;
 use tokio_xmpp::parsers::message::{Lang, Message as XmppMessage, MessageType};
 use tokio_xmpp::parsers::muc::user::Affiliation;
 use tokio_xmpp::parsers::ns;
-use tokio_xmpp::parsers::roster::{Ask, Item as RosterItem, Roster, Subscription};
+use tokio_xmpp::parsers::roster::{Ask, Group, Item as RosterItem, Roster, Subscription};
 use tokio_xmpp::parsers::stanza_error::StanzaError;
 
 use crate::muc::{Creation, MucIq, Room, RoomChanges};
-use crate::{Session, reason};
+use crate::{Listed, Session, reason};
 
 const NS_MUC_OWNER: &str = "http://jabber.org/protocol/muc#owner";
 const NS_MUC_ADMIN: &str = "http://jabber.org/protocol/muc#admin";
@@ -559,19 +559,45 @@ impl Session {
             };
             return self.configure_room(jid, changes).await;
         }
-        if !self.subscriptions.contains_key(jid) {
-            bail!("{jid} is not in your contacts");
+        let mut listed = self.listed(jid)?;
+        listed.name = Some(name.to_owned());
+        self.list_contact(jid, listed).await
+    }
+
+    /// Puts a contact in one of the roster's groups, or takes them out.
+    pub(crate) async fn set_group(&mut self, jid: &BareJid, group: String, on: bool) -> Result<()> {
+        let group = group.trim().to_owned();
+        if group.is_empty() {
+            bail!("enter a name");
         }
-        // A roster set replaces the whole item: keep its groups.
+        let mut listed = self.listed(jid)?;
+        listed.groups.retain(|g| g.0 != group);
+        if on {
+            listed.groups.push(Group(group));
+        }
+        self.list_contact(jid, listed).await
+    }
+
+    fn listed(&self, jid: &BareJid) -> Result<Listed> {
+        let listed = self.listed.get(jid).cloned();
+        listed.with_context(|| format!("{jid} is not in your contacts"))
+    }
+
+    /// Changes how a contact is listed. The server tells every client of
+    /// the account, this one too, which then shows it.
+    async fn list_contact(&mut self, jid: &BareJid, listed: Listed) -> Result<()> {
+        // For a change made before that: a roster set replaces the whole
+        // item.
+        self.listed.insert(jid.clone(), listed.clone());
         let item = RosterItem {
             jid: jid.clone(),
-            name: Some(name.to_owned()),
+            name: listed.name,
             subscription: Subscription::None,
             ask: Ask::None,
-            groups: self.roster_groups.get(jid).cloned().unwrap_or_default(),
+            groups: listed.groups,
             approved: None,
         };
-        let id = self.next_id("roster-rename");
+        let id = self.next_id("roster-set");
         let roster = Roster {
             ver: None,
             items: vec![item],

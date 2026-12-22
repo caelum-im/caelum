@@ -40,6 +40,10 @@ pub enum AccountIq {
         metadata: Element,
         with_options: bool,
     },
+    /// The user's name for their contacts, or none.
+    Nickname(Option<String>),
+    /// The name a contact chose.
+    NicknameOf(BareJid),
     /// A room's vCard with its new picture.
     RoomVCard(BareJid),
 }
@@ -179,7 +183,7 @@ async fn avatar_png(path: &PathBuf) -> Result<Vec<u8>> {
 }
 
 impl Session {
-    async fn send_account_iq(
+    pub(crate) async fn send_account_iq(
         &mut self,
         to: Option<Jid>,
         payload: Element,
@@ -346,6 +350,18 @@ impl Session {
                 };
                 self.ctx.events.send(AccountEvent::DeleteFailed(message));
             }
+            (AccountIq::Nickname(name), Ok(_)) => self.chose_name(self.own.clone(), name),
+            (AccountIq::Nickname(_), Err(error)) => {
+                let reason = reason(&error);
+                self.ctx
+                    .events
+                    .error(format!("Your server did not change your name: {reason}"));
+            }
+            (AccountIq::NicknameOf(contact), Ok(payload)) => {
+                self.on_name_of(contact, payload.as_ref());
+            }
+            // They have not chosen one, or do not say.
+            (AccountIq::NicknameOf(_), Err(_)) => {}
             (AccountIq::AvatarData { metadata, .. }, Ok(_)) => {
                 self.publish_avatar_metadata(metadata, true).await?;
             }

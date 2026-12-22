@@ -157,7 +157,11 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     the domain announces (XEP-0156) when no TCP connection succeeds.
   - Roster, with each contact's availability and status message. Add
     contacts with the person icon, and accept or decline requests from others in their chat.
-    Rename or remove a contact from the details in their chat's header.
+    Rename or remove a contact from the details in their chat's header, or
+    put them in groups, which the list can then show one at a time. As you
+    type a name to add, people in your server's directory show, if it has
+    one (XEP-0055). Give yourself a name for your contacts in the settings
+    (XEP-0172).
   - One-to-one chat, with typing notifications (XEP-0085), delivery
     receipts (XEP-0184) and read markers (XEP-0333), which private group
     chats have too. What you read on one device shows as read on your
@@ -708,7 +712,7 @@ that expects a refusal there.
   with your other clients. Searching public rooms reads the
   service's list a page at a time, as XMPP has no search for them, so
   on a service with thousands of rooms a search may stop short.
-  Contacts' roster groups cannot be edited. Your stickers are all in one
+  Your stickers are all in one
   pack, of which single ones cannot be removed, and they show only as long
   as your server keeps the uploads. A search finds only the
   encrypted messages that this device has read, and those read before

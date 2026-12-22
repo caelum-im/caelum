@@ -26,10 +26,12 @@ mod media;
 mod mention;
 mod moderation;
 mod muc;
+mod nick;
 mod notify;
 mod notify_sync;
 mod omemo;
 mod parse;
+mod people;
 mod pm;
 mod presence;
 mod preview;
@@ -187,6 +189,13 @@ struct PendingUpload {
     draft: Box<Draft>,
 }
 
+/// How the user listed a contact, as the roster keeps it.
+#[derive(Clone, Default)]
+struct Listed {
+    name: Option<String>,
+    groups: Vec<tokio_xmpp::parsers::roster::Group>,
+}
+
 /// A file to send, and what goes with it.
 struct Outgoing {
     path: PathBuf,
@@ -299,7 +308,12 @@ struct Session {
     /// Roster subscription of each contact.
     subscriptions: HashMap<BareJid, Subscription>,
     /// The roster groups of each contact, kept when renaming them.
-    roster_groups: HashMap<BareJid, Vec<tokio_xmpp::parsers::roster::Group>>,
+    listed: HashMap<BareJid, Listed>,
+    /// What people call themselves, the user included.
+    nicknames: HashMap<BareJid, String>,
+    /// Contacts to ask for theirs.
+    unnamed: Vec<BareJid>,
+    people: people::PeopleSession,
     /// Contacts we asked to see the presence of, who have not answered.
     asking: HashSet<BareJid>,
     /// Who asked to see our presence and waits for the user's answer. The
@@ -426,7 +440,10 @@ impl Session {
             internal_tx,
             internal,
             subscriptions: HashMap::new(),
-            roster_groups: HashMap::new(),
+            listed: HashMap::new(),
+            nicknames: HashMap::new(),
+            unnamed: Vec::new(),
+            people: people::PeopleSession::default(),
             asking: HashSet::new(),
             requests: HashSet::new(),
             resources: HashMap::new(),
@@ -464,6 +481,7 @@ impl Session {
         self.load_answers();
         self.load_rooms();
         self.load_avatars();
+        self.load_nicknames();
         let mut tick = anemo_core::rt::time::interval(Duration::from_secs(5));
         loop {
             tokio::select! {
@@ -792,6 +810,7 @@ impl Session {
             return Ok(());
         }
         if self.on_avatar_event(&message)
+            || self.on_nickname_event(&message)
             || self.on_mds_event(&message)
             || self.on_bookmarks_event(&message).await?
             || self.on_pep_event(&message).await?
@@ -1326,7 +1345,7 @@ impl Session {
         self.roster
             .get(jid)
             .map(|c| c.name.clone())
-            .unwrap_or_else(|| jid.to_string())
+            .unwrap_or_else(|| self.name_of(jid))
     }
 
     /// Records whether `name` is typing in `conversation`, and tells the UI
@@ -1423,6 +1442,9 @@ impl Session {
         conversation.encrypted = self.encryption_enabled(jid);
         conversation.notify = self.notify_level(jid);
         conversation.avatar = self.avatar_of(jid);
+        if let Some(listed) = self.listed.get(jid) {
+            conversation.tags = listed.groups.iter().map(|g| g.0.clone()).collect();
+        }
         conversation
     }
 
@@ -1493,7 +1515,7 @@ impl Session {
             self.room_conversation(jid)
         } else {
             let encrypted = self.encryption_enabled(jid);
-            let fresh = self.direct_conversation(jid, jid.as_str());
+            let fresh = self.direct_conversation(jid, &self.name_of(jid));
             let entry = self.roster.entry(jid.clone()).or_insert(fresh);
             entry.encrypted = encrypted;
             entry.last_message = Some(match action {
@@ -1531,6 +1553,8 @@ impl Session {
                     self.on_moderation_iq(kind, Ok(payload)).await?;
                 } else if let Some(kind) = self.directory.iqs.remove(&id) {
                     self.on_directory_iq(kind, Ok(payload)).await?;
+                } else if let Some(kind) = self.people.iqs.remove(&id) {
+                    self.on_people_iq(kind, Ok(payload)).await?;
                 } else if let Some(kind) = self.search.iqs.remove(&id) {
                     self.on_search_iq(kind, Ok(payload)).await?;
                 } else if let Some(kind) = self.stickers.iqs.remove(&id) {
@@ -1591,6 +1615,8 @@ impl Session {
                     self.on_moderation_iq(kind, Err(error)).await?;
                 } else if let Some(kind) = self.directory.iqs.remove(&id) {
                     self.on_directory_iq(kind, Err(error)).await?;
+                } else if let Some(kind) = self.people.iqs.remove(&id) {
+                    self.on_people_iq(kind, Err(error)).await?;
                 } else if let Some(kind) = self.search.iqs.remove(&id) {
                     self.on_search_iq(kind, Err(error)).await?;
                 } else if let Some(kind) = self.stickers.iqs.remove(&id) {
@@ -1644,6 +1670,7 @@ impl Session {
                     // Roster push (RFC 6121 §2.1.6).
                     self.set_roster(Roster::try_from(payload)?, false);
                     self.send(result_to(from, id)).await?;
+                    self.ask_new_names().await?;
                 } else if from_server && self.on_block_push(&payload) {
                     // Blocks made by any client of the account (XEP-0191 §3.3).
                     self.send(result_to(from, id)).await?;
@@ -1704,6 +1731,10 @@ impl Session {
         if rooms && self.muc.service.is_none() && jid.node().is_none() {
             log::info!("group chat service: {jid}");
             self.muc.service = Some(jid.to_bare());
+        }
+        if people::is_directory(&info) && self.people.directory.is_none() {
+            log::info!("people directory: {jid}");
+            self.people.directory = Some(jid.clone());
         }
         if info.features.contains(push::NS_PUSH) && jid.node().is_none() {
             log::info!("push app server: {jid}");
@@ -2318,7 +2349,7 @@ impl Session {
             if item.subscription == Subscription::Remove {
                 self.roster.remove(&item.jid);
                 self.subscriptions.remove(&item.jid);
-                self.roster_groups.remove(&item.jid);
+                self.listed.remove(&item.jid);
                 self.asking.remove(&item.jid);
                 self.ctx
                     .events
@@ -2327,11 +2358,19 @@ impl Session {
                     )));
                 continue;
             }
-            let name = item.name.clone().unwrap_or_else(|| item.jid.to_string());
-            self.subscriptions
+            let sees = matches!(item.subscription, Subscription::To | Subscription::Both);
+            let before = self
+                .subscriptions
                 .insert(item.jid.clone(), item.subscription.clone());
-            self.roster_groups
-                .insert(item.jid.clone(), item.groups.clone());
+            if !full && sees && before.is_some_and(|before| before != item.subscription) {
+                self.unnamed.push(item.jid.clone());
+            }
+            let listed = Listed {
+                name: item.name.filter(|name| !name.trim().is_empty()),
+                groups: item.groups,
+            };
+            self.listed.insert(item.jid.clone(), listed);
+            let name = self.name_of(&item.jid);
             if item.ask == Ask::Subscribe {
                 self.asking.insert(item.jid.clone());
             } else {
@@ -2345,6 +2384,7 @@ impl Session {
             entry.contact = fresh.contact;
             entry.contact_request = fresh.contact_request;
             entry.avatar = fresh.avatar;
+            entry.tags = fresh.tags;
             if !full {
                 self.ctx
                     .events
@@ -2378,7 +2418,10 @@ impl Session {
             return Ok(());
         }
         match presence.type_ {
-            PresenceType::Subscribe => return self.on_contact_request(bare).await,
+            PresenceType::Subscribe => {
+                self.on_request_name(&bare, &presence);
+                return self.on_contact_request(bare).await;
+            }
             // They withdrew a request the user has not answered.
             PresenceType::Unsubscribe => {
                 if self.requests.remove(&bare) {
@@ -2433,7 +2476,7 @@ impl Session {
         if self.roster.contains_key(&jid) {
             self.update_contact(&jid);
         } else {
-            let conversation = self.direct_conversation(&jid, jid.as_str());
+            let conversation = self.direct_conversation(&jid, &self.name_of(&jid));
             self.roster.insert(jid.clone(), conversation.clone());
             self.ctx
                 .events
@@ -2488,8 +2531,7 @@ impl Session {
                 .await?;
         }
         if self.contact_status(&jid) == ContactStatus::NotAdded {
-            self.send(Presence::subscribe().with_to(jid.clone()).into())
-                .await?;
+            self.send(self.contact_request_to(&jid).into()).await?;
         }
         self.update_contact(&jid);
         self.ctx
@@ -2507,8 +2549,7 @@ impl Session {
                 .await?;
             // Add them back, as they presumably expect.
             if self.contact_status(&jid) == ContactStatus::NotAdded {
-                self.send(Presence::subscribe().with_to(jid.clone()).into())
-                    .await?;
+                self.send(self.contact_request_to(&jid).into()).await?;
             }
         } else {
             let decline = Presence::new(PresenceType::Unsubscribed).with_to(jid.clone());
@@ -3045,6 +3086,7 @@ fn disco_info(node: Option<String>) -> DiscoInfoResult {
             muc::BOOKMARKS_NOTIFY,
             avatar::METADATA_NOTIFY,
             mds::NOTIFY,
+            nick::NOTIFY,
         ]
         .into_iter()
         .map(String::from)

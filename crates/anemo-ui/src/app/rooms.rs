@@ -383,10 +383,11 @@ impl AnemoApp {
         self.chat.update(cx, |chat, _| chat.send_open(command));
     }
 
-    /// The section that files the room: favourite, low priority, marked
-    /// unread, and the user's own groups.
+    /// The section that files the conversation: with `marks`, favourite,
+    /// low priority and marked unread, and the user's own groups.
     pub(super) fn render_organize(
         &self,
+        marks: bool,
         conversation: &Conversation,
         palette: &Palette,
         window: &Window,
@@ -512,7 +513,7 @@ impl AnemoApp {
             .flex()
             .flex_col()
             .gap_3()
-            .child(chips)
+            .when(marks, |d| d.child(chips))
             .when(grouped, |d| d.child(groups))
             .child(field_row(
                 "info-tag",
@@ -2057,8 +2058,9 @@ fn history_meaning(history: HistoryVisibility) -> &'static str {
 }
 
 impl AnemoApp {
-    /// Chips over a Matrix account's list that show only some of it:
-    /// unread, favourites, one of the user's groups, low priority.
+    /// Chips over an account's list that show only some of it: unread,
+    /// favourites, one of the user's groups, low priority. Without
+    /// favourites (XMPP), only once there are groups.
     pub(super) fn render_list_filter(
         &self,
         account: &crate::state::Account,
@@ -2067,20 +2069,23 @@ impl AnemoApp {
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
         use crate::state::ListFilter;
-        if !account.protocol.capabilities().organize || account.conversations.items().is_empty() {
+        let organize = account.protocol.capabilities().organize;
+        let tags = self.chat.read(cx).tags();
+        if account.conversations.items().is_empty()
+            || !organize && tags.is_empty() && *chosen == ListFilter::All
+        {
             return None;
         }
         let any_low = account.conversations.items().iter().any(|c| c.low_priority);
         let mut filters = vec![
             (ListFilter::All, "All".to_owned()),
             (ListFilter::Unread, "Unread".to_owned()),
-            (ListFilter::Favourites, "Favourites".to_owned()),
         ];
+        if organize {
+            filters.push((ListFilter::Favourites, "Favourites".to_owned()));
+        }
         filters.extend(
-            self.chat
-                .read(cx)
-                .tags()
-                .into_iter()
+            tags.into_iter()
                 .map(|tag| (ListFilter::Tag(tag.clone()), tag)),
         );
         if any_low || *chosen == ListFilter::LowPriority {

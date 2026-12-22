@@ -44,6 +44,7 @@ impl Protocol {
                 image_packs: true,
                 own_stickers: false,
                 organize: true,
+                groups_rooms: true,
                 room_settings: true,
                 room_reports: true,
                 display_name: true,
@@ -69,14 +70,15 @@ impl Protocol {
                 linked_addresses: true,
             },
             Protocol::Xmpp => Capabilities {
-                user_directory: false,
+                user_directory: true,
                 mutual_rooms: false,
                 image_packs: true,
                 own_stickers: true,
                 organize: false,
+                groups_rooms: false,
                 room_settings: false,
                 room_reports: false,
-                display_name: false,
+                display_name: true,
                 invisible: false,
                 busy: true,
                 blocks_on_server: true,
@@ -115,6 +117,9 @@ pub struct Capabilities {
     pub own_stickers: bool,
     /// Conversations can be favourites, low priority or marked unread.
     pub organize: bool,
+    /// The user's own groups can hold any conversation, rather than only
+    /// contacts.
+    pub groups_rooms: bool,
     /// Rooms have access, history, address and version settings.
     pub room_settings: bool,
     /// Rooms can be reported, not only people.
@@ -171,6 +176,7 @@ impl Capabilities {
         image_packs: false,
         own_stickers: false,
         organize: false,
+        groups_rooms: false,
         room_settings: false,
         room_reports: false,
         display_name: false,
@@ -320,7 +326,8 @@ pub struct Conversation {
     /// The user marked it low priority (Matrix `m.lowpriority` tag):
     /// listed last.
     pub low_priority: bool,
-    /// The user's own groups it is in (Matrix `u.*` tags), by name.
+    /// The user's own groups it is in (Matrix `u.*` tags, or a contact's
+    /// roster groups), by name.
     pub tags: Vec<String>,
     /// The user marked it unread to come back to it, whatever its unread
     /// count says (Matrix `m.marked_unread`).
@@ -709,7 +716,8 @@ impl Conversation {
     }
 }
 
-/// A way the user groups a conversation (Matrix room tags).
+/// A way the user groups a conversation (Matrix room tags, and for
+/// `User`, XMPP roster groups).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ConversationTag {
     Favourite,
