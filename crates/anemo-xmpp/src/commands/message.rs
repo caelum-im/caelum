@@ -73,10 +73,10 @@ impl Session {
                 self.forward(conversation, message_id, BareJid::new(&to.0)?)
                     .await?
             }
-            // Matrix polls and spaces.
-            command @ (MessageCommand::VotePoll { .. } | MessageCommand::EndPoll { .. }) => {
-                anemo_core::unsupported(Protocol::Xmpp, &command)
-            }
+            // Matrix polls.
+            command @ (MessageCommand::CreatePoll { .. }
+            | MessageCommand::VotePoll { .. }
+            | MessageCommand::EndPoll { .. }) => anemo_core::unsupported(Protocol::Xmpp, &command),
             command @ MessageCommand::SendSticker { .. } => {
                 anemo_core::unsupported(Protocol::Xmpp, &command)
             }

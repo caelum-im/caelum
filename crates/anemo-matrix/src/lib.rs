@@ -22,6 +22,7 @@ mod media;
 mod mention;
 mod notify;
 mod packs;
+mod poll;
 mod preview;
 mod push;
 mod qr_login;

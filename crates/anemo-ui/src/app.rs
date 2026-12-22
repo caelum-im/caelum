@@ -79,6 +79,8 @@ enum MenuKind {
     Room,
     /// A message's actions, for [`AnemoApp::selected`].
     Message,
+    /// What the composer can send besides text.
+    Attach,
 }
 
 fn account_avatar(
@@ -155,6 +157,7 @@ mod messages;
 mod navigation;
 mod open;
 mod overlays;
+mod poll;
 mod room_form;
 mod rooms;
 mod search;

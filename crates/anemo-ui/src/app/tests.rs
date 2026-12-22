@@ -1238,6 +1238,38 @@ fn attached_files_stay_out_of_other_conversations(cx: &mut TestAppContext) {
     assert!(app.read_with(&cx, |app, _| app.open.attached.is_empty()));
 }
 
+#[gpui::test]
+fn a_poll_starts_once_it_has_a_question_and_answers(cx: &mut TestAppContext) {
+    let (mut cx, app, _chat, rx, _dir, _id) = chat_fixture(cx);
+    let write = |cx: &mut VisualTestContext, field: usize, text: &'static str| {
+        app.update_in(cx, |app, window, cx| {
+            let poll = app.open.poll.as_ref().unwrap();
+            let field = match field {
+                0 => poll.question.clone(),
+                ix => poll.answers[ix - 1].clone(),
+            };
+            field.update(cx, |s, cx| s.set_value(text, window, cx));
+        });
+    };
+    app.update_in(&mut cx, |app, window, cx| app.start_poll(window, cx));
+    write(&mut cx, 0, "Lunch?");
+    write(&mut cx, 1, "Soup");
+    app.update(&mut cx, |app, cx| app.submit_poll(cx));
+    assert!(sent(&rx).is_empty(), "one answer is not a choice");
+    write(&mut cx, 2, "Rice");
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    app.update(&mut cx, |app, cx| app.submit_poll(cx));
+    let sent = sent(&rx);
+    let [MessageCommand::CreatePoll { poll, .. }] = &sent[..] else {
+        panic!("{sent:?}");
+    };
+    assert_eq!(poll.answers, ["Soup", "Rice"]);
+    assert!(poll.disclosed && poll.max_selections == 1);
+    assert!(app.read_with(&cx, |app, _| app.open.poll.is_none()));
+}
+
 /// The commands about rooms the app sent, in order.
 fn room_commands(rx: &async_channel::Receiver<BackendCommand>) -> Vec<RoomCommand> {
     std::iter::from_fn(|| rx.try_recv().ok())

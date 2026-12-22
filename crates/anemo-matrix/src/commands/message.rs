@@ -15,7 +15,7 @@ use matrix_sdk::ruma::{OwnedEventId, UInt};
 use matrix_sdk_ui::timeline::{AttachmentConfig, Timeline};
 
 use crate::error::SdkResult as _;
-use crate::{Session, find_event, mention, packs, send_attachment};
+use crate::{Session, find_event, mention, packs, poll, send_attachment};
 
 impl Session {
     pub(super) async fn message_command(&mut self, command: MessageCommand) -> Result<()> {
@@ -62,6 +62,15 @@ impl Session {
             } => {
                 self.send_voice(conversation, path, duration_ms, waveform, thread)
                     .await?
+            }
+            MessageCommand::CreatePoll {
+                conversation,
+                poll,
+                thread,
+            } => {
+                let timeline = self.send_timeline(&conversation, thread).await?;
+                let content = poll::start(poll)?;
+                timeline.send(content.into()).await.into_anyhow()?;
             }
             MessageCommand::VotePoll {
                 conversation,

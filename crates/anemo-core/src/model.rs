@@ -61,6 +61,7 @@ impl Protocol {
                 registration_tokens: true,
                 bare_user_names: true,
                 captions: true,
+                polls: true,
             },
             Protocol::Xmpp => Capabilities {
                 user_directory: false,
@@ -85,6 +86,7 @@ impl Protocol {
                 registration_tokens: false,
                 bare_user_names: false,
                 captions: false,
+                polls: false,
             },
         }
     }
@@ -139,6 +141,8 @@ pub struct Capabilities {
     pub bare_user_names: bool,
     /// A file can be sent with text of its own.
     pub captions: bool,
+    /// The user can start polls.
+    pub polls: bool,
 }
 
 impl Capabilities {
@@ -166,6 +170,7 @@ impl Capabilities {
         registration_tokens: false,
         bare_user_names: false,
         captions: false,
+        polls: false,
     };
 }
 
@@ -693,6 +698,22 @@ impl Poll {
         let most = self.answers.iter().map(|a| a.votes).max().unwrap_or(0);
         self.ended && most > 0 && answer.votes == most
     }
+}
+
+/// A poll the user starts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewPoll {
+    pub question: String,
+    /// Two to [`NewPoll::MAX_ANSWERS`] of them.
+    pub answers: Vec<String>,
+    /// As in [`Poll`].
+    pub max_selections: u32,
+    pub disclosed: bool,
+}
+
+impl NewPoll {
+    /// The most answers a poll can offer (MSC3381).
+    pub const MAX_ANSWERS: usize = 20;
 }
 
 /// Whether the user added a contact, which lets them see the contact's

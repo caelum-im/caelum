@@ -9,6 +9,7 @@ use gpui::{Bounds, Pixels, Task};
 
 use super::MenuKind;
 use super::emoji::EmojiTarget;
+use super::poll::PollDraft;
 use super::rooms::Confirm;
 
 /// A panel between the conversation's header and its messages. One shows at
@@ -40,6 +41,8 @@ pub(super) struct OpenConversation {
     pub replying_to: Option<(String, ReplyPreview)>,
     /// Files to send with what the composer holds.
     pub attached: Vec<PathBuf>,
+    /// The poll being written, in place of the composer.
+    pub poll: Option<PollDraft>,
     /// The own message whose text the composer is editing.
     pub editing: Option<String>,
     /// The "@name" being typed in the composer of a group chat: its byte

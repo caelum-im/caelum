@@ -1370,6 +1370,15 @@ impl ChatState {
         });
     }
 
+    pub fn create_poll(&mut self, poll: anemo_core::NewPoll) {
+        let thread = self.thread_root();
+        self.send_to_open(|conversation| MessageCommand::CreatePoll {
+            conversation,
+            poll,
+            thread,
+        });
+    }
+
     pub fn send_voice(&mut self, path: PathBuf, duration_ms: u64, waveform: Vec<u16>) {
         let thread = self.thread_root();
         self.send_to_open(|conversation| MessageCommand::SendVoice {

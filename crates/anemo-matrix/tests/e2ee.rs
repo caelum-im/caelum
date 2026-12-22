@@ -1594,6 +1594,38 @@ async fn send_and_fetch_files() {
     assert_eq!(captioned.body, "the *whole* list");
     assert!(captioned.formatted.is_some() && captioned.reply_to.is_some());
 
+    // A poll from here can be voted in.
+    anemo.handle.send(MessageCommand::CreatePoll {
+        conversation: room_id.clone(),
+        poll: anemo_core::NewPoll {
+            question: "Lunch?".into(),
+            answers: vec!["Soup".into(), "Rice".into()],
+            max_selections: 1,
+            disclosed: true,
+        },
+        thread: None,
+    });
+    let asked = expect_timeline(&anemo, "the poll", &room_id, |messages| {
+        messages
+            .iter()
+            .find(|m| m.state == MessageState::Sent && m.poll.is_some())
+            .cloned()
+    })
+    .await;
+    let poll = asked.poll.clone().unwrap();
+    assert_eq!(poll.question, "Lunch?");
+    assert!(poll.disclosed && poll.max_selections == 1);
+    anemo.handle.send(MessageCommand::VotePoll {
+        conversation: room_id.clone(),
+        message_id: asked.id.clone(),
+        answers: vec![poll.answers[1].id.clone()],
+    });
+    expect_timeline(&anemo, "the vote", &room_id, |messages| {
+        let poll = messages.iter().find(|m| m.id == asked.id)?.poll.as_ref()?;
+        (poll.answers[1].text == "Rice" && poll.answers[1].votes == 1).then_some(())
+    })
+    .await;
+
     for (message, thumbnail) in [(&image, true), (&file, false)] {
         anemo.handle.send(MediaCommand::FetchMedia {
             conversation: room_id.clone(),

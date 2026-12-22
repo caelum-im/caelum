@@ -10,13 +10,15 @@ use super::{BELOW_TIMELINE, emoji};
 use crate::icons::{Icon, icon};
 use crate::motion::{HoverFade, HoverFadeExt as _};
 use crate::theme::{Palette, Type as _};
-use crate::widgets::{avatar, composer_field, icon_button_in, selectable_in_order, target_size};
+use crate::widgets::{
+    Anchor, avatar, composer_field, icon_button_in, selectable_in_order, target_size,
+};
 use crate::zoom::px;
 
 use anemo_core::{ConversationKind, Member, Message, MessageKind, MessageState, ReplyPreview};
 use gpui::{Context, Window};
 
-use super::{AnemoApp, TYPING_IDLE};
+use super::{AnemoApp, MenuKind, TYPING_IDLE};
 use crate::mention;
 
 impl AnemoApp {
@@ -102,6 +104,7 @@ impl AnemoApp {
         self.save_draft(cx);
         self.open.editing = None;
         self.open.attached.clear();
+        self.open.poll = None;
         self.editing_draft = None;
         self.open.mention_at = None;
         self.open.mentions.clear();
@@ -139,6 +142,7 @@ impl AnemoApp {
         cx: &mut Context<Self>,
     ) {
         self.open.replying_to = None;
+        self.open.poll = None;
         if self.editing_draft.is_none() {
             self.editing_draft = Some(self.composer.read(cx).value().to_string());
         }
@@ -287,6 +291,14 @@ impl AnemoApp {
     ) -> gpui::Div {
         let keyboard = self.hooks.keyboard_height();
         let focused = self.composer.read(cx).focus_handle(cx).is_focused(window);
+        if let Some(poll) = &self.open.poll {
+            return div()
+                .flex_none()
+                .px_4()
+                .pt_1()
+                .pb(px(16. + keyboard))
+                .child(self.render_poll_editor(poll, palette, window, cx));
+        }
         let input_row = if self.media.recording() {
             self.render_recording(palette, cx)
         } else {
@@ -328,21 +340,30 @@ impl AnemoApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let editable_last = self.last_editable(cx);
+        let polls = self
+            .chat
+            .read(cx)
+            .active()
+            .is_some_and(|a| a.protocol.capabilities().polls);
+        let anchor = Anchor::default();
         div()
             .flex()
             .items_end()
             .gap_1()
             .px_1()
             .py(px(4.))
-            .child(icon_button_in(
+            .child(div().relative().child(anchor.mark()).child(icon_button_in(
                 "attach",
                 Icon::CirclePlus,
                 20.,
                 palette.muted_foreground,
-                "Attach a file",
+                if polls { "Attach" } else { "Attach a file" },
                 palette,
-                cx.listener(|this, _, _, cx| this.attach(cx)),
-            ))
+                cx.listener(move |this, _, _, cx| match polls {
+                    true => this.toggle_menu(MenuKind::Attach, anchor.bounds(), cx),
+                    false => this.attach(cx),
+                }),
+            )))
             .child(
                 div()
                     .flex()

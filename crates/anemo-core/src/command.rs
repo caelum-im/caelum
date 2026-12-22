@@ -181,6 +181,13 @@ pub enum MessageCommand {
         message_id: String,
         to: ConversationId,
     },
+    /// Start a poll (Matrix, MSC3381).
+    CreatePoll {
+        conversation: ConversationId,
+        poll: NewPoll,
+        /// As for `SendText`.
+        thread: Option<String>,
+    },
     /// Vote in a poll, replacing the user's earlier vote (Matrix).
     VotePoll {
         conversation: ConversationId,
