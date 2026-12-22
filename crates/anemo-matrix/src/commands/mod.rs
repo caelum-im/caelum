@@ -51,7 +51,7 @@ impl Session {
                     event,
                     own,
                     self.notified.clone(),
-                    self.ctx.events.clone(),
+                    self.notifier.clone(),
                 ));
             }
             // Sliding sync has nothing to hold back: the app syncs only

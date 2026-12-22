@@ -605,6 +605,7 @@ struct Session {
     started_ms: i64,
     /// Events notified, from the sync or from pushes.
     notified: push::Notified,
+    notifier: notify::Notifier,
     /// How far earlier sessions got, to notify what came after them.
     missed: missed::Missed,
     /// The spaces the user joined, and the rooms in them.
@@ -728,12 +729,13 @@ impl Session {
                 .map(|r| r.room_id().to_owned())
                 .collect(),
         );
-        let notify_events = ctx.events.clone();
+        let notifier = notify::Notifier::start(ctx.events.clone());
+        let handler_notifier = notifier.clone();
         let notified = push::Notified::default();
         let handler_notified = notified.clone();
         client
             .register_notification_handler(move |notification, room: Room, _| {
-                let events = notify_events.clone();
+                let notifier = handler_notifier.clone();
                 let own = own.clone();
                 let known_invites = known_invites.clone();
                 let notified = handler_notified.clone();
@@ -768,12 +770,12 @@ impl Session {
                             event_id,
                             own,
                             notified,
-                            events,
+                            notifier,
                         ));
                         return;
                     }
                     if event_id.is_none_or(|id| notified.first_time(&id)) {
-                        events.send(BackendEvent::Notify(described));
+                        notifier.send(&room.client(), described);
                     }
                 }
             })
@@ -812,6 +814,7 @@ impl Session {
             notify_settings,
             started_ms,
             notified,
+            notifier,
             missed,
             spaces,
             space_listing: None,
@@ -1832,7 +1835,7 @@ impl Session {
         let Some(room) = self.client.get_room(room) else {
             return;
         };
-        let (events, notified) = (self.ctx.events.clone(), self.notified.clone());
+        let (notifier, notified) = (self.notifier.clone(), self.notified.clone());
         let started_ms = self.started_ms;
         anemo_core::rt::spawn(async move {
             if !notify::follows_threads(&room.client()).await {
@@ -1841,7 +1844,7 @@ impl Session {
             let own = room.own_user_id();
             for (id, reply) in notify::thread_replies(&room, &replies, own, started_ms).await {
                 if notified.first_time(&id) {
-                    events.send(BackendEvent::Notify(reply));
+                    notifier.send(&room.client(), reply);
                 }
             }
         });
@@ -1854,7 +1857,7 @@ impl Session {
                 room,
                 since_ms,
                 self.notified.clone(),
-                self.ctx.events.clone(),
+                self.notifier.clone(),
             ));
         }
     }

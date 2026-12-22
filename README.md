@@ -231,7 +231,8 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     resumes or sets up the session (SASL2, Bind 2 and FAST; XEP-0388,
     XEP-0386, XEP-0484).
 - Notifications for new messages in chats you are not looking at, with the
-  sender and the start of the message. Clicking one opens the chat, and
+  sender, their picture (not yet on macOS and Windows) and the start of the
+  message. Clicking one opens the chat, and
   reading the chat, here or on another device, removes it. The bell in a
   chat's header sets what notifies you there: the default, every message,
   only mentions, or nothing. On Matrix these are the account's push rules,

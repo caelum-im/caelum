@@ -2212,6 +2212,14 @@ async fn notifications_follow_push_rules() {
     let alice_anemo = Anemo::sign_in(&hs, &alice);
     let bob_anemo = Anemo::sign_in(&hs, &bob);
 
+    // Carol has a picture.
+    let picture = include_bytes!("../../anemo-image/tests/images/two.png");
+    carol_client
+        .account()
+        .upload_avatar(&mime::IMAGE_PNG, picture.to_vec())
+        .await
+        .unwrap();
+
     // Carol's invitation notifies Alice.
     let mut create = create_room::v3::Request::new();
     create.name = Some("Plans".into());
@@ -2243,6 +2251,8 @@ async fn notifications_follow_push_rules() {
     assert_eq!(n.title, "Plans");
     assert_eq!(n.sender.as_deref(), Some(carol.as_str()));
     assert_eq!((n.text.as_str(), n.mention), ("Who is coming?", false));
+    assert!(n.avatar.is_some_and(|key| key.starts_with("mxc://")));
+    assert!(n.picture.is_some_and(|b| b.starts_with(b"\x89PNG")));
 
     // With Mentions, only the message mentioning her does. Synapse's push
     // rules count only intentional mentions (`m.mentions`), not her name in

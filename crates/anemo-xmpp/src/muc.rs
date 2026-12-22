@@ -903,12 +903,12 @@ impl Session {
     }
 
     /// Takes in an invitation to a room; `true` if the message was one.
-    pub(crate) fn on_invitation(&mut self, message: &XmppMessage) -> bool {
+    pub(crate) async fn on_invitation(&mut self, message: &XmppMessage) -> Result<bool> {
         if message.type_ == MessageType::Groupchat {
-            return false;
+            return Ok(false);
         }
         let Some((room, invitation)) = parse_invitation(message) else {
-            return false;
+            return Ok(false);
         };
         if !self.rooms.contains_key(&room) {
             log::info!("{}: invited to {room} by {}", self.own, invitation.inviter);
@@ -920,10 +920,10 @@ impl Session {
                 .is_none();
             self.update_room(&room);
             if new {
-                self.notify_invitation(&room, &inviter);
+                self.notify_invitation(&room, &inviter).await?;
             }
         }
-        true
+        Ok(true)
     }
 
     /// A room message that is no chat message: a new subject, or word that

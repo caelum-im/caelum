@@ -2991,6 +2991,13 @@ async fn blocking_pictures_password_and_closing_the_account() {
         })
         .await;
     assert!(content.is_ok_and(|b| b.starts_with(b"\x89PNG")));
+    // It comes with the notifications of her messages.
+    alice.say(&bob_jid, "Do you like my picture?");
+    let n = bob
+        .notification("a message with her picture", &alice_jid)
+        .await;
+    assert_eq!(n.avatar.as_ref(), Some(&hash));
+    assert!(n.picture.is_some_and(|b| b.starts_with(b"\x89PNG")));
     // Removed, it goes for both.
     alice.send(AccountCommand::SetOwnAvatar(None));
     alice

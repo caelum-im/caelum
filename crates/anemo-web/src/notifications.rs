@@ -117,6 +117,9 @@ impl Notifier for WebNotifier {
         let options = web_sys::NotificationOptions::new();
         options.set_body(&notification.body());
         options.set_tag(tag);
+        if let Some(picture) = notification.picture_url() {
+            options.set_icon(&picture);
+        }
         if let Some(worker) = self.worker(tag) {
             match worker.show_notification_with_options(&notification.title, &options) {
                 Ok(shown) => wasm_bindgen_futures::spawn_local(async move {

@@ -22,7 +22,7 @@ mod android {
     use std::rc::Rc;
     use std::sync::{Arc, Mutex};
 
-    use ::jni::objects::JValue;
+    use ::jni::objects::{JObject, JValue};
     use anemo_core::{Notification, PushEndpoint, PushKeys, Storage};
     use anemo_ui::{
         BackHooks, BackgroundHooks, BackgroundState, Insets, NotificationAction,
@@ -288,16 +288,41 @@ mod android {
     /// Shows a message notification through
     /// `im.anemo.app.Notifications`, replacing the one under `tag`.
     pub(crate) fn show_notification(tag: &str, notification: &Notification) {
-        let result = call_static(
-            "im.anemo.app.Notifications",
-            if notification.actionable {
-                ::jni::jni_str!("show")
-            } else {
-                ::jni::jni_str!("showRequest")
-            },
-            ::jni::jni_sig!("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V"),
-            &[tag, &notification.title, &notification.body()],
-        );
+        let result = jni::with_env(|env| {
+            let class = jni::find_app_class(env, "im.anemo.app.Notifications")?;
+            let tag = env.new_string(tag).map_err(|e| e.to_string())?;
+            let title = env
+                .new_string(&notification.title)
+                .map_err(|e| e.to_string())?;
+            let body = env
+                .new_string(notification.body())
+                .map_err(|e| e.to_string())?;
+            let picture = match &notification.picture {
+                Some(png) => Some(env.byte_array_from_slice(png).map_err(|e| e.to_string())?),
+                None => None,
+            };
+            let none = JObject::null();
+            env.call_static_method(
+                &class,
+                ::jni::jni_str!("show"),
+                ::jni::jni_sig!("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z[B)V"),
+                &[
+                    JValue::Object(&tag),
+                    JValue::Object(&title),
+                    JValue::Object(&body),
+                    JValue::Bool(notification.actionable),
+                    picture
+                        .as_ref()
+                        .map_or(JValue::Object(&none), |picture| JValue::Object(picture)),
+                ],
+            )
+            .map_err(|e| {
+                env.exception_describe();
+                env.exception_clear();
+                e.to_string()
+            })?;
+            Ok(())
+        });
         if let Err(e) = result {
             log::warn!("showing a notification: {e}");
         }

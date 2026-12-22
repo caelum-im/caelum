@@ -8,6 +8,7 @@ import android.app.PendingIntent;
 import android.app.RemoteInput;
 import android.content.Context;
 import android.content.Intent;
+import android.graphics.BitmapFactory;
 import android.graphics.drawable.Icon;
 import android.os.Build;
 import android.os.Bundle;
@@ -34,16 +35,13 @@ public final class Notifications {
 
     private Notifications() {}
 
-    /** Shows a message notification, replacing the one under the same tag. */
-    public static void show(String tag, String title, String body) {
-        show(tag, title, body, true);
-    }
-
-    public static void showRequest(String tag, String title, String body) {
-        show(tag, title, body, false);
-    }
-
-    private static void show(String tag, String title, String body, boolean actionable) {
+    /**
+     * Shows a message notification, replacing the one under the same tag.
+     * An actionable one has the buttons; the picture, of who it is from, is
+     * a PNG or null.
+     */
+    public static void show(
+            String tag, String title, String body, boolean actionable, byte[] picture) {
         Context context = AnemoActivity.appContext();
         if (context == null) {
             Log.w("anemo", "no context to notify from");
@@ -66,6 +64,10 @@ public final class Notifications {
                 .setShowWhen(true)
                 .setAutoCancel(true)
                 .setContentIntent(pending);
+        if (picture != null) {
+            // Null, for no icon, if it cannot be read.
+            builder.setLargeIcon(BitmapFactory.decodeByteArray(picture, 0, picture.length));
+        }
         if (actionable) {
             builder.addAction(markReadAction(context, tag))
                     .addAction(replyAction(context, tag));

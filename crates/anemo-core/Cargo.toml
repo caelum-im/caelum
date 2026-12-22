@@ -7,6 +7,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+anemo-image.workspace = true
 anyhow.workspace = true
 async-channel.workspace = true
 log.workspace = true
@@ -16,6 +17,7 @@ tokio.workspace = true
 # Passphrase-locked secrets (the browser).
 aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"] }
 argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
+base64 = "0.22"
 getrandom = "0.3"
 imagesize = "0.14"
 mime_guess = "2"

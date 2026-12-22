@@ -42,6 +42,7 @@ gpui_platform = { workspace = true, features = ["font-kit", "runtime_shaders"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 # Desktop notifications over D-Bus, with the zbus and async-io GPUI's Linux
 # platform already builds.
+anemo-image.workspace = true
 zbus = { version = "5.19", default-features = false, features = ["async-io"] }
 async-io = "2"
 futures-util.workspace = true

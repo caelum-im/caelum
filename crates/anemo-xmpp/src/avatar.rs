@@ -16,6 +16,7 @@ use anyhow::Result;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use sha1::{Digest as _, Sha1};
+use tokio::sync::oneshot;
 use tokio_xmpp::jid::{BareJid, Jid};
 use tokio_xmpp::minidom::Element;
 use tokio_xmpp::minidom::rxml::xml_ncname;
@@ -74,6 +75,9 @@ pub struct AvatarSession {
     fetching: HashSet<String>,
     /// Pictures asked for while offline, fetched once online.
     waiting: HashSet<String>,
+    /// Who else waits for a picture's content, by hash (see
+    /// [`Session::picture`]).
+    wanted: HashMap<String, Vec<oneshot::Sender<Vec<u8>>>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -372,6 +376,24 @@ impl Session {
         Ok(())
     }
 
+    /// The content of the picture `hash`, once it is there. The sender goes
+    /// if it cannot be had.
+    pub(crate) async fn picture(&mut self, hash: String) -> Result<oneshot::Receiver<Vec<u8>>> {
+        let (tx, picture) = oneshot::channel();
+        if let Some(path) = self.avatar_file(&hash).filter(|_| is_hash(&hash))
+            && let Ok(bytes) = anemo_core::fs::read(path)
+        {
+            let _ = tx.send(bytes);
+            return Ok(picture);
+        }
+        let wanted = self.avatars.wanted.entry(hash.clone()).or_default();
+        // Offline, those who asked earlier may have given up.
+        wanted.retain(|tx| !tx.is_closed());
+        wanted.push(tx);
+        self.fetch_avatar(hash).await?;
+        Ok(picture)
+    }
+
     /// Fetches the pictures asked for while offline.
     pub(crate) async fn fetch_waiting_avatars(&mut self) -> Result<()> {
         for hash in std::mem::take(&mut self.avatars.waiting) {
@@ -427,13 +449,17 @@ impl Session {
                 log::warn!("caching a picture: {e}");
             }
         }
+        for wanted in self.avatars.wanted.remove(&hash).unwrap_or_default() {
+            let _ = wanted.send(bytes.clone());
+        }
         self.ctx.events.send(MediaEvent::Avatar {
             key: hash,
             result: Ok(Arc::new(bytes)),
         });
     }
 
-    fn avatar_failed(&self, hash: String, reason: &str) {
+    fn avatar_failed(&mut self, hash: String, reason: &str) {
+        self.avatars.wanted.remove(&hash);
         log::debug!("avatar {hash}: {reason}");
         self.ctx.events.send(MediaEvent::Avatar {
             key: hash,

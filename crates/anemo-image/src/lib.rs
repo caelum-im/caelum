@@ -85,19 +85,62 @@ async fn to_bgra(frames: &mut [Frame]) {
 /// A profile picture from an image file's content: its first frame, cut to
 /// the middle square and scaled to `size` pixels, as PNG.
 pub async fn avatar_png(bytes: &[u8], size: u32) -> Result<Vec<u8>> {
-    let kind = imagesize::image_type(bytes).context("Not a picture Anemo can read")?;
     // Outside the browser in one go, so the future holds no decoder (which
     // is not `Send`) across an await.
     #[cfg(not(target_family = "wasm"))]
-    let frames = decode_now(kind, bytes, (size, size))?;
+    let image = now(first_frame(bytes, size))?;
     #[cfg(target_family = "wasm")]
-    let frames = decode(kind, bytes, (size, size)).await?;
-    let frame = frames.into_iter().next().context("No image frames")?;
-    let mut image = frame.into_buffer();
-    // Back from GPUI's BGRA.
-    for pixel in image.pixels_mut() {
-        pixel.0.swap(0, 2);
+    let image = first_frame(bytes, size).await?;
+    png(image)
+}
+
+/// A profile picture as notifications show it: its first frame, cut to a
+/// circle no wider than `size` pixels, as PNG.
+pub async fn round_png(bytes: &[u8], size: u32) -> Result<Vec<u8>> {
+    let image = first_frame(bytes, size).await?;
+    // A picture smaller than `size` comes in its own shape.
+    let (width, height) = image.dimensions();
+    let side = width.min(height);
+    let (left, top) = ((width - side) / 2, (height - side) / 2);
+    let mut image = image::imageops::crop_imm(&image, left, top, side, side).to_image();
+    let radius = side as f32 / 2.;
+    for (x, y, pixel) in image.enumerate_pixels_mut() {
+        let from_center = (x as f32 + 0.5 - radius).hypot(y as f32 + 0.5 - radius);
+        // The edge fades over one pixel.
+        let covered = (radius - from_center + 0.5).clamp(0., 1.);
+        pixel.0[3] = (f32::from(pixel.0[3]) * covered).round() as u8;
     }
+    png(image)
+}
+
+/// [`round_png`] in one go, for a background thread.
+#[cfg(not(target_family = "wasm"))]
+pub fn round_png_now(bytes: &[u8], size: u32) -> Result<Vec<u8>> {
+    now(round_png(bytes, size))
+}
+
+/// The width, height and RGBA pixels of a PNG, for interfaces that take no
+/// picture files.
+pub fn png_pixels(png: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+    let decoder = PngDecoder::new(Cursor::new(png))?;
+    check_size(&decoder)?;
+    let image = DynamicImage::from_decoder(decoder)?.into_rgba8();
+    let (width, height) = image.dimensions();
+    Ok((width, height, image.into_raw()))
+}
+
+/// A picture's first frame, cut to the middle square and scaled to `size`
+/// pixels, or as it is where it is smaller.
+async fn first_frame(bytes: &[u8], size: u32) -> Result<RgbaImage> {
+    let kind = imagesize::image_type(bytes).context("Not a picture Anemo can read")?;
+    let mut frames = Frames::new(Fit::Cover((size, size)));
+    frames.first_only = true;
+    frames.decode(kind, bytes).await?;
+    let frame = frames.items.into_iter().next().context("No image frames")?;
+    Ok(frame.into_buffer())
+}
+
+fn png(image: RgbaImage) -> Result<Vec<u8>> {
     let mut png = Vec::new();
     DynamicImage::ImageRgba8(image)
         .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
@@ -242,6 +285,8 @@ enum Fit {
 
 struct Frames {
     fit: Fit,
+    /// Leave out all but an animation's first frame.
+    first_only: bool,
     resizer: Resizer,
     items: Vec<Frame>,
     pacer: Pacer,
@@ -251,6 +296,7 @@ impl Frames {
     fn new(fit: Fit) -> Self {
         Self {
             fit,
+            first_only: false,
             resizer: Resizer::new(),
             items: Vec::new(),
             pacer: Pacer::new(),
@@ -362,7 +408,7 @@ impl Frames {
             self.size(&frame)
         };
         self.push(frame, size)?;
-        Ok(true)
+        Ok(!self.first_only)
     }
 
     async fn avif(&mut self, bytes: &[u8]) -> Result<()> {
@@ -461,6 +507,31 @@ mod tests {
         assert_eq!(out.dimensions(), (64, 64));
         let pixel = out.get_pixel(32, 32).0;
         assert!(pixel[0] > 200 && pixel[2] < 60, "{pixel:?}");
+    }
+
+    #[test]
+    fn notification_pictures_are_round_and_still() {
+        let wide = RgbaImage::from_pixel(300, 100, Rgba([255, 0, 0, 255]));
+        for (size, side) in [(64, 64), (192, 100)] {
+            let round = round_png_now(&png(wide.clone()).unwrap(), size).unwrap();
+            let (width, height, pixels) = png_pixels(&round).unwrap();
+            assert_eq!((width, height), (side, side));
+            let pixel = |x: u32, y: u32| &pixels[((y * side + x) * 4) as usize..][..4];
+            assert_eq!(pixel(side / 2, side / 2), [255, 0, 0, 255]);
+            assert_eq!(pixel(side / 2, 1), [255, 0, 0, 255]);
+            assert_eq!(pixel(0, 0)[3], 0);
+            assert_eq!(pixel(side - 1, side - 1)[3], 0);
+        }
+        for bytes in [
+            &include_bytes!("../tests/images/two.gif")[..],
+            include_bytes!("../tests/images/two.webp"),
+            include_bytes!("../tests/images/two.png"),
+            include_bytes!("../tests/images/two.avif"),
+        ] {
+            let round = round_png_now(bytes, 192).unwrap();
+            assert_eq!(png_pixels(&round).unwrap().0, 16);
+        }
+        assert!(round_png_now(b"no picture", 64).is_err());
     }
 
     fn decode_now_png(bytes: &[u8]) -> Vec<u8> {

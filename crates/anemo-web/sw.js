@@ -80,10 +80,15 @@ async function loadModule() {
   await wasm_bindgen({ module_or_path: kept ?? await fetch(WAKE) });
 }
 
-// Shows what the account notifies, or takes back what was read elsewhere.
-async function show(tag, title, body) {
+// Shows what the account notifies, with the sender's picture if there is
+// one, or takes back what was read elsewhere.
+async function show(tag, title, body, picture) {
   if (title !== undefined) {
-    await self.registration.showNotification(title, { body, tag, icon: `${HOME}icons/icon-192.png` });
+    await self.registration.showNotification(title, {
+      body,
+      tag,
+      icon: picture ?? `${HOME}icons/icon-192.png`,
+    });
     return;
   }
   for (const shown of await self.registration.getNotifications({ tag })) shown.close();

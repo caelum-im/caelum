@@ -57,8 +57,8 @@ use anemo_core::{AccountEvent, MediaEvent, RoomEvent, TimelineEvent, media::PREV
 use anemo_core::{
     Attachment, AttachmentKind, BackendCommand, BackendContext, BackendEvent, ContactStatus,
     Conversation, ConversationId, ConversationKind, LocalFile, Member, Message, MessageKind,
-    MessageState, NotifyLevel, Presence as Availability, Protocol, StartMode, StoredAccount,
-    format_size, now_ms, secret_keys,
+    MessageState, NotificationQueue, NotifyLevel, Presence as Availability, Protocol, StartMode,
+    StoredAccount, format_size, now_ms, secret_keys,
 };
 use anyhow::{Context as _, Result, anyhow};
 use futures_util::StreamExt as _;
@@ -351,6 +351,7 @@ struct Session {
     saved_session: Option<hibernate::SavedSession>,
     /// Pictures of contacts, rooms and the user.
     avatars: avatar::AvatarSession,
+    notifications: NotificationQueue,
     mds: mds::MdsSession,
     catch_up: CatchUp,
     moderation: moderation::ModerationSession,
@@ -409,6 +410,7 @@ impl Session {
         )?;
         let (internal_tx, internal) = mpsc::unbounded_channel();
         ctx.events.send(BackendEvent::Status("Connecting…".into()));
+        let notifications = NotificationQueue::start(ctx.events.clone());
         Ok(Self {
             ctx,
             client,
@@ -464,6 +466,7 @@ impl Session {
             counter: 0,
             saved_session,
             avatars: avatar::AvatarSession::default(),
+            notifications,
             mds: mds::MdsSession::default(),
             catch_up,
             moderation: moderation::ModerationSession::default(),
@@ -817,7 +820,7 @@ impl Session {
         {
             return Ok(());
         }
-        if self.on_invitation(&message)
+        if self.on_invitation(&message).await?
             || self.on_ask_to_write(&message)
             || self.on_room_notice(&message).await?
         {
@@ -895,16 +898,19 @@ impl Session {
         }) {
             self.on_room_marker(&unwrapped);
         }
-        let rooms = &self.rooms;
-        let roster = &self.roster;
-        let room_nick = |jid: &BareJid| rooms.get(jid).map(|r| r.nick.clone());
-        let contact_name = |jid: &BareJid| roster.get(jid).map(|c| c.name.clone());
-        let cx = ParseContext {
-            own: &self.own,
-            room_nick: &room_nick,
-            contact_name: &contact_name,
+        let parsed = {
+            let rooms = &self.rooms;
+            let roster = &self.roster;
+            let room_nick = |jid: &BareJid| rooms.get(jid).map(|r| r.nick.clone());
+            let contact_name = |jid: &BareJid| roster.get(jid).map(|c| c.name.clone());
+            let cx = ParseContext {
+                own: &self.own,
+                room_nick: &room_nick,
+                contact_name: &contact_name,
+            };
+            parse::parse(unwrapped, &cx)
         };
-        let Some(mut parsed) = parse::parse(unwrapped, &cx) else {
+        let Some(mut parsed) = parsed else {
             return Ok(());
         };
         match incoming {
@@ -976,7 +982,8 @@ impl Session {
                         parsed.group,
                         &parsed.message,
                         mention,
-                    );
+                    )
+                    .await?;
                 }
             }
         }
@@ -2483,7 +2490,7 @@ impl Session {
                 .send(RoomEvent::ConversationUpserted(conversation));
         }
         if new {
-            self.notify_contact_request(&jid);
+            self.notify_contact_request(&jid).await?;
         }
         Ok(())
     }
@@ -3270,7 +3277,10 @@ mod tests {
         let (_dir, mut session, rx) = test_session();
         let peer = BareJid::new("bo@example.org").unwrap();
         let incoming = Message::text("m", peer.as_str(), "Hello", now_ms());
-        session.notify_message(&peer, false, &incoming, false);
+        session
+            .notify_message(&peer, false, &incoming, false)
+            .await
+            .unwrap();
         session.answers.roster_ready = true;
         let error = session
             .answer_notification(peer, Some("reply".into()))

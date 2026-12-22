@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use anemo_core::Notification;
 use anemo_ui::{
@@ -65,6 +66,8 @@ enum Command {
         title: String,
         body: String,
         actionable: bool,
+        /// The sender's picture, as PNG.
+        picture: Option<Arc<Vec<u8>>>,
     },
     Dismiss(String),
 }
@@ -106,6 +109,7 @@ impl Notifier for LinuxNotifier {
                 title: notification.title.clone(),
                 body: notification.body(),
                 actionable: notification.actionable,
+                picture: notification.picture.clone(),
             })
             .ok();
     }
@@ -180,6 +184,7 @@ async fn serve(
                 title,
                 body,
                 actionable,
+                picture,
             }) => {
                 let buttons = if actionable {
                     &buttons[..]
@@ -193,6 +198,9 @@ async fn serve(
                     ("category", Value::from("im.received")),
                     ("sound-name", Value::from("message-new-instant")),
                 ]);
+                if let Some(image) = picture.and_then(|png| image_data(&png)) {
+                    hints.insert("image-data", image);
+                }
                 if actionable && inline_reply {
                     hints.insert(
                         "x-kde-reply-placeholder-text",
@@ -250,6 +258,24 @@ async fn serve(
     Ok(())
 }
 
+/// A picture as the `image-data` hint takes it: width, height, bytes in a
+/// row, whether it has transparency, bits per channel, channels, and pixels.
+fn image_data(png: &[u8]) -> Option<Value<'static>> {
+    let (width, height, pixels) = anemo_image::png_pixels(png)
+        .inspect_err(|e| log::debug!("a notification's picture: {e:#}"))
+        .ok()?;
+    let (width, height) = (i32::try_from(width).ok()?, i32::try_from(height).ok()?);
+    Some(Value::from((
+        width,
+        height,
+        width.checked_mul(4)?,
+        true,
+        8i32,
+        4i32,
+        pixels,
+    )))
+}
+
 /// Escapes text for servers that read the body as markup.
 fn escape(text: &str) -> String {
     text.replace('&', "&amp;")
@@ -261,7 +287,7 @@ fn escape(text: &str) -> String {
 mod tests {
     use std::io::{BufRead as _, BufReader};
     use std::process::{Command as Process, Stdio};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
     use std::time::Duration;
 
     use zbus::object_server::SignalEmitter;
@@ -273,11 +299,19 @@ mod tests {
         assert_eq!(escape("a <b> & c"), "a &lt;b&gt; &amp; c");
     }
 
+    const PICTURE: &[u8] = include_bytes!("../../anemo-image/tests/images/two.png");
+
+    /// The width, height and row length of a picture, and how many bytes
+    /// it has.
+    type Size = (i32, i32, i32, usize);
+
     /// A notification server that records its calls.
     struct Server {
         calls: Arc<Mutex<Vec<String>>>,
         /// The action keys and labels of the latest notification.
         actions: Arc<Mutex<Vec<String>>>,
+        /// The size of its picture.
+        picture: Arc<Mutex<Option<Size>>>,
         last: u32,
     }
 
@@ -307,6 +341,12 @@ mod tests {
                 actions.iter().any(|a| a == INLINE_REPLY_ACTION)
             );
             *self.actions.lock().unwrap() = actions;
+            *self.picture.lock().unwrap() = hints.get("image-data").map(|hint| {
+                type ImageData = (i32, i32, i32, bool, i32, i32, Vec<u8>);
+                let image = ImageData::try_from(hint.try_clone().unwrap()).unwrap();
+                assert_eq!((image.3, image.4, image.5), (true, 8, 4));
+                (image.0, image.1, image.2, image.6.len())
+            });
             self.calls
                 .lock()
                 .unwrap()
@@ -376,7 +416,9 @@ mod tests {
         async_io::block_on(async {
             let calls = Arc::new(Mutex::new(Vec::new()));
             let actions = Arc::new(Mutex::new(Vec::new()));
+            let picture = Arc::new(Mutex::new(None));
             let server = Server {
+                picture: picture.clone(),
                 calls: calls.clone(),
                 actions: actions.clone(),
                 last: 0,
@@ -419,6 +461,7 @@ mod tests {
                         title: title.into(),
                         body: body.into(),
                         actionable,
+                        picture: (tag == "b").then(|| Arc::new(PICTURE.to_vec())),
                     })
                     .unwrap()
             };
@@ -449,6 +492,7 @@ mod tests {
                     format!("show 2 {entry} Bob: Yo"),
                 ]
             );
+            assert_eq!(*picture.lock().unwrap(), Some((16, 16, 64, 16 * 64)));
             // The server takes replies in the notification.
             assert_eq!(
                 *actions.lock().unwrap(),
@@ -507,6 +551,7 @@ mod tests {
             show("d", "Invite", "Join us", false);
             calls_until(6).await;
             assert_eq!(*actions.lock().unwrap(), ["default", "Open"]);
+            assert_eq!(*picture.lock().unwrap(), None);
             assert!(answered.try_recv().is_err());
         });
     }

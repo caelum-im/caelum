@@ -483,6 +483,12 @@ pub struct Notification {
     pub mention: bool,
     /// Invitations and contact requests must be reviewed in the app.
     pub actionable: bool,
+    /// The picture of who it is from, or else of the conversation, as for
+    /// [`Conversation::avatar`].
+    pub avatar: Option<String>,
+    /// That picture's content, where it could be had in time: a round PNG,
+    /// which [`crate::NotificationQueue`] fills in.
+    pub picture: Option<std::sync::Arc<Vec<u8>>>,
 }
 
 impl Notification {
@@ -510,7 +516,22 @@ impl Notification {
             text,
             mention,
             actionable: true,
+            avatar: None,
+            picture: None,
         }
+    }
+
+    pub fn with_avatar(mut self, avatar: Option<String>) -> Self {
+        self.avatar = avatar;
+        self
+    }
+
+    /// The picture as a `data:` URL, as browsers take a notification's icon.
+    pub fn picture_url(&self) -> Option<String> {
+        use base64::Engine as _;
+        let png = self.picture.as_ref()?;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(png.as_slice());
+        Some(format!("data:image/png;base64,{encoded}"))
     }
 
     pub fn open_only(mut self) -> Self {

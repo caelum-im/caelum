@@ -12,7 +12,6 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anemo_core::rt::time::Instant;
-use anemo_core::{BackendEvent, EventSink};
 use matrix_sdk::Room;
 use matrix_sdk::deserialized_responses::TimelineEvent;
 use matrix_sdk::room::MessagesOptions;
@@ -113,7 +112,12 @@ fn timestamp(event: &TimelineEvent) -> Option<i64> {
 }
 
 /// Notifies what came to `room` after `since_ms`, oldest first.
-pub async fn notify_missed(room: Room, since_ms: i64, notified: push::Notified, events: EventSink) {
+pub async fn notify_missed(
+    room: Room,
+    since_ms: i64,
+    notified: push::Notified,
+    notifier: notify::Notifier,
+) {
     let own = room.own_user_id().to_owned();
     let mut missed = match unread_since(&room, since_ms, &own).await {
         Ok(missed) => missed,
@@ -154,7 +158,7 @@ pub async fn notify_missed(room: Room, since_ms: i64, notified: push::Notified, 
     }
     for (id, notification) in found.into_iter().rev() {
         if notified.first_time(&id) {
-            events.send(BackendEvent::Notify(notification));
+            notifier.send(&room.client(), notification);
         }
     }
 }

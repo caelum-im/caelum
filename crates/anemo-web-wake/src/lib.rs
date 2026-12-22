@@ -56,9 +56,9 @@ thread_local! {
 }
 
 /// Starts `account` for a push with `content`, for `ms` milliseconds at
-/// most. Hands each notification to `show`, as its tag, title and text, and
-/// takes one back with the tag alone; `show` answers with a promise.
-/// Returns whether any was shown.
+/// most. Hands each notification to `show`, as its tag, title, text and the
+/// URL of its picture, if any, and takes one back with the tag alone;
+/// `show` answers with a promise. Returns whether any was shown.
 #[wasm_bindgen]
 pub async fn wake(
     account: String,
@@ -187,7 +187,7 @@ async fn run(
 
 async fn notify(show: &js_sys::Function, account: &AccountId, of: &Notification) -> bool {
     let tag = notification_tag(account, &of.conversation, of.thread.as_deref());
-    call(show, &tag, Some((&of.title, &of.body()))).await
+    call(show, &tag, Some(of)).await
 }
 
 /// Takes away the notifications of what was read in `room` since this run
@@ -208,14 +208,14 @@ async fn dismiss_read(
     known.insert(room.id.clone(), room);
 }
 
-/// Has the worker show a notification with a title and text under `tag`, or
-/// take it away. Returns whether that worked.
-async fn call(show: &js_sys::Function, tag: &str, content: Option<(&str, &str)>) -> bool {
-    let (title, body) = match content {
-        Some((title, body)) => (title.into(), body.into()),
-        None => (JsValue::UNDEFINED, JsValue::UNDEFINED),
-    };
-    let answer = match show.call3(&JsValue::NULL, &tag.into(), &title, &body) {
+/// Has the worker show a notification under `tag`, or take it away. Returns
+/// whether that worked.
+async fn call(show: &js_sys::Function, tag: &str, content: Option<&Notification>) -> bool {
+    let text = |text: Option<String>| text.map_or(JsValue::UNDEFINED, JsValue::from);
+    let title = text(content.map(|n| n.title.clone()));
+    let body = text(content.map(Notification::body));
+    let picture = text(content.and_then(Notification::picture_url));
+    let answer = match show.call4(&JsValue::NULL, &tag.into(), &title, &body, &picture) {
         Ok(answer) => answer,
         Err(e) => {
             log::warn!("cannot notify: {e:?}");

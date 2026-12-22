@@ -3,8 +3,11 @@
 //! user's settings in any client. Each room's level is its push rule mode.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
-use anemo_core::{ConversationId, Notification, NotifyDefaults, NotifyLevel};
+use anemo_core::{
+    ConversationId, EventSink, Notification, NotificationQueue, NotifyDefaults, NotifyLevel,
+};
 use matrix_sdk::deserialized_responses::RawAnySyncOrStrippedTimelineEvent;
 use matrix_sdk::notification_settings::{
     IsEncrypted, IsOneToOne, NotificationSettings, RoomNotificationMode,
@@ -19,7 +22,7 @@ use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{OwnedEventId, OwnedRoomId, RoomId, UserId};
 use matrix_sdk::{Client, Room, RoomState};
 
-use crate::convert;
+use crate::{convert, media};
 
 /// Events older than this before the session started notify no one: they
 /// were sent while the app was closed, and their rooms show them as unread.
@@ -152,6 +155,57 @@ pub async fn set_keyword(
     Ok(())
 }
 
+/// How many pictures of notifications download at once.
+const PICTURE_FETCHES: usize = 4;
+
+/// Sends the account's notifications, each with its picture.
+#[derive(Clone)]
+pub struct Notifier {
+    queue: NotificationQueue,
+    fetches: Arc<tokio::sync::Semaphore>,
+}
+
+impl Notifier {
+    pub fn start(events: EventSink) -> Self {
+        Self {
+            queue: NotificationQueue::start(events),
+            fetches: Arc::new(tokio::sync::Semaphore::new(PICTURE_FETCHES)),
+        }
+    }
+
+    /// Sends a notification once its picture is there, without holding up
+    /// the caller. (The notifier keeps no client, as the client's own
+    /// handlers keep the notifier.)
+    pub fn send(&self, client: &Client, notification: Notification) {
+        let request = notification
+            .avatar
+            .as_deref()
+            .and_then(convert::avatar_request);
+        let picture = request.map(|request| {
+            let (mut tx, picture) = tokio::sync::oneshot::channel();
+            let (client, fetches) = (client.clone(), self.fetches.clone());
+            anemo_core::rt::spawn(async move {
+                let fetch = async {
+                    let _permit = fetches.acquire().await;
+                    media::content(&client, &request, None).await
+                };
+                tokio::select! {
+                    content = fetch => match content {
+                        Ok(bytes) => {
+                            let _ = tx.send(bytes);
+                        }
+                        Err(e) => log::debug!("a notification's picture: {e}"),
+                    },
+                    // The notification went without it.
+                    _ = tx.closed() => {}
+                }
+            });
+            picture
+        });
+        self.queue.send(notification, picture);
+    }
+}
+
 /// Whether the server knows which threads the user follows. The SDK decides
 /// what notifies from the sync without that, so then replies in threads are
 /// left to [`thread_replies`].
@@ -218,10 +272,11 @@ pub async fn describe(
             {
                 return None;
             }
-            let inviter = member_name(room, &member.sender).await;
+            let (inviter, avatar) = member_profile(room, &member.sender).await;
             let title = room_name(room).unwrap_or_else(|| inviter.clone());
             Some(
                 Notification::new(id, title, None, &format!("{inviter} invited you"), mention)
+                    .with_avatar(avatar)
                     .open_only(),
             )
         }
@@ -243,7 +298,7 @@ pub async fn describe_event(
         return None;
     }
     let text = event_text(&event)?;
-    let sender = member_name(room, event.sender()).await;
+    let (sender, avatar) = member_profile(room, event.sender()).await;
     let direct = room.direct_targets_length() > 0;
     let title = room_name(room).unwrap_or_else(|| sender.clone());
     let mut notification = Notification::new(
@@ -252,7 +307,8 @@ pub async fn describe_event(
         (!direct).then_some(sender),
         &text,
         mention,
-    );
+    )
+    .with_avatar(avatar);
     notification.thread =
         matrix_sdk_common::serde_helpers::extract_thread_root(raw).map(|id| id.to_string());
     Some(notification)
@@ -288,11 +344,17 @@ fn event_text(event: &AnySyncTimelineEvent) -> Option<String> {
     })
 }
 
-async fn member_name(room: &Room, user: &UserId) -> String {
-    match room.get_member_no_sync(user).await {
-        Ok(Some(member)) => member.name().to_owned(),
-        _ => user.localpart().to_owned(),
-    }
+/// A member's name and picture: the room's where they have none.
+async fn member_profile(room: &Room, user: &UserId) -> (String, Option<String>) {
+    let (name, avatar) = match room.get_member_no_sync(user).await {
+        Ok(Some(member)) => (
+            member.name().to_owned(),
+            member.avatar_url().map(ToString::to_string),
+        ),
+        _ => (user.localpart().to_owned(), None),
+    };
+    let avatar = avatar.or_else(|| room.avatar_url().map(|url| url.to_string()));
+    (name, avatar)
 }
 
 fn room_name(room: &Room) -> Option<String> {

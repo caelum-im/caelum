@@ -281,7 +281,7 @@ impl Session {
             }
             debug_assert!(matches!(unwrapped.envelope, Envelope::Archive { .. }));
             let unread = new && !handled;
-            if unread && self.on_invitation(&unwrapped.message) {
+            if unread && self.on_invitation(&unwrapped.message).await? {
                 continue;
             }
             if let Err(e) = self.on_unwrapped(unwrapped, Some(unread)).await {

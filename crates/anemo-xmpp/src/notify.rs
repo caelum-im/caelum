@@ -6,9 +6,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use anemo_core::{
-    BackendEvent, ConversationId, Message, MessageKind, Notification, NotifyLevel, RoomEvent,
-};
+use anemo_core::{ConversationId, Message, MessageKind, Notification, NotifyLevel, RoomEvent};
 use anyhow::Result;
 use tokio_xmpp::jid::BareJid;
 
@@ -220,19 +218,19 @@ impl Session {
     /// Notifies about a new message from someone else, if its
     /// conversation's level asks for it. `mention` says whether it mentions
     /// the user.
-    pub(crate) fn notify_message(
+    pub(crate) async fn notify_message(
         &mut self,
         jid: &BareJid,
         group: bool,
         message: &Message,
         mention: bool,
-    ) {
+    ) -> Result<()> {
         // A push woke the app for messages that waited on the server: in a
         // stream left to it (group chats too), or offline. (Rooms send no
         // history on joining.)
         let waited = self.push.woken;
         if message.own || (message.timestamp_ms < self.started_ms - CATCH_UP_GRACE_MS && !waited) {
-            return;
+            return Ok(());
         }
         let text = match message.kind {
             MessageKind::Undecryptable => "Encrypted message".to_owned(),
@@ -241,7 +239,7 @@ impl Session {
             _ => message.preview(),
         };
         if !wanted(self.effective_level(jid, group), mention) {
-            return;
+            return Ok(());
         }
         let (title, sender) = if group {
             (
@@ -265,22 +263,35 @@ impl Session {
             self.answers.targets.insert(jid.to_string(), target);
             self.save_answers();
         }
-        self.send_notification(Notification::new(
-            ConversationId(jid.to_string()),
-            title,
-            sender,
-            &text,
-            mention,
-        ));
+        let avatar = message
+            .sender_avatar
+            .clone()
+            .or_else(|| self.avatar_of(jid));
+        self.send_notification(
+            Notification::new(
+                ConversationId(jid.to_string()),
+                title,
+                sender,
+                &text,
+                mention,
+            )
+            .with_avatar(avatar),
+        )
+        .await
     }
 
     /// Notifies about a new invitation to a room.
-    pub(crate) fn notify_invitation(&mut self, room: &BareJid, inviter: &BareJid) {
+    pub(crate) async fn notify_invitation(
+        &mut self,
+        room: &BareJid,
+        inviter: &BareJid,
+    ) -> Result<()> {
         if self.notify_level(room) == NotifyLevel::Off {
-            return;
+            return Ok(());
         }
         self.forget_answer(room);
         let title = self.room_conversation(room).name;
+        let avatar = self.avatar_of(inviter).or_else(|| self.avatar_of(room));
         let inviter = self
             .roster
             .get(inviter)
@@ -294,14 +305,16 @@ impl Session {
                 &format!("{inviter} invited you to this group chat"),
                 false,
             )
+            .with_avatar(avatar)
             .open_only(),
-        );
+        )
+        .await
     }
 
     /// Notifies about someone asking to add the user as a contact.
-    pub(crate) fn notify_contact_request(&self, jid: &BareJid) {
+    pub(crate) async fn notify_contact_request(&mut self, jid: &BareJid) -> Result<()> {
         if self.notify_level(jid) == NotifyLevel::Off {
-            return;
+            return Ok(());
         }
         let name = self
             .roster
@@ -316,12 +329,19 @@ impl Session {
                 "Wants to add you as a contact",
                 false,
             )
+            .with_avatar(self.avatar_of(jid))
             .open_only(),
-        );
+        )
+        .await
     }
 
-    fn send_notification(&self, notification: Notification) {
-        self.ctx.events.send(BackendEvent::Notify(notification));
+    async fn send_notification(&mut self, notification: Notification) -> Result<()> {
+        let picture = match notification.avatar.clone() {
+            Some(hash) => Some(self.picture(hash).await?),
+            None => None,
+        };
+        self.notifications.send(notification, picture);
+        Ok(())
     }
 }
 

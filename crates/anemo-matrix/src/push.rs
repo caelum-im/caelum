@@ -13,8 +13,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anemo_core::BackendEvent;
-use anemo_core::{EventSink, PushEndpoint, PushKeys};
+use anemo_core::{PushEndpoint, PushKeys};
 use anyhow::{Context as _, Result};
 use matrix_sdk::deserialized_responses::TimelineEvent;
 use matrix_sdk::ruma::api::client::push::{PusherIds, PusherInit, PusherKind};
@@ -201,7 +200,7 @@ pub async fn notify_pushed(
     event_id: OwnedEventId,
     own: OwnedUserId,
     notified: Notified,
-    events: EventSink,
+    notifier: notify::Notifier,
 ) {
     for attempt in 1..=FETCH_ATTEMPTS {
         let last = attempt == FETCH_ATTEMPTS;
@@ -238,7 +237,7 @@ pub async fn notify_pushed(
         if let Some(notification) = described
             && notified.first_time(&event_id)
         {
-            events.send(BackendEvent::Notify(notification));
+            notifier.send(&client, notification);
         }
         return;
     }

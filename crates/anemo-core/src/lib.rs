@@ -16,6 +16,7 @@ pub mod links;
 pub mod markup;
 pub mod media;
 pub mod model;
+mod notifications;
 mod passphrase;
 pub mod rt;
 pub mod storage;
@@ -36,6 +37,7 @@ pub use event::{
 };
 pub use media::LocalFile;
 pub use model::*;
+pub use notifications::NotificationQueue;
 pub use storage::{SecretSealer, Storage, StoredAccount, secret_keys};
 pub use store::{ConversationList, Timeline, Timelines};
 pub use tags::{notification_tag, parse_notification_tag, read_between};
