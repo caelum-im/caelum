@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Anemo teal (teal-600) behind the launcher icon's gust. -->
-    <color name="ic_launcher_background">#1D7A73</color>
+    <!-- Pine, behind the launcher icon's pinwheel. -->
+    <color name="ic_launcher_background">#0B4F4A</color>
 </resources>
