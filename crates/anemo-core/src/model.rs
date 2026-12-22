@@ -302,7 +302,7 @@ pub struct Conversation {
 
 /// What in a conversation notifies the user. Matrix keeps it in the
 /// account's push rules, so it follows the user to other clients; XMPP keeps
-/// it on this device.
+/// a group chat's in its bookmark (XEP-0492), and a contact's on this device.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum NotifyLevel {
     /// The account's default for this kind of conversation: on XMPP every

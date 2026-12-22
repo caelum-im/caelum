@@ -81,7 +81,7 @@ impl Session {
             ConversationCommand::SetNotify {
                 conversation,
                 level,
-            } => self.set_notify(&conversation, level)?,
+            } => self.set_notify(&conversation, level).await?,
             ConversationCommand::AnswerInvite {
                 conversation,
                 accept,

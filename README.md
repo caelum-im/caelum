@@ -188,9 +188,10 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
   reading the chat, here or on another device, removes it. The bell in a
   chat's header sets what notifies you there: the default, every message,
   only mentions, or nothing. On Matrix these are the account's push rules,
-  which your other clients share; on XMPP they are kept on this device, and
-  the default is every message in one-to-one chats and private group chats,
-  and messages naming your nickname in public rooms.
+  which your other clients share; on XMPP those of group chats are shared
+  through their bookmarks (XEP-0492) and those of one-to-one chats kept on
+  this device, and the default is every message in one-to-one chats and
+  private group chats, and messages naming your nickname in public rooms.
 - On Android, Anemo stays connected in the background while an account is
   signed in, through a foreground service with a silent "Connected"
   notification.
@@ -636,7 +637,8 @@ that expects a refusal there.
   device has received or loaded by scrolling back, not older history on
   the server.
 - **XMPP:** public rooms cannot be encrypted, as OMEMO needs to know every
-  member. Searching public rooms reads the
+  member. The notification settings of one-to-one chats are not shared
+  with your other clients. Searching public rooms reads the
   service's list a page at a time, as XMPP has no search for them, so
   on a service with thousands of rooms a search may stop short.
   Contacts' roster groups cannot be edited.

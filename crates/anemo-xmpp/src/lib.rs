@@ -24,6 +24,7 @@ mod media;
 mod moderation;
 mod muc;
 mod notify;
+mod notify_sync;
 mod omemo;
 mod parse;
 mod pm;
@@ -544,6 +545,7 @@ impl Session {
             room.occupants.clear();
             room.powers.clear();
         }
+        self.muc.bookmarks = None;
         self.answers.roster_ready = false;
         self.resources.clear();
         self.statuses.clear();
@@ -2540,16 +2542,18 @@ fn error_reply(to: Option<Jid>, id: String) -> Stanza {
     iq.into()
 }
 
+/// The kind of client this is, among those of XEP-0030's registry.
+const CLIENT_TYPE: &str = if cfg!(target_os = "android") {
+    "phone"
+} else {
+    "pc"
+};
+
 /// Service Discovery (XEP-0030) info about this client.
 fn disco_info(node: Option<String>) -> DiscoInfoResult {
-    let client_type = if cfg!(target_os = "android") {
-        "phone"
-    } else {
-        "pc"
-    };
     DiscoInfoResult {
         node,
-        identities: vec![Identity::new("client", client_type, "en", "Anemo")],
+        identities: vec![Identity::new("client", CLIENT_TYPE, "en", "Anemo")],
         features: [
             ns::DISCO_INFO,
             ns::PING,

@@ -1,6 +1,7 @@
 //! What notifies the user: new messages from others, room invitations and
 //! contact requests, filtered by each conversation's notification level,
-//! which this device keeps per account.
+//! which this device keeps per account. Those of rooms are in their
+//! bookmarks too (see `notify_sync`).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -175,26 +176,46 @@ impl Session {
         }
     }
 
-    pub(crate) fn set_notify(
+    pub(crate) async fn set_notify(
         &mut self,
         conversation: &ConversationId,
         level: NotifyLevel,
     ) -> Result<()> {
         let jid = BareJid::new(&conversation.0)?;
+        self.keep_notify_level(&jid, level);
+        if let Some(room) = self.rooms.get_mut(&jid) {
+            room.notify_changed = true;
+            let bookmarked = room.bookmarked;
+            self.save_rooms();
+            if bookmarked {
+                self.publish_bookmark(&jid, true).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes over the level another client set in a room's bookmark.
+    pub(crate) fn notify_synced(&mut self, room: &BareJid, level: NotifyLevel) {
+        if self.notify_level(room) != level {
+            self.keep_notify_level(room, level);
+        }
+    }
+
+    /// Keeps a conversation's level on this device and shows it.
+    fn keep_notify_level(&mut self, jid: &BareJid, level: NotifyLevel) {
         if level == NotifyLevel::Default {
-            self.notify_levels.remove(&jid);
+            self.notify_levels.remove(jid);
         } else {
             self.notify_levels.insert(jid.clone(), level);
         }
         self.save_notify_levels();
-        if self.rooms.contains_key(&jid) || self.muc.invitations.contains_key(&jid) {
-            self.update_room(&jid);
-        } else if let Some(entry) = self.roster.get_mut(&jid) {
+        if self.rooms.contains_key(jid) || self.muc.invitations.contains_key(jid) {
+            self.update_room(jid);
+        } else if let Some(entry) = self.roster.get_mut(jid) {
             entry.notify = level;
             let entry = entry.clone();
             self.ctx.events.send(RoomEvent::ConversationUpserted(entry));
         }
-        Ok(())
     }
 
     /// Notifies about a new message from someone else, if its

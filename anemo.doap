@@ -518,7 +518,9 @@
     <implements>
       <xmpp:SupportedXep>
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0492.html"/>
-        <xmpp:status>planned</xmpp:status>
+        <xmpp:status>partial</xmpp:status>
+        <xmpp:since>0.1.0</xmpp:since>
+        <xmpp:note xml:lang="en">Group chats, in their bookmarks; one-to-one chats' levels stay on the device</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>

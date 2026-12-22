@@ -34,8 +34,8 @@ use anemo_core::{
     ContactStatus, Conversation, ConversationCommand, ConversationDetails, ConversationId,
     ConversationSecurity, EncryptionCommand, EncryptionEvent, KeyTrust, LoginRequest, MediaCommand,
     MediaEvent, Message, MessageCommand, MessageKind, MessageState, Notification, NotifyLevel,
-    Presence, Protocol, PushEndpoint, PushKeys, RoomCommand, RoomEvent, StartMode, Storage,
-    TimelineEvent, account_channels,
+    Presence, Protocol, PushEndpoint, PushKeys, RoomCommand, RoomEvent, SettingsForm,
+    SettingsInput, StartMode, Storage, TimelineEvent, account_channels,
 };
 use async_channel::Receiver;
 
@@ -3107,4 +3107,132 @@ async fn private_messages_in_a_room() {
             asked && answered
         })
         .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a test XMPP server"]
+async fn room_settings_and_notifications_follow_the_user() {
+    let server = server();
+    let alice_jid = server.register("alice").await;
+    let laptop = Anemo::sign_in(&server, &alice_jid);
+    laptop.online().await;
+    laptop.send(RoomCommand::CreateRoom {
+        name: "Workshop".into(),
+        private: false,
+        invite: Vec::new(),
+    });
+    let room = laptop
+        .expect("the room created", |e| match e {
+            BackendEvent::Room(RoomEvent::ConversationReady(c)) => Some(c.0.clone()),
+            _ => None,
+        })
+        .await;
+    let phone = Anemo::sign_in(&server, &alice_jid);
+    phone
+        .contact("the room on the phone", &room, |_| true)
+        .await;
+
+    // What notifies the user is the same on both devices.
+    for (from, to, level) in [
+        (&laptop, &phone, NotifyLevel::Off),
+        (&phone, &laptop, NotifyLevel::All),
+        (&laptop, &phone, NotifyLevel::Default),
+        (&laptop, &phone, NotifyLevel::Mentions),
+    ] {
+        from.set_notify(&room, level);
+        to.contact("the level set on the other device", &room, |c| {
+            c.notify == level
+        })
+        .await;
+    }
+    // Also what changed while a device was away.
+    let (phone_jid, phone_id, phone_dir) = phone.shutdown().await;
+    laptop.set_notify(&room, NotifyLevel::Off);
+    laptop
+        .contact("silenced", &room, |c| c.notify == NotifyLevel::Off)
+        .await;
+
+    // The owner changes the room through its own form: a password, which
+    // the user's other device joins with.
+    laptop.open(&room);
+    laptop
+        .details("an owner's rights", &room, |d| d.can_configure)
+        .await;
+    let form = async |what: &str| -> SettingsForm {
+        laptop.send(RoomCommand::FetchSettingsForm(conversation(&room)));
+        laptop
+            .expect(what, |e| match e {
+                BackendEvent::Room(RoomEvent::SettingsForm {
+                    conversation,
+                    result,
+                }) if conversation.0 == room => Some(result.clone().unwrap()),
+                _ => None,
+            })
+            .await
+    };
+    let input = |form: &SettingsForm, name: &str| {
+        form.fields
+            .iter()
+            .find(|f| f.name == format!("muc#roomconfig_{name}"))
+            .unwrap_or_else(|| panic!("no {name} in {form:?}"))
+            .input
+            .clone()
+    };
+    let before = form("the room's settings").await;
+    assert_eq!(
+        input(&before, "passwordprotectedroom"),
+        SettingsInput::Switch(false)
+    );
+    let set = |name: &str, value: &str| {
+        let name = format!("muc#roomconfig_{name}");
+        (name, vec![value.to_owned()])
+    };
+    laptop.send(RoomCommand::SaveSettingsForm {
+        conversation: conversation(&room),
+        changes: vec![
+            set("passwordprotectedroom", "1"),
+            set("roomsecret", "sesame"),
+            set("roomname", "Workshop two"),
+        ],
+    });
+    laptop
+        .expect("the settings saved", |e| match e {
+            BackendEvent::Room(RoomEvent::SettingsSaved { result, .. }) => Some(result.clone()),
+            _ => None,
+        })
+        .await
+        .unwrap();
+    laptop
+        .contact("the new name", &room, |c| c.name == "Workshop two")
+        .await;
+    let after = form("the changed settings").await;
+    assert_eq!(
+        input(&after, "roomsecret"),
+        SettingsInput::Secret("sesame".into())
+    );
+    assert_eq!(
+        input(&after, "persistentroom"),
+        input(&before, "persistentroom")
+    );
+
+    let phone = Anemo::start(&phone_jid, phone_id, StartMode::Restore, phone_dir);
+    phone
+        .contact("silenced while away", &room, |c| {
+            c.notify == NotifyLevel::Off
+        })
+        .await;
+    // A device that never saw the room joins it from the bookmark alone.
+    let tablet = Anemo::sign_in(&server, &alice_jid);
+    tablet
+        .contact("the room behind its password", &room, |c| {
+            c.name == "Workshop two" && c.notify == NotifyLevel::Off
+        })
+        .await;
+    tablet.open(&room);
+    tablet
+        .details("joined with the password", &room, |d| d.nickname.is_some())
+        .await;
+    for device in [laptop, phone, tablet] {
+        device.shutdown().await;
+    }
 }

@@ -6,7 +6,8 @@
 use std::collections::{HashMap, HashSet};
 
 use anemo_core::{
-    Conversation, ConversationId, ConversationKind, Invite, Member, RoomEvent, best_members,
+    Conversation, ConversationId, ConversationKind, Invite, Member, NotifyLevel, RoomEvent,
+    best_members,
 };
 use anyhow::{Result, anyhow};
 use tokio_xmpp::jid::{BareJid, Jid};
@@ -22,7 +23,7 @@ use tokio_xmpp::parsers::ns;
 use tokio_xmpp::parsers::presence::{Presence, Type as PresenceType};
 use tokio_xmpp::parsers::stanza_error::{DefinedCondition, StanzaError};
 
-use crate::Session;
+use crate::{Session, notify_sync};
 
 /// Advertised so the server pushes bookmark changes (XEP-0163).
 pub const BOOKMARKS_NOTIFY: &str = "urn:xmpp:bookmarks:1+notify";
@@ -56,6 +57,14 @@ pub struct Room {
     pub members: HashSet<BareJid>,
     /// Saved in the user's bookmarks on the server.
     pub bookmarked: bool,
+    /// What clients added to the bookmark, kept as it is but for the
+    /// notification settings (see `notify_sync`).
+    pub extensions: Vec<Element>,
+    /// The user changed what notifies them here, and the bookmark does not
+    /// say so yet.
+    pub notify_changed: bool,
+    /// Something else in the bookmark changed before the bookmarks came.
+    pub republish: bool,
     /// The latest message's preview and time, for the conversation list.
     pub preview: Option<(String, i64)>,
     /// The user's affiliation with the room.
@@ -120,6 +129,9 @@ impl Room {
             banned: Vec::new(),
             members: HashSet::new(),
             bookmarked: false,
+            extensions: Vec::new(),
+            notify_changed: false,
+            republish: false,
             preview: None,
             affiliation: Affiliation::None,
             moderator: false,
@@ -152,6 +164,8 @@ pub struct SavedRoom {
     /// later, another client removed it.
     #[serde(default)]
     pub bookmarked: bool,
+    #[serde(default)]
+    pub notify_changed: bool,
 }
 
 /// An invitation to a room the user has not answered.
@@ -197,8 +211,9 @@ pub enum MucIq {
 pub struct MucSession {
     pub iqs: HashMap<String, MucIq>,
     pub invitations: HashMap<BareJid, Invitation>,
-    /// Whether the server keeps bookmarks; `None` until it answered.
-    bookmarks: Option<bool>,
+    /// Whether the server keeps bookmarks; `None` until it answered in
+    /// this stream.
+    pub bookmarks: Option<bool>,
     /// The server's group chat service, where rooms are created.
     pub service: Option<BareJid>,
     /// Rooms to create once the service is known: name, whether private,
@@ -218,6 +233,7 @@ pub struct Bookmark {
     pub nick: Option<String>,
     pub password: Option<String>,
     pub autojoin: bool,
+    pub extensions: Vec<Element>,
 }
 
 impl Bookmark {
@@ -232,6 +248,10 @@ impl Bookmark {
             nick: conference.nick.map(|n| n.to_string()),
             password: conference.password,
             autojoin: conference.autojoin,
+            extensions: conference
+                .extensions
+                .map(|e| e.payloads)
+                .unwrap_or_default(),
         })
     }
 }
@@ -269,6 +289,13 @@ fn conference_element(room: &Room) -> Element {
         conference = conference.append(
             Element::builder("password", ns::BOOKMARKS2)
                 .append(password.as_str())
+                .build(),
+        );
+    }
+    if !room.extensions.is_empty() {
+        conference = conference.append(
+            Element::builder("extensions", ns::BOOKMARKS2)
+                .append_all(room.extensions.iter().cloned())
                 .build(),
         );
     }
@@ -323,6 +350,15 @@ fn publish_request(room: &BareJid, conference: Element, with_options: bool) -> E
         );
     }
     pubsub.build()
+}
+
+/// The notification level a bookmark says.
+fn published_level(conference: &Element) -> NotifyLevel {
+    let extensions: Vec<Element> = conference
+        .get_child("extensions", ns::BOOKMARKS2)
+        .map(|e| e.children().cloned().collect())
+        .unwrap_or_default();
+    notify_sync::read(&extensions, crate::CLIENT_TYPE).unwrap_or_default()
 }
 
 fn retract_request(room: &BareJid) -> Element {
@@ -1095,9 +1131,19 @@ impl Session {
         jid: &BareJid,
         with_options: bool,
     ) -> Result<()> {
-        let Some(room) = self.rooms.get(jid) else {
+        // Until the bookmarks are here, publishing one could undo what
+        // another client did to it; `add_bookmark` publishes the changes
+        // that waited.
+        let ready = self.muc.bookmarks == Some(true);
+        let level = self.notify_level(jid);
+        let Some(room) = self.rooms.get_mut(jid) else {
             return Ok(());
         };
+        room.republish = !ready;
+        if !ready {
+            return Ok(());
+        }
+        notify_sync::write(&mut room.extensions, level, crate::CLIENT_TYPE);
         let conference = conference_element(room);
         let id = self.next_id("bookmark");
         let iq = Iq::Set {
@@ -1250,9 +1296,14 @@ impl Session {
                 item,
                 with_options,
             } => match (result, item) {
-                (Ok(_), Some(_)) => {
+                (Ok(_), Some(item)) => {
+                    let level = self.notify_level(&room);
                     if let Some(r) = self.rooms.get_mut(&room) {
                         r.bookmarked = true;
+                        // Unless the user changed it again meanwhile.
+                        if published_level(&item) == level {
+                            r.notify_changed = false;
+                        }
                         self.save_rooms();
                     }
                 }
@@ -1311,14 +1362,27 @@ impl Session {
 
     /// A bookmark fetched or pushed: join its room if it says so.
     async fn add_bookmark(&mut self, bookmark: Bookmark) -> Result<()> {
+        let level = notify_sync::read(&bookmark.extensions, crate::CLIENT_TYPE);
         if let Some(room) = self.rooms.get_mut(&bookmark.room) {
             let first = !room.bookmarked;
             room.bookmarked = true;
+            room.extensions = bookmark.extensions;
+            let changed_here = room.notify_changed;
+            let republish = room.republish;
             if bookmark.name.is_some() && room.name.is_none() {
                 room.name = bookmark.name;
             }
             if first {
                 self.save_rooms();
+            }
+            if let Some(level) = level.filter(|_| !changed_here) {
+                self.notify_synced(&bookmark.room, level);
+            }
+            // A level set here only, perhaps before bookmarks had a place
+            // for it, or while offline.
+            let differs = self.notify_level(&bookmark.room) != level.unwrap_or_default();
+            if differs || republish {
+                self.publish_bookmark(&bookmark.room, true).await?;
             }
             return Ok(());
         }
@@ -1332,9 +1396,13 @@ impl Session {
         room.name = bookmark.name;
         room.password = bookmark.password;
         room.bookmarked = true;
+        room.extensions = bookmark.extensions;
         self.muc.invitations.remove(&bookmark.room);
         self.rooms.insert(bookmark.room.clone(), room);
         self.save_rooms();
+        if let Some(level) = level {
+            self.notify_synced(&bookmark.room, level);
+        }
         self.update_room(&bookmark.room);
         self.join_presence(&bookmark.room).await
     }
@@ -1389,6 +1457,7 @@ impl Session {
                 room.name = saved.name;
                 room.password = saved.password;
                 room.bookmarked = saved.bookmarked;
+                room.notify_changed = saved.notify_changed;
                 self.rooms.insert(jid, room);
             }
         }
@@ -1404,6 +1473,7 @@ impl Session {
                 name: room.name.clone(),
                 password: room.password.clone(),
                 bookmarked: room.bookmarked,
+                notify_changed: room.notify_changed,
             })
             .collect();
         if let Some(path) = self.rooms_path()
@@ -1449,6 +1519,7 @@ mod tests {
                     nick: Some("juliet".into()),
                     password: None,
                     autojoin: true,
+                    extensions: Vec::new(),
                 },
                 Bookmark {
                     room: BareJid::new("quiet@conference.example.org").unwrap(),
@@ -1456,6 +1527,7 @@ mod tests {
                     nick: None,
                     password: None,
                     autojoin: false,
+                    extensions: Vec::new(),
                 },
             ]
         );
@@ -1477,6 +1549,8 @@ mod tests {
     fn a_published_bookmark_joins_and_stays_private() {
         let mut room = Room::new("romeo".into());
         room.name = Some("Book club".into());
+        room.extensions = vec!["<color xmlns='urn:example'/>".parse().unwrap()];
+        notify_sync::write(&mut room.extensions, NotifyLevel::Off, "pc");
         let jid = BareJid::new("club@conference.example.org").unwrap();
         let xml = String::from(&publish_request(&jid, conference_element(&room), true));
         assert!(xml.contains("id='club@conference.example.org'"), "{xml}");
@@ -1492,6 +1566,11 @@ mod tests {
         let bookmark = Bookmark::parse(&item).unwrap();
         assert_eq!(bookmark.nick.as_deref(), Some("romeo"));
         assert!(bookmark.autojoin);
+        assert_eq!(bookmark.extensions, room.extensions);
+        assert_eq!(
+            published_level(&conference_element(&room)),
+            NotifyLevel::Off
+        );
     }
 
     #[test]
