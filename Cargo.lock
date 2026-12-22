@@ -403,6 +403,7 @@ dependencies = [
  "anemo-image",
  "anyhow",
  "async-channel",
+ "base64 0.22.1",
  "env_logger",
  "eyeball-im",
  "futures-util",

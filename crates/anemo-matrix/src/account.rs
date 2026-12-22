@@ -328,7 +328,7 @@ impl Session {
 impl Session {
     /// The password the server asks for to confirm who the user is, as
     /// user-interactive authentication (UIA) wants it.
-    fn password_auth(&self, password: &str) -> AuthData {
+    pub(crate) fn password_auth(&self, password: &str) -> AuthData {
         let user = self
             .client
             .user_id()
@@ -496,7 +496,7 @@ pub(crate) async fn avatar_png(path: &Path) -> Result<Vec<u8>> {
 }
 
 /// What went wrong confirming an account change, for the user.
-fn account_error(error: &matrix_sdk::Error, what: &str) -> String {
+pub(crate) fn account_error(error: &matrix_sdk::Error, what: &str) -> String {
     use matrix_sdk::ruma::api::error::ErrorKind;
     if let Some(uiaa) = error.as_uiaa_response() {
         let password = uiaa

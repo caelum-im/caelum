@@ -1,14 +1,14 @@
 //! What each event a backend reports does to the state.
 
 use anemo_core::{
-    AccountEvent, AccountId, BackendEvent, ConversationId, EncryptionEvent, LinkPreviewResult,
-    MediaEvent, ResetAuth, RoomEvent, TimelineEvent, VerificationStage,
+    AccountEvent, AccountId, AddressStep, BackendEvent, ConversationId, EncryptionEvent,
+    LinkPreviewResult, MediaEvent, ResetAuth, RoomEvent, TimelineEvent, VerificationStage,
 };
 use gpui::Context;
 
 use super::{
-    Account, Avatar, ChatEvent, ChatState, Connection, KeyFile, LinkPreview, Preview, RecoveryTask,
-    ThreadList,
+    Account, Avatar, ChatEvent, ChatState, Connection, KeyFile, LinkPreview, Linking, Preview,
+    RecoveryTask, ThreadList,
 };
 
 impl ChatState {
@@ -579,6 +579,19 @@ impl ChatState {
             }
             AccountEvent::OwnPresence(presence) => account.presence = Some(presence),
             AccountEvent::NotifyDefaults(defaults) => account.notify_defaults = Some(defaults),
+            AccountEvent::Addresses(addresses) => account.addresses = Some(addresses),
+            AccountEvent::AddressStep(step) => match step {
+                AddressStep::Confirm { address, code } => {
+                    account.linking = Linking::Confirm {
+                        address,
+                        code,
+                        working: false,
+                        error: None,
+                    };
+                }
+                AddressStep::Failed(reason) => account.linking.failed(reason),
+                AddressStep::Done => account.linking = Linking::default(),
+            },
             AccountEvent::PrivateReceipts(private) => account.private_receipts = private,
             AccountEvent::AccountPage(page) => account.account_page = Some(page),
             AccountEvent::OpenPage(url) => account.open_page = Some(url),

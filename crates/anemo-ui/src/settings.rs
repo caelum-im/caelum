@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use crate::zoom::px;
 use anemo_core::{
-    AccountCommand, AccountId, BackendCommand, Device, NotifyDefaults, NotifyLevel, OwnPresence,
-    Presence, Protocol, ResetAuth,
+    AccountCommand, AccountId, BackendCommand, Device, LinkedAddress, NotifyDefaults, NotifyLevel,
+    OwnPresence, Presence, Protocol, ResetAuth,
 };
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
@@ -21,7 +21,7 @@ use gpui_base::input::{InputEvent, InputState};
 use crate::PlatformHooks;
 use crate::icons::{Icon, icon};
 use crate::motion::HoverFadeExt as _;
-use crate::state::{Account, ChatState, KeyFile};
+use crate::state::{Account, ChatState, KeyFile, Linking};
 use crate::theme::{Palette, Type as _};
 use crate::widgets::{ButtonKind, button, icon_button, selectable, tag, text_field};
 
@@ -76,6 +76,13 @@ pub struct SettingsPanel {
     key_problem: Option<&'static str>,
     /// A word to be notified of.
     keyword: Entity<InputState>,
+    /// An email address or phone number to link to the account, the code
+    /// sent to it, and the password that confirms it.
+    address: Entity<InputState>,
+    address_code: Entity<InputState>,
+    address_password: Entity<InputState>,
+    /// The linked address the user asked to remove, to confirm.
+    removing_address: Option<LinkedAddress>,
     _subscriptions: Vec<gpui::Subscription>,
 }
 
@@ -98,6 +105,13 @@ impl SettingsPanel {
         let key_passphrase = cx.new(|cx| InputState::new(window, cx).masked(true));
         let key_repeat = cx.new(|cx| InputState::new(window, cx).masked(true));
         let keyword = cx.new(|cx| InputState::new(window, cx).placeholder("A word or a name"));
+        let address =
+            cx.new(|cx| InputState::new(window, cx).placeholder("you@example.org or +44 …"));
+        let address_code = cx.new(|cx| InputState::new(window, cx));
+        let address_password = cx.new(|cx| InputState::new(window, cx).masked(true));
+        for input in [&address, &address_code] {
+            hooks.bind_input(input, crate::ime::Field::Address, window, cx);
+        }
         for input in [&name, &status, &device_name, &keyword] {
             hooks.bind_input(input, crate::ime::Field::Prose, window, cx);
         }
@@ -109,6 +123,7 @@ impl SettingsPanel {
             &delete_password,
             &key_passphrase,
             &key_repeat,
+            &address_password,
         ] {
             hooks.bind_input(input, crate::ime::Field::Secret, window, cx);
         }
@@ -164,6 +179,16 @@ impl SettingsPanel {
                     }
                 },
             ),
+            cx.subscribe(&address, |this, _, event: &InputEvent, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    this.add_address(cx);
+                }
+            }),
+            cx.subscribe(&address_password, |this, _, event: &InputEvent, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    this.confirm_address(cx);
+                }
+            }),
             cx.subscribe(&password, |this, _, event: &InputEvent, cx| {
                 if let InputEvent::PressEnter { .. } = event {
                     this.sign_out_with_password(cx);
@@ -231,6 +256,10 @@ impl SettingsPanel {
             key_repeat,
             key_problem: None,
             keyword,
+            address,
+            address_code,
+            address_password,
+            removing_address: None,
             _subscriptions: subscriptions,
         }
     }
@@ -264,12 +293,16 @@ impl SettingsPanel {
         self.password_problem = None;
         self.lock_result = None;
         self.keys = None;
+        self.removing_address = None;
         let fields = [
             &self.current_password,
             &self.new_password,
             &self.repeat_password,
             &self.delete_password,
             &self.keyword,
+            &self.address,
+            &self.address_code,
+            &self.address_password,
         ];
         for input in fields.into_iter().chain(&self.lock) {
             input.update(cx, |input, cx| input.set_value("", window, cx));
@@ -284,14 +317,20 @@ impl SettingsPanel {
         self.password
             .update(cx, |input, cx| input.set_value("", window, cx));
         let id = account.clone();
-        self.chat.update(cx, |chat, cx| chat.list_devices(&id, cx));
+        self.chat.update(cx, |chat, cx| {
+            chat.list_addresses(&id);
+            chat.list_devices(&id, cx)
+        });
         cx.notify();
     }
 
     /// One step back: out of a rename, sign-out or closing the account,
     /// else closed.
     pub fn back(&mut self, cx: &mut Context<Self>) {
-        if std::mem::take(&mut self.deleting) || self.keys.take().is_some() {
+        if std::mem::take(&mut self.deleting)
+            || self.keys.take().is_some()
+            || self.removing_address.take().is_some()
+        {
         } else if self.renaming.take().is_some() || self.signing_out.take().is_some() {
             if let Some(id) = &self.open {
                 let id = id.clone();
@@ -332,6 +371,50 @@ impl SettingsPanel {
         self.send(AccountCommand::SetKeyword { keyword, on: true }, cx);
         self.keyword
             .update(cx, |input, cx| input.set_value("", window, cx));
+    }
+
+    /// Has the server send a message to the address typed.
+    fn add_address(&mut self, cx: &mut Context<Self>) {
+        let typed = self.address.read(cx).value().to_string();
+        let Some(id) = self.open.clone().filter(|_| !typed.trim().is_empty()) else {
+            return;
+        };
+        self.chat.update(cx, |chat, cx| {
+            match LinkedAddress::parse(&typed) {
+                Some(address) => chat.link_address(&id, AccountCommand::AddAddress(address)),
+                None => chat.linking_failed(
+                    &id,
+                    "Enter an email address, or a phone number that starts with + and the \
+                         country's code.",
+                ),
+            }
+            cx.notify();
+        });
+    }
+
+    /// Links the address, with the code and the password typed.
+    fn confirm_address(&mut self, cx: &mut Context<Self>) {
+        let code = self.address_code.read(cx).value().trim().to_owned();
+        let password = self.address_password.read(cx).value().to_string();
+        let Some(id) = self.open.clone().filter(|_| !password.is_empty()) else {
+            return;
+        };
+        let command = AccountCommand::ConfirmAddress {
+            code: (!code.is_empty()).then_some(code),
+            password,
+        };
+        self.chat.update(cx, |chat, cx| {
+            chat.link_address(&id, command);
+            cx.notify();
+        });
+    }
+
+    #[cfg(test)]
+    pub fn try_address(&mut self, address: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let address = address.to_owned();
+        self.address
+            .update(cx, |input, cx| input.set_value(address, window, cx));
+        self.add_address(cx);
     }
 
     #[cfg(test)]
@@ -796,6 +879,196 @@ impl SettingsPanel {
         )))
     }
 
+    /// The email addresses and phone numbers linked to the account.
+    fn render_addresses(
+        &self,
+        account: &Account,
+        palette: &Palette,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let muted = palette.muted_foreground;
+        let small = |text: SharedString, color| div().t_small().text_color(color).child(text);
+        let mut column = div().flex().flex_col().gap_3();
+        match &account.account_page {
+            None => return column.child(small("Loading…".into(), muted)),
+            Some(Some(url)) => {
+                let url = url.clone();
+                return column
+                    .child(small("Your server's page has these.".into(), muted))
+                    .child(div().flex().child(button(
+                        "settings-addresses-page",
+                        "Open your server's page",
+                        ButtonKind::Secondary,
+                        palette,
+                        cx.listener(move |this, _, _, cx| this.hooks.open_url(&url, cx)),
+                    )));
+            }
+            Some(None) => {}
+        }
+        column = column.child(small(
+            "Your server can use these to let you reset a forgotten password.".into(),
+            muted,
+        ));
+        match &account.addresses {
+            None => column = column.child(small("Loading…".into(), muted)),
+            Some(Err(e)) => {
+                let text = format!("Couldn’t list your addresses: {e}");
+                column = column.child(small(text.into(), palette.destructive));
+            }
+            Some(Ok(addresses)) => {
+                for address in addresses {
+                    column = column.child(self.render_address(address, palette, cx));
+                }
+            }
+        }
+        let linking = &account.linking;
+        let working = linking.is_working();
+        match linking {
+            Linking::Enter { .. } => {
+                column = column.child(field_with_button(
+                    "settings-address",
+                    "Add an email address or phone number",
+                    &self.address,
+                    if working { "Adding…" } else { "Add" },
+                    palette,
+                    window,
+                    cx,
+                    |this, cx| this.add_address(cx),
+                ));
+            }
+            Linking::Confirm { address, code, .. } => {
+                let shown = address.shown();
+                let explain = if *code {
+                    format!("Your server sent a code to {shown}. Enter it with your password.")
+                } else {
+                    format!(
+                        "Your server sent a message to {shown}. Open the link in it, then \
+                         enter your password here."
+                    )
+                };
+                column = column.child(small(explain.into(), palette.foreground));
+                if *code {
+                    column = column.child(text_field(
+                        "settings-address-code",
+                        "Code",
+                        &self.address_code,
+                        palette,
+                        window,
+                        cx,
+                    ));
+                }
+                column = column
+                    .child(text_field(
+                        "settings-address-password",
+                        "Password",
+                        &self.address_password,
+                        palette,
+                        window,
+                        cx,
+                    ))
+                    .child(answers(vec![
+                        button(
+                            "settings-address-cancel",
+                            "Cancel",
+                            ButtonKind::Outline,
+                            palette,
+                            cx.listener(|this, _, _, cx| {
+                                this.send(AccountCommand::CancelAddress, cx)
+                            }),
+                        )
+                        .into_any_element(),
+                        button(
+                            "settings-address-confirm",
+                            if working { "Adding…" } else { "Add address" },
+                            ButtonKind::Primary,
+                            palette,
+                            cx.listener(|this, _, _, cx| this.confirm_address(cx)),
+                        )
+                        .into_any_element(),
+                    ]));
+            }
+        }
+        match linking.error() {
+            Some(e) => column.child(small(e.to_owned().into(), palette.destructive)),
+            None => column,
+        }
+    }
+
+    fn render_address(
+        &self,
+        address: &LinkedAddress,
+        palette: &Palette,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let shown = address.shown();
+        let remove = address.clone();
+        if self.removing_address.as_ref() == Some(address) {
+            return div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .p_3()
+                .rounded(px(10.))
+                .bg(palette.destructive.opacity(0.1))
+                .child(
+                    div()
+                        .t_small()
+                        .text_color(palette.foreground)
+                        .child(format!(
+                            "Remove {shown}? You can no longer reset your password with it."
+                        )),
+                )
+                .child(answers(vec![
+                    button(
+                        "settings-address-keep",
+                        "Cancel",
+                        ButtonKind::Outline,
+                        palette,
+                        cx.listener(|this, _, _, cx| this.back(cx)),
+                    )
+                    .into_any_element(),
+                    button(
+                        "settings-address-remove",
+                        "Remove",
+                        ButtonKind::Danger,
+                        palette,
+                        cx.listener(move |this, _, _, cx| {
+                            this.removing_address = None;
+                            this.send(AccountCommand::RemoveAddress(remove.clone()), cx);
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element(),
+                ]));
+        }
+        div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(
+                selectable(
+                    gpui::ElementId::Name(format!("address-{shown}").into()),
+                    shown.clone(),
+                )
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .t_small()
+                .text_color(palette.foreground),
+            )
+            .child(button(
+                gpui::ElementId::Name(format!("remove-address-{shown}").into()),
+                "Remove",
+                ButtonKind::Outline,
+                palette,
+                cx.listener(move |this, _, _, cx| {
+                    this.removing_address = Some(remove.clone());
+                    cx.notify();
+                }),
+            ))
+    }
+
     fn render_close_account(
         &self,
         account: &Account,
@@ -1077,6 +1350,35 @@ impl SettingsPanel {
                 .child(text)
         };
         let mut section = div().flex().flex_col().gap_3();
+        let mut all = crate::widgets::radio_list();
+        for (off, name, meaning) in [
+            (false, "Notify me", "As set below and in each chat"),
+            (
+                true,
+                "Notify me of nothing",
+                "In any of the account's apps, not even of mentions",
+            ),
+        ] {
+            let on = defaults.all_off == off;
+            all = all.child(
+                crate::widgets::radio_row(
+                    gpui::ElementId::Name(format!("notify-off-{off}").into()),
+                    name,
+                    meaning,
+                    on,
+                    palette,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !on {
+                        this.send(AccountCommand::SetAllNotificationsOff(off), cx);
+                    }
+                })),
+            );
+        }
+        section = section.child(all);
+        if defaults.all_off {
+            return section;
+        }
         for (direct, title, chosen) in [
             (true, "Chats with one person", defaults.direct),
             (false, "Rooms", defaults.groups),
@@ -1820,6 +2122,10 @@ impl Render for SettingsPanel {
                     self.render_sessions(account, &palette, window, cx),
                 ),
                 ("Ignored people", self.render_ignored(account, &palette, cx)),
+                (
+                    "Email and phone",
+                    self.render_addresses(account, &palette, window, cx),
+                ),
                 (
                     "Password",
                     self.render_password(account, &palette, window, cx),

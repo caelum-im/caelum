@@ -116,8 +116,9 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     server's legacy single sign-on page.
   - **Account settings** in the account menu: your name, picture,
     availability and status message, private read receipts, your sessions
-    (rename or sign out), the people you ignore, changing your password,
-    and closing the account.
+    (rename or sign out), the people you ignore, the email addresses and
+    phone numbers linked to the account, changing your password, and
+    closing the account.
   - Organize rooms: favourites, low priority and your own groups, with
     chips over the list to show only some, and **Mark as unread**.
   - Pinned messages, over the timeline and in a room's details.
@@ -221,7 +222,8 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
   chat's header sets what notifies you there: the default, every message,
   only mentions, or nothing. On Matrix these are the account's push rules,
   which your other clients share, and the account's settings change its
-  defaults and the keywords that notify you; on XMPP those of group chats are shared
+  defaults and the keywords that notify you, or turn all of them off; on
+  XMPP those of group chats are shared
   through their bookmarks (XEP-0492) and those of one-to-one chats kept on
   this device, and the default is every message in one-to-one chats and
   private group chats, and messages mentioning you in public rooms.
@@ -711,9 +713,8 @@ that expects a refusal there.
   uses more battery; otherwise notifications come only while it runs, and
   removing it from the recent apps quits it. Of the Matrix messages from
   while the phone was off, at most the last ten of each room notify. XMPP
-  pushes need a server
-  with XEP-0357, and for group chats one that lets streams be resumed
-  (XEP-0198) for long enough.
+  pushes need a server with XEP-0357, and for group chats one that lets
+  streams be resumed (XEP-0198) for long enough.
   Until its battery limits are lifted, Doze may delay messages. Windows
   notifications are silent. On Wayland, clicking a notification may not
   bring the window forward, as the compositor decides.

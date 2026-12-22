@@ -2424,6 +2424,182 @@ async fn account_defaults_and_keywords_decide_what_notifies() {
     anemo.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ANEMO_TEST_HOMESERVER"]
+async fn nothing_notifies_with_all_notifications_off() {
+    let hs = homeserver();
+    let alice = unique("alice");
+    let bob = unique("bob");
+    register(&hs, &alice).await;
+    register(&hs, &bob).await;
+    let bob_client = OtherDevice::sign_in(&hs, &bob).await.client;
+    let alice_id = format!("@{alice}:{}", bob_client.user_id().unwrap().server_name());
+    let anemo = Anemo::sign_in(&hs, &alice);
+    let set = async |off: bool| {
+        anemo
+            .handle
+            .send(AccountCommand::SetAllNotificationsOff(off));
+        anemo
+            .expect("the switch", |e| match e {
+                BackendEvent::Account(AccountEvent::NotifyDefaults(d)) => {
+                    (d.all_off == off).then_some(())
+                }
+                _ => None,
+            })
+            .await
+    };
+    let mut create = create_room::v3::Request::new();
+    create.invite = vec![alice_id.as_str().try_into().unwrap()];
+    let room = bob_client.create_room(create).await.unwrap();
+    let id = ConversationId(room.room_id().to_string());
+    expect_notification(&anemo, "the invitation", &id, None).await;
+    anemo.handle.send(ConversationCommand::AnswerInvite {
+        conversation: id.clone(),
+        accept: true,
+    });
+    expect_listed(&anemo, "joined", &id, Some(&|c| c.invite.is_none())).await;
+    let say = async |body: &str| {
+        room.send(RoomMessageEventContent::text_plain(body))
+            .await
+            .unwrap();
+    };
+    set(true).await;
+    say("Quiet").await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    set(false).await;
+    say("Loud").await;
+    let n = expect_notification(&anemo, "the next message", &id, None).await;
+    assert_eq!(n.text, "Loud");
+    anemo.stop().await;
+}
+
+/// Takes the mail the homeserver sends (its `email` config names this
+/// port), and returns the body of the first message to `to`.
+async fn mail_to(listener: &tokio::net::TcpListener, to: &str) -> String {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    loop {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut lines = BufReader::new(read).lines();
+        write.write_all(b"220 test\r\n").await.unwrap();
+        let (mut ours, mut data, mut body) = (false, false, String::new());
+        while let Ok(Some(line)) = lines.next_line().await {
+            if data {
+                if line != "." {
+                    body.push_str(&line);
+                    body.push('\n');
+                    continue;
+                }
+                data = false;
+            } else if line.starts_with("RCPT TO:") {
+                ours = line.contains(to);
+            } else if line == "DATA" {
+                data = true;
+                write.write_all(b"354 go on\r\n").await.unwrap();
+                continue;
+            }
+            write.write_all(b"250 ok\r\n").await.unwrap();
+            if line == "QUIT" {
+                break;
+            }
+        }
+        if ours {
+            return body;
+        }
+    }
+}
+
+/// The link in a mail of Synapse's, whose parts are in Base64.
+fn link_in(mail: &str) -> String {
+    use base64::Engine as _;
+    mail.split("\n\n")
+        .filter_map(|part| {
+            let packed: String = part.split_whitespace().collect();
+            let bytes = base64::engine::general_purpose::STANDARD.decode(packed);
+            String::from_utf8(bytes.ok()?).ok()
+        })
+        .find_map(|text| {
+            let from = text.find("/_matrix/client/")?;
+            let link = text[from..].split(['"', ' ', '\n']).next()?;
+            Some(link.replace("&amp;", "&"))
+        })
+        .unwrap_or_else(|| panic!("no link in {mail}"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ANEMO_TEST_HOMESERVER, which sends mail to 127.0.0.1:8025"]
+async fn an_email_address_is_linked_and_removed() {
+    use anemo_core::{AddressKind, AddressStep, LinkedAddress};
+    let hs = homeserver();
+    let alice = unique("alice");
+    register(&hs, &alice).await;
+    let anemo = Anemo::sign_in(&hs, &alice);
+    let mail = tokio::net::TcpListener::bind("127.0.0.1:8025")
+        .await
+        .unwrap();
+    let address = LinkedAddress {
+        kind: AddressKind::Email,
+        address: format!("{alice}@example.org"),
+    };
+    let step = async |what: &str| {
+        anemo
+            .expect(what, |e| match e {
+                BackendEvent::Account(AccountEvent::AddressStep(step)) => Some(step.clone()),
+                _ => None,
+            })
+            .await
+    };
+    let listed = async |what: &str| {
+        anemo
+            .expect(what, |e| match e {
+                BackendEvent::Account(AccountEvent::Addresses(list)) => Some(list.clone()),
+                _ => None,
+            })
+            .await
+            .unwrap()
+    };
+    let confirm = |password: &str| {
+        anemo.handle.send(AccountCommand::ConfirmAddress {
+            code: None,
+            password: password.into(),
+        })
+    };
+    anemo.handle.send(AccountCommand::ListAddresses);
+    assert_eq!(listed("no addresses").await, []);
+    anemo
+        .handle
+        .send(AccountCommand::AddAddress(address.clone()));
+    let body = tokio::time::timeout(STEP, mail_to(&mail, &address.address))
+        .await
+        .expect("the mail");
+    assert_eq!(
+        step("the mail is sent").await,
+        AddressStep::Confirm {
+            address: address.clone(),
+            code: false
+        }
+    );
+    confirm(PASSWORD);
+    let AddressStep::Failed(reason) = step("not confirmed yet").await else {
+        panic!("linked without the mail's link")
+    };
+    assert!(reason.contains("Open the link"), "{reason}");
+    let http = matrix_sdk::reqwest::Client::new();
+    let opened = http.get(format!("{hs}{}", link_in(&body))).send().await;
+    assert!(opened.unwrap().status().is_success());
+    confirm("not the password");
+    let AddressStep::Failed(reason) = step("the wrong password").await else {
+        panic!("linked with a wrong password")
+    };
+    assert!(reason.contains("not your current password"), "{reason}");
+    confirm(PASSWORD);
+    assert_eq!(step("linked").await, AddressStep::Done);
+    assert_eq!(listed("the address").await, std::slice::from_ref(&address));
+    anemo.handle.send(AccountCommand::RemoveAddress(address));
+    assert_eq!(listed("no address any more").await, []);
+    anemo.stop().await;
+}
+
 /// A server that knows about following threads: replies in one the user
 /// does not follow stay quiet, and writing in it follows it.
 #[tokio::test(flavor = "multi_thread")]

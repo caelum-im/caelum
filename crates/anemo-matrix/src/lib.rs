@@ -10,6 +10,7 @@
 #![cfg_attr(target_family = "wasm", allow(clippy::arc_with_non_send_sync))]
 
 mod account;
+mod addresses;
 mod code_login;
 mod commands;
 mod convert;
@@ -583,6 +584,8 @@ struct Session {
     /// A reset of the user's encryption identity waiting for the password
     /// or for approval in the browser.
     reset: Option<Arc<matrix_sdk::encryption::recovery::IdentityResetHandle>>,
+    /// The address being linked to the account.
+    adding_address: Option<addresses::Adding>,
     /// Verification requests other devices sent to this one.
     incoming: mpsc::UnboundedReceiver<VerificationRequest>,
     incoming_handlers: [EventHandlerHandle; 3],
@@ -776,6 +779,7 @@ impl Session {
             encryption: EncryptionStatus::default(),
             verification: None,
             reset: None,
+            adding_address: None,
             incoming,
             incoming_handlers,
             open_invites: HashSet::new(),

@@ -294,6 +294,11 @@ pub enum AccountEvent {
     /// What notifies the user where a conversation does not say. Never
     /// sent for accounts whose defaults cannot be changed.
     NotifyDefaults(NotifyDefaults),
+    /// The addresses linked to the account, answering `ListAddresses`.
+    Addresses(Result<Vec<LinkedAddress>, String>),
+    /// Linking an address moved on, as `AddAddress` and `ConfirmAddress`
+    /// asked.
+    AddressStep(AddressStep),
     /// The public key the account's push app server signs pushes with
     /// (VAPID, base64url), for the platform to give its push distributor,
     /// or `None` if it signs none. Only XMPP accounts have one: Matrix push

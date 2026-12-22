@@ -152,6 +152,8 @@ enable_registration: true
 enable_registration_without_verification: true
 # Following threads.
 experimental_features: {msc4306_enabled: true}
+# The test that links an email address takes its mail.
+email: {smtp_host: 127.0.0.1, smtp_port: 8025, notif_from: "Synapse <synapse@example.org>"}
 YAML
   wait_for synapse curl -fsS http://localhost:8008/_matrix/client/versions
   export ANEMO_TEST_HOMESERVER=http://localhost:8008

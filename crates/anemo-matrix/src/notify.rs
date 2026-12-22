@@ -14,6 +14,7 @@ use matrix_sdk::ruma::events::room::message::Relation;
 use matrix_sdk::ruma::events::{
     AnyStrippedStateEvent, AnySyncMessageLikeEvent, AnySyncTimelineEvent,
 };
+use matrix_sdk::ruma::push::{PredefinedOverrideRuleId, RuleKind};
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{OwnedEventId, OwnedRoomId, RoomId, UserId};
 use matrix_sdk::{Client, Room, RoomState};
@@ -91,7 +92,19 @@ pub async fn defaults(settings: &NotificationSettings) -> NotifyDefaults {
         direct: levels[0],
         groups: levels[1],
         keywords,
+        all_off: settings
+            .is_push_rule_enabled(RuleKind::Override, PredefinedOverrideRuleId::Master)
+            .await
+            .unwrap_or(false),
     }
+}
+
+/// Has nothing notify the user, or what the other rules say again.
+pub async fn set_all_off(settings: &NotificationSettings, off: bool) -> anyhow::Result<()> {
+    settings
+        .set_push_rule_enabled(RuleKind::Override, PredefinedOverrideRuleId::Master, off)
+        .await?;
+    Ok(())
 }
 
 /// Sets what notifies in rooms without a level of their own, encrypted or

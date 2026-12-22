@@ -66,6 +66,7 @@ impl Protocol {
                 spaces: true,
                 // The SDK leaves this out in the browser.
                 key_files: cfg!(not(target_family = "wasm")),
+                linked_addresses: true,
             },
             Protocol::Xmpp => Capabilities {
                 user_directory: false,
@@ -94,6 +95,7 @@ impl Protocol {
                 room_previews: false,
                 spaces: false,
                 key_files: false,
+                linked_addresses: false,
             },
         }
     }
@@ -157,6 +159,8 @@ pub struct Capabilities {
     pub spaces: bool,
     /// Message keys can go to a file and come from one.
     pub key_files: bool,
+    /// Email addresses and phone numbers can be linked to the account.
+    pub linked_addresses: bool,
 }
 
 impl Capabilities {
@@ -188,6 +192,7 @@ impl Capabilities {
         room_previews: false,
         spaces: false,
         key_files: false,
+        linked_addresses: false,
     };
 }
 
@@ -358,6 +363,70 @@ pub struct NotifyDefaults {
     pub groups: Option<NotifyLevel>,
     /// Words that notify the user even where only mentions do.
     pub keywords: Vec<String>,
+    /// Nothing notifies, whatever the rest says.
+    pub all_off: bool,
+}
+
+/// An email address or phone number linked to the account on its server
+/// (Matrix), to reset the password with, or to be found by.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkedAddress {
+    pub kind: AddressKind,
+    /// A phone number is in digits, with the country's code in front and
+    /// no `+`.
+    pub address: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddressKind {
+    Email,
+    Phone,
+}
+
+impl LinkedAddress {
+    /// What the user typed, as an email address or as a phone number with
+    /// its country's code.
+    pub fn parse(typed: &str) -> Option<Self> {
+        let typed = typed.trim();
+        if let Some((name, domain)) = typed.rsplit_once('@') {
+            let ok = !name.is_empty()
+                && domain.contains('.')
+                && !domain.starts_with('.')
+                && !domain.ends_with('.')
+                && !typed.contains(char::is_whitespace);
+            return ok.then(|| Self {
+                kind: AddressKind::Email,
+                address: typed.to_owned(),
+            });
+        }
+        let number = typed.strip_prefix('+')?;
+        let digits: String = number.chars().filter(char::is_ascii_digit).collect();
+        let written = |c: char| c.is_ascii_digit() || " -().".contains(c);
+        ((7..=15).contains(&digits.len()) && number.chars().all(written)).then_some(Self {
+            kind: AddressKind::Phone,
+            address: digits,
+        })
+    }
+
+    /// The address as people write it.
+    pub fn shown(&self) -> String {
+        match self.kind {
+            AddressKind::Email => self.address.clone(),
+            AddressKind::Phone => format!("+{}", self.address),
+        }
+    }
+}
+
+/// How far linking an address to the account has come.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AddressStep {
+    /// The server sent a message to the address, which the user confirms:
+    /// by opening the link in it or, with `code`, by typing the code in it.
+    Confirm { address: LinkedAddress, code: bool },
+    /// It did not work; the user may try again.
+    Failed(String),
+    /// The address is linked, or given up.
+    Done,
 }
 
 /// Where pushes for an account go: a UnifiedPush endpoint, or a browser's.
@@ -1669,6 +1738,30 @@ mod tests {
         assert_eq!(names(best_members(members.clone(), "BOB")), ["Bob"]);
         assert!(best_members(members.clone(), "nobody").is_empty());
         assert_eq!(best_members(members, "").len(), 5);
+    }
+
+    #[test]
+    fn addresses_are_emails_or_numbers_with_their_country() {
+        let parsed = |typed: &str| LinkedAddress::parse(typed).map(|a| (a.kind, a.shown()));
+        assert_eq!(
+            parsed(" ann@example.org "),
+            Some((AddressKind::Email, "ann@example.org".to_owned()))
+        );
+        assert_eq!(
+            parsed("+49 (30) 1234-567"),
+            Some((AddressKind::Phone, "+49301234567".to_owned()))
+        );
+        for wrong in [
+            "",
+            "ann",
+            "@ann:example.org",
+            "ann@",
+            "a b@example.org",
+            "030 1234567",
+            "+12",
+        ] {
+            assert_eq!(parsed(wrong), None, "{wrong}");
+        }
     }
 
     #[test]

@@ -37,6 +37,12 @@ impl Session {
             | AccountCommand::SetPrivateReceipts(_)
             | AccountCommand::SetNotifyDefault { .. }
             | AccountCommand::SetKeyword { .. }
+            | AccountCommand::SetAllNotificationsOff(_)
+            | AccountCommand::ListAddresses
+            | AccountCommand::AddAddress(_)
+            | AccountCommand::ConfirmAddress { .. }
+            | AccountCommand::CancelAddress
+            | AccountCommand::RemoveAddress(_)
             | AccountCommand::SearchUsers(_)
             | AccountCommand::ListMutualRooms(_)) => {
                 anemo_core::unsupported(Protocol::Xmpp, &command)

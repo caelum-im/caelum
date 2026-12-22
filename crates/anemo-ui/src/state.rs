@@ -9,11 +9,11 @@ use anemo_core::{
     AccountCommand, AccountHandle, AccountId, AttachmentKind, BackendCommand, BackendEvent,
     BackendTask, Capabilities, Conversation, ConversationCommand, ConversationDetails,
     ConversationId, ConversationList, ConversationSecurity, Device, EncryptionCommand,
-    EncryptionStatus, IdentityChange, ImagePack, KeyTrust, LoginRequest, MediaCommand, Member,
-    Message, MessageCommand, MessageKind, MessageState, Notification, NotifyLevel, OwnPresence,
-    Protocol, PushEndpoint, ResetAuth, RoomCommand, Runtime, SignInCode, Space, SpaceChild,
-    StartMode, Storage, ThreadCommand, Timeline, Timelines, VerificationPeer, VerificationStage,
-    account_channels,
+    EncryptionStatus, IdentityChange, ImagePack, KeyTrust, LinkedAddress, LoginRequest,
+    MediaCommand, Member, Message, MessageCommand, MessageKind, MessageState, Notification,
+    NotifyLevel, OwnPresence, Protocol, PushEndpoint, ResetAuth, RoomCommand, Runtime, SignInCode,
+    Space, SpaceChild, StartMode, Storage, ThreadCommand, Timeline, Timelines, VerificationPeer,
+    VerificationStage, account_channels,
 };
 use async_channel::Sender;
 use gpui::{Context, EventEmitter, Task};
@@ -62,6 +62,59 @@ pub enum KeyFile {
     Imported(Result<usize, String>),
 }
 
+/// An address being linked to the account (Matrix).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Linking {
+    /// The user may enter one. `working` while the server is asked to send
+    /// it a message.
+    Enter {
+        working: bool,
+        error: Option<String>,
+    },
+    /// The user has to confirm the message sent to it, with the code in it
+    /// if `code`.
+    Confirm {
+        address: LinkedAddress,
+        code: bool,
+        working: bool,
+        error: Option<String>,
+    },
+}
+
+impl Default for Linking {
+    fn default() -> Self {
+        Self::Enter {
+            working: false,
+            error: None,
+        }
+    }
+}
+
+impl Linking {
+    pub fn is_working(&self) -> bool {
+        let (Self::Enter { working, .. } | Self::Confirm { working, .. }) = self;
+        *working
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        let (Self::Enter { error, .. } | Self::Confirm { error, .. }) = self;
+        error.as_deref()
+    }
+
+    /// The server was asked, and has yet to answer.
+    pub fn asked(&mut self) {
+        let (Self::Enter { working, error } | Self::Confirm { working, error, .. }) = self;
+        *working = true;
+        *error = None;
+    }
+
+    pub fn failed(&mut self, reason: String) {
+        let (Self::Enter { working, error } | Self::Confirm { working, error, .. }) = self;
+        *working = false;
+        *error = Some(reason);
+    }
+}
+
 pub struct Account {
     pub id: AccountId,
     pub protocol: Protocol,
@@ -108,6 +161,11 @@ pub struct Account {
     pub devices: Option<Result<Vec<Device>, String>>,
     /// Signing other sessions out waits for this.
     pub sign_out_needs: Option<ResetAuth>,
+    /// The email addresses and phone numbers linked to the account, once
+    /// listed (Matrix).
+    pub addresses: Option<Result<Vec<LinkedAddress>, String>>,
+    /// The address being linked.
+    pub linking: Linking,
     /// The people whose messages the user does not see (Matrix).
     pub ignored: Vec<String>,
     /// The rooms the user shares with people, by their user ID, once
@@ -723,6 +781,8 @@ impl ChatState {
             spaces: Vec::new(),
             devices: None,
             sign_out_needs: None,
+            addresses: None,
+            linking: Linking::default(),
             ignored: Vec::new(),
             mutual_rooms: HashMap::new(),
             image_packs: HashMap::new(),
@@ -1793,6 +1853,32 @@ impl ChatState {
         cx.notify();
     }
 
+    /// Lists the addresses linked to an account, afresh.
+    pub fn list_addresses(&mut self, account: &AccountId) {
+        if let Some(account) = self.account_mut(account)
+            && account.protocol.capabilities().linked_addresses
+            // Else the server's page has them.
+            && !matches!(account.account_page, Some(Some(_)))
+        {
+            account.send(AccountCommand::ListAddresses);
+        }
+    }
+
+    /// Asks the server to link an address, or goes on with that.
+    pub fn link_address(&mut self, account: &AccountId, command: AccountCommand) {
+        if let Some(account) = self.account_mut(account) {
+            account.linking.asked();
+            account.send(command);
+        }
+    }
+
+    /// Why an address cannot be linked, before asking the server.
+    pub fn linking_failed(&mut self, account: &AccountId, reason: &str) {
+        if let Some(account) = self.account_mut(account) {
+            account.linking.failed(reason.to_owned());
+        }
+    }
+
     /// The page the backend asked to open for the account, once.
     pub fn take_open_page(&mut self, account: &AccountId) -> Option<String> {
         self.account_mut(account)?.open_page.take()
@@ -2575,6 +2661,8 @@ impl ChatState {
             spaces: Vec::new(),
             devices: None,
             sign_out_needs: None,
+            addresses: None,
+            linking: Linking::default(),
             ignored: Vec::new(),
             mutual_rooms: HashMap::new(),
             image_packs: HashMap::new(),

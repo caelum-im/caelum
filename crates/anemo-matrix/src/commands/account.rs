@@ -41,6 +41,17 @@ impl Session {
                 notify::set_keyword(&self.notify_settings, &keyword, on).await?;
                 self.send_notify_defaults().await;
             }
+            AccountCommand::SetAllNotificationsOff(off) => {
+                notify::set_all_off(&self.notify_settings, off).await?;
+                self.send_notify_defaults().await;
+            }
+            AccountCommand::ListAddresses => self.list_addresses(),
+            AccountCommand::AddAddress(address) => self.add_address(address).await,
+            AccountCommand::ConfirmAddress { code, password } => {
+                self.confirm_address(code, &password).await
+            }
+            AccountCommand::CancelAddress => self.cancel_address(),
+            AccountCommand::RemoveAddress(address) => self.remove_address(address).await?,
             AccountCommand::SearchUsers(query) => self.search_users(query),
             AccountCommand::ListMutualRooms(user) => self.list_mutual_rooms(user)?,
         }

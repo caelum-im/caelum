@@ -550,6 +550,24 @@ pub enum AccountCommand {
         keyword: String,
         on: bool,
     },
+    /// Have nothing notify the user, or what the settings say again;
+    /// answered by `NotifyDefaults`.
+    SetAllNotificationsOff(bool),
+    /// List the addresses linked to the account; answered by `Addresses`
+    /// (where [`Capabilities::linked_addresses`](crate::Capabilities::linked_addresses),
+    /// as are the next four).
+    ListAddresses,
+    /// Link an address to the account; answered by `AddressStep`.
+    AddAddress(LinkedAddress),
+    /// The user confirmed the message sent to the address, with the code in
+    /// it if it asks for one.
+    ConfirmAddress {
+        code: Option<String>,
+        password: String,
+    },
+    /// Give up linking an address.
+    CancelAddress,
+    RemoveAddress(LinkedAddress),
     /// List the account's sessions; answered by `Devices`.
     ListDevices,
     RenameDevice {

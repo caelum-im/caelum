@@ -717,6 +717,7 @@ fn main() -> anyhow::Result<()> {
                         direct: Some(anemo_core::NotifyLevel::All),
                         groups: Some(anemo_core::NotifyLevel::Mentions),
                         keywords: vec!["anemone".into(), "release".into()],
+                        all_off: false,
                     };
                     let defaults =
                         BackendEvent::Account(anemo_core::AccountEvent::NotifyDefaults(defaults));

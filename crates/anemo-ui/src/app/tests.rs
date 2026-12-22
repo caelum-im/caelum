@@ -1878,6 +1878,7 @@ fn keywords_and_notification_defaults_are_set_from_the_settings(cx: &mut TestApp
             direct: Some(anemo_core::NotifyLevel::All),
             groups: None,
             keywords: vec!["garden".into()],
+            all_off: false,
         };
         let defaults = BackendEvent::Account(anemo_core::AccountEvent::NotifyDefaults(defaults));
         chat.add_offline_account(Protocol::Matrix, "@me:example.org", vec![defaults], cx)
@@ -1912,6 +1913,81 @@ fn keywords_and_notification_defaults_are_set_from_the_settings(cx: &mut TestApp
         });
     }
     assert_eq!(keywords(), [("sea anemone".to_owned(), true)]);
+}
+
+#[gpui::test]
+fn an_address_is_linked_from_the_settings(cx: &mut TestAppContext) {
+    use anemo_core::{AccountCommand, AccountEvent, AddressKind, AddressStep, LinkedAddress};
+    cx.update(gpui_base::init);
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::new(dir.path(), false).unwrap();
+    let chat = cx.new(|cx| ChatState::new(storage, cx));
+    let (account, rx) = chat.update(cx, |chat, cx| {
+        let page = BackendEvent::Account(AccountEvent::AccountPage(None));
+        chat.add_offline_account(Protocol::Matrix, "@me:example.org", vec![page], cx)
+    });
+    let mut panel = None;
+    let window = cx.add_window(|window, cx| {
+        let settings = cx.new(|cx| {
+            crate::settings::SettingsPanel::new(chat.clone(), Default::default(), window, cx)
+        });
+        panel = Some(settings.clone());
+        gpui_base::Root::new(settings, window, cx)
+    });
+    let panel = panel.unwrap();
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    panel.update_in(&mut cx, |panel, window, cx| {
+        panel.open(&account, window, cx)
+    });
+    let sent = || std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
+    assert!(
+        sent()
+            .iter()
+            .any(|c| matches!(c, BackendCommand::Account(AccountCommand::ListAddresses)))
+    );
+    let enter = |cx: &mut VisualTestContext, typed: &str| {
+        panel.update_in(cx, |panel, window, cx| panel.try_address(typed, window, cx));
+        draw(cx);
+    };
+    enter(&mut cx, "0301234567");
+    assert!(sent().is_empty());
+    let linking = |cx: &mut VisualTestContext| {
+        chat.update(cx, |chat, _| {
+            chat.account(&account).unwrap().linking.clone()
+        })
+    };
+    assert!(linking(&mut cx).error().is_some());
+    enter(&mut cx, "me@example.org");
+    let mail = LinkedAddress {
+        kind: AddressKind::Email,
+        address: "me@example.org".into(),
+    };
+    assert!(matches!(
+        &sent()[..],
+        [BackendCommand::Account(AccountCommand::AddAddress(a))] if *a == mail
+    ));
+    assert!(linking(&mut cx).is_working());
+    for (event, done) in [
+        (
+            AccountEvent::AddressStep(AddressStep::Confirm {
+                address: mail.clone(),
+                code: false,
+            }),
+            false,
+        ),
+        (
+            AccountEvent::AddressStep(AddressStep::Failed("Not yet.".into())),
+            false,
+        ),
+        (AccountEvent::Addresses(Ok(vec![mail.clone()])), false),
+        (AccountEvent::AddressStep(AddressStep::Done), true),
+    ] {
+        chat.update(&mut cx, |chat, cx| {
+            chat.apply_test_event(account.clone(), BackendEvent::Account(event), cx)
+        });
+        draw(&mut cx);
+        assert_eq!(linking(&mut cx) == crate::state::Linking::default(), done);
+    }
 }
 
 #[gpui::test]
