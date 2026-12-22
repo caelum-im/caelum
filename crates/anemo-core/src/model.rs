@@ -42,6 +42,7 @@ impl Protocol {
                 user_directory: true,
                 mutual_rooms: true,
                 image_packs: true,
+                own_stickers: false,
                 organize: true,
                 room_settings: true,
                 room_reports: true,
@@ -67,7 +68,8 @@ impl Protocol {
             Protocol::Xmpp => Capabilities {
                 user_directory: false,
                 mutual_rooms: false,
-                image_packs: false,
+                image_packs: true,
+                own_stickers: true,
                 organize: false,
                 room_settings: false,
                 room_reports: false,
@@ -101,8 +103,11 @@ pub struct Capabilities {
     pub user_directory: bool,
     /// The server can tell which rooms the user shares with a person.
     pub mutual_rooms: bool,
-    /// Rooms have custom emoji and stickers.
+    /// Conversations have custom emoji or stickers.
     pub image_packs: bool,
+    /// The sticker packs are the account's own: it can add pictures and
+    /// packs to them, and remove them.
+    pub own_stickers: bool,
     /// Conversations can be favourites, low priority or marked unread.
     pub organize: bool,
     /// Rooms have access, history, address and version settings.
@@ -155,6 +160,7 @@ impl Capabilities {
         user_directory: false,
         mutual_rooms: false,
         image_packs: false,
+        own_stickers: false,
         organize: false,
         room_settings: false,
         room_reports: false,
@@ -977,8 +983,11 @@ pub struct Attachment {
     pub waveform: Vec<u16>,
     /// The audio is a recorded voice message (Matrix MSC3245).
     pub voice: bool,
-    /// The image is a sticker: shown on its own, without a bubble (Matrix).
+    /// The image is a sticker: shown on its own, without a bubble.
     pub sticker: bool,
+    /// The id of the sticker's pack, where the user can add that to theirs
+    /// (XMPP).
+    pub sticker_pack: Option<String>,
 }
 
 impl Attachment {
@@ -1101,7 +1110,7 @@ pub enum GrantAction {
 }
 
 /// Custom emoji and stickers that can be used in a conversation (Matrix
-/// image packs).
+/// image packs, and the XMPP account's sticker packs).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImagePack {
     /// Tells the pack apart from the others of the conversation.

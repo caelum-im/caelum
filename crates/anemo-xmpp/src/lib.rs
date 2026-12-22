@@ -37,6 +37,7 @@ mod push;
 mod search;
 mod sharing;
 mod spoiler;
+mod stickers;
 mod timeline;
 mod websocket;
 
@@ -243,6 +244,8 @@ enum Internal {
         path: PathBuf,
         caption: String,
     },
+    /// A picture for the user's own sticker pack was uploaded.
+    StickerUploaded(Result<Box<Share>>),
 }
 
 struct Session {
@@ -337,6 +340,7 @@ struct Session {
     moderation: moderation::ModerationSession,
     /// Searches of the archive.
     search: search::SearchSession,
+    stickers: stickers::StickerSession,
     /// The people the user blocked (XEP-0191).
     blocking: blocking::BlockSession,
     /// Changes to the account and its picture.
@@ -446,6 +450,7 @@ impl Session {
             moderation: moderation::ModerationSession::default(),
             directory: directory::DirectorySession::default(),
             search: search::SearchSession::default(),
+            stickers: stickers::StickerSession::default(),
             blocking: blocking::BlockSession::default(),
             account: account::AccountSession::default(),
         })
@@ -648,6 +653,7 @@ impl Session {
             }
         }
         self.sent_states.clear();
+        self.stickers.stream_started();
     }
 
     fn on_first_login(&mut self) -> Result<()> {
@@ -1520,6 +1526,11 @@ impl Session {
                     self.on_directory_iq(kind, Ok(payload)).await?;
                 } else if let Some(kind) = self.search.iqs.remove(&id) {
                     self.on_search_iq(kind, Ok(payload)).await?;
+                } else if let Some(kind) = self.stickers.iqs.remove(&id) {
+                    let result = self.on_sticker_iq(kind, Ok(payload)).await;
+                    self.show_failure(result);
+                } else if let Some(file) = self.stickers.slots.remove(&id) {
+                    self.on_sticker_slot(file, Ok(payload));
                 } else if let Some(kind) = self.muc.iqs.remove(&id) {
                     self.on_muc_iq(kind, Ok(payload)).await?;
                     self.flush_answers().await;
@@ -1575,6 +1586,11 @@ impl Session {
                     self.on_directory_iq(kind, Err(error)).await?;
                 } else if let Some(kind) = self.search.iqs.remove(&id) {
                     self.on_search_iq(kind, Err(error)).await?;
+                } else if let Some(kind) = self.stickers.iqs.remove(&id) {
+                    let result = self.on_sticker_iq(kind, Err(error)).await;
+                    self.show_failure(result);
+                } else if let Some(file) = self.stickers.slots.remove(&id) {
+                    self.on_sticker_slot(file, Err(error));
                 } else if let Some(kind) = self.muc.iqs.remove(&id) {
                     self.on_muc_iq(kind, Err(error)).await?;
                 } else if id == "roster" {
@@ -1774,6 +1790,7 @@ impl Session {
             Internal::Forward { to, path, caption } => {
                 self.send_file(to, Outgoing::new(path, caption)).await?
             }
+            Internal::StickerUploaded(result) => self.on_sticker_uploaded(result).await?,
             Internal::Uploaded {
                 conversation,
                 id,
@@ -1844,6 +1861,21 @@ impl Session {
             }
             (caption, Some((link_id, second, link)))
         };
+        self.dispatch(to, id, stanza, body, encrypted, then).await
+    }
+
+    /// Sends a message that shows here already, with its body, encrypted or
+    /// not, and tells what becomes of it. `then` goes right after it, if it
+    /// goes: an id, a stanza and its body.
+    async fn dispatch(
+        &mut self,
+        to: BareJid,
+        id: String,
+        mut stanza: XmppMessage,
+        body: String,
+        encrypted: bool,
+        then: Option<(String, XmppMessage, String)>,
+    ) -> Result<()> {
         if encrypted {
             let deadline = Self::key_deadline();
             let then = then.map(|(id, stanza, body)| {
@@ -1873,7 +1905,8 @@ impl Session {
             return Ok(());
         }
         self.pending.insert(id.clone(), to.clone());
-        if !group {
+        // Group messages stay "sending" until the room reflects them.
+        if !self.rooms.contains_key(&to) {
             self.show_state(&to, &id, MessageState::Sent);
         }
         if let Some((_, mut second, link)) = then {
@@ -1881,6 +1914,13 @@ impl Session {
             self.send(second.into()).await?;
         }
         Ok(())
+    }
+
+    /// Tells the user what went wrong with something they asked for.
+    fn show_failure(&self, result: Result<()>) {
+        if let Err(e) = result {
+            self.ctx.events.error(format!("{e:#}"));
+        }
     }
 
     fn upload_failed(&mut self, conversation: &BareJid, id: &str, error: &str) {
@@ -1958,6 +1998,7 @@ impl Session {
             waveform: waveform.unwrap_or_default(),
             voice: voice_message,
             sticker: false,
+            sticker_pack: None,
         });
         if let Some(room) = self.rooms.get(&to) {
             echo.sender_name = room.nick.clone();
@@ -2524,9 +2565,6 @@ impl Session {
             body: wire_body,
         } = draft;
         let encrypted = self.encryption_enabled(&to);
-        if !encrypted {
-            stanza.bodies.insert(Lang(String::new()), wire_body.clone());
-        }
         stanza.payloads.push(ChatState::Active.into());
         self.sent_states.insert(to.clone(), ChatState::Active);
         if !group {
@@ -2550,40 +2588,8 @@ impl Session {
             reply,
             ..Parsed::own(to.clone(), group, echo, Action::New)
         });
-        if encrypted {
-            return self
-                .queue_encrypted(QueuedSend {
-                    to,
-                    id,
-                    stanza,
-                    body: wire_body,
-                    deadline: Self::key_deadline(),
-                    then: None,
-                })
-                .await;
-        }
-
-        let sent =
-            anemo_core::rt::time::timeout(SEND_TIMEOUT, self.client.send_stanza(stanza.into()))
-                .await;
-        let state = match sent {
-            Ok(Ok(_)) => {
-                self.pending.insert(id.clone(), to.clone());
-                // Group messages stay "sending" until the room reflects them.
-                if group {
-                    return Ok(());
-                }
-                MessageState::Sent
-            }
-            Ok(Err(_)) | Err(_) => MessageState::Failed,
-        };
-        if let Some(echo) = self.timelines.set_state(&to, &id, state, &own_sender) {
-            self.ctx.events.send(TimelineEvent::MessagesUpserted {
-                conversation: ConversationId(to.to_string()),
-                messages: vec![echo],
-            });
-        }
-        Ok(())
+        self.dispatch(to, id, stanza, wire_body, encrypted, None)
+            .await
     }
 
     /// Sends "composing" or "paused" (XEP-0085) when it changes. Contacts
@@ -2962,6 +2968,7 @@ fn disco_info(node: Option<String>) -> DiscoInfoResult {
             NS_REPLY,
             sharing::NS_SHARING,
             sharing::NS_ENCRYPTED,
+            stickers::NS_STICKERS,
             spoiler::NS_SPOILER,
             mention::NS_MENTIONS,
             mention::NS_MENTIONS_CHANNEL,

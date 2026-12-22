@@ -49,7 +49,7 @@ const SERVER_NAMESPACES: [&str; 4] = [
 /// corrections (XEP-0308), replies (XEP-0461) and their fallback marker
 /// (XEP-0428), what hides the text (XEP-0382), whom it mentions
 /// (XEP-0513, XEP-0372) and the file it shares (XEP-0447).
-const CONTENT_NAMESPACES: [&str; 8] = [
+const CONTENT_NAMESPACES: [&str; 9] = [
     "urn:xmpp:message-correct:0",
     "urn:xmpp:reply:0",
     "urn:xmpp:fallback:0",
@@ -58,6 +58,7 @@ const CONTENT_NAMESPACES: [&str; 8] = [
     crate::mention::NS_REFERENCE,
     crate::sharing::NS_SHARING,
     crate::sharing::NS_ATTACHING,
+    crate::stickers::NS_STICKERS,
 ];
 /// How long an encrypted message waits for device lists and bundles.
 const KEY_WAIT: Duration = Duration::from_secs(15);
@@ -209,7 +210,12 @@ fn item_request(node: &str, id: &str) -> Element {
 
 /// A PEP publish whose node is readable by anyone, as OMEMO needs. The
 /// OMEMO 2 bundles node keeps one item per device.
-fn publish_request(node: &str, item_id: &str, item: Element, with_options: bool) -> Element {
+pub(crate) fn publish_request(
+    node: &str,
+    item_id: &str,
+    item: Element,
+    with_options: bool,
+) -> Element {
     let mut pubsub = Element::builder("pubsub", ns::PUBSUB).append(
         Element::builder("publish", ns::PUBSUB)
             .attr(xml_ncname!("node").into(), node)
@@ -248,7 +254,7 @@ fn publish_request(node: &str, item_id: &str, item: Element, with_options: bool)
                         ))
                         .append(field("pubsub#access_model", "open", false))
                         .append_all(
-                            (node == oxml::BUNDLES_NODE_2)
+                            matches!(node, oxml::BUNDLES_NODE_2 | crate::stickers::NS_STICKERS)
                                 .then(|| field("pubsub#max_items", "max", false)),
                         )
                         .build(),

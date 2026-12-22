@@ -18,6 +18,7 @@ use tokio_xmpp::jid::BareJid;
 use crate::index::Known;
 use crate::parse::{Action, Parsed, ReplyRef};
 use crate::sharing::{Described, Remote};
+use crate::stickers::PackRef;
 
 #[derive(Default)]
 pub struct Timelines {
@@ -52,6 +53,8 @@ struct Record {
     media: Option<Remote>,
     /// What the message said of its file.
     file: Option<Described>,
+    /// The pack of a sticker.
+    pack: Option<PackRef>,
     /// The messages that brought the file's address, which show as part of
     /// this one.
     links: Vec<Link>,
@@ -177,6 +180,11 @@ impl Timelines {
     /// Where a message's attachment can be downloaded.
     pub fn media(&self, conversation: &BareJid, id: &str) -> Option<Remote> {
         self.record(conversation, id)?.media.clone()
+    }
+
+    /// The pack a sticker says it is from.
+    pub fn sticker_pack(&self, conversation: &BareJid, id: &str) -> Option<PackRef> {
+        self.record(conversation, id)?.pack.clone()
     }
 
     /// Records where an own upload can be downloaded once it is sent.
@@ -363,6 +371,7 @@ impl Conversation {
             if record.message.kind != MessageKind::Redacted {
                 record.media = record.media.take().or(parsed.media);
                 record.file = record.file.take().or(parsed.file);
+                record.pack = record.pack.take().or(parsed.pack);
             }
             if matches!(
                 record.message.state,
@@ -399,6 +408,7 @@ impl Conversation {
                 reply: parsed.reply,
                 media: parsed.media,
                 file: parsed.file,
+                pack: parsed.pack,
                 links: Vec::new(),
                 corrected_at: i64::MIN,
                 reactions: Vec::new(),

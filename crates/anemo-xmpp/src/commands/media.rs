@@ -1,7 +1,8 @@
 //! Loading attachments, pictures and what links point at.
 
-use anemo_core::{ConversationId, MediaCommand, MediaEvent, Protocol};
+use anemo_core::{ConversationId, MediaCommand, MediaEvent};
 use anyhow::Result;
+use tokio_xmpp::jid::BareJid;
 
 use crate::{Session, preview};
 
@@ -24,9 +25,17 @@ impl Session {
                 url,
                 asked,
             } => self.fetch_link_preview(conversation, url, asked).await?,
-            command @ (MediaCommand::ListImagePacks(_) | MediaCommand::FetchImage(_)) => {
-                anemo_core::unsupported(Protocol::Xmpp, &command)
+            MediaCommand::FetchImage(key) => self.fetch_sticker(key),
+            MediaCommand::ListImagePacks(conversation) => self.list_stickers(conversation).await?,
+            MediaCommand::AddStickers(paths) => self.add_stickers(paths).await?,
+            MediaCommand::AddStickerPack {
+                conversation,
+                message_id,
+            } => {
+                self.add_sticker_pack(BareJid::new(&conversation.0)?, &message_id)
+                    .await?
             }
+            MediaCommand::RemoveStickerPack(id) => self.remove_sticker_pack(id).await?,
         }
         Ok(())
     }

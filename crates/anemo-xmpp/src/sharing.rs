@@ -21,7 +21,7 @@ use crate::parse::{NS_FALLBACK, cut_fallback};
 
 pub const NS_SHARING: &str = "urn:xmpp:sfs:0";
 pub const NS_ENCRYPTED: &str = "urn:xmpp:esfs:0";
-const NS_METADATA: &str = "urn:xmpp:file:metadata:0";
+pub const NS_METADATA: &str = "urn:xmpp:file:metadata:0";
 const NS_URL_DATA: &str = "http://jabber.org/protocol/url-data";
 /// Message Attaching (XEP-0367).
 pub const NS_ATTACHING: &str = "urn:xmpp:message-attaching:1";
@@ -157,11 +157,31 @@ impl Share {
     }
 
     fn sharing(&self, id: Option<&str>) -> Element {
+        let disposition = match AttachmentKind::from_mime(&self.mime) {
+            AttachmentKind::File => "attachment",
+            _ => "inline",
+        };
+        Element::builder("file-sharing", NS_SHARING)
+            .attr(xml_ncname!("disposition").into(), disposition)
+            .attr(xml_ncname!("id").into(), id)
+            .append(self.file(None))
+            .append(self.sources())
+            .build()
+    }
+
+    /// The file and its sources as a sticker pack lists them, with what the
+    /// picture shows.
+    pub fn described(&self, desc: &str) -> (Element, Element) {
+        (self.file(Some(desc)), self.sources())
+    }
+
+    fn file(&self, desc: Option<&str>) -> Element {
         let meta = |name: &str, value: &dyn ToString| text(name, NS_METADATA, value.to_string());
         let mut file = Element::builder("file", NS_METADATA)
             .append(meta("media-type", &self.mime))
             .append(meta("name", &self.name))
-            .append(meta("size", &self.size));
+            .append(meta("size", &self.size))
+            .append_all(desc.map(|desc| meta("desc", &desc)));
         if let Some(hash) = &self.hash {
             file = file.append(Element::from(hash.clone()));
         }
@@ -173,19 +193,12 @@ impl Share {
         if let Some(length) = self.duration_ms {
             file = file.append(meta("length", &length));
         }
-        let disposition = match AttachmentKind::from_mime(&self.mime) {
-            AttachmentKind::File => "attachment",
-            _ => "inline",
-        };
-        Element::builder("file-sharing", NS_SHARING)
-            .attr(xml_ncname!("disposition").into(), disposition)
-            .attr(xml_ncname!("id").into(), id)
-            .append(file.build())
-            .append(
-                Element::builder("sources", NS_SHARING)
-                    .append(self.source())
-                    .build(),
-            )
+        file.build()
+    }
+
+    fn sources(&self) -> Element {
+        Element::builder("sources", NS_SHARING)
+            .append(self.source())
             .build()
     }
 
@@ -223,9 +236,11 @@ fn cipher_name(cipher: FileCipher) -> &'static str {
 
 /// Whether an element shares a file, says where one is, or that the body
 /// stands in for one. In an encrypted message these hold the file's key.
+/// Also whether it says that the file is a sticker.
 pub fn is_sharing(element: &Element) -> bool {
     element.is("file-sharing", NS_SHARING)
         || element.is("sources", NS_SHARING)
+        || element.is("sticker", crate::stickers::NS_STICKERS)
         || is_fallback(element)
 }
 
@@ -307,6 +322,13 @@ pub fn received(payloads: &[Element], body: &str) -> Option<Received> {
         size,
         dimensions: number("width")
             .zip(number("height"))
+            // As older versions of XEP-0446 had it.
+            .or_else(|| {
+                let (w, h) = meta("dimensions")?
+                    .split_once('x')
+                    .map(|(w, h)| (w.parse(), h.parse()))?;
+                Some((w.ok()?, h.ok()?))
+            })
             .filter(|(w, h)| *w > 0 && *h > 0),
         duration_ms: meta("length").and_then(|l| l.parse().ok()),
         ..Default::default()

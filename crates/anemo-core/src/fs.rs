@@ -13,7 +13,14 @@ use std::path::{Path, PathBuf};
 
 /// Folders under the persistent root whose files are caches, kept in
 /// memory only in the browser.
-pub const TRANSIENT_DIRS: [&str; 5] = ["media", "saving", "recordings", "avatars", "matrix"];
+pub const TRANSIENT_DIRS: [&str; 6] = [
+    "media",
+    "saving",
+    "recordings",
+    "avatars",
+    "stickers",
+    "matrix",
+];
 
 #[cfg(not(target_family = "wasm"))]
 pub use std::fs::{create_dir_all, read, read_to_string, remove_dir_all, remove_file, rename};

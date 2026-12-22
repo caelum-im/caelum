@@ -467,7 +467,16 @@ impl ChatState {
                         .iter()
                         .chain(pack.images.iter().map(|image| &image.key))
                 }));
+                let adding = account.adding_pack.as_ref();
+                let added = packs
+                    .iter()
+                    .find(|pack| Some(&pack.id) == adding)
+                    .map(|pack| pack.name.clone());
                 account.image_packs.insert(conversation, packs);
+                if let Some(name) = added {
+                    account.adding_pack = None;
+                    self.set_notice(format!("Added “{name}” to your stickers."), cx);
+                }
             }
         }
     }

@@ -1594,3 +1594,119 @@ fn staying_connected_is_asked_once(cx: &mut TestAppContext) {
     draw(&mut cx);
     assert!(!asks(&cx), "the user said no");
 }
+
+/// The labels of the open message menu.
+fn menu_labels(app: &Entity<AnemoApp>, cx: &mut VisualTestContext) -> Vec<String> {
+    app.update(cx, |app, cx| {
+        app.message_menu(cx)
+            .into_iter()
+            .filter_map(|item| match item {
+                crate::widgets::MenuItem::Action { label, .. } => Some(label.to_string()),
+                _ => None,
+            })
+            .collect()
+    })
+}
+
+#[gpui::test]
+fn own_sticker_packs_are_added_sent_and_removed(cx: &mut TestAppContext) {
+    let (mut cx, app, chat, _rx, _dir, _id) = chat_fixture(cx);
+    let ana = Conversation::new("ana@example.net", "Ana", ConversationKind::Direct);
+    let conversation = ana.id.clone();
+    let (account, rx) = chat.update(&mut cx, |chat, cx| {
+        let upserted = BackendEvent::Room(RoomEvent::ConversationUpserted(ana));
+        chat.add_offline_account(Protocol::Xmpp, "me@example.net", vec![upserted], cx)
+    });
+    chat.update(&mut cx, |chat, cx| chat.select_account(account.clone(), cx));
+    app.update(&mut cx, |app, cx| {
+        app.open_conversation(conversation.clone(), cx)
+    });
+    let mut message = Message::text("m1", "ana@example.net", "", 1);
+    message.attachment = Some(Attachment {
+        kind: AttachmentKind::Image,
+        name: "👋".into(),
+        sticker: true,
+        sticker_pack: Some("p1".into()),
+        ..Default::default()
+    });
+    chat.update(&mut cx, |chat, cx| {
+        chat.apply_test_event(
+            account.clone(),
+            BackendEvent::Timeline(TimelineEvent::MessagesUpserted {
+                conversation: conversation.clone(),
+                messages: vec![message],
+            }),
+            cx,
+        )
+    });
+    draw(&mut cx);
+    app.update(&mut cx, |app, cx| {
+        app.open_message_menu("m1".into(), gpui::Point::default(), cx)
+    });
+    assert!(menu_labels(&app, &mut cx).contains(&"Add sticker pack".to_owned()));
+    chat.update(&mut cx, |chat, _| {
+        chat.add_sticker_pack("m1".into(), "p1".into())
+    });
+
+    // The pack arrives: that is said, and it is not offered again.
+    let packs = |packs| {
+        BackendEvent::Media(MediaEvent::ImagePacks {
+            conversation: conversation.clone(),
+            packs,
+        })
+    };
+    let pack = anemo_core::ImagePack {
+        id: "p1".into(),
+        name: "Cats".into(),
+        avatar: None,
+        images: vec![anemo_core::PackImage {
+            shortcode: "👋".into(),
+            body: "👋".into(),
+            key: "sticker-00".into(),
+            emoticon: false,
+            sticker: true,
+        }],
+    };
+    chat.update(&mut cx, |chat, cx| {
+        chat.apply_test_event(account.clone(), packs(vec![pack]), cx);
+        assert_eq!(
+            chat.notice.as_deref(),
+            Some("Added “Cats” to your stickers.")
+        );
+    });
+    draw(&mut cx);
+    assert!(!menu_labels(&app, &mut cx).contains(&"Add sticker pack".to_owned()));
+
+    app.update_in(&mut cx, |app, window, cx| {
+        app.toggle_emoji(super::emoji::EmojiTarget::Composer, window, cx);
+        app.toggle_stickers(window, cx);
+        assert_eq!(app.picker.rows.len(), 2);
+        app.picker.removing = Some("p1".into());
+    });
+    draw(&mut cx);
+    chat.update(&mut cx, |chat, _| {
+        chat.send_sticker("p1".into(), "👋".into());
+        chat.remove_sticker_pack("p1".into());
+    });
+    let media: Vec<BackendCommand> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    assert!(media.iter().any(|c| matches!(
+        c,
+        BackendCommand::Media(MediaCommand::AddStickerPack { message_id, .. }) if message_id == "m1"
+    )));
+    assert!(media.iter().any(|c| matches!(
+        c,
+        BackendCommand::Message(MessageCommand::SendSticker { pack, .. }) if pack == "p1"
+    )));
+    assert!(media.iter().any(|c| matches!(
+        c,
+        BackendCommand::Media(MediaCommand::RemoveStickerPack(pack)) if pack == "p1"
+    )));
+    // Without packs the tab stays, to add some.
+    chat.update(&mut cx, |chat, cx| {
+        chat.apply_test_event(account.clone(), packs(Vec::new()), cx)
+    });
+    draw(&mut cx);
+    app.update(&mut cx, |app, _| {
+        assert!(app.picker.stickers && app.picker.rows.is_empty())
+    });
+}

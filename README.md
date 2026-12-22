@@ -175,6 +175,9 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     received files are checked against. What you type goes with the file
     as its caption; clients without XEP-0447 show it as a message before
     the file.
+  - Stickers (XEP-0449): the sticker button in the emoji picker sends
+    them. Its + adds a picture to your own pack, and **Add sticker pack**
+    on a sticker someone sent you adds the pack it is from.
   - OMEMO end-to-end encryption in one-to-one chats and private group
     chats (members-only rooms that show members' addresses): OMEMO 2
     with devices that speak it, and legacy OMEMO, as Conversations, Dino,
@@ -670,7 +673,9 @@ that expects a refusal there.
   with your other clients. Searching public rooms reads the
   service's list a page at a time, as XMPP has no search for them, so
   on a service with thousands of rooms a search may stop short.
-  Contacts' roster groups cannot be edited. A search finds only the
+  Contacts' roster groups cannot be edited. Your stickers are all in one
+  pack, of which single ones cannot be removed, and they show only as long
+  as your server keeps the uploads. A search finds only the
   encrypted messages that this device has read, and those read before
   Anemo kept them for searching once they load again.
 - **Notifications:** without a UnifiedPush distributor there is no push:

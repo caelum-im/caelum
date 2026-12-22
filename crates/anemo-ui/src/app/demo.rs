@@ -42,6 +42,15 @@ impl AnemoApp {
         self.toggle_emoji(emoji::EmojiTarget::Composer, window, cx);
     }
 
+    /// Shows the sticker packs of the XMPP account over the open chat.
+    pub fn demo_stickers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.demo_emoji(window, cx);
+        let image = crate::demo::sample_image();
+        self.chat
+            .update(cx, |chat, cx| chat.demo_stickers(&image, cx));
+        self.toggle_stickers(window, cx);
+    }
+
     /// Searches the open conversation for `query`, as if the user typed it.
     pub fn demo_search(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.open_search(window, cx);

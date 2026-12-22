@@ -32,9 +32,9 @@ use std::time::Duration;
 use anemo_core::{
     AccountCommand, AccountEvent, AccountHandle, AccountId, BackendCommand, BackendEvent,
     ContactStatus, Conversation, ConversationCommand, ConversationDetails, ConversationId,
-    ConversationSecurity, EncryptionCommand, EncryptionEvent, KeyTrust, LoginRequest, MediaCommand,
-    MediaEvent, Message, MessageCommand, MessageKind, MessageState, Notification, NotifyLevel,
-    Presence, Protocol, PushEndpoint, PushKeys, RoomCommand, RoomEvent, SettingsForm,
+    ConversationSecurity, EncryptionCommand, EncryptionEvent, ImagePack, KeyTrust, LoginRequest,
+    MediaCommand, MediaEvent, Message, MessageCommand, MessageKind, MessageState, Notification,
+    NotifyLevel, Presence, Protocol, PushEndpoint, PushKeys, RoomCommand, RoomEvent, SettingsForm,
     SettingsInput, StartMode, Storage, TimelineEvent, account_channels,
 };
 use async_channel::Receiver;
@@ -997,6 +997,157 @@ async fn captioned_files_are_one_message() {
         });
         bob.message("the file deleted", &alice_jid, |m| {
             m.kind == MessageKind::Redacted && m.attachment.is_none()
+        })
+        .await;
+    }
+    for session in [alice, bob] {
+        session.shutdown().await;
+    }
+}
+
+/// The next list of `who`'s sticker packs that is as wanted.
+async fn sticker_packs(
+    who: &Anemo,
+    what: &str,
+    want: impl Fn(&[ImagePack]) -> bool,
+) -> Vec<ImagePack> {
+    who.expect(what, |e| match e {
+        BackendEvent::Media(MediaEvent::ImagePacks { packs, .. }) if want(packs) => {
+            Some(packs.clone())
+        }
+        _ => None,
+    })
+    .await
+}
+
+/// Pictures become a pack, whose stickers go out encrypted or not, and
+/// whom they reach can add the pack and use it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a test XMPP server; see the module docs"]
+async fn sticker_packs_are_made_sent_and_passed_on() {
+    let server = server();
+    let alice_jid = server.register("alice").await;
+    let bob_jid = server.register("bob").await;
+    server.befriend(&alice_jid, &bob_jid).await;
+    let alice = Anemo::sign_in(&server, &alice_jid);
+    let bob = Anemo::sign_in(&server, &bob_jid);
+    alice.online().await;
+    bob.online().await;
+    alice.open(&bob_jid);
+    bob.open(&alice_jid);
+
+    // By the time this is there, the server's services are known.
+    bob.say(&alice_jid, "Any stickers?");
+    alice
+        .message("Bob's question", &bob_jid, |m| !m.own && !m.body.is_empty())
+        .await;
+
+    alice.send(MediaCommand::ListImagePacks(conversation(&bob_jid)));
+    sticker_packs(&alice, "no packs yet", |p| p.is_empty()).await;
+    let picture = |name: &str, extra: &[u8]| {
+        let path = alice.dir.path().join(name);
+        std::fs::write(&path, [&pixel_png(), extra].concat()).unwrap();
+        path
+    };
+    alice.send(MediaCommand::AddStickers(vec![
+        picture("cat_wave.png", b""),
+        picture("tea.png", b"2"),
+    ]));
+    let first = sticker_packs(&alice, "two stickers", |p| {
+        p.iter().any(|p| p.images.len() == 2)
+    })
+    .await;
+    alice.send(MediaCommand::AddStickers(vec![picture("rain.png", b"3")]));
+    let packs = sticker_packs(&alice, "the changed pack alone", |p| {
+        p.len() == 1 && p[0].images.len() == 3
+    })
+    .await;
+    let pack = packs[0].clone();
+    assert_ne!(pack.id, first[0].id);
+    assert!(pack.images.iter().all(|i| i.sticker && !i.emoticon));
+
+    for (encrypted, shortcode) in [(true, "cat wave"), (false, "rain")] {
+        alice.send(EncryptionCommand::SetEncryption {
+            conversation: conversation(&bob_jid),
+            enabled: encrypted,
+        });
+        alice.send(MessageCommand::SendSticker {
+            conversation: conversation(&bob_jid),
+            pack: pack.id.clone(),
+            shortcode: shortcode.into(),
+            thread: None,
+        });
+        let got = bob
+            .message("the sticker", &alice_jid, |m| {
+                m.attachment.as_ref().is_some_and(|a| a.name == shortcode)
+            })
+            .await;
+        let attachment = got.attachment.as_ref().unwrap();
+        assert!(attachment.sticker);
+        assert_eq!(attachment.sticker_pack.as_ref(), Some(&pack.id));
+        assert_eq!(attachment.dimensions, Some((1, 1)));
+        assert_eq!((got.body.as_str(), got.encrypted), ("", encrypted));
+        bob.send(MediaCommand::FetchMedia {
+            conversation: conversation(&alice_jid),
+            message_id: got.id.clone(),
+            thumbnail: false,
+        });
+        let bytes = bob
+            .expect("the picture", |e| match e {
+                BackendEvent::Media(MediaEvent::Media {
+                    message_id, result, ..
+                }) if *message_id == got.id => Some(result.clone()),
+                _ => None,
+            })
+            .await
+            .expect("download");
+        assert!(bytes.starts_with(&pixel_png()));
+        if encrypted {
+            bob.send(MediaCommand::AddStickerPack {
+                conversation: conversation(&alice_jid),
+                message_id: got.id,
+            });
+        }
+    }
+    let added = sticker_packs(&bob, "Alice's pack", |p| !p.is_empty()).await;
+    assert_eq!(added, packs);
+    let key = &pack.images[1].key;
+    bob.send(MediaCommand::FetchImage(key.clone()));
+    let bytes = bob
+        .expect("a picture of the pack", |e| match e {
+            BackendEvent::Media(MediaEvent::Avatar { key: k, result }) if k == key => {
+                Some(result.clone())
+            }
+            _ => None,
+        })
+        .await
+        .expect("download");
+    assert!(bytes.starts_with(&pixel_png()));
+    bob.send(MessageCommand::SendSticker {
+        conversation: conversation(&alice_jid),
+        pack: pack.id.clone(),
+        shortcode: "tea".into(),
+        thread: None,
+    });
+    alice
+        .message("Bob's sticker", &bob_jid, |m| {
+            !m.own && m.attachment.as_ref().is_some_and(|a| a.sticker)
+        })
+        .await;
+
+    // The server has the one pack, until it is removed.
+    let alice = alice.restart().await;
+    alice.open(&bob_jid);
+    alice.send(MediaCommand::ListImagePacks(conversation(&bob_jid)));
+    let kept = sticker_packs(&alice, "the pack kept", |_| true).await;
+    assert_eq!(kept, packs);
+    alice.send(MediaCommand::RemoveStickerPack(pack.id.clone()));
+    sticker_packs(&alice, "the pack removed", |p| p.is_empty()).await;
+    alice.send(MediaCommand::ListImagePacks(conversation(&bob_jid)));
+    for _ in 0..2 {
+        sticker_packs(&alice, "no packs", |p| {
+            assert!(p.is_empty());
+            true
         })
         .await;
     }

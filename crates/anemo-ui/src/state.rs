@@ -105,8 +105,10 @@ pub struct Account {
     /// listed; `None` where the server can't tell (Matrix).
     pub mutual_rooms: HashMap<String, Option<Vec<ConversationId>>>,
     /// The custom emoji and stickers each conversation can use, once
-    /// listed (Matrix).
+    /// listed.
     pub image_packs: HashMap<ConversationId, Vec<ImagePack>>,
+    /// The id of the sticker pack being added (XMPP).
+    pub adding_pack: Option<String>,
     /// The availability the user set, once known (Matrix).
     pub presence: Option<OwnPresence>,
     /// Read receipts go only to the user's own devices (Matrix).
@@ -709,6 +711,7 @@ impl ChatState {
             ignored: Vec::new(),
             mutual_rooms: HashMap::new(),
             image_packs: HashMap::new(),
+            adding_pack: None,
             account_page: None,
             open_page: None,
             password_changed: None,
@@ -1464,6 +1467,45 @@ impl ChatState {
         });
     }
 
+    /// Gives the open conversation two sticker packs, all of `image`, as
+    /// if the backend had sent them.
+    #[cfg(feature = "demo")]
+    pub fn demo_stickers(&mut self, image: &[u8], cx: &mut Context<Self>) {
+        let (Some(account), Some(conversation)) = (
+            self.active_account.clone(),
+            self.active_conversation.clone(),
+        ) else {
+            return;
+        };
+        let pack = |name: &str, count| ImagePack {
+            id: name.to_owned(),
+            name: name.to_owned(),
+            avatar: None,
+            images: (0..count)
+                .map(|n| anemo_core::PackImage {
+                    shortcode: format!("{name} {n}"),
+                    body: name.to_owned(),
+                    key: format!("sticker-{n}"),
+                    emoticon: false,
+                    sticker: true,
+                })
+                .collect(),
+        };
+        let packs = vec![pack("My stickers", 5), pack("Hills", 7)];
+        let event = BackendEvent::Media(anemo_core::MediaEvent::ImagePacks {
+            conversation,
+            packs,
+        });
+        self.apply(account.clone(), event, cx);
+        for n in 0..7 {
+            let event = BackendEvent::Media(anemo_core::MediaEvent::Avatar {
+                key: format!("sticker-{n}"),
+                result: Ok(Arc::new(image.to_vec())),
+            });
+            self.apply(account.clone(), event, cx);
+        }
+    }
+
     /// Shows `image` for every image preview waiting in the open
     /// conversation, as if the backend had sent it.
     #[cfg(feature = "demo")]
@@ -1754,6 +1796,33 @@ impl ChatState {
         }
     }
 
+    /// Adds a picture to the account's own stickers (XMPP).
+    pub fn add_sticker(&mut self, path: PathBuf) {
+        if let Some(account) = self.active() {
+            account.send(MediaCommand::AddStickers(vec![path]));
+        }
+    }
+
+    /// Adds the pack that a sticker of the open conversation is from to
+    /// the account's (XMPP).
+    pub fn add_sticker_pack(&mut self, message_id: String, pack: String) {
+        let account = self.active_account.clone();
+        if let Some(account) = account.and_then(|id| self.account_mut(&id)) {
+            account.adding_pack = Some(pack);
+        }
+        self.send_to_open(|conversation| MediaCommand::AddStickerPack {
+            conversation,
+            message_id,
+        });
+    }
+
+    /// Takes one of the account's sticker packs out of it (XMPP).
+    pub fn remove_sticker_pack(&mut self, pack: String) {
+        if let Some(account) = self.active() {
+            account.send(MediaCommand::RemoveStickerPack(pack));
+        }
+    }
+
     /// The custom emoji and stickers the open conversation can use, once
     /// listed.
     pub fn image_packs(&self) -> &[ImagePack] {
@@ -1761,6 +1830,14 @@ impl ChatState {
             .as_ref()
             .and_then(|conversation| self.active()?.image_packs.get(conversation))
             .map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether the stickers of the open conversation are known yet.
+    pub fn image_packs_listed(&self) -> bool {
+        self.active_conversation
+            .as_ref()
+            .zip(self.active())
+            .is_some_and(|(conversation, account)| account.image_packs.contains_key(conversation))
     }
 
     /// Sends a sticker from one of the open conversation's packs, in the
@@ -2444,6 +2521,7 @@ impl ChatState {
             ignored: Vec::new(),
             mutual_rooms: HashMap::new(),
             image_packs: HashMap::new(),
+            adding_pack: None,
             account_page: None,
             open_page: None,
             password_changed: None,

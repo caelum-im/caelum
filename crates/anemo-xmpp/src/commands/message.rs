@@ -87,8 +87,14 @@ impl Session {
             command @ (MessageCommand::CreatePoll { .. }
             | MessageCommand::VotePoll { .. }
             | MessageCommand::EndPoll { .. }) => anemo_core::unsupported(Protocol::Xmpp, &command),
-            command @ MessageCommand::SendSticker { .. } => {
-                anemo_core::unsupported(Protocol::Xmpp, &command)
+            MessageCommand::SendSticker {
+                conversation,
+                pack,
+                shortcode,
+                thread: _,
+            } => {
+                self.send_sticker(BareJid::new(&conversation.0)?, &pack, &shortcode)
+                    .await?
             }
         }
         Ok(())

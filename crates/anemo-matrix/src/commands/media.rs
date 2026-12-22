@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use anemo_core::{ConversationId, MediaCommand, MediaEvent};
+use anemo_core::{ConversationId, MediaCommand, MediaEvent, Protocol};
 use anyhow::Result;
 
 use crate::error::SdkResult as _;
@@ -38,6 +38,11 @@ impl Session {
                     conversation,
                     packs,
                 });
+            }
+            command @ (MediaCommand::AddStickers(_)
+            | MediaCommand::AddStickerPack { .. }
+            | MediaCommand::RemoveStickerPack(_)) => {
+                anemo_core::unsupported(Protocol::Matrix, &command)
             }
         }
         Ok(())

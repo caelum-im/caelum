@@ -272,6 +272,29 @@ impl AnemoApp {
                 }),
             ));
         }
+        // The pack of a contact's sticker, unless it is known to be there.
+        let pack = message
+            .attachment
+            .as_ref()
+            .and_then(|a| a.sticker_pack.clone());
+        if let Some(pack) = pack.filter(|pack| {
+            let chat = self.chat.read(cx);
+            !message.own
+                && chat.capabilities().own_stickers
+                && !chat.image_packs().iter().any(|known| known.id == *pack)
+        }) {
+            let id = message.id.clone();
+            items.push(MenuItem::action(
+                format!("add-pack-{}", message.id),
+                Icon::Sticker,
+                "Add sticker pack",
+                self.menu_action(cx, move |this, _, cx| {
+                    this.chat.update(cx, |chat, _| {
+                        chat.add_sticker_pack(id.clone(), pack.clone())
+                    })
+                }),
+            ));
+        }
         // Android has no dialog to ask where; it saves to the downloads.
         let can_save = self.hooks.save_download.is_some() || !cfg!(target_os = "android");
         if message.attachment.is_some() && can_save && message.state != MessageState::Sending {

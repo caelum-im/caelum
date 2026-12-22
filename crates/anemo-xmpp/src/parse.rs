@@ -31,6 +31,7 @@ use tokio_xmpp::parsers::stanza_id::{OriginId, StanzaId};
 
 use crate::sharing::{self, Described, Received, Remote};
 use crate::spoiler::Text;
+use crate::stickers::{self, PackRef};
 
 /// How a message reached us.
 #[derive(Debug, PartialEq)]
@@ -145,6 +146,8 @@ pub struct Parsed {
     /// What the message says of the file it shares, for an address that
     /// comes later.
     pub file: Option<Described>,
+    /// The pack of a sticker, if it names one.
+    pub pack: Option<PackRef>,
     /// Whom it says it mentions; empty when it does not say.
     pub mentions: Vec<crate::mention::Target>,
 }
@@ -164,6 +167,7 @@ impl Parsed {
             reply: None,
             media: None,
             file: None,
+            pack: None,
             mentions: Vec::new(),
         }
     }
@@ -248,11 +252,14 @@ pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
     // A file, described (XEP-0447) or shared by URL alone (XEP-0066), as
     // HTTP File Upload senders do: the body repeats the URL for clients
     // that cannot show the file.
-    let shared = (action == Action::New)
+    let mut shared = (action == Action::New)
         .then(|| {
             sharing::received(&message.payloads, &body).or_else(|| media(&message.payloads, &body))
         })
         .flatten();
+    let pack = shared
+        .as_mut()
+        .and_then(|file| stickers::received(&message.payloads, file));
     let (body, media, attachment, file) = match shared {
         Some(file) => (
             file.caption,
@@ -412,6 +419,7 @@ pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
         reply,
         media,
         file,
+        pack,
         mentions,
         message: Message {
             id,
