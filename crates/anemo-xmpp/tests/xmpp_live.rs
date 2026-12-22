@@ -1126,9 +1126,28 @@ async fn omemo_between_anemo_users() {
         .expect("download");
     assert_eq!(*bytes, contents);
 
-    // After a restart, history from the archive is still readable: Alice's
-    // own messages and Bob's alike.
+    // After a restart, the encrypted messages read before are found before
+    // any of them loads, corrected as they were.
     let alice = alice.restart().await;
+    for (query, found) in [("hello", "hello, bob"), ("hi", "hi alice")] {
+        alice.send(ConversationCommand::Search {
+            conversation: conversation(&bob_jid),
+            query: query.into(),
+        });
+        let messages = alice
+            .expect("search results", |e| match e {
+                BackendEvent::Timeline(TimelineEvent::SearchResults {
+                    query: q, messages, ..
+                }) if q == query => Some(messages.clone()),
+                _ => None,
+            })
+            .await;
+        let bodies: Vec<&str> = messages.iter().map(|m| m.body.as_str()).collect();
+        assert_eq!(bodies, [found]);
+    }
+
+    // History from the archive is still readable too: Alice's own messages
+    // and Bob's alike.
     alice.open(&bob_jid);
     let mut want = vec!["hello, bob", "hi alice"];
     alice

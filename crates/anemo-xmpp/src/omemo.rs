@@ -1216,6 +1216,9 @@ impl Session {
         {
             log::warn!("saving OMEMO history: {e}");
         }
+        if let Some(omemo) = &self.e2e.omemo {
+            self.search.index.save(omemo);
+        }
     }
 
     /// Keeps a contact's lock icon in step with its encryption.

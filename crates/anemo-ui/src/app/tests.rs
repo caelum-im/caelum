@@ -1323,6 +1323,16 @@ fn an_older_message_is_loaded_to_be_shown(cx: &mut TestAppContext) {
         assert_eq!(app.open.jumped.as_deref(), Some("$1"));
         assert!(app.open.seeking.is_none());
     });
+    // XMPP messages have no event ID.
+    load(&mut cx, vec![message("$3")], false);
+    let plain = Message {
+        event_id: None,
+        ..message("$1")
+    };
+    app.update(&mut cx, |app, cx| app.go_to(&plain, cx));
+    assert_eq!(asked(&rx), 1);
+    load(&mut cx, vec![plain, message("$3")], false);
+    assert!(app.read_with(&cx, |app, _| app.open.seeking.is_none()));
     // One that is gone ends the search with the history.
     app.update(&mut cx, |app, cx| app.go_to(&message("$0"), cx));
     load(&mut cx, ["$1", "$2", "$3"].map(message).to_vec(), true);

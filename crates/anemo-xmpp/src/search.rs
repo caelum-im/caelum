@@ -1,6 +1,7 @@
-//! Searching a conversation: the messages seen this session, and the
-//! server's archive where it searches text: Full Text Search in MAM
-//! (XEP-0431), or the `withtext` field ejabberd offers.
+//! Searching a conversation: the messages seen this session, the encrypted
+//! ones this device has read (see `index`), and the server's archive where
+//! it searches text: Full Text Search in MAM (XEP-0431), or the `withtext`
+//! field ejabberd offers.
 
 use std::collections::HashMap;
 
@@ -16,7 +17,8 @@ use tokio_xmpp::parsers::rsm::SetQuery;
 use tokio_xmpp::parsers::stanza_error::StanzaError;
 
 use crate::Session;
-use crate::parse::{self, Action, Envelope, ParseContext, Unwrapped};
+use crate::index::{Change, Index};
+use crate::parse::{self, Action, Envelope, ParseContext, Parsed, Unwrapped};
 
 /// The archive form field of Full Text Search in MAM (XEP-0431).
 pub const FULLTEXT_FIELD: &str = "{urn:xmpp:fulltext:0}fulltext";
@@ -29,8 +31,12 @@ const SEARCH_PAGE: usize = 50;
 pub struct Search {
     conversation: BareJid,
     query: String,
-    /// The matches among the messages seen this session.
+    /// The matches among the messages seen this session, and the encrypted
+    /// ones read before.
     loaded: Vec<Message>,
+    /// Encrypted messages may be missing: those not read here since the
+    /// index is kept.
+    encrypted: bool,
     /// The matches from the archive.
     archived: Vec<Message>,
 }
@@ -50,6 +56,8 @@ pub struct SearchSession {
     /// Searches waiting for archive results, by query id, with the
     /// archive that must send them.
     queries: HashMap<String, (BareJid, Search)>,
+    /// The encrypted messages read on this device.
+    pub index: Index,
 }
 
 impl SearchSession {
@@ -70,7 +78,20 @@ pub fn text_field(form: &DataForm) -> Option<String> {
 impl Session {
     /// Answers `Search`.
     pub(crate) async fn search(&mut self, conversation: BareJid, query: String) -> Result<()> {
-        let loaded = self.timelines.search(&conversation, &query);
+        let mut loaded = self.timelines.search(&conversation, &query);
+        let mut encrypted = self.encryption_enabled(&conversation);
+        if let Some(omemo) = &self.e2e.omemo {
+            let mut read = self.search.index.search(omemo, &conversation, &query);
+            // What is loaded is as it shows now.
+            read.retain(|m| self.timelines.get(&conversation, &m.id).is_none());
+            for message in &mut read {
+                message.sender_avatar = BareJid::new(&message.sender_id)
+                    .ok()
+                    .and_then(|sender| self.avatar_of(&sender));
+            }
+            encrypted |= !read.is_empty();
+            loaded.extend(read);
+        }
         let archive = if self.rooms.contains_key(&conversation) {
             conversation.clone()
         } else {
@@ -80,6 +101,7 @@ impl Session {
             conversation,
             query,
             loaded,
+            encrypted,
             archived: Vec::new(),
         };
         match self.search.fields.get(&archive).cloned() {
@@ -157,6 +179,37 @@ impl Session {
             self.finish_search(search, Some(format!("{e:#}")));
         }
         Ok(())
+    }
+
+    /// Keeps encrypted messages as they show now, to be searched.
+    pub(crate) fn index_messages(&mut self, conversation: &BareJid, messages: &[Message]) {
+        let Some(omemo) = &self.e2e.omemo else { return };
+        for message in messages {
+            let known = self.timelines.known(conversation, &message.id);
+            self.search.index.keep(omemo, conversation, message, known);
+        }
+    }
+
+    /// Lets a correction or a deletion change a message that is kept to be
+    /// searched but not loaded, as the timeline only waits for it.
+    pub(crate) fn index_change(&mut self, parsed: &Parsed) {
+        let Some(omemo) = &self.e2e.omemo else { return };
+        let (target, change) = match &parsed.action {
+            Action::Correction { target } => (target, Change::Correct(&parsed.message)),
+            Action::Retraction { target } => (target, Change::Delete),
+            Action::Moderation { target } => (target, Change::Moderate),
+            Action::New | Action::Reactions { .. } => return,
+        };
+        if self.timelines.get(&parsed.conversation, target).is_none() {
+            self.search.index.change(
+                omemo,
+                &parsed.conversation,
+                target,
+                &parsed.message.sender_id,
+                parsed.occupant_id.as_deref(),
+                change,
+            );
+        }
     }
 
     /// An archived message a search found.
@@ -255,10 +308,21 @@ impl Session {
             self.own.clone()
         };
         let searched_archive = matches!(self.search.fields.get(&archive), Some(Some(_)));
-        let note = (!searched_archive || error.is_some()).then(|| {
-            "The server does not search its archive: only the messages loaded so far were searched."
-                .to_owned()
-        });
+        let note = if search.encrypted {
+            Some(
+                "Encrypted messages are searched on this device: those it has read or loaded \
+                 so far."
+                    .to_owned(),
+            )
+        } else if !searched_archive || error.is_some() {
+            Some(
+                "The server does not search its archive: only the messages loaded so far were \
+                 searched."
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
         // What this session holds shows corrections, which the archive's
         // copy lacks.
         let mut messages = search.loaded;

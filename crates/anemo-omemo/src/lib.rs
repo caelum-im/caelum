@@ -496,6 +496,23 @@ impl Omemo {
         Ok(())
     }
 
+    /// Reads a file the app keeps with this state, encrypted like it.
+    pub fn read_file(&self, name: &str) -> Result<Option<Vec<u8>>, Error> {
+        match &self.files {
+            Some(files) => read_sealed(files, name),
+            None => Ok(None),
+        }
+    }
+
+    /// Writes a file for [`Omemo::read_file`]. Does nothing for a state
+    /// that is never written.
+    pub fn write_file(&self, name: &str, contents: &[u8]) -> Result<(), Error> {
+        match &self.files {
+            Some(files) => write_sealed(files, name, contents),
+            None => Ok(()),
+        }
+    }
+
     /// This device's bundle, after topping up pre keys and replacing an old
     /// signed pre key.
     pub fn bundle(&mut self, version: Version) -> Bundle {

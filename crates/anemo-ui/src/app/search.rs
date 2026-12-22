@@ -125,8 +125,9 @@ impl AnemoApp {
         self.open.seeking = None;
         if let Some(ix) = ix {
             self.reveal_row(ix);
-        } else if let Some(event_id) = message.event_id.clone() {
-            self.open.seeking = Some(event_id);
+        } else {
+            let id = message.event_id.as_ref().unwrap_or(&message.id);
+            self.open.seeking = Some(id.clone());
             self.chat.update(cx, |chat, cx| {
                 chat.error = None;
                 chat.set_notice("Loading the messages back to that one…".to_owned(), cx);
@@ -144,14 +145,14 @@ impl AnemoApp {
     /// Goes on towards the message sought, if any: to it once it has
     /// loaded, else loads more until the history ends or fails to load.
     pub(super) fn seek_message(&mut self, cx: &mut Context<Self>) {
-        let Some(event_id) = &self.open.seeking else {
+        let Some(id) = &self.open.seeking else {
             return;
         };
         let ix = self
             .messages
             .shown
             .iter()
-            .position(|m| m.event_id.as_ref() == Some(event_id));
+            .position(|m| m.id == *id || m.event_id.as_ref() == Some(id));
         if let Some(ix) = ix {
             self.open.seeking = None;
             self.reveal_row(ix);

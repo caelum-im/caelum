@@ -15,6 +15,7 @@ use anemo_core::markup::Rich;
 use anemo_core::{Message, MessageKind, MessageState, Reaction, ReplyPreview};
 use tokio_xmpp::jid::BareJid;
 
+use crate::index::Known;
 use crate::parse::{Action, Parsed, ReplyRef};
 use crate::sharing::Remote;
 
@@ -217,6 +218,20 @@ impl Timelines {
     pub fn correction_reference(&self, conversation: &BareJid, id: &str) -> Option<String> {
         let record = self.record(conversation, id)?;
         record.stanza_id.clone().or_else(|| Some(id.to_owned()))
+    }
+
+    /// How a message is known beside the id it shows under.
+    pub fn known(&self, conversation: &BareJid, id: &str) -> Known {
+        self.record(conversation, id)
+            .map(|r| Known {
+                ids: [&r.stanza_id, &r.archive_id, &r.room_id]
+                    .into_iter()
+                    .flatten()
+                    .cloned()
+                    .collect(),
+                occupant: r.occupant_id.clone(),
+            })
+            .unwrap_or_default()
     }
 
     /// The reactions `sender` has on a message.

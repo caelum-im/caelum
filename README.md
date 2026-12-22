@@ -37,7 +37,7 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
 - **Forward** a message, its text or its file, to another conversation of
   the same account from the message's actions.
 - Search the open conversation from the magnifier in its header, and tap
-  a result to see it in the timeline when it is loaded.
+  a result to see it in the timeline, which loads back to it.
 - An emoji picker, by group or searched by name: the smiley after a
   message's quick reactions reacts with any emoji, and the smiley beside
   the composer writes one.
@@ -186,7 +186,9 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
   - Message Carbons, so messages sent from other clients show up too, and
     those from while Anemo was closed are fetched from the archive.
   - History from the server archive (MAM), which search also asks where
-    the server supports full-text search (XEP-0431).
+    the server supports full-text search (XEP-0431). Encrypted messages
+    are searched on the device: the newest 10,000 of each chat that it has
+    read, kept encrypted.
   - Pictures of contacts and of yourself (XEP-0084, or the vCard picture
     of XEP-0153) and of rooms (XEP-0486), each checked against its hash.
     Set your own picture in **Account settings**, and, as a room's owner,
@@ -667,7 +669,9 @@ that expects a refusal there.
   with your other clients. Searching public rooms reads the
   service's list a page at a time, as XMPP has no search for them, so
   on a service with thousands of rooms a search may stop short.
-  Contacts' roster groups cannot be edited.
+  Contacts' roster groups cannot be edited. A search finds only the
+  encrypted messages that this device has read, and those read before
+  Anemo kept them for searching once they load again.
 - **Notifications:** without a UnifiedPush distributor there is no push:
   on Android, Anemo then offers to stay connected while it is closed, which
   uses more battery; otherwise notifications come only while it runs, and

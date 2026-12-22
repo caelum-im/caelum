@@ -19,6 +19,7 @@ mod directory;
 mod framing;
 mod hibernate;
 mod hostmeta;
+mod index;
 mod manage;
 mod mds;
 mod media;
@@ -951,7 +952,9 @@ impl Session {
         let conversation = parsed.conversation.clone();
         let own_sender = self.own_sender(&conversation);
         let group = parsed.group;
+        self.index_change(&parsed);
         let messages = self.timelines.apply(parsed, &own_sender);
+        self.index_messages(&conversation, &messages);
         for message in &messages {
             let deleted = message.kind == anemo_core::MessageKind::Redacted;
             if deleted && message.own {
@@ -1803,6 +1806,7 @@ impl Session {
             .timelines
             .set_state(conversation, id, state, &own_sender)
         {
+            self.index_messages(conversation, std::slice::from_ref(&message));
             self.ctx.events.send(TimelineEvent::MessagesUpserted {
                 conversation: ConversationId(conversation.to_string()),
                 messages: vec![message],

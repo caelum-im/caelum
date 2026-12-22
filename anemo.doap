@@ -204,7 +204,7 @@
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0431.html"/>
         <xmpp:status>partial</xmpp:status>
         <xmpp:since>0.1.0</xmpp:since>
-        <xmpp:note xml:lang="en">Searches the user and room archives with the fulltext or withtext field, merged with loaded messages</xmpp:note>
+        <xmpp:note xml:lang="en">Searches the user and room archives with the fulltext or withtext field, merged with loaded messages and an index on the device of the OMEMO messages read there</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>

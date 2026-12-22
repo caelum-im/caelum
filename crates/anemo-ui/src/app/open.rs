@@ -56,8 +56,8 @@ pub(super) struct OpenConversation {
     /// The message gone to from the pinned messages or a search, marked
     /// until clicked.
     pub jumped: Option<String>,
-    /// The event gone to that has not loaded yet: older messages load until
-    /// it has.
+    /// The message gone to that has not loaded yet, by its event ID or its
+    /// own: older messages load until it has.
     pub seeking: Option<String>,
     /// The messages whose hidden text the user asked to see.
     pub revealed: HashSet<String>,
