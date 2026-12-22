@@ -1,5 +1,5 @@
 //! Searching a room's messages, in the index the SDK keeps of the messages
-//! this device loaded.
+//! this device loaded, and loading the last months of every room into it.
 use anemo_core::{Message, MessageKind};
 use matrix_sdk::Room;
 use matrix_sdk::ruma::UserId;
@@ -21,6 +21,85 @@ pub fn index_query(query: &str) -> String {
         .map(str::to_lowercase)
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// How far the messages in the index go back.
+#[cfg_attr(target_family = "wasm", expect(dead_code, reason = "no index there"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Reach {
+    /// Only what this device happened to load: the browser, which has no
+    /// index.
+    #[default]
+    Loaded,
+    /// The last months are being loaded.
+    Filling,
+    /// The last months have been loaded, except in very busy rooms.
+    Months,
+}
+
+impl Reach {
+    /// What a search says about how far it went.
+    pub fn note(self) -> &'static str {
+        match self {
+            Reach::Loaded => "Searched the messages this device has loaded.",
+            Reach::Filling => {
+                "Searched the messages this device has loaded. It is still loading those of the \
+                 last three months."
+            }
+            Reach::Months => "Searched the messages of about the last three months.",
+        }
+    }
+}
+
+/// Loads the last three months of every joined room into the index, which
+/// also survives in the store. Rooms go one after another, the ones active
+/// last first, so other requests are not held up. Does so once a day:
+/// `marker` is the file that says when it last did. Messages that arrive
+/// meanwhile are indexed as they come.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) async fn fill_index(
+    client: matrix_sdk::Client,
+    marker: std::path::PathBuf,
+    reach: tokio::sync::watch::Sender<Reach>,
+) {
+    use matrix_sdk::event_cache::SearchBackfillStrategy;
+
+    let now = anemo_core::now_ms();
+    if filled_lately(anemo_core::fs::read(&marker).ok().as_deref(), now) {
+        reach.send_replace(Reach::Months);
+        return;
+    }
+    let Some(cache) = client.event_cache() else {
+        return;
+    };
+    reach.send_replace(Reach::Filling);
+    // After signing in, the rooms come in over several syncs.
+    let mut rooms = 0;
+    while rooms != client.joined_rooms().len() {
+        rooms = client.joined_rooms().len();
+        anemo_core::rt::time::sleep(ROOMS_SETTLE).await;
+    }
+    cache
+        .run_search_backfill(SearchBackfillStrategy::Foreground)
+        .await;
+    reach.send_replace(Reach::Months);
+    if let Err(e) = anemo_core::fs::write(&marker, now.to_string().as_bytes()) {
+        log::warn!("could not note that the search index is filled: {e}");
+    }
+}
+
+/// How long no more rooms come in before the index is filled.
+#[cfg(not(target_family = "wasm"))]
+const ROOMS_SETTLE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether a marker with this content says the index was filled within a
+/// day before `now_ms`.
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
+fn filled_lately(marker: Option<&[u8]>, now_ms: i64) -> bool {
+    const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+    marker
+        .and_then(|bytes| std::str::from_utf8(bytes).ok()?.trim().parse::<i64>().ok())
+        .is_some_and(|filled| (0..DAY_MS).contains(&(now_ms - filled)))
 }
 
 /// The messages of `room` that match `query`, newest first, each with its
@@ -143,6 +222,17 @@ fn new_content(raw: &matrix_sdk::ruma::serde::Raw<AnySyncTimelineEvent>) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_index_is_filled_once_a_day() {
+        let day = 24 * 60 * 60 * 1000;
+        assert!(!filled_lately(None, day));
+        assert!(!filled_lately(Some(b"nonsense"), day));
+        assert!(filled_lately(Some(b"1000"), 2000));
+        assert!(!filled_lately(Some(b"1000"), 1000 + day));
+        // The clock was set back.
+        assert!(!filled_lately(Some(b"3000"), 2000));
+    }
 
     #[test]
     fn queries_lose_the_index_syntax() {

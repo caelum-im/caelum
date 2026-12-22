@@ -110,25 +110,68 @@ impl AnemoApp {
         cx.notify();
     }
 
-    /// Back to the timeline at a message found, if it is loaded.
+    /// Back to the timeline at a message found.
     fn show_found(&mut self, message: &Message, cx: &mut Context<Self>) {
         self.close_search(cx);
+        self.go_to(message, cx);
+    }
+
+    /// Scrolls to a message of the open conversation and marks it, loading
+    /// the history back to it first where it is older than what is loaded.
+    pub(super) fn go_to(&mut self, message: &Message, cx: &mut Context<Self>) {
         let ix = self.messages.shown.iter().position(|m| {
             m.id == message.id || (message.event_id.is_some() && m.event_id == message.event_id)
         });
-        match ix {
-            Some(ix) => {
-                self.open.jumped = Some(self.messages.shown[ix].id.clone());
-                self.messages.list.scroll_to_reveal_item(ix);
-            }
-            None => self.chat.update(cx, |chat, cx| {
-                chat.set_notice(
-                    "That message is further back than the loaded history. Scroll up to load more."
-                        .to_owned(),
-                    cx,
-                )
-            }),
+        self.open.seeking = None;
+        if let Some(ix) = ix {
+            self.reveal_row(ix);
+        } else if let Some(event_id) = message.event_id.clone() {
+            self.open.seeking = Some(event_id);
+            self.chat.update(cx, |chat, cx| {
+                chat.error = None;
+                chat.set_notice("Loading the messages back to that one…".to_owned(), cx);
+            });
+            self.seek_message(cx);
         }
+        cx.notify();
+    }
+
+    fn reveal_row(&mut self, ix: usize) {
+        self.open.jumped = Some(self.messages.shown[ix].id.clone());
+        self.messages.list.scroll_to_reveal_item(ix);
+    }
+
+    /// Goes on towards the message sought, if any: to it once it has
+    /// loaded, else loads more until the history ends or fails to load.
+    pub(super) fn seek_message(&mut self, cx: &mut Context<Self>) {
+        let Some(event_id) = &self.open.seeking else {
+            return;
+        };
+        let ix = self
+            .messages
+            .shown
+            .iter()
+            .position(|m| m.event_id.as_ref() == Some(event_id));
+        if let Some(ix) = ix {
+            self.open.seeking = None;
+            self.reveal_row(ix);
+            cx.notify();
+            return;
+        }
+        let chat = self.chat.read(cx);
+        let failed = chat.error.is_some();
+        let at_start = chat.active_timeline().is_none_or(|t| t.at_start);
+        if failed || at_start {
+            self.open.seeking = None;
+            if at_start {
+                self.chat.update(cx, |chat, cx| {
+                    chat.set_notice("That message is no longer there.".to_owned(), cx)
+                });
+            }
+            return;
+        }
+        // Does nothing while a page is loading.
+        self.chat.update(cx, |chat, cx| chat.load_older(cx));
     }
 
     pub(super) fn render_search(

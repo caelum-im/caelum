@@ -131,16 +131,21 @@ impl Session {
         let room = self.room(&conversation)?;
         let own = self.client.user_id().context("no user id")?.to_owned();
         let events = self.ctx.events.clone();
+        let retention = self.retention.borrow().clone();
+        let reach = *self.index_reach.borrow();
         anemo_core::rt::spawn(async move {
             let (messages, error) = match search::search(&room, &query, &own).await {
-                Ok(messages) => (messages, None),
+                Ok(mut messages) => {
+                    retention.keep_current(&mut messages);
+                    (messages, None)
+                }
                 Err(e) => (Vec::new(), Some(format!("{e:#}"))),
             };
             events.send(TimelineEvent::SearchResults {
                 conversation,
                 query,
                 messages,
-                note: Some("Searched the messages this device has loaded.".into()),
+                note: Some(reach.note().into()),
                 error,
             });
         });

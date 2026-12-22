@@ -1271,6 +1271,64 @@ fn a_poll_starts_once_it_has_a_question_and_answers(cx: &mut TestAppContext) {
     assert!(app.read_with(&cx, |app, _| app.open.poll.is_none()));
 }
 
+#[gpui::test]
+fn an_older_message_is_loaded_to_be_shown(cx: &mut TestAppContext) {
+    let (mut cx, app, chat, rx, _dir, id) = chat_fixture(cx);
+    let conversation = ConversationId("!a:example.org".into());
+    let message = |event: &str| {
+        let mut m = Message::text(event, "@bo:example.org", "hi", 100);
+        m.event_id = Some(event.into());
+        m
+    };
+    let load = |cx: &mut VisualTestContext, messages: Vec<Message>, end: bool| {
+        let conversation = conversation.clone();
+        chat.update(cx, |chat, cx| {
+            let reset = TimelineEvent::TimelineReset {
+                conversation: conversation.clone(),
+                messages,
+            };
+            let page = match end {
+                true => TimelineEvent::HistoryExhausted(conversation),
+                false => TimelineEvent::HistoryPageFinished {
+                    conversation,
+                    thread: None,
+                    error: None,
+                },
+            };
+            for event in [reset, page] {
+                chat.apply_test_event(id.clone(), BackendEvent::Timeline(event), cx);
+            }
+        });
+        cx.run_until_parked();
+    };
+    let asked = |rx: &async_channel::Receiver<BackendCommand>| {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|command| {
+                matches!(
+                    command,
+                    BackendCommand::Conversation(ConversationCommand::LoadOlder(_))
+                )
+            })
+            .count()
+    };
+    load(&mut cx, vec![message("$3")], false);
+    asked(&rx);
+    app.update(&mut cx, |app, cx| app.go_to(&message("$1"), cx));
+    assert_eq!(asked(&rx), 1);
+    load(&mut cx, vec![message("$2"), message("$3")], false);
+    assert_eq!(asked(&rx), 1, "goes on while the message is not there");
+    load(&mut cx, ["$1", "$2", "$3"].map(message).to_vec(), false);
+    assert_eq!(asked(&rx), 0);
+    app.read_with(&cx, |app, _| {
+        assert_eq!(app.open.jumped.as_deref(), Some("$1"));
+        assert!(app.open.seeking.is_none());
+    });
+    // One that is gone ends the search with the history.
+    app.update(&mut cx, |app, cx| app.go_to(&message("$0"), cx));
+    load(&mut cx, ["$1", "$2", "$3"].map(message).to_vec(), true);
+    assert!(app.read_with(&cx, |app, _| app.open.seeking.is_none()));
+}
+
 /// The commands about rooms the app sent, in order.
 fn room_commands(rx: &async_channel::Receiver<BackendCommand>) -> Vec<RoomCommand> {
     std::iter::from_fn(|| rx.try_recv().ok())

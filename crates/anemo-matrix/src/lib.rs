@@ -481,7 +481,9 @@ async fn build_client(server: &str, store_dir: &Path, passphrase: &str) -> Resul
                 store_dir.join("search"),
                 passphrase.to_owned(),
             ),
-        );
+        )
+        // For `search::fill_index`, the only thing that uses it.
+        .with_enable_automatic_back_pagination(true);
     #[cfg(target_family = "wasm")]
     let builder = builder.indexeddb_store(&store_dir.to_string_lossy(), Some(passphrase));
     builder
@@ -607,6 +609,9 @@ struct Session {
     retention: tokio::sync::watch::Receiver<retention::Retention>,
     /// Looks for expired messages again.
     retention_check: Arc<tokio::sync::Notify>,
+    /// How far back a search goes, and what extends that.
+    index_reach: tokio::sync::watch::Receiver<search::Reach>,
+    index_filling: Option<JoinHandle<()>>,
 }
 
 /// A person's availability, or `None` where the server does not share it.
@@ -766,7 +771,29 @@ impl Session {
             tags_handler,
             retention: retention::follow(client_for_retention, retention_check.clone()),
             retention_check,
+            index_reach: tokio::sync::watch::channel(search::Reach::default()).1,
+            index_filling: None,
         })
+    }
+
+    /// Starts loading the last months of every room into the search index.
+    /// The browser has none.
+    fn fill_search_index(&mut self) {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let Ok(dir) = self.ctx.storage.account_dir(&self.ctx.account) else {
+                return;
+            };
+            let (reach, index_reach) = tokio::sync::watch::channel(search::Reach::Filling);
+            self.index_reach = index_reach;
+            let client = self.client.clone();
+            let check = self.retention_check.clone();
+            self.index_filling = Some(anemo_core::rt::spawn(async move {
+                search::fill_index(client, dir.join("matrix").join("search-filled"), reach).await;
+                // Some of what loaded may have expired.
+                check.notify_one();
+            }));
+        }
     }
 
     async fn run(mut self) -> Result<()> {
@@ -959,6 +986,7 @@ impl Session {
                     match state {
                         Some(RoomListLoadingState::Loaded { .. }) => {
                             loaded = true;
+                            self.fill_search_index();
                             if matches!(self.sync.state().get(), sync_service::State::Running) {
                                 events.send(BackendEvent::Status(String::new()));
                             }
@@ -1498,6 +1526,9 @@ impl Session {
 
     async fn shutdown(mut self) {
         self.grant = None;
+        if let Some(filling) = self.index_filling.take() {
+            filling.abort();
+        }
         if let Some(flow) = self.verification.take() {
             flow.task.abort();
         }

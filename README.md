@@ -96,8 +96,9 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     sticker button in the picker switches to the stickers, sent with a
     tap. A message of custom emoji alone shows their pictures large;
     among words they show a line tall, and copy as their shortcodes.
-  - Search through an encrypted index, on the device, of the messages it
-    has loaded, encrypted rooms included.
+  - Search through an encrypted index, on the device, of about the last
+    three months of your rooms and whatever else it has loaded, encrypted
+    rooms included.
   - Link previews come from your homeserver; in encrypted rooms only
     once you tap them, as the server learns the link.
   - Threads (MSC3440): replies in a thread stay out of the room's
@@ -654,9 +655,9 @@ that expects a refusal there.
   means comparing emojis. A recovery passphrase cannot be chosen; Anemo
   makes a recovery key.
 - **Matrix:** image packs cannot be made or changed. A space's picture,
-  topic and the order of its rooms cannot be changed. Search finds only
-  messages this device has received or loaded by scrolling back, not older
-  history on the server.
+  topic and the order of its rooms cannot be changed. Search reaches back
+  about three months, less in very busy rooms, and further only in what
+  this device has loaded.
 - **XMPP:** public rooms cannot be encrypted, as OMEMO needs to know every
   member. Files have no captions: text typed with one follows as a message
   of its own. The notification settings of one-to-one chats are not shared

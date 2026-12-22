@@ -611,30 +611,10 @@ impl AnemoApp {
 
     /// Back to the timeline at a pinned message, if it is loaded.
     fn show_pinned(&mut self, message: &Message, window: &mut Window, cx: &mut Context<Self>) {
-        let ix = self
-            .messages
-            .shown
-            .iter()
-            .position(|m| m.event_id.is_some() && m.event_id == message.event_id);
         if self.open.show_details && window.viewport_size().width < px(super::WIDE_LAYOUT) {
             self.toggle_details(window, cx);
         }
-        match ix {
-            Some(ix) => {
-                let id = self.messages.shown[ix].id.clone();
-                self.messages.list.scroll_to_reveal_item(ix);
-                self.open.jumped = Some(id);
-            }
-            None => self.chat.update(cx, |chat, cx| {
-                chat.set_notice(
-                    "That message is further back than the loaded history. Scroll up to load \
-                     more."
-                        .to_owned(),
-                    cx,
-                )
-            }),
-        }
-        cx.notify();
+        self.go_to(message, cx);
     }
 
     /// Lets the user pick a picture for the open room.

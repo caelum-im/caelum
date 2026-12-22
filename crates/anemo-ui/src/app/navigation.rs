@@ -89,6 +89,7 @@ impl AnemoApp {
         }
         self.close_message_menu(cx);
         self.open.jumped = None;
+        self.open.seeking = None;
         self.open.replying_to = None;
         self.messages.clear();
     }
