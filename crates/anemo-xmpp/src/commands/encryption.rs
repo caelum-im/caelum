@@ -26,6 +26,8 @@ impl Session {
             command @ (EncryptionCommand::Recover(_)
             | EncryptionCommand::EnableRecovery
             | EncryptionCommand::ResetRecovery { .. }
+            | EncryptionCommand::ExportKeys { .. }
+            | EncryptionCommand::ImportKeys { .. }
             | EncryptionCommand::StartVerification
             | EncryptionCommand::VerifyWithEmojis
             | EncryptionCommand::GrantLogin(_)

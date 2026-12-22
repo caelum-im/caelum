@@ -137,14 +137,7 @@ impl AnemoApp {
             });
             return;
         }
-        let directory = std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(std::path::PathBuf::from)
-            .map(|home| {
-                let downloads = home.join("Downloads");
-                if downloads.is_dir() { downloads } else { home }
-            })
-            .unwrap_or_default();
+        let directory = crate::downloads_directory();
         let Some(target) = self.chat.read(cx).draft_key() else {
             return;
         };

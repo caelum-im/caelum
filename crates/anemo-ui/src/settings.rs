@@ -3,6 +3,7 @@
 //! sessions, and the people it ignores. On XMPP: the people it blocks.
 //! On both: the account's picture, its password, and closing it.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::zoom::px;
@@ -19,9 +20,20 @@ use gpui_base::input::{InputEvent, InputState};
 use crate::PlatformHooks;
 use crate::icons::{Icon, icon};
 use crate::motion::HoverFadeExt as _;
-use crate::state::{Account, ChatState};
+use crate::state::{Account, ChatState, KeyFile};
 use crate::theme::{Palette, Type as _};
 use crate::widgets::{ButtonKind, button, icon_button, selectable, tag, text_field};
+
+/// What the user is about to do with a file of message keys.
+#[derive(Clone, PartialEq)]
+enum KeyTransfer {
+    Export,
+    /// Read the file at this path.
+    Import(PathBuf),
+}
+
+/// What the file of message keys is called, unless the user says otherwise.
+const KEY_FILE: &str = "anemo-keys.txt";
 
 pub struct SettingsPanel {
     chat: Entity<ChatState>,
@@ -55,6 +67,12 @@ pub struct SettingsPanel {
     lock: [Entity<InputState>; 3],
     /// What came of changing it, and whether that went wrong.
     lock_result: Option<(String, bool)>,
+    /// The file of message keys being saved or read, whose passphrase it
+    /// asks for, and what is wrong with that.
+    keys: Option<KeyTransfer>,
+    key_passphrase: Entity<InputState>,
+    key_repeat: Entity<InputState>,
+    key_problem: Option<&'static str>,
     _subscriptions: Vec<gpui::Subscription>,
 }
 
@@ -74,6 +92,8 @@ impl SettingsPanel {
         let new_password = cx.new(|cx| InputState::new(window, cx).masked(true));
         let repeat_password = cx.new(|cx| InputState::new(window, cx).masked(true));
         let delete_password = cx.new(|cx| InputState::new(window, cx).masked(true));
+        let key_passphrase = cx.new(|cx| InputState::new(window, cx).masked(true));
+        let key_repeat = cx.new(|cx| InputState::new(window, cx).masked(true));
         for input in [&name, &status, &device_name] {
             hooks.bind_input(input, crate::ime::Field::Prose, window, cx);
         }
@@ -83,6 +103,8 @@ impl SettingsPanel {
             &new_password,
             &repeat_password,
             &delete_password,
+            &key_passphrase,
+            &key_repeat,
         ] {
             hooks.bind_input(input, crate::ime::Field::Secret, window, cx);
         }
@@ -91,7 +113,20 @@ impl SettingsPanel {
             hooks.bind_input(&input, crate::ime::Field::Secret, window, cx);
             input
         });
+        let transfer = |this: &mut Self, event: &InputEvent, cx: &mut Context<Self>| {
+            if let InputEvent::PressEnter { .. } = event {
+                this.transfer_keys(cx);
+            }
+        };
         let subscriptions = vec![
+            cx.subscribe(&key_passphrase, move |this, _, event, cx| {
+                if matches!(this.keys, Some(KeyTransfer::Import(_))) {
+                    transfer(this, event, cx);
+                }
+            }),
+            cx.subscribe(&key_repeat, move |this, _, event, cx| {
+                transfer(this, event, cx)
+            }),
             cx.subscribe_in(
                 &lock[2],
                 window,
@@ -132,6 +167,7 @@ impl SettingsPanel {
                 }
             }),
             cx.observe(&chat, |this, chat, cx| {
+                this.publish_keys(cx);
                 // Signing out on the server's page opens it once.
                 let url = this
                     .open
@@ -177,6 +213,10 @@ impl SettingsPanel {
             password_problem: None,
             lock,
             lock_result: None,
+            keys: None,
+            key_passphrase,
+            key_repeat,
+            key_problem: None,
             _subscriptions: subscriptions,
         }
     }
@@ -209,6 +249,7 @@ impl SettingsPanel {
         self.deleting = false;
         self.password_problem = None;
         self.lock_result = None;
+        self.keys = None;
         let fields = [
             &self.current_password,
             &self.new_password,
@@ -235,7 +276,7 @@ impl SettingsPanel {
     /// One step back: out of a rename, sign-out or closing the account,
     /// else closed.
     pub fn back(&mut self, cx: &mut Context<Self>) {
-        if std::mem::take(&mut self.deleting) {
+        if std::mem::take(&mut self.deleting) || self.keys.take().is_some() {
         } else if self.renaming.take().is_some() || self.signing_out.take().is_some() {
             if let Some(id) = &self.open {
                 let id = id.clone();
@@ -385,6 +426,22 @@ impl SettingsPanel {
         cx.notify();
     }
 
+    /// Types a passphrase for a file of message keys, twice, and saves it.
+    #[cfg(test)]
+    pub fn try_export(
+        &mut self,
+        first: &str,
+        again: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ask_key_passphrase(KeyTransfer::Export, window, cx);
+        for (input, text) in [(&self.key_passphrase, first), (&self.key_repeat, again)] {
+            input.update(cx, |input, cx| input.set_value(text.to_owned(), window, cx));
+        }
+        self.transfer_keys(cx);
+    }
+
     /// Types into the passphrase fields and submits them.
     #[cfg(test)]
     pub fn try_passphrase(
@@ -400,6 +457,145 @@ impl SettingsPanel {
         self.set_passphrase(on, window, cx);
         let (text, wrong) = self.lock_result.clone().unwrap();
         if wrong { Err(text) } else { Ok(text) }
+    }
+
+    /// Asks for the passphrase of a file of message keys to save or read.
+    fn ask_key_passphrase(
+        &mut self,
+        transfer: KeyTransfer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.keys = Some(transfer);
+        self.key_problem = None;
+        if let Some(id) = self.open.clone() {
+            self.chat
+                .update(cx, |chat, _| chat.clear_account_results(&id));
+        }
+        for input in [&self.key_repeat, &self.key_passphrase] {
+            input.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+                input.focus(window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    /// Lets the user pick the file of message keys to read.
+    fn pick_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let account = self.open.clone();
+        let picked = crate::pick_file(&self.hooks, "Import", cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = picked.await;
+            let _ = this.update_in(cx, |this, window, cx| match picked {
+                Ok(Some(path)) if this.open == account => {
+                    this.ask_key_passphrase(KeyTransfer::Import(path), window, cx)
+                }
+                Ok(_) => {}
+                Err(e) => this.chat.update(cx, |chat, cx| {
+                    chat.error = Some(format!("Could not open the file: {e:#}"));
+                    cx.notify();
+                }),
+            });
+        })
+        .detach();
+    }
+
+    /// Saves or reads the message keys with the passphrase typed.
+    fn transfer_keys(&mut self, cx: &mut Context<Self>) {
+        let (Some(account), Some(transfer)) = (self.open.clone(), self.keys.clone()) else {
+            return;
+        };
+        let passphrase = self.key_passphrase.read(cx).value().to_string();
+        let export = transfer == KeyTransfer::Export;
+        self.key_problem = if passphrase.is_empty() {
+            Some("Enter the file's passphrase.")
+        } else if export && passphrase.chars().count() < 8 {
+            Some("Choose a passphrase of at least 8 characters.")
+        } else if export && passphrase != *self.key_repeat.read(cx).value() {
+            Some("The passphrases do not match.")
+        } else {
+            None
+        };
+        cx.notify();
+        if self.key_problem.is_some() {
+            return;
+        }
+        let path = match transfer {
+            KeyTransfer::Import(path) => path,
+            // Goes to the downloads once it is written.
+            KeyTransfer::Export if self.hooks.save_download.is_some() => {
+                match self.chat.read(cx).staging_path() {
+                    Ok(path) => path,
+                    Err(e) => {
+                        self.chat.update(cx, |chat, cx| {
+                            chat.error = Some(format!("Could not save the file: {e}"));
+                            cx.notify();
+                        });
+                        return;
+                    }
+                }
+            }
+            KeyTransfer::Export => {
+                let picked = cx.prompt_for_new_path(&crate::downloads_directory(), Some(KEY_FILE));
+                cx.spawn(async move |this, cx| {
+                    if let Ok(Ok(Some(path))) = picked.await {
+                        let _ = this.update(cx, |this, cx| {
+                            this.keys = None;
+                            this.chat.update(cx, |chat, cx| {
+                                chat.transfer_keys(&account, true, path, passphrase);
+                                cx.notify();
+                            });
+                        });
+                    }
+                })
+                .detach();
+                return;
+            }
+        };
+        self.keys = None;
+        self.chat.update(cx, |chat, cx| {
+            chat.transfer_keys(&account, export, path, passphrase);
+            cx.notify();
+        });
+    }
+
+    /// Moves a file of message keys just written to the user's downloads,
+    /// where the platform keeps those apart.
+    fn publish_keys(&mut self, cx: &mut Context<Self>) {
+        let Some(publish) = self.hooks.save_download.clone() else {
+            return;
+        };
+        let written = self.chat.update(cx, |chat, _| {
+            chat.accounts.iter_mut().find_map(|account| {
+                match account
+                    .key_file
+                    .take_if(|f| matches!(f, KeyFile::Exported(Ok(_))))
+                {
+                    Some(KeyFile::Exported(Ok(path))) => Some(path),
+                    _ => None,
+                }
+            })
+        });
+        let Some(path) = written else { return };
+        let published = cx.background_executor().spawn(async move {
+            let result = publish(&path, KEY_FILE);
+            let _ = anemo_core::fs::remove_file(&path);
+            result
+        });
+        cx.spawn(async move |this, cx| {
+            let result = published.await;
+            let _ = this.update(cx, |this, cx| {
+                this.chat.update(cx, |chat, cx| match result {
+                    Ok(place) => chat.set_notice(format!("Saved {KEY_FILE} to {place}"), cx),
+                    Err(e) => {
+                        chat.error = Some(format!("Could not save the file: {e}"));
+                        cx.notify();
+                    }
+                })
+            });
+        })
+        .detach();
     }
 
     fn delete_account(&mut self, cx: &mut Context<Self>) {
@@ -834,6 +1030,129 @@ impl SettingsPanel {
 
     /// Staying connected while the app is closed, for every account on the
     /// device.
+    /// Saving the keys of encrypted messages to a file, and reading one.
+    fn render_keys(
+        &self,
+        account: &Account,
+        palette: &Palette,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let muted = palette.muted_foreground;
+        let mut column = div().flex().flex_col().gap_3();
+        let text = match &self.keys {
+            None => {
+                "A file with the keys of your encrypted messages lets another device or app \
+                 read them, also without recovery."
+            }
+            Some(KeyTransfer::Export) => {
+                "Choose a passphrase to protect the file. Whoever has both can read your \
+                 encrypted messages up to now."
+            }
+            Some(KeyTransfer::Import(_)) => "Enter the passphrase the file was saved with.",
+        };
+        column = column.child(div().t_small().text_color(muted).child(text));
+        let working = account.key_file == Some(KeyFile::Working);
+        let Some(transfer) = &self.keys else {
+            let outcome = match &account.key_file {
+                Some(KeyFile::Working) => Some(("One moment…".to_owned(), muted)),
+                Some(KeyFile::Exported(Ok(path))) => {
+                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                    Some((format!("Your keys are in {name}."), palette.brand))
+                }
+                Some(KeyFile::Imported(Ok(0))) => Some((
+                    "You had all the keys of that file.".to_owned(),
+                    palette.brand,
+                )),
+                Some(KeyFile::Imported(Ok(1))) => {
+                    Some(("Read 1 new key.".to_owned(), palette.brand))
+                }
+                Some(KeyFile::Imported(Ok(new))) => {
+                    Some((format!("Read {new} new keys."), palette.brand))
+                }
+                Some(KeyFile::Exported(Err(e)) | KeyFile::Imported(Err(e))) => {
+                    Some((e.clone(), palette.destructive))
+                }
+                None => None,
+            };
+            if let Some((text, color)) = outcome {
+                column = column.child(div().t_small().text_color(color).child(text));
+            }
+            return column.when(!working, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(button(
+                            "keys-export",
+                            "Export keys",
+                            ButtonKind::Secondary,
+                            palette,
+                            cx.listener(|this, _, window, cx| {
+                                this.ask_key_passphrase(KeyTransfer::Export, window, cx)
+                            }),
+                        ))
+                        .child(button(
+                            "keys-import",
+                            "Import keys",
+                            ButtonKind::Secondary,
+                            palette,
+                            cx.listener(|this, _, window, cx| this.pick_keys(window, cx)),
+                        )),
+                )
+            });
+        };
+        let export = *transfer == KeyTransfer::Export;
+        column = column.child(text_field(
+            "keys-passphrase",
+            "Passphrase",
+            &self.key_passphrase,
+            palette,
+            window,
+            cx,
+        ));
+        if export {
+            column = column.child(text_field(
+                "keys-repeat",
+                "Passphrase again",
+                &self.key_repeat,
+                palette,
+                window,
+                cx,
+            ));
+        }
+        if let Some(problem) = self.key_problem {
+            column = column.child(
+                div()
+                    .t_small()
+                    .text_color(palette.destructive)
+                    .child(problem),
+            );
+        }
+        column.child(answers(vec![
+            button(
+                "keys-cancel",
+                "Cancel",
+                ButtonKind::Outline,
+                palette,
+                cx.listener(|this, _, _, cx| {
+                    this.keys = None;
+                    cx.notify();
+                }),
+            )
+            .into_any_element(),
+            button(
+                "keys-go",
+                if export { "Save file" } else { "Import" },
+                ButtonKind::Primary,
+                palette,
+                cx.listener(|this, _, _, cx| this.transfer_keys(cx)),
+            )
+            .into_any_element(),
+        ]))
+    }
+
     /// The passphrase that locks the accounts in the browser.
     fn render_lock(&self, palette: &Palette, window: &Window, cx: &Context<Self>) -> gpui::Div {
         let locked = self.chat.read(cx).storage().has_passphrase();
@@ -1381,6 +1700,14 @@ impl Render for SettingsPanel {
                 ),
             ],
         };
+        if account.protocol.capabilities().key_files && account.encryption.is_some() {
+            let place = sections
+                .iter()
+                .position(|(title, _)| *title == "Ignored people")
+                .unwrap_or(sections.len());
+            let keys = self.render_keys(account, &palette, window, cx);
+            sections.insert(place, ("Message keys", keys));
+        }
         if let Some(state) = chat.background {
             sections.insert(
                 1,

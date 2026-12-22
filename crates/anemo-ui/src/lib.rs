@@ -205,6 +205,19 @@ pub struct PlatformHooks {
     pub pick_file: Option<FilePicker>,
 }
 
+/// Where a dialog to save a file starts: the user's downloads, or their
+/// home.
+pub(crate) fn downloads_directory() -> std::path::PathBuf {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from)
+        .map(|home| {
+            let downloads = home.join("Downloads");
+            if downloads.is_dir() { downloads } else { home }
+        })
+        .unwrap_or_default()
+}
+
 /// Lets the user pick one file, through the platform's picker or GPUI's
 /// prompt; resolves to the file, `None` if they picked none, or an error
 /// for the user.

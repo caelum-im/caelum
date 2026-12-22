@@ -64,6 +64,8 @@ impl Protocol {
                 polls: true,
                 room_previews: true,
                 spaces: true,
+                // The SDK leaves this out in the browser.
+                key_files: cfg!(not(target_family = "wasm")),
             },
             Protocol::Xmpp => Capabilities {
                 user_directory: false,
@@ -91,6 +93,7 @@ impl Protocol {
                 polls: false,
                 room_previews: false,
                 spaces: false,
+                key_files: false,
             },
         }
     }
@@ -152,6 +155,8 @@ pub struct Capabilities {
     pub room_previews: bool,
     /// Rooms are grouped in spaces, which the user can create.
     pub spaces: bool,
+    /// Message keys can go to a file and come from one.
+    pub key_files: bool,
 }
 
 impl Capabilities {
@@ -182,6 +187,7 @@ impl Capabilities {
         polls: false,
         room_previews: false,
         spaces: false,
+        key_files: false,
     };
 }
 

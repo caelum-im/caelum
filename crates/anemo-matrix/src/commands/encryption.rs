@@ -39,6 +39,12 @@ impl Session {
                     };
                 });
             }
+            EncryptionCommand::ExportKeys { path, passphrase } => {
+                self.export_keys(path, passphrase)
+            }
+            EncryptionCommand::ImportKeys { path, passphrase } => {
+                self.import_keys(path, passphrase)
+            }
             EncryptionCommand::StartVerification => self.start_verification().await?,
             EncryptionCommand::VerifyUser(user) => self.verify_user(user).await?,
             EncryptionCommand::WithdrawVerification(user) => {
@@ -107,6 +113,51 @@ impl Session {
         }
         Ok(())
     }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn export_keys(&self, path: std::path::PathBuf, passphrase: String) {
+        let client = self.client.clone();
+        let events = self.ctx.events.clone();
+        anemo_core::rt::spawn(async move {
+            let encryption = client.encryption();
+            let result = encryption
+                .export_room_keys(path.clone(), &passphrase, |_| true)
+                .await;
+            events.send(EncryptionEvent::KeysExported(match result {
+                Ok(()) => Ok(path),
+                Err(e) => Err(format!("The keys could not be saved: {e}")),
+            }));
+        });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn import_keys(&self, path: std::path::PathBuf, passphrase: String) {
+        use matrix_sdk::encryption::RoomKeyImportError::Export;
+        use matrix_sdk_crypto::KeyExportError as E;
+
+        let client = self.client.clone();
+        let events = self.ctx.events.clone();
+        anemo_core::rt::spawn(async move {
+            let encryption = client.encryption();
+            let result = encryption.import_room_keys(path, &passphrase).await;
+            events.send(EncryptionEvent::KeysImported(match result {
+                Ok(keys) => Ok(keys.imported_count),
+                Err(Export(E::InvalidMac)) => {
+                    Err("That is not the file's passphrase, or the file is damaged.".to_owned())
+                }
+                Err(Export(E::InvalidHeaders | E::Decode(_) | E::UnsupportedVersion)) => {
+                    Err("That file has no message keys Anemo can read.".to_owned())
+                }
+                Err(e) => Err(format!("The keys could not be read: {e}")),
+            }));
+        });
+    }
+
+    /// The SDK reads and writes key files only outside the browser.
+    #[cfg(target_family = "wasm")]
+    fn export_keys(&self, _: std::path::PathBuf, _: String) {}
+    #[cfg(target_family = "wasm")]
+    fn import_keys(&self, _: std::path::PathBuf, _: String) {}
 
     async fn start_verification(&mut self) -> Result<()> {
         let encryption = self.client.encryption();

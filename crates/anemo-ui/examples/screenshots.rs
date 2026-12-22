@@ -691,7 +691,13 @@ fn main() -> anyhow::Result<()> {
             if shot.security == Security::Settings {
                 view.update(cx, |view, cx| view.demo_settings(window, cx));
                 chat.update(cx, |chat, cx| {
-                    chat.demo_event(Protocol::Matrix, anemo_ui::demo::devices(), cx)
+                    chat.demo_event(Protocol::Matrix, anemo_ui::demo::devices(), cx);
+                    let status = EncryptionStatus {
+                        device: DeviceTrust::Verified,
+                        recovery: RecoveryStatus::Enabled,
+                    };
+                    let status = BackendEvent::Encryption(EncryptionEvent::Encryption(status));
+                    chat.demo_event(Protocol::Matrix, status, cx)
                 });
             }
             if shot.security == Security::Threads {

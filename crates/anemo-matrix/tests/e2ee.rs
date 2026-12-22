@@ -3218,6 +3218,103 @@ async fn expect_keys_on_a_new_device(hs: &str, user: &str, old_key: &str, new_ke
     next.stop().await;
 }
 
+/// The keys of messages go to a file, and from there to a device that has
+/// no other way to them.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a test homeserver; see the module docs"]
+async fn message_keys_go_to_another_device_in_a_file() {
+    let hs = homeserver();
+    let user = unique("keys");
+    register(&hs, &user).await;
+    let first = Anemo::sign_in(&hs, &user);
+    first.handle.send(RoomCommand::CreateRoom {
+        name: "Notes".into(),
+        private: true,
+        invite: Vec::new(),
+        space: None,
+    });
+    let room = first.ready("the room").await;
+    first
+        .handle
+        .send(ConversationCommand::OpenConversation(room.clone()));
+    first.handle.send(MessageCommand::SendText {
+        conversation: room.clone(),
+        body: "buy bread".into(),
+        reply_to: None,
+        mentions: Vec::new(),
+        thread: None,
+    });
+    expect_timeline(&first, "the message sent", &room, |messages| {
+        messages
+            .iter()
+            .any(|m| m.body == "buy bread" && m.state == MessageState::Sent)
+            .then_some(())
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keys.txt");
+    first.handle.send(EncryptionCommand::ExportKeys {
+        path: path.clone(),
+        passphrase: "over the hills".into(),
+    });
+    let exported = first
+        .expect("the keys saved", |e| match e {
+            BackendEvent::Encryption(EncryptionEvent::KeysExported(result)) => Some(result.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(exported, Ok(path.clone()));
+    let file = std::fs::read_to_string(&path).unwrap();
+    assert!(file.starts_with("-----BEGIN MEGOLM SESSION DATA-----"));
+    first.stop().await;
+
+    let second = Anemo::sign_in(&hs, &user);
+    expect_listed(&second, "the room there", &room, Some(&|_| true)).await;
+    second
+        .handle
+        .send(ConversationCommand::OpenConversation(room.clone()));
+    expect_timeline(&second, "a message without its key", &room, |messages| {
+        messages
+            .iter()
+            .any(|m| m.kind == MessageKind::Undecryptable)
+            .then_some(())
+    })
+    .await;
+    let imported = async |path: &std::path::Path, passphrase: &str| {
+        second.handle.send(EncryptionCommand::ImportKeys {
+            path: path.to_owned(),
+            passphrase: passphrase.into(),
+        });
+        second
+            .expect("the file read", |e| match e {
+                BackendEvent::Encryption(EncryptionEvent::KeysImported(result)) => {
+                    Some(result.clone())
+                }
+                _ => None,
+            })
+            .await
+    };
+    let refused = imported(&path, "far away").await.unwrap_err();
+    assert!(refused.contains("passphrase"), "{refused}");
+    let other = dir.path().join("other.txt");
+    std::fs::write(&other, "a shopping list").unwrap();
+    let refused = imported(&other, "far away").await.unwrap_err();
+    assert!(refused.contains("no message keys"), "{refused}");
+    assert_eq!(imported(&path, "over the hills").await, Ok(1));
+    // The open room shows it by itself.
+    second
+        .expect("the message readable", |e| match e {
+            BackendEvent::Timeline(
+                TimelineEvent::TimelineReset { messages, .. }
+                | TimelineEvent::MessagesUpserted { messages, .. },
+            ) => messages.iter().any(|m| m.body == "buy bread").then_some(()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(imported(&path, "over the hills").await, Ok(0));
+    second.stop().await;
+}
+
 /// The other device scans the QR code Anemo shows.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs ANEMO_TEST_HOMESERVER"]

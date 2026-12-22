@@ -7,7 +7,7 @@ use anemo_core::{
 use gpui::Context;
 
 use super::{
-    Account, Avatar, ChatEvent, ChatState, Connection, LinkPreview, Preview, RecoveryTask,
+    Account, Avatar, ChatEvent, ChatState, Connection, KeyFile, LinkPreview, Preview, RecoveryTask,
     ThreadList,
 };
 
@@ -510,6 +510,12 @@ impl ChatState {
             EncryptionEvent::RecoveryUnlocked => account.recovery = RecoveryTask::Unlocked,
             EncryptionEvent::RecoveryFailed(reason) => {
                 account.recovery = RecoveryTask::Failed(reason)
+            }
+            EncryptionEvent::KeysExported(result) => {
+                account.key_file = Some(KeyFile::Exported(result));
+            }
+            EncryptionEvent::KeysImported(result) => {
+                account.key_file = Some(KeyFile::Imported(result));
             }
             EncryptionEvent::ResetNeeds(ResetAuth::Password { retry }) => {
                 account.recovery = RecoveryTask::ResetPassword { retry }

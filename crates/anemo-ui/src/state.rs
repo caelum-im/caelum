@@ -53,6 +53,15 @@ pub enum RecoveryTask {
     ResetApproval(String),
 }
 
+/// What becomes of the file with message keys being written or read
+/// (Matrix).
+#[derive(Clone, Debug, PartialEq)]
+pub enum KeyFile {
+    Working,
+    Exported(Result<PathBuf, String>),
+    Imported(Result<usize, String>),
+}
+
 pub struct Account {
     pub id: AccountId,
     pub protocol: Protocol,
@@ -127,6 +136,7 @@ pub struct Account {
     pub password_changed: Option<Result<(), String>>,
     /// Why the account could not be closed.
     pub delete_failed: Option<String>,
+    pub key_file: Option<KeyFile>,
     handle: AccountHandle,
     /// The backend task; `None` for demo accounts, or once shutdown took it.
     task: Option<BackendTask>,
@@ -716,6 +726,7 @@ impl ChatState {
             open_page: None,
             password_changed: None,
             delete_failed: None,
+            key_file: None,
             presence: None,
             private_receipts: false,
             pinned: HashMap::new(),
@@ -1771,6 +1782,26 @@ impl ChatState {
         if let Some(account) = self.account_mut(account) {
             account.password_changed = None;
             account.delete_failed = None;
+            account.key_file = None;
+        }
+    }
+
+    /// Writes the account's message keys to the file at `path`, or reads
+    /// them from there (Matrix).
+    pub fn transfer_keys(
+        &mut self,
+        account: &AccountId,
+        export: bool,
+        path: PathBuf,
+        passphrase: String,
+    ) {
+        if let Some(account) = self.account_mut(account) {
+            account.key_file = Some(KeyFile::Working);
+            account.send(if export {
+                EncryptionCommand::ExportKeys { path, passphrase }
+            } else {
+                EncryptionCommand::ImportKeys { path, passphrase }
+            });
         }
     }
 
@@ -2531,6 +2562,7 @@ impl ChatState {
             open_page: None,
             password_changed: None,
             delete_failed: None,
+            key_file: None,
             presence: None,
             private_receipts: false,
             pinned: HashMap::new(),

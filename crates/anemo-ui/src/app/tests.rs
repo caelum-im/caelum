@@ -1756,3 +1756,81 @@ fn a_passphrase_locks_the_accounts_from_the_settings(cx: &mut TestAppContext) {
     assert!(!storage.has_passphrase() && told.get() == 2);
     draw(&mut cx);
 }
+
+#[gpui::test]
+fn message_keys_are_saved_under_a_passphrase_typed_twice(cx: &mut TestAppContext) {
+    cx.update(gpui_base::init);
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::new(dir.path(), false).unwrap();
+    let chat = cx.new(|cx| ChatState::new(storage, cx));
+    // As on Android, files are written aside and then moved.
+    let moved = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hooks = PlatformHooks {
+        save_download: Some(std::sync::Arc::new({
+            let moved = moved.clone();
+            move |path: &std::path::Path, name: &str| {
+                moved
+                    .lock()
+                    .unwrap()
+                    .push((path.to_owned(), name.to_owned()));
+                Ok("Downloads".to_owned())
+            }
+        })),
+        ..Default::default()
+    };
+    let (account, rx) = chat.update(cx, |chat, cx| {
+        let status = BackendEvent::Encryption(anemo_core::EncryptionEvent::Encryption(
+            anemo_core::EncryptionStatus {
+                device: anemo_core::DeviceTrust::Verified,
+                recovery: anemo_core::RecoveryStatus::Enabled,
+            },
+        ));
+        chat.add_offline_account(Protocol::Matrix, "@me:example.org", vec![status], cx)
+    });
+    let mut panel = None;
+    let window = cx.add_window(|window, cx| {
+        let settings =
+            cx.new(|cx| crate::settings::SettingsPanel::new(chat.clone(), hooks, window, cx));
+        panel = Some(settings.clone());
+        gpui_base::Root::new(settings, window, cx)
+    });
+    let panel = panel.unwrap();
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    panel.update_in(&mut cx, |panel, window, cx| {
+        panel.open(&account, window, cx)
+    });
+    let exports = || {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|c| match c {
+                BackendCommand::Encryption(anemo_core::EncryptionCommand::ExportKeys {
+                    path,
+                    passphrase,
+                }) => Some((path, passphrase)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let try_export = |cx: &mut VisualTestContext, first: &str, again: &str| {
+        panel.update_in(cx, |panel, window, cx| {
+            panel.try_export(first, again, window, cx)
+        });
+        draw(cx);
+    };
+    try_export(&mut cx, "long enough", "but different");
+    try_export(&mut cx, "short", "short");
+    assert!(exports().is_empty());
+    try_export(&mut cx, "long enough", "long enough");
+    let [(path, passphrase)] = &exports()[..] else {
+        panic!("one export")
+    };
+    assert_eq!(passphrase, "long enough");
+    chat.update(&mut cx, |chat, cx| {
+        let done = anemo_core::EncryptionEvent::KeysExported(Ok(path.clone()));
+        chat.apply_test_event(account.clone(), BackendEvent::Encryption(done), cx)
+    });
+    draw(&mut cx);
+    assert_eq!(
+        *moved.lock().unwrap(),
+        [(path.clone(), "anemo-keys.txt".to_owned())]
+    );
+}

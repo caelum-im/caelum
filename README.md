@@ -134,6 +134,8 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     your earlier encrypted messages. A lost recovery key can be replaced
     from the key button, or, with no device left to unlock it, the
     encryption reset with your password or on your server's account page.
+    **Account settings** also saves the keys of your messages to a file
+    under a passphrase, and reads such a file from another client.
   - Verify the people you chat with by comparing emojis, from the shield
     in a direct chat's header. Anemo warns when someone in a chat resets
     their identity, and offers to verify again someone you had verified.
@@ -664,7 +666,8 @@ that expects a refusal there.
 - **Matrix encryption:** only Anemo on Android scans QR codes, so
   verifying Anemo on a computer with another device that has no camera
   means comparing emojis. A recovery passphrase cannot be chosen; Anemo
-  makes a recovery key.
+  makes a recovery key. Message keys cannot be saved to a file or read
+  from one in the browser.
 - **Matrix:** image packs cannot be made or changed. A space's picture,
   topic and the order of its rooms cannot be changed. Search reaches back
   about three months, less in very busy rooms, and further only in what

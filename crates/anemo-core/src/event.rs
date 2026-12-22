@@ -266,6 +266,10 @@ pub enum EncryptionEvent {
     /// Resetting the user's encryption needs this first; answer with
     /// `ResetRecovery` (Matrix).
     ResetNeeds(ResetAuth),
+    /// The message keys are in the file at this path, or why they are not.
+    KeysExported(Result<std::path::PathBuf, String>),
+    /// How many message keys of a file were new, or why none were read.
+    KeysImported(Result<usize, String>),
 }
 
 /// The user's account, its sessions and the people it knows.

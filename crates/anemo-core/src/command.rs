@@ -461,6 +461,18 @@ pub enum EncryptionCommand {
     /// unverified one the user's whole encryption identity is reset, and
     /// messages only the old one could read are lost (Matrix).
     ResetRecovery { password: Option<String> },
+    /// Save the keys of every encrypted message this device can read to a
+    /// file that a passphrase protects; answered by `KeysExported` (where
+    /// [`Capabilities::key_files`](crate::Capabilities::key_files)).
+    ExportKeys {
+        path: std::path::PathBuf,
+        passphrase: String,
+    },
+    /// Read such a file; answered by `KeysImported`.
+    ImportKeys {
+        path: std::path::PathBuf,
+        passphrase: String,
+    },
     /// Ask the user's other devices to verify this one (Matrix).
     StartVerification,
     /// Accept an incoming verification request (Matrix).
