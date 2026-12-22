@@ -48,6 +48,19 @@
       "changelog.d"
     ]
   },
+  "matrix-sdk-ui": {
+    "version": "0.21.0",
+    "sha256": "16fd6421459b4fb86a563f15075ad6bccb76404c7588b4240e0bb39ea731efac",
+    "omit": [
+      ".cargo_vcs_info.json",
+      "Cargo.toml.orig",
+      "Cargo.lock",
+      "CHANGELOG.md",
+      "changelog.d",
+      "proptest-regressions",
+      "tests"
+    ]
+  },
   "ndk-context": {
     "version": "0.1.1",
     "sha256": "27b02d87554356db9e9a873add8782d4ea6e3e58ea071a9adb9a2e8ddb884a8b",

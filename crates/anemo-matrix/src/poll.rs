@@ -1,12 +1,21 @@
-//! Starting polls (MSC3381).
+//! Starting, answering and ending polls (MSC3381). Anemo starts them by
+//! their unstable name, which the clients in use read, and answers those
+//! others start by the name they gave them.
 
 use anemo_core::NewPoll;
 use anyhow::{Result, bail};
+use matrix_sdk::ruma::OwnedEventId;
+use matrix_sdk::ruma::events::AnyMessageLikeEventContent;
+use matrix_sdk::ruma::events::poll::end::PollEndEventContent;
+use matrix_sdk::ruma::events::poll::response::PollResponseEventContent;
 use matrix_sdk::ruma::events::poll::start::PollKind;
+use matrix_sdk::ruma::events::poll::unstable_end::UnstablePollEndEventContent;
+use matrix_sdk::ruma::events::poll::unstable_response::UnstablePollResponseEventContent;
 use matrix_sdk::ruma::events::poll::unstable_start::{
     NewUnstablePollStartEventContent, UnstablePollAnswer, UnstablePollAnswers,
     UnstablePollStartContentBlock, UnstablePollStartEventContent,
 };
+use matrix_sdk_ui::timeline::EventTimelineItem;
 
 /// The event that starts `poll`. Clients without polls show its question
 /// and answers as text.
@@ -42,6 +51,34 @@ pub(crate) fn start(poll: NewPoll) -> Result<UnstablePollStartEventContent> {
     };
     start.max_selections = poll.max_selections.clamp(1, most).into();
     Ok(NewUnstablePollStartEventContent::plain_text(text, start).into())
+}
+
+/// Whether the event starts a poll by the name in the spec.
+fn is_stable(event: &EventTimelineItem) -> bool {
+    event.content().as_poll().is_some_and(|p| p.is_stable())
+}
+
+/// The user's vote for `answers` in the poll `event` starts.
+pub(crate) fn vote(
+    event: &EventTimelineItem,
+    answers: Vec<String>,
+    poll: OwnedEventId,
+) -> AnyMessageLikeEventContent {
+    if is_stable(event) {
+        PollResponseEventContent::new(answers.into(), poll).into()
+    } else {
+        UnstablePollResponseEventContent::new(answers, poll).into()
+    }
+}
+
+/// The end of the poll `event` starts. Clients without polls show its text.
+pub(crate) fn end(event: &EventTimelineItem, poll: OwnedEventId) -> AnyMessageLikeEventContent {
+    const TEXT: &str = "The poll has ended.";
+    if is_stable(event) {
+        PollEndEventContent::with_plain_text(TEXT, poll).into()
+    } else {
+        UnstablePollEndEventContent::new(TEXT, poll).into()
+    }
 }
 
 #[cfg(test)]

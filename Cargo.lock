@@ -5891,8 +5891,6 @@ dependencies = [
 [[package]]
 name = "matrix-sdk-ui"
 version = "0.21.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "16fd6421459b4fb86a563f15075ad6bccb76404c7588b4240e0bb39ea731efac"
 dependencies = [
  "as_variant",
  "async-rx",

@@ -6,8 +6,6 @@ use anemo_core::{AttachmentKind, ConversationId, LocalFile, Member, MessageComma
 use anyhow::{Result, anyhow};
 use matrix_sdk::attachment::{AttachmentInfo, BaseAudioInfo, BaseFileInfo, BaseImageInfo};
 use matrix_sdk::room::edit::EditedContent;
-use matrix_sdk::ruma::events::poll::unstable_end::UnstablePollEndEventContent;
-use matrix_sdk::ruma::events::poll::unstable_response::UnstablePollResponseEventContent;
 use matrix_sdk::ruma::events::room::message::{
     MessageType, RoomMessageEventContentWithoutRelation,
 };
@@ -82,8 +80,8 @@ impl Session {
                     .event_id()
                     .ok_or_else(|| anyhow!("that poll is still sending"))?
                     .to_owned();
-                let content = UnstablePollResponseEventContent::new(answers, poll);
-                timeline.send(content.into()).await.into_anyhow()?;
+                let content = poll::vote(&event, answers, poll);
+                timeline.send(content).await.into_anyhow()?;
             }
             MessageCommand::EndPoll {
                 conversation,
@@ -94,8 +92,8 @@ impl Session {
                     .event_id()
                     .ok_or_else(|| anyhow!("that poll is still sending"))?
                     .to_owned();
-                let content = UnstablePollEndEventContent::new("The poll has ended.", poll);
-                timeline.send(content.into()).await.into_anyhow()?;
+                let content = poll::end(&event, poll);
+                timeline.send(content).await.into_anyhow()?;
             }
             MessageCommand::EditMessage {
                 conversation,

@@ -2527,6 +2527,127 @@ async fn followed_threads_notify() {
     anemo.stop().await;
 }
 
+/// Someone starts a poll by its name in the specification, corrects it and
+/// ends it; the user's vote in it goes by that name too.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ANEMO_TEST_HOMESERVER"]
+async fn polls_by_their_stable_name_are_shown_and_answered() {
+    let hs = homeserver();
+    let me = unique("me");
+    let friend = unique("friend");
+    register(&hs, &me).await;
+    register(&hs, &friend).await;
+    let other = OtherDevice::sign_in(&hs, &friend).await;
+    let my_id = format!("@{me}:{}", other.client.user_id().unwrap().server_name());
+    let mut create = create_room::v3::Request::new();
+    create.invite = vec![my_id.as_str().try_into().unwrap()];
+    let room = other.client.create_room(create).await.unwrap();
+    let id = ConversationId(room.room_id().to_string());
+    let anemo = Anemo::sign_in(&hs, &me);
+    anemo.handle.send(RoomCommand::Join(id.0.clone()));
+    expect_listed(&anemo, "joined", &id, Some(&|c| c.invite.is_none())).await;
+
+    let text = |text: &str| serde_json::json!([{ "body": text }]);
+    let poll = |question: &str| {
+        serde_json::json!({
+            "m.text": text(question),
+            "m.poll": {
+                "kind": "m.disclosed",
+                "max_selections": 1,
+                "question": { "m.text": text(question) },
+                "answers": [
+                    { "m.id": "soup", "m.text": text("Soup") },
+                    { "m.id": "rice", "m.text": text("Rice") },
+                ],
+            },
+        })
+    };
+    let start = room
+        .send_raw("m.poll.start", poll("Lunch?"))
+        .await
+        .unwrap()
+        .response
+        .event_id;
+    expect_listed(
+        &anemo,
+        "the poll as the latest message",
+        &id,
+        Some(&|c| {
+            c.last_message
+                .as_ref()
+                .is_some_and(|m| m.contains("Lunch?"))
+        }),
+    )
+    .await;
+    anemo
+        .handle
+        .send(ConversationCommand::OpenConversation(id.clone()));
+    let the_poll = |messages: &[Message]| {
+        let polls: Vec<&Message> = messages.iter().filter(|m| m.poll.is_some()).collect();
+        assert!(polls.len() <= 1, "{polls:?}");
+        polls.first().map(|m| (*m).clone())
+    };
+    let shown = expect_timeline(&anemo, "the poll", &id, the_poll).await;
+    let asked = shown.poll.unwrap();
+    assert_eq!(asked.question, "Lunch?");
+    assert!(asked.disclosed && !asked.ended);
+    assert_eq!(asked.answers[1].text, "Rice");
+
+    let mut edit = poll("Dinner?");
+    edit["m.relates_to"] = serde_json::json!({ "rel_type": "m.replace", "event_id": start });
+    edit["m.new_content"] = poll("Dinner?");
+    room.send_raw("m.poll.start", edit).await.unwrap();
+    expect_timeline(&anemo, "the corrected poll", &id, |messages| {
+        (the_poll(messages)?.poll?.question == "Dinner?").then_some(())
+    })
+    .await;
+
+    let about = serde_json::json!({ "rel_type": "m.reference", "event_id": start });
+    let vote = serde_json::json!({ "m.selections": ["soup"], "m.relates_to": about });
+    room.send_raw("m.poll.response", vote).await.unwrap();
+    anemo.handle.send(MessageCommand::VotePoll {
+        conversation: id.clone(),
+        message_id: shown.id,
+        answers: vec!["rice".into()],
+    });
+    expect_timeline(&anemo, "both votes", &id, |messages| {
+        let poll = the_poll(messages)?.poll?;
+        let votes: Vec<_> = poll.answers.iter().map(|a| (a.votes, a.own)).collect();
+        (votes == [(1, false), (1, true)]).then_some(())
+    })
+    .await;
+    // The vote as others get it.
+    let answered = tokio::time::timeout(STEP, async {
+        loop {
+            other.client.sync_once(Default::default()).await.unwrap();
+            let messages = room.messages(MessagesOptions::backward()).await.unwrap();
+            let vote = messages.chunk.iter().find_map(|e| {
+                let json: serde_json::Value = e.raw().deserialize_as_unchecked().unwrap();
+                (json["type"] == "m.poll.response" && json["sender"] == my_id.as_str())
+                    .then_some(json)
+            });
+            if let Some(vote) = vote {
+                break vote;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .expect("the friend never received the vote");
+    assert_eq!(
+        answered["content"]["m.selections"],
+        serde_json::json!(["rice"])
+    );
+
+    let end = serde_json::json!({ "m.text": text("Over"), "m.relates_to": about });
+    room.send_raw("m.poll.end", end).await.unwrap();
+    expect_timeline(&anemo, "the end", &id, |messages| {
+        the_poll(messages)?.poll?.ended.then_some(())
+    })
+    .await;
+    anemo.stop().await;
+}
+
 /// Waits for a room list in which `room`'s other person has `trust`.
 async fn expect_peer(
     anemo: &Anemo,

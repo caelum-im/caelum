@@ -33,3 +33,18 @@ index bec1bef..f9ae4ae 100644
              let Some(event_id) = ev.event_id() else {
                  // Shouldn't happen.
                  continue;
+diff --git a/src/latest_events/latest_event/builder.rs b/src/latest_events/latest_event/builder.rs
+index 8664a24..1d505ba 100644
+--- a/src/latest_events/latest_event/builder.rs
++++ b/src/latest_events/latest_event/builder.rs
+@@ -767,7 +767,10 @@ fn filter_any_message_like_event_content(
+ 
+         // `org.matrix.msc3381.poll.start` `m.call.invite` `m.rtc.notification`
+         // `m.sticker`
++        //
++        // Anemo patch: also `m.poll.start`.
+         AnyMessageLikeEventContent::UnstablePollStart(_)
++        | AnyMessageLikeEventContent::PollStart(_)
+         | AnyMessageLikeEventContent::CallInvite(_)
+         | AnyMessageLikeEventContent::RtcNotification(_)
+         | AnyMessageLikeEventContent::Sticker(_) => filter_break(),
