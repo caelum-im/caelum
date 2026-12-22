@@ -341,6 +341,14 @@ impl Session {
                     node,
                     endpoint,
                 };
+                // The server would push the old node too. That one goes
+                // first: ejabberd disables every node a session enabled
+                // along with it.
+                if let Some(old) = self.push.saved.clone()
+                    && (&old.service, &old.node) != (&saved.service, &saved.node)
+                {
+                    self.disable_push(&old).await?;
+                }
                 self.enable_push(saved, true).await?;
             }
             (PushIq::Register { service, .. }, Err(error)) => {
@@ -363,19 +371,17 @@ impl Session {
                     return self.disable_push(&saved).await;
                 }
                 log::info!("push enabled through {}", saved.service);
-                if let Some(old) = self.push.saved.clone()
-                    && old != saved
-                {
-                    // The server would push the old node too.
-                    self.disable_push(&old).await?;
-                }
                 if self.push.saved.as_ref() != Some(&saved) {
                     self.save_push(Some(saved));
                 }
                 self.push.renewed |= fresh;
             }
-            (PushIq::Enable { saved, .. }, Err(error)) => {
+            (PushIq::Enable { saved, fresh }, Err(error)) => {
                 self.push.enabled = false;
+                if fresh {
+                    // The one before is disabled already.
+                    self.save_push(None);
+                }
                 log::warn!(
                     "the server would not push through {}: {:?}",
                     saved.service,

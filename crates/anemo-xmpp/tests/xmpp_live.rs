@@ -2308,6 +2308,7 @@ impl AppServer {
         let (registered_tx, registered) = tokio::sync::mpsc::unbounded_channel();
         let (published_tx, published) = tokio::sync::mpsc::unbounded_channel();
         let task = tokio::spawn(async move {
+            let mut nodes = 0;
             loop {
                 let iq = next_iq(&mut socket, &mut buffer).await;
                 let tag = &iq[..iq.find('>').unwrap()];
@@ -2328,7 +2329,9 @@ impl AppServer {
                 } else if kind == "set" && iq.contains("<register") {
                     let endpoint = attribute(&iq, "endpoint").unwrap();
                     assert!(attribute(&iq, "p256dh").is_some() && attribute(&iq, "auth").is_some());
-                    let node = format!("node-{}", endpoint.rsplit('/').next().unwrap());
+                    // A new one each time, as anemo-push gives.
+                    nodes += 1;
+                    let node = format!("node-{}-{nodes}", endpoint.rsplit('/').next().unwrap());
                     registered_tx.send(endpoint).ok();
                     format!("<registered xmlns='https://anemo.im/protocol/push' node='{node}'/>")
                 } else if kind == "set" && iq.contains("<publish") {
@@ -2479,7 +2482,7 @@ async fn push_wakes_for_messages_that_wait() {
     // Away, Alice's server pushes for Bob's message.
     let (jid, id, dir) = alice.shutdown().await;
     bob.say(&alice_jid, "Are you awake?");
-    assert_eq!(app_server.published().await, "node-alice");
+    assert_eq!(app_server.published().await, "node-alice-1");
 
     // Woken by the push long after, Alice still hears of it. Over BOSH the
     // server only sees the session left when it times out, and ejabberd
@@ -2492,12 +2495,33 @@ async fn push_wakes_for_messages_that_wait() {
     assert_eq!(n.text, "Are you awake?");
 
     // Each run of the app registers anew, in case the app server lost the
-    // key it sealed the node with.
+    // key it sealed the node with. This one starts a new session, which
+    // enables the node it has until the app knows its endpoint.
+    let (jid, id, dir) = alice.shutdown().await;
+    std::fs::remove_file(saved.with_file_name("xmpp-session.json")).expect("a session saved");
+    let alice = Anemo::start(&jid, id, StartMode::Restore, dir);
+    alice.online().await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
     alice.send(BackendCommand::SetPush(Some(endpoint)));
     assert_eq!(
         app_server.registered().await,
         "https://up.example.net/alice"
     );
+    tokio::time::timeout(STEP, async {
+        while !std::fs::read_to_string(&saved).is_ok_and(|s| s.contains("node-alice-2")) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the new node saved");
+    // Its pushes come: dropping the node before left it in place.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (jid, id, dir) = alice.shutdown().await;
+    while app_server.published.try_recv().is_ok() {}
+    bob.say(&alice_jid, "Asleep again?");
+    assert_eq!(app_server.published().await, "node-alice-2");
+    let alice = Anemo::start(&jid, id, StartMode::Restore, dir);
+    alice.online().await;
 
     // Without an endpoint, push stops.
     alice.send(BackendCommand::SetPush(None));
@@ -2583,7 +2607,7 @@ async fn sessions_left_to_the_server_push_for_group_chats() {
     // A message in the room wakes her.
     bob.open(&room);
     bob.say(&room, "Anyone up?");
-    assert_eq!(app_server.published().await, "node-alice");
+    assert_eq!(app_server.published().await, "node-alice-1");
 
     // Woken, she resumes the session: the message is there, and she is
     // still in the room without joining it again.
