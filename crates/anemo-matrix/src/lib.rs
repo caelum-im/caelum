@@ -483,7 +483,13 @@ async fn build_client(server: &str, store_dir: &Path, passphrase: &str) -> Resul
             ),
         )
         // For `search::fill_index`, the only thing that uses it.
-        .with_enable_automatic_back_pagination(true);
+        .with_enable_automatic_back_pagination(true)
+        // Only one process opens an account's stores. The lock against others
+        // writes to the database 20 times a second, all the time, which a
+        // phone that stays connected pays for with its battery.
+        .cross_process_store_config(
+            matrix_sdk_common::cross_process_lock::CrossProcessLockConfig::SingleProcess,
+        );
     #[cfg(target_family = "wasm")]
     let builder = builder.indexeddb_store(&store_dir.to_string_lossy(), Some(passphrase));
     builder
