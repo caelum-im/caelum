@@ -46,6 +46,19 @@ const FONTS: [&str; 9] = [
 /// theirs no longer fits the kept files.
 const LOCK_CHANNEL: &str = "anemo-lock";
 
+unsafe extern "C" {
+    /// The linker's function that registers GPUI's actions, among others.
+    safe fn __wasm_call_ctors();
+}
+
+/// Registers what the crates want to have registered before anything runs.
+/// Without a call of its own, the linker has every call into the module do
+/// that again.
+#[wasm_bindgen(start)]
+fn start() {
+    __wasm_call_ctors();
+}
+
 /// Loads the kept files, once, before [`run`]. Returns whether they are
 /// locked, so that `index.html` asks for the passphrase.
 #[wasm_bindgen]
