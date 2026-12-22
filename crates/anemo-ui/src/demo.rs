@@ -262,6 +262,7 @@ pub fn design_details() -> Vec<BackendEvent> {
             can_set_avatar: true,
             can_invite: true,
             can_remove: false,
+            can_configure: false,
             nickname: None,
             room: None,
         })),

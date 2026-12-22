@@ -213,6 +213,17 @@ pub struct SpaceRooms {
     pub error: Option<String>,
 }
 
+/// The settings a room's server offers, while the user changes them.
+pub struct RoomForm {
+    pub conversation: ConversationId,
+    /// `None` until the server answered.
+    pub form: Option<Result<anemo_core::SettingsForm, String>>,
+    /// The changes are on their way.
+    pub saving: bool,
+    /// Why the last changes did not take.
+    pub error: Option<String>,
+}
+
 /// A server's public room directory, as the user browses it.
 pub struct Directory {
     /// Whose directory: `None` for the account's own server.
@@ -394,6 +405,8 @@ pub struct ChatState {
     pub space: Option<ConversationId>,
     /// The rooms of a space the user browses, to join them.
     pub space_rooms: Option<SpaceRooms>,
+    /// The settings of a room the user changes (XMPP).
+    pub room_form: Option<RoomForm>,
     /// The search of the open conversation, while it shows.
     pub search: Option<Search>,
     /// The public room directory, while the user browses it.
@@ -489,6 +502,7 @@ impl ChatState {
             drafts,
             space: None,
             space_rooms: None,
+            room_form: None,
             search: None,
             directory: None,
             list_filter: ListFilter::All,
@@ -819,6 +833,7 @@ impl ChatState {
             self.active_account = Some(id);
             self.space = None;
             self.space_rooms = None;
+            self.room_form = None;
             self.directory = None;
             self.list_filter = ListFilter::All;
             cx.notify();
@@ -1868,6 +1883,26 @@ impl ChatState {
         }
         timeline.loading_older = true;
         account.send(ConversationCommand::LoadOlder(conversation));
+        cx.notify();
+    }
+
+    /// Asks for the settings the open room's server offers.
+    pub fn open_room_form(&mut self, cx: &mut Context<Self>) {
+        let Some(conversation) = self.active_conversation.clone() else {
+            return;
+        };
+        self.send_active(RoomCommand::FetchSettingsForm(conversation.clone()));
+        self.room_form = Some(RoomForm {
+            conversation,
+            form: None,
+            saving: false,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    pub fn close_room_form(&mut self, cx: &mut Context<Self>) {
+        self.room_form = None;
         cx.notify();
     }
 

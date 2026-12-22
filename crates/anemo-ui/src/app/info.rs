@@ -638,6 +638,21 @@ impl AnemoApp {
                     }),
             );
         }
+        if details.can_configure {
+            settings = settings.child(
+                div().flex().ml(px(-8.)).child(
+                    action_chip(
+                        "info-room-form".into(),
+                        "More settings",
+                        Some(icon(Icon::Settings, 14., palette.foreground)),
+                        palette,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.chat.update(cx, |chat, cx| chat.open_room_form(cx));
+                    })),
+                ),
+            );
+        }
         Some(settings)
     }
 

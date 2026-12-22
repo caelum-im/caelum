@@ -59,7 +59,18 @@ impl Session {
             RoomCommand::SetRoomAvatar { conversation, path } => {
                 self.publish_room_avatar(&conversation, path).await?
             }
-            // Matrix polls and spaces.
+            RoomCommand::FetchSettingsForm(conversation) => {
+                self.fetch_settings_form(BareJid::new(&conversation.0)?)
+                    .await?
+            }
+            RoomCommand::SaveSettingsForm {
+                conversation,
+                changes,
+            } => {
+                self.save_settings_form(&BareJid::new(&conversation.0)?, changes)
+                    .await?
+            }
+            // Matrix spaces.
             command @ RoomCommand::ListSpaceRooms { .. } => {
                 anemo_core::unsupported(Protocol::Xmpp, &command)
             }

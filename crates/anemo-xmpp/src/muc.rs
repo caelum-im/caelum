@@ -86,11 +86,21 @@ pub struct Creation {
 }
 
 /// Changes to a room's configuration.
+#[derive(Default)]
 pub struct RoomChanges {
     pub name: Option<String>,
     /// Set up a room just created: persistent, archived, and private
     /// (members only, showing addresses) or public (listed).
     pub created: Option<bool>,
+    /// What the user changed in the room's own form, by field.
+    pub fields: Vec<(String, Vec<String>)>,
+}
+
+impl RoomChanges {
+    /// They come from the form, which shows what became of them.
+    pub fn by_form(&self) -> bool {
+        !self.fields.is_empty()
+    }
 }
 
 impl Room {
@@ -166,10 +176,19 @@ pub enum MucIq {
         item: Option<Element>,
         with_options: bool,
     },
-    /// A room's configuration form, to change and submit.
-    ConfigForm { room: BareJid, changes: RoomChanges },
-    /// A submitted room configuration.
-    Configured(BareJid),
+    /// A room's configuration form, to change and submit, or without
+    /// changes to show.
+    ConfigForm {
+        room: BareJid,
+        changes: Option<RoomChanges>,
+    },
+    /// A submitted room configuration, whether the user filled in the form,
+    /// and the room's password after it, if it says.
+    Configured {
+        room: BareJid,
+        from_form: bool,
+        password: Option<Option<String>>,
+    },
     /// Making someone a member of a room, to invite them once done.
     Membership { room: BareJid, jid: BareJid },
 }
@@ -947,6 +966,7 @@ impl Session {
                             let changes = RoomChanges {
                                 name,
                                 created: Some(private),
+                                ..Default::default()
                             };
                             self.configure_room(&bare, changes).await?;
                         }
@@ -1070,7 +1090,11 @@ impl Session {
         self.send_muc_iq(iq, MucIq::Info(jid.clone())).await
     }
 
-    async fn publish_bookmark(&mut self, jid: &BareJid, with_options: bool) -> Result<()> {
+    pub(crate) async fn publish_bookmark(
+        &mut self,
+        jid: &BareJid,
+        with_options: bool,
+    ) -> Result<()> {
         let Some(room) = self.rooms.get(jid) else {
             return Ok(());
         };
@@ -1212,7 +1236,14 @@ impl Session {
             MucIq::ConfigForm { room, changes } => {
                 self.on_config_form(room, changes, result).await?
             }
-            MucIq::Configured(room) => self.on_configured(room, result).await?,
+            MucIq::Configured {
+                room,
+                from_form,
+                password,
+            } => {
+                self.on_configured(room, from_form, password, result)
+                    .await?
+            }
             MucIq::Membership { room, jid } => self.on_membership(room, jid, result).await?,
             MucIq::Bookmark {
                 room,

@@ -148,11 +148,13 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     people; owners rename them and moderators set their topic. From a
     room's details, moderators remove people and delete their messages
     (XEP-0425), and admins ban and unban them and make them admins,
-    moderators or members. Change your nickname in a room's details, and
-    message an occupant privately from the members list. **Browse public
-    rooms** on your server's group chat service or another server's, and
-    search them by name or description. Rooms are kept as bookmarks on the
-    server (XEP-0402), so your other clients join and leave them too.
+    moderators or members. Owners change any setting the server offers
+    for the room under **More settings**. Change your nickname in a
+    room's details, and message an occupant privately from the members
+    list. **Browse public rooms** on your server's group chat service or
+    another server's, and search them by name or description. Rooms are
+    kept as bookmarks on the server (XEP-0402), so your other clients
+    join and leave them too.
   - Reactions (XEP-0444), replies (XEP-0461), corrections (XEP-0308) and
     retractions (XEP-0424), from a message's actions.
   - Shared images in the timeline, and sending files through HTTP File
@@ -634,8 +636,7 @@ that expects a refusal there.
   device has received or loaded by scrolling back, not older history on
   the server.
 - **XMPP:** public rooms cannot be encrypted, as OMEMO needs to know every
-  member. A room's configuration beyond its name, privacy and picture
-  cannot be changed from Anemo. Searching public rooms reads the
+  member. Searching public rooms reads the
   service's list a page at a time, as XMPP has no search for them, so
   on a service with thousands of rooms a search may stop short.
   Contacts' roster groups cannot be edited.

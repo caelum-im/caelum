@@ -2,7 +2,10 @@
 //! (XEP-0045 §10), inviting people to them, their subjects, and renaming
 //! and removing contacts (RFC 6121 §2).
 
-use anemo_core::{ConversationDetails, ConversationId, RoomEvent};
+use anemo_core::{
+    ConversationDetails, ConversationId, RoomEvent, SettingsField, SettingsForm, SettingsInput,
+    SettingsOption,
+};
 use anyhow::{Result, anyhow, bail};
 use tokio_xmpp::jid::{BareJid, Jid};
 use tokio_xmpp::minidom::Element;
@@ -102,12 +105,122 @@ pub fn configuration(form: &DataForm, changes: &RoomChanges) -> DataForm {
         if let Some((_, value)) = wanted.iter().find(|(name, _)| *name == var) {
             field.values = vec![value.clone()];
         }
+        if let Some((_, values)) = changes.fields.iter().find(|(name, _)| name == var) {
+            field.values = values.clone();
+        }
         fields.push(field);
     }
     DataForm::new(DataFormType::Submit, ROOM_CONFIG, fields)
 }
 
+fn is_on(value: Option<&String>) -> bool {
+    matches!(value.map(String::as_str), Some("1" | "true"))
+}
+
+/// A configuration form as the UI shows it. The fields a server hides are
+/// left out; `configuration` sends them back as they were.
+fn settings_form(form: &DataForm) -> SettingsForm {
+    let text = |text: &Option<String>| {
+        text.as_ref()
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty())
+    };
+    let fields = form.fields.iter().filter_map(|field| {
+        let value = || field.values.first().cloned().unwrap_or_default();
+        let options = || {
+            field
+                .options
+                .iter()
+                .map(|option| SettingsOption {
+                    value: option.value.clone(),
+                    label: text(&option.label).unwrap_or_else(|| option.value.clone()),
+                })
+                .collect()
+        };
+        let input = match field.type_ {
+            FieldType::Hidden => return None,
+            FieldType::Fixed => {
+                let label = field.values.join("\n").trim().to_owned();
+                return (!label.is_empty()).then(|| SettingsField {
+                    name: field.var.clone().unwrap_or_default(),
+                    label,
+                    help: None,
+                    input: SettingsInput::Note,
+                });
+            }
+            FieldType::Boolean => SettingsInput::Switch(is_on(field.values.first())),
+            FieldType::TextSingle | FieldType::JidSingle => SettingsInput::Text(value()),
+            FieldType::TextPrivate => SettingsInput::Secret(value()),
+            FieldType::TextMulti | FieldType::JidMulti => {
+                SettingsInput::Lines(field.values.clone())
+            }
+            FieldType::ListSingle => SettingsInput::One {
+                chosen: field.values.first().cloned(),
+                options: options(),
+            },
+            FieldType::ListMulti => SettingsInput::Several {
+                chosen: field.values.clone(),
+                options: options(),
+            },
+        };
+        let name = field.var.clone()?;
+        Some(SettingsField {
+            label: text(&field.label).unwrap_or_else(|| {
+                let name = name.rsplit(['#', '_']).next().unwrap_or(&name);
+                name.to_owned()
+            }),
+            help: text(&field.desc),
+            input,
+            name,
+        })
+    });
+    SettingsForm {
+        instructions: text(&form.instructions),
+        fields: fields.collect(),
+    }
+}
+
+/// The password a submitted configuration leaves the room with; `None` if
+/// it does not say.
+fn room_password(form: &DataForm) -> Option<Option<String>> {
+    let values = |name: &str| {
+        form.fields
+            .iter()
+            .find(|f| f.var.as_deref() == Some(name))
+            .map(|f| f.values.first())
+    };
+    let secret = values("muc#roomconfig_roomsecret");
+    let protected = match values("muc#roomconfig_passwordprotectedroom") {
+        Some(protected) => is_on(protected),
+        // Prosody only has the password, empty for none.
+        None => secret?.is_some_and(|s| !s.is_empty()),
+    };
+    match (protected, secret) {
+        (false, _) => Some(None),
+        (true, Some(Some(secret))) if !secret.is_empty() => Some(Some(secret.clone())),
+        (true, _) => None,
+    }
+}
+
 impl Session {
+    /// Asks for a room's configuration form, to show it.
+    pub(crate) async fn fetch_settings_form(&mut self, room: BareJid) -> Result<()> {
+        self.request_config_form(&room, None).await
+    }
+
+    /// Changes the settings the user changed in a room's form.
+    pub(crate) async fn save_settings_form(
+        &mut self,
+        room: &BareJid,
+        fields: Vec<(String, Vec<String>)>,
+    ) -> Result<()> {
+        let changes = RoomChanges {
+            fields,
+            ..Default::default()
+        };
+        self.configure_room(room, changes).await
+    }
+
     /// Creates a room on the server's group chat service: joining creates
     /// it, and once the service confirms, it is configured and the people
     /// in `invite` are invited.
@@ -176,6 +289,15 @@ impl Session {
         room: &BareJid,
         changes: RoomChanges,
     ) -> Result<()> {
+        self.request_config_form(room, Some(changes)).await
+    }
+
+    /// Asks for the form, to make `changes` to it, or else to show it.
+    async fn request_config_form(
+        &mut self,
+        room: &BareJid,
+        changes: Option<RoomChanges>,
+    ) -> Result<()> {
         let id = self.next_id("room-config");
         let iq = Iq::Get {
             from: None,
@@ -196,7 +318,7 @@ impl Session {
     pub(crate) async fn on_config_form(
         &mut self,
         room: BareJid,
-        changes: RoomChanges,
+        changes: Option<RoomChanges>,
         result: Result<Option<Element>, StanzaError>,
     ) -> Result<()> {
         let form = match &result {
@@ -210,27 +332,68 @@ impl Session {
                 Err(e) => reason(&e),
                 Ok(_) => "the room sent no settings".into(),
             };
-            return self.configuration_failed(&room, &why);
+            let Some(changes) = changes else {
+                self.ctx.events.send(RoomEvent::SettingsForm {
+                    conversation: ConversationId(room.to_string()),
+                    result: Err(why),
+                });
+                return Ok(());
+            };
+            return self.configuration_failed(&room, changes.by_form(), why);
         };
+        let Some(changes) = changes else {
+            self.ctx.events.send(RoomEvent::SettingsForm {
+                conversation: ConversationId(room.to_string()),
+                result: Ok(settings_form(&form)),
+            });
+            return Ok(());
+        };
+        let submitted = configuration(&form, &changes);
+        let password = room_password(&submitted);
         let id = self.next_id("room-configure");
         let iq = Iq::Set {
             from: None,
             to: Some(Jid::from(room.clone())),
             id,
             payload: Element::builder("query", NS_MUC_OWNER)
-                .append(Element::from(configuration(&form, &changes)))
+                .append(Element::from(submitted))
                 .build(),
         };
-        self.send_muc_iq(iq, MucIq::Configured(room)).await
+        let kind = MucIq::Configured {
+            room,
+            from_form: changes.by_form(),
+            password,
+        };
+        self.send_muc_iq(iq, kind).await
     }
 
     pub(crate) async fn on_configured(
         &mut self,
         room: BareJid,
+        from_form: bool,
+        password: Option<Option<String>>,
         result: Result<Option<Element>, StanzaError>,
     ) -> Result<()> {
         if let Err(e) = result {
-            return self.configuration_failed(&room, &reason(&e));
+            return self.configuration_failed(&room, from_form, reason(&e));
+        }
+        if from_form {
+            self.ctx.events.send(RoomEvent::SettingsSaved {
+                conversation: ConversationId(room.to_string()),
+                result: Ok(()),
+            });
+        }
+        // The user's devices need a new password to join again.
+        if let Some(password) = password
+            && let Some(r) = self.rooms.get_mut(&room)
+            && r.password != password
+        {
+            r.password = password;
+            let bookmarked = r.bookmarked;
+            self.save_rooms();
+            if bookmarked {
+                self.publish_bookmark(&room, true).await?;
+            }
         }
         // What the room is like now: its name, and whether it is private.
         self.request_room_info(&room).await?;
@@ -240,7 +403,14 @@ impl Session {
         Ok(())
     }
 
-    fn configuration_failed(&mut self, room: &BareJid, why: &str) -> Result<()> {
+    fn configuration_failed(&mut self, room: &BareJid, from_form: bool, why: String) -> Result<()> {
+        if from_form {
+            self.ctx.events.send(RoomEvent::SettingsSaved {
+                conversation: ConversationId(room.to_string()),
+                result: Err(why),
+            });
+            return Ok(());
+        }
         let name = self
             .rooms
             .get_mut(room)
@@ -385,7 +555,7 @@ impl Session {
         if self.rooms.contains_key(jid) {
             let changes = RoomChanges {
                 name: Some(name.to_owned()),
-                created: None,
+                ..Default::default()
             };
             return self.configure_room(jid, changes).await;
         }
@@ -460,6 +630,7 @@ impl Session {
                 can_set_avatar: room.joined && room.affiliation == Affiliation::Owner,
                 can_invite: room.joined && (!room.members_only || room.is_admin()),
                 can_remove: false,
+                can_configure: room.joined && room.affiliation == Affiliation::Owner,
                 nickname: room.joined.then(|| room.nick.clone()),
                 room: self.moderation_settings(jid),
             }
@@ -472,6 +643,7 @@ impl Session {
                 can_set_avatar: false,
                 can_invite: false,
                 can_remove: true,
+                can_configure: false,
                 nickname: None,
                 room: None,
             }
@@ -484,6 +656,7 @@ impl Session {
                 can_set_avatar: false,
                 can_invite: false,
                 can_remove: false,
+                can_configure: false,
                 nickname: None,
                 room: None,
             }
@@ -524,6 +697,7 @@ mod tests {
         let changes = RoomChanges {
             name: Some("Book club".into()),
             created: Some(true),
+            fields: Vec::new(),
         };
         let submitted = configuration(&form, &changes);
         assert_eq!(submitted.type_, DataFormType::Submit);
@@ -544,5 +718,90 @@ mod tests {
         assert_eq!(value("muc#roomconfig_maxusers"), Some(vec!["30".into()]));
         assert_eq!(value("muc#roomconfig_persistentroom"), None);
         assert_eq!(value("note"), None);
+    }
+
+    /// A form as ejabberd and Prosody send them, shortened.
+    fn owner_form() -> DataForm {
+        "<x xmlns='jabber:x:data' type='form'>\
+         <instructions>Set the room up</instructions>\
+         <field var='FORM_TYPE' type='hidden'>\
+         <value>http://jabber.org/protocol/muc#roomconfig</value></field>\
+         <field type='fixed'><value>Access</value></field>\
+         <field var='muc#roomconfig_passwordprotectedroom' type='boolean' \
+          label='Password required'><value>0</value></field>\
+         <field var='muc#roomconfig_roomsecret' type='text-private' label='Password'>\
+         <value/></field>\
+         <field var='muc#roomconfig_whois' type='list-single' label='Who sees addresses'>\
+         <desc>Encryption needs everyone to</desc><value>moderators</value>\
+         <option label='Moderators'><value>moderators</value></option>\
+         <option><value>anyone</value></option></field>\
+         <field var='muc#roomconfig_roomadmins' type='jid-multi'>\
+         <value>ana@example.org</value><value>bo@example.org</value></field>\
+         </x>"
+            .parse::<Element>()
+            .unwrap()
+            .try_into()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_rooms_form_shows_as_settings() {
+        let shown = settings_form(&owner_form());
+        assert_eq!(shown.instructions.as_deref(), Some("Set the room up"));
+        let [heading, protected, secret, whois, admins] = &shown.fields[..] else {
+            panic!("{shown:?}");
+        };
+        assert_eq!(
+            (heading.label.as_str(), &heading.input),
+            ("Access", &SettingsInput::Note)
+        );
+        assert_eq!(protected.input, SettingsInput::Switch(false));
+        assert_eq!(secret.input, SettingsInput::Secret(String::new()));
+        assert!(whois.help.is_some());
+        let SettingsInput::One { chosen, options } = &whois.input else {
+            panic!("{whois:?}");
+        };
+        assert_eq!(chosen.as_deref(), Some("moderators"));
+        let labels: Vec<&str> = options.iter().map(|o| o.label.as_str()).collect();
+        assert_eq!(labels, ["Moderators", "anyone"]);
+        assert_eq!(admins.label, "roomadmins");
+        assert!(matches!(&admins.input, SettingsInput::Lines(lines) if lines.len() == 2));
+    }
+
+    #[test]
+    fn changed_settings_go_back_with_the_rest_as_it_was() {
+        let submit = |changes: &[(&str, &str)]| {
+            let fields = changes
+                .iter()
+                .map(|(name, value)| {
+                    let name = format!("muc#roomconfig_{name}");
+                    (name, vec![(*value).to_owned()])
+                })
+                .collect();
+            configuration(
+                &owner_form(),
+                &RoomChanges {
+                    fields,
+                    ..Default::default()
+                },
+            )
+        };
+        let form = submit(&[("whois", "anyone")]);
+        let values: Vec<(&str, usize)> = form
+            .fields
+            .iter()
+            .map(|f| (f.var.as_deref().unwrap(), f.values.len()))
+            .collect();
+        assert_eq!(values.len(), 5, "{values:?}");
+        assert_eq!(values[4], ("muc#roomconfig_roomadmins", 2));
+        assert_eq!(room_password(&form), Some(None));
+
+        // A password goes in the bookmark, for the user's other devices.
+        let on = ("passwordprotectedroom", "1");
+        assert_eq!(room_password(&submit(&[on])), None, "a password is missing");
+        assert_eq!(
+            room_password(&submit(&[on, ("roomsecret", "sesame")])),
+            Some(Some("sesame".into()))
+        );
     }
 }

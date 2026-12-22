@@ -304,6 +304,15 @@ pub enum RoomCommand {
         conversation: ConversationId,
         path: Option<std::path::PathBuf>,
     },
+    /// The settings a room's server offers its owners; answered by
+    /// `SettingsForm`. Only where the room's details say `can_configure`.
+    FetchSettingsForm(ConversationId),
+    /// Change some of those settings, given by name with their values: a
+    /// switch takes `1` or `0`. Answered by `SettingsSaved`.
+    SaveSettingsForm {
+        conversation: ConversationId,
+        changes: Vec<(String, Vec<String>)>,
+    },
     /// Pin a message in its room, or unpin it (Matrix event ID).
     SetPinned {
         conversation: ConversationId,

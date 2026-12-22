@@ -282,6 +282,39 @@ impl ChatState {
                     self.space = None;
                 }
             }
+            RoomEvent::SettingsForm {
+                conversation,
+                result,
+            } => {
+                if let Some(form) = self
+                    .room_form
+                    .as_mut()
+                    .filter(|f| is_active && f.conversation == conversation && f.form.is_none())
+                {
+                    form.form = Some(result);
+                }
+            }
+            RoomEvent::SettingsSaved {
+                conversation,
+                result,
+            } => {
+                let open = self
+                    .room_form
+                    .as_mut()
+                    .filter(|f| is_active && f.conversation == conversation);
+                match (open, result) {
+                    (Some(form), Err(error)) => {
+                        form.saving = false;
+                        form.error = Some(error);
+                    }
+                    (Some(_), Ok(())) => self.room_form = None,
+                    // Closed meanwhile: only trouble is worth telling.
+                    (None, Err(error)) => {
+                        self.set_notice(format!("The room did not take the settings: {error}"), cx)
+                    }
+                    (None, Ok(())) => {}
+                }
+            }
             RoomEvent::SpaceRooms {
                 space,
                 rooms,

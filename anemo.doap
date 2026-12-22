@@ -31,7 +31,7 @@
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0004.html"/>
         <xmpp:status>partial</xmpp:status>
         <xmpp:since>0.1.0</xmpp:since>
-        <xmpp:note xml:lang="en">Forms for archive queries and searches, publish options and room configuration; none shown to the user</xmpp:note>
+        <xmpp:note xml:lang="en">Forms for archive queries and searches, publish options and room configuration; only the last is shown, to a room's owners</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>

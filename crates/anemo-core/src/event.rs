@@ -157,6 +157,17 @@ pub enum RoomEvent {
         more: bool,
         error: Option<String>,
     },
+    /// A room's settings, as `FetchSettingsForm` asked, or why there are
+    /// none.
+    SettingsForm {
+        conversation: ConversationId,
+        result: Result<SettingsForm, String>,
+    },
+    /// Whether the settings `SaveSettingsForm` gave took.
+    SettingsSaved {
+        conversation: ConversationId,
+        result: Result<(), String>,
+    },
     /// Rooms in a server's public directory, as `ListPublicRooms` asked:
     /// all pages loaded so far.
     PublicRooms {

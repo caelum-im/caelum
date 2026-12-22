@@ -45,8 +45,11 @@ impl Session {
                 }
             },
             RoomCommand::Join(target) => self.join(target).await?,
-            // Room nicknames are not offered.
-            command @ RoomCommand::SetNickname { .. } => {
+            // Room nicknames are not offered, and settings have their own
+            // commands.
+            command @ (RoomCommand::SetNickname { .. }
+            | RoomCommand::FetchSettingsForm(_)
+            | RoomCommand::SaveSettingsForm { .. }) => {
                 anemo_core::unsupported(Protocol::Matrix, &command)
             }
             RoomCommand::SetRoomAvatar { conversation, path } => {

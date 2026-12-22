@@ -562,6 +562,7 @@ fn details_belong_to_the_open_conversation_and_changes_go_to_it(cx: &mut TestApp
             can_set_avatar: true,
             can_invite: true,
             can_remove: false,
+            can_configure: false,
             nickname: None,
             room: None,
         };

@@ -7,7 +7,8 @@ use super::*;
 use anemo_core::{
     AccountId, Attachment, AttachmentKind, BackendCommand, BackendEvent, Conversation,
     ConversationCommand, ConversationId, ConversationKind, MediaCommand, MediaEvent, Message,
-    MessageCommand, Protocol, RoomEvent, Storage, ThreadCommand, TimelineEvent,
+    MessageCommand, Protocol, RoomCommand, RoomEvent, SettingsField, SettingsForm, SettingsInput,
+    SettingsOption, Storage, ThreadCommand, TimelineEvent,
 };
 use gpui::{AppContext as _, TestAppContext, VisualTestContext};
 
@@ -1147,4 +1148,93 @@ fn reselecting_active_account_preserves_conversation(cx: &mut TestAppContext) {
         1,
         "reselecting active account hides the timeline"
     );
+}
+
+/// The commands about rooms the app sent, in order.
+fn room_commands(rx: &async_channel::Receiver<BackendCommand>) -> Vec<RoomCommand> {
+    std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|command| match command {
+            BackendCommand::Room(command) => Some(command),
+            _ => None,
+        })
+        .collect()
+}
+
+#[gpui::test]
+fn only_changed_room_settings_are_saved(cx: &mut TestAppContext) {
+    let (mut cx, app, chat, rx, _dir, id) = chat_fixture(cx);
+    let room = ConversationId("!a:example.org".into());
+    let event = |cx: &mut VisualTestContext, event: RoomEvent| {
+        chat.update(cx, |chat, cx| {
+            chat.apply_test_event(id.clone(), BackendEvent::Room(event), cx);
+        });
+        draw(cx);
+    };
+    let field = |name: &str, input: SettingsInput| SettingsField {
+        name: name.into(),
+        label: name.into(),
+        help: Some("What it does".into()),
+        input,
+    };
+    let option = |value: &str| SettingsOption {
+        value: value.into(),
+        label: value.into(),
+    };
+    let form = SettingsForm {
+        instructions: Some("Set the room up".into()),
+        fields: vec![
+            field("heading", SettingsInput::Note),
+            field("listed", SettingsInput::Switch(true)),
+            field("title", SettingsInput::Text("Old".into())),
+            field("password", SettingsInput::Secret(String::new())),
+            field("admins", SettingsInput::Lines(vec!["ana".into()])),
+            field(
+                "whois",
+                SettingsInput::One {
+                    chosen: Some("anyone".into()),
+                    options: vec![option("anyone"), option("moderators")],
+                },
+            ),
+            field(
+                "roles",
+                SettingsInput::Several {
+                    chosen: vec!["member".into()],
+                    options: vec![option("member"), option("visitor")],
+                },
+            ),
+        ],
+    };
+    chat.update(&mut cx, |chat, cx| chat.open_room_form(cx));
+    assert!(matches!(
+        &room_commands(&rx)[..],
+        [RoomCommand::FetchSettingsForm(asked)] if *asked == room
+    ));
+    event(
+        &mut cx,
+        RoomEvent::SettingsForm {
+            conversation: room.clone(),
+            result: Ok(form),
+        },
+    );
+    app.update_in(&mut cx, |app, window, cx| {
+        app.set_room_test_text(2, "New", window, cx);
+        app.save_room_form(cx);
+    });
+    let sent = room_commands(&rx);
+    let [RoomCommand::SaveSettingsForm { changes, .. }] = &sent[..] else {
+        panic!("{sent:?}");
+    };
+    assert_eq!(changes[..], [("title".to_owned(), vec!["New".to_owned()])]);
+
+    // Refused, they stay to be corrected; taken, the dialog goes.
+    let saved = |result: Result<(), String>| RoomEvent::SettingsSaved {
+        conversation: room.clone(),
+        result,
+    };
+    event(&mut cx, saved(Err("Too long".into())));
+    app.update(&mut cx, |app, cx| app.save_room_form(cx));
+    assert_eq!(room_commands(&rx).len(), 1);
+    event(&mut cx, saved(Ok(())));
+    assert!(chat.read_with(&cx, |chat, _| chat.room_form.is_none()));
+    assert!(app.read_with(&cx, |app, _| app.rooms.form.is_none()));
 }

@@ -48,6 +48,8 @@ pub(super) struct RoomUi {
     /// What the report dialog is about, and how it names it, while shown.
     pub report: Option<(ReportTarget, String)>,
     pub report_reason: Entity<InputState>,
+    /// What the user set in the room settings dialog.
+    pub form: Option<super::room_form::RoomFormUi>,
     pub directory_query: Entity<InputState>,
     pub directory_server: Entity<InputState>,
     /// A user directory lookup waiting for the user to stop typing.
@@ -81,6 +83,7 @@ impl RoomUi {
             tag,
             report: None,
             report_reason,
+            form: None,
             directory_query,
             directory_server,
             lookup: None,

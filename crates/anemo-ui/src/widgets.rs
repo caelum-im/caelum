@@ -650,11 +650,12 @@ pub fn radio_list() -> gpui::Div {
 /// empty, what it means.
 pub fn radio_row(
     id: impl Into<ElementId>,
-    label: &'static str,
+    label: impl Into<SharedString>,
     meaning: &'static str,
     on: bool,
     palette: &Palette,
 ) -> HoverFade<gpui_base::Button> {
+    let label = label.into();
     let dot = div()
         .flex()
         .flex_none()
@@ -780,6 +781,49 @@ pub fn text_field_with(
                 .styles(move |s| s.focused(move |f| f.border_color(ring)))
                 .child(div().flex_1().min_w_0().child(Input::new(state)))
                 .children(suffix),
+        )
+}
+
+/// A labelled text field of several lines.
+pub fn text_area(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    state: &Entity<TextareaState>,
+    palette: &Palette,
+    window: &Window,
+    cx: &App,
+) -> impl IntoElement {
+    let label = label.into();
+    let focused = state.read(cx).focus_handle(cx).is_focused(window);
+    let ring = palette.ring;
+    div()
+        .relative()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .when(focused, |d| d.child(note_focused_field()))
+        .child(
+            div()
+                .t_meta()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette.muted_foreground)
+                .child(label.clone()),
+        )
+        .child(
+            InputBase::new(id)
+                .accessibility_label(label)
+                .focused(focused)
+                .flex()
+                .px_3()
+                .py(px(6.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(palette.input)
+                .bg(palette.field)
+                .text_color(palette.foreground)
+                .t_body()
+                .styles(move |s| s.focused(move |f| f.border_color(ring)))
+                .child(div().flex_1().min_w_0().child(Textarea::new(state))),
         )
 }
 

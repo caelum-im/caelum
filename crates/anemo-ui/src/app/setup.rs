@@ -415,7 +415,8 @@ impl AnemoApp {
             }),
             // Each conversation and thread keeps its own unsent text.
             cx.observe_in(chat, window, |this, _, window, cx| {
-                this.follow_composer(window, cx)
+                this.follow_composer(window, cx);
+                this.follow_room_form(window, cx);
             }),
             cx.subscribe(chat, |this, _, event: &ChatEvent, cx| {
                 this.chat_event(event, cx)

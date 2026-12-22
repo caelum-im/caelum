@@ -12,6 +12,7 @@ pub(super) enum BackTarget {
     Security,
     Settings,
     Report,
+    RoomForm,
     Directory,
     SignIn,
     AddAccount,
@@ -102,6 +103,8 @@ impl AnemoApp {
             Some(BackTarget::Settings)
         } else if signed_in && self.rooms.report.is_some() {
             Some(BackTarget::Report)
+        } else if signed_in && chat.room_form.is_some() {
+            Some(BackTarget::RoomForm)
         } else if !signed_in || self.adding_account {
             if self.login.read(cx).pending {
                 Some(BackTarget::SignIn)
@@ -131,6 +134,7 @@ impl AnemoApp {
             BackTarget::Security => self.security.update(cx, |panel, cx| panel.back(cx)),
             BackTarget::Settings => self.settings.update(cx, |panel, cx| panel.back(cx)),
             BackTarget::Report => self.rooms.report = None,
+            BackTarget::RoomForm => self.chat.update(cx, |chat, cx| chat.close_room_form(cx)),
             BackTarget::Directory => self.chat.update(cx, |chat, cx| chat.close_directory(cx)),
             BackTarget::SignIn => self.login.update(cx, |login, cx| login.cancel_pending(cx)),
             BackTarget::AddAccount => self.adding_account = false,

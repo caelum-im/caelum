@@ -1158,6 +1158,9 @@ pub struct ConversationDetails {
     pub can_invite: bool,
     /// A contact the user may remove from the roster (XMPP).
     pub can_remove: bool,
+    /// The user may change the settings the room's server offers (XMPP):
+    /// see [`SettingsForm`].
+    pub can_configure: bool,
     /// The user's nickname in an XMPP room they are in, which they may
     /// change.
     pub nickname: Option<String>,
@@ -1207,6 +1210,53 @@ pub struct RoomSettings {
     pub redact_power: Option<i64>,
     /// How long the room keeps messages, where it limits that.
     pub message_lifetime: Option<MessageLifetime>,
+}
+
+/// Settings as a server describes them (XMPP data forms, XEP-0004), which
+/// the UI shows without knowing what they mean.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SettingsForm {
+    pub instructions: Option<String>,
+    pub fields: Vec<SettingsField>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsField {
+    /// What the server calls it.
+    pub name: String,
+    pub label: String,
+    /// More about it than its label says.
+    pub help: Option<String>,
+    pub input: SettingsInput,
+}
+
+/// What a setting takes, and what it is now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SettingsInput {
+    /// Nothing: the label is a text for the user, such as a heading.
+    Note,
+    Switch(bool),
+    Text(String),
+    /// A text not to show, such as a password.
+    Secret(String),
+    /// Any number of lines, such as addresses.
+    Lines(Vec<String>),
+    /// One of the options.
+    One {
+        chosen: Option<String>,
+        options: Vec<SettingsOption>,
+    },
+    /// Any of the options.
+    Several {
+        chosen: Vec<String>,
+        options: Vec<SettingsOption>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsOption {
+    pub value: String,
+    pub label: String,
 }
 
 /// How long a room keeps its messages (Matrix MSC1763).
