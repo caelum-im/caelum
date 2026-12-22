@@ -70,7 +70,8 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     someone.
   - Markdown sending.
   - Mention people in a group chat by typing @ and picking them from its
-    members; their clients notify them (`m.mentions`).
+    members; their clients notify them (`m.mentions`). `@room` mentions
+    everyone, where your power level allows.
   - Images in the timeline, and sending files and images (encrypted in
     encrypted rooms), large pictures with a thumbnail.
   - Reactions (MSC2677), replies, and editing and deleting your own
@@ -158,6 +159,8 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     another server's, and search them by name or description. Rooms are
     kept as bookmarks on the server (XEP-0402), so your other clients
     join and leave them too.
+  - Mention people in a group chat by typing @ and picking them, or
+    `@room` for everyone (XEP-0513, and XEP-0372 for older clients).
   - Reactions (XEP-0444), replies (XEP-0461), corrections (XEP-0308) and
     retractions (XEP-0424), from a message's actions.
   - Shared images in the timeline, and sending files through HTTP File
@@ -194,7 +197,7 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
   which your other clients share; on XMPP those of group chats are shared
   through their bookmarks (XEP-0492) and those of one-to-one chats kept on
   this device, and the default is every message in one-to-one chats and
-  private group chats, and messages naming your nickname in public rooms.
+  private group chats, and messages mentioning you in public rooms.
 - On Android, Anemo stays connected in the background while an account is
   signed in, through a foreground service with a silent "Connected"
   notification.

@@ -440,8 +440,11 @@ impl AnemoApp {
             .flex_col()
             .children(choices.into_iter().enumerate().map(|(ix, member)| {
                 // An XMPP occupant's address is just the room and nickname.
-                let address =
-                    (!member.id.ends_with(&format!("/{}", member.name))).then(|| member.id.clone());
+                let address = match member.is_everyone() {
+                    true => Some("Everyone in the room".to_owned()),
+                    false => (!member.id.ends_with(&format!("/{}", member.name)))
+                        .then(|| member.id.clone()),
+                };
                 div()
                     .id(("mention", ix))
                     .flex()

@@ -488,6 +488,15 @@ impl Member {
         }
     }
 
+    /// Everyone in a group chat, to mention them all at once.
+    pub fn everyone() -> Self {
+        Self::new(EVERYONE, EVERYONE)
+    }
+
+    pub fn is_everyone(&self) -> bool {
+        self.id == EVERYONE
+    }
+
     /// What their power level makes them, as people call it.
     pub fn role(&self) -> Option<&'static str> {
         match self.power {
@@ -499,6 +508,9 @@ impl Member {
         }
     }
 }
+
+/// What people write to mention everyone in a group chat.
+const EVERYONE: &str = "@room";
 
 /// The power of a room's creators from Matrix room version 12 on, above
 /// any power level.

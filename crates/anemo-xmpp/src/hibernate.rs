@@ -37,6 +37,9 @@ struct SavedOccupancy {
     /// Their ranks as power levels.
     #[serde(default)]
     powers: Vec<(String, i64)>,
+    /// Occupants' ids, by nickname.
+    #[serde(default)]
+    ids: Vec<(String, String)>,
     affiliation: String,
     moderator: bool,
     subject: Option<String>,
@@ -160,6 +163,11 @@ impl Session {
                     .map(|(nick, real)| (nick.clone(), real.as_ref().map(|j| j.to_string())))
                     .collect(),
                 powers: room.powers.iter().map(|(n, p)| (n.clone(), *p)).collect(),
+                ids: room
+                    .ids
+                    .iter()
+                    .map(|(n, id)| (n.clone(), id.clone()))
+                    .collect(),
                 affiliation: affiliation_name(&room.affiliation).to_owned(),
                 moderator: room.moderator,
                 subject: room.subject.clone(),
@@ -229,6 +237,7 @@ impl Session {
                 .map(|(nick, real)| (nick, real.and_then(|j| BareJid::new(&j).ok())))
                 .collect();
             room.powers = occupancy.powers.into_iter().collect();
+            room.ids = occupancy.ids.into_iter().collect();
             room.affiliation = affiliation_from(&occupancy.affiliation);
             room.moderator = occupancy.moderator;
             room.subject = occupancy.subject;

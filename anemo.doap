@@ -448,7 +448,9 @@
     <implements>
       <xmpp:SupportedXep>
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0372.html"/>
-        <xmpp:status>planned</xmpp:status>
+        <xmpp:status>partial</xmpp:status>
+        <xmpp:since>0.1.0</xmpp:since>
+        <xmpp:note xml:lang="en">Mentions in group chats only</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>
@@ -528,7 +530,17 @@
     <implements>
       <xmpp:SupportedXep>
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0513.html"/>
-        <xmpp:status>planned</xmpp:status>
+        <xmpp:status>complete</xmpp:status>
+        <xmpp:since>0.1.0</xmpp:since>
+        <xmpp:note xml:lang="en">Occupants by their id, and everyone in the room</xmpp:note>
+      </xmpp:SupportedXep>
+    </implements>
+    <implements>
+      <xmpp:SupportedXep>
+        <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0394.html"/>
+        <xmpp:status>partial</xmpp:status>
+        <xmpp:since>0.1.0</xmpp:since>
+        <xmpp:note xml:lang="en">Only to carry mentions (XEP-0513)</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>

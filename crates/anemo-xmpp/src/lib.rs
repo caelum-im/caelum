@@ -21,6 +21,7 @@ mod hostmeta;
 mod manage;
 mod mds;
 mod media;
+mod mention;
 mod moderation;
 mod muc;
 mod notify;
@@ -46,8 +47,9 @@ use web_time::Instant;
 use anemo_core::{AccountEvent, MediaEvent, RoomEvent, TimelineEvent, media::PREVIEW_LIMIT};
 use anemo_core::{
     Attachment, BackendCommand, BackendContext, BackendEvent, ContactStatus, Conversation,
-    ConversationId, ConversationKind, LocalFile, Message, MessageKind, MessageState, NotifyLevel,
-    Presence as Availability, Protocol, StartMode, StoredAccount, format_size, now_ms, secret_keys,
+    ConversationId, ConversationKind, LocalFile, Member, Message, MessageKind, MessageState,
+    NotifyLevel, Presence as Availability, Protocol, StartMode, StoredAccount, format_size, now_ms,
+    secret_keys,
 };
 use anyhow::{Context as _, Result, anyhow};
 use futures_util::StreamExt as _;
@@ -546,6 +548,7 @@ impl Session {
             room.info_ready = false;
             room.occupants.clear();
             room.powers.clear();
+            room.ids.clear();
         }
         self.muc.bookmarks = None;
         self.answers.roster_ready = false;
@@ -790,14 +793,62 @@ impl Session {
                 .get(&parsed.conversation, &parsed.message.id)
                 .is_some();
             if !seen {
-                self.touch_conversation(&parsed.conversation, parsed.group, &parsed.message, live);
-            }
-            if live && !seen {
-                self.notify_message(&parsed.conversation, parsed.group, &parsed.message);
+                let mention = live && self.mentions_user(&parsed);
+                self.touch_conversation(
+                    &parsed.conversation,
+                    parsed.group,
+                    &parsed.message,
+                    live,
+                    mention,
+                );
+                if live {
+                    self.notify_message(
+                        &parsed.conversation,
+                        parsed.group,
+                        &parsed.message,
+                        mention,
+                    );
+                }
             }
         }
         self.apply(parsed);
         Ok(())
+    }
+
+    /// Whether a group chat message mentions the user: by saying so, by
+    /// answering a message of theirs, or, when it does not say whom it
+    /// mentions, by having their nickname in its text.
+    fn mentions_user(&self, parsed: &Parsed) -> bool {
+        let Some(room) = self
+            .rooms
+            .get(&parsed.conversation)
+            .filter(|_| parsed.group)
+        else {
+            return false;
+        };
+        let answers = parsed.reply.as_ref().is_some_and(|reply| {
+            self.timelines
+                .get(&parsed.conversation, &reply.id)
+                .is_some_and(|m| m.own)
+        });
+        if answers {
+            return true;
+        }
+        if parsed.mentions.is_empty() {
+            return anemo_core::mentions(&parsed.message.body, &room.nick);
+        }
+        mention::Mentioned {
+            own: &self.own,
+            room: &parsed.conversation,
+            nick: &room.nick,
+            occupant_id: room
+                .own_occupant_id
+                .as_deref()
+                .filter(|_| room.occupant_ids),
+            by_all: room.may_call_everyone(room.power_of(&parsed.message.sender_name)),
+            active: !self.in_background,
+        }
+        .is_among(&parsed.mentions)
     }
 
     /// Records a message or an action on one, and shows what changed.
@@ -815,7 +866,7 @@ impl Session {
                 self.uploads.remove(&message.id);
             }
             if (deleted || message.edited) && self.latest.get(&conversation) == Some(&message.id) {
-                self.touch_conversation(&conversation, group, message, false);
+                self.touch_conversation(&conversation, group, message, false, false);
             }
         }
         if !messages.is_empty() {
@@ -1254,7 +1305,15 @@ impl Session {
     }
 
     /// Updates the conversation preview, creating it for unknown senders.
-    fn touch_conversation(&mut self, jid: &BareJid, group: bool, message: &Message, live: bool) {
+    /// `mention` says whether a live message mentions the user.
+    fn touch_conversation(
+        &mut self,
+        jid: &BareJid,
+        group: bool,
+        message: &Message,
+        live: bool,
+        mention: bool,
+    ) {
         self.latest.insert(jid.clone(), message.id.clone());
         let open = self.open.contains(jid);
         let action = message.kind == anemo_core::MessageKind::Emote;
@@ -1267,7 +1326,7 @@ impl Session {
                 room.preview = Some((preview, message.timestamp_ms));
                 if live && !message.own && !open {
                     room.unread = room.unread.saturating_add(1);
-                    if anemo_core::mentions(&message.body, &room.nick) {
+                    if mention {
                         room.mentions = room.mentions.saturating_add(1);
                     }
                 }
@@ -1678,7 +1737,7 @@ impl Session {
         if let Some(room) = self.rooms.get(&to) {
             echo.sender_name = room.nick.clone();
         }
-        self.touch_conversation(&to, group, &echo, false);
+        self.touch_conversation(&to, group, &echo, false, false);
         self.apply(Parsed {
             stanza_id: Some(id.clone()),
             ..Parsed::own(to.clone(), group, echo, Action::New)
@@ -1837,7 +1896,7 @@ impl Session {
                 MessageKind::Emote => format!("/me {}", message.body),
                 _ => message.body,
             };
-            return self.send_text(to, body, None).await;
+            return self.send_text(to, body, None, &[]).await;
         };
         let url = match self.media_source(&from, &message_id)? {
             MediaSource::Local(path) => return self.send_file(to, path, None).await,
@@ -2127,6 +2186,7 @@ impl Session {
         to: BareJid,
         body: String,
         reply_to: Option<String>,
+        mentions: &[Member],
     ) -> Result<()> {
         self.require_encryption_state()?;
         let group = self.rooms.contains_key(&to);
@@ -2151,9 +2211,12 @@ impl Session {
             shown,
         } = Written::new(body);
         let mut wire_body = wire.clone();
+        // The length of the quote in front, in characters.
+        let mut quote_length = 0;
         if let Some((target, quoted)) = &reply {
             let quote = quote_fallback(&quoted.preview());
             let end = quote.chars().count();
+            quote_length = end;
             wire_body = format!("{quote}{wire}");
             stanza.payloads.push(
                 Element::builder("reply", NS_REPLY)
@@ -2174,6 +2237,14 @@ impl Session {
             );
         }
         stanza.payloads.extend(spoiler);
+        if let Some(room) = self.rooms.get(&to) {
+            stanza.payloads.extend(mention::elements(
+                &wire_body,
+                quote_length,
+                mentions,
+                &room.ids,
+            ));
+        }
         let encrypted = self.encryption_enabled(&to);
         if !encrypted {
             stanza.bodies.insert(Lang(String::new()), wire_body.clone());
@@ -2195,7 +2266,7 @@ impl Session {
         if group {
             echo.sender_name = self.rooms[&to].nick.clone();
         }
-        self.touch_conversation(&to, group, &echo, false);
+        self.touch_conversation(&to, group, &echo, false, false);
         self.apply(Parsed {
             stanza_id: Some(id.clone()),
             reply: reply.map(|(target, quoted)| ReplyRef {
@@ -2568,6 +2639,9 @@ fn disco_info(node: Option<String>) -> DiscoInfoResult {
             NS_REACTIONS,
             NS_REPLY,
             spoiler::NS_SPOILER,
+            mention::NS_MENTIONS,
+            mention::NS_MENTIONS_CHANNEL,
+            mention::NS_REFERENCE,
             omemo::DEVICE_LIST_NOTIFY,
             omemo::DEVICE_LIST_NOTIFY_2,
             muc::BOOKMARKS_NOTIFY,
@@ -2701,6 +2775,7 @@ mod tests {
             true,
             &Message::text("m1", "room@conference.example.org/bo", "Hi", 1),
             true,
+            false,
         );
         let mut unread = None;
         while let Ok((_, event)) = rx.try_recv() {
@@ -2754,7 +2829,7 @@ mod tests {
         let (_dir, mut session, rx) = test_session();
         let peer = BareJid::new("bo@example.org").unwrap();
         let incoming = Message::text("m", peer.as_str(), "Hello", now_ms());
-        session.notify_message(&peer, false, &incoming);
+        session.notify_message(&peer, false, &incoming, false);
         session.answers.roster_ready = true;
         let error = session
             .answer_notification(peer, Some("reply".into()))
@@ -2775,7 +2850,7 @@ mod tests {
         let to = BareJid::new("bo@example.org").unwrap();
         let mut m = Message::text("msg-1", s.own_sender(&to), "old text", 1);
         m.own = true;
-        s.touch_conversation(&to, false, &m, false);
+        s.touch_conversation(&to, false, &m, false, false);
         s.apply(Parsed {
             stanza_id: Some("msg-1".into()),
             ..Parsed::own(to.clone(), false, m, Action::New)

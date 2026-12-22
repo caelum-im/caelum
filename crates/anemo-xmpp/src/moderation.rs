@@ -27,7 +27,7 @@ const NS_MUC_ADMIN: &str = "http://jabber.org/protocol/muc#admin";
 /// The power level of an admin.
 const ADMIN: i64 = 100;
 /// The power level of a moderator.
-const MODERATOR: i64 = 50;
+pub const MODERATOR: i64 = 50;
 
 #[derive(Default)]
 pub struct ModerationSession {

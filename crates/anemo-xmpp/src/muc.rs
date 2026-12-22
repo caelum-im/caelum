@@ -51,6 +51,8 @@ pub struct Room {
     pub occupants: HashMap<String, Option<BareJid>>,
     /// Occupants' ranks as power levels, by nickname (see `moderation`).
     pub powers: HashMap<String, i64>,
+    /// Occupants' ids (XEP-0421), by nickname.
+    pub ids: HashMap<String, String>,
     /// The people banned from the room, when the user is an admin.
     pub banned: Vec<BareJid>,
     /// Owners, admins and members, other than the user.
@@ -126,6 +128,7 @@ impl Room {
             private: false,
             occupants: HashMap::new(),
             powers: HashMap::new(),
+            ids: HashMap::new(),
             banned: Vec::new(),
             members: HashSet::new(),
             bookmarked: false,
@@ -143,6 +146,30 @@ impl Room {
             subject: None,
             creating: None,
         }
+    }
+
+    /// The user's rank in the room as a power level (see `moderation`).
+    pub fn own_power(&self) -> i64 {
+        let role = match self.moderator {
+            true => Role::Moderator,
+            false => Role::Participant,
+        };
+        crate::moderation::power(&self.affiliation, &role)
+    }
+
+    /// An occupant's rank as a power level, by nickname.
+    pub fn power_of(&self, nick: &str) -> i64 {
+        match nick == self.nick {
+            true => self.own_power(),
+            false => self.powers.get(nick).copied().unwrap_or(0),
+        }
+    }
+
+    /// Whether someone of this rank may mention everyone at once: anyone
+    /// among the members of a private room, and moderators elsewhere, where
+    /// strangers could make everyone's phone ring.
+    pub fn may_call_everyone(&self, power: i64) -> bool {
+        self.private || power >= crate::moderation::MODERATOR
     }
 
     /// The user may make people members.
@@ -417,6 +444,14 @@ fn occupant_item(payloads: &[Element]) -> (Option<BareJid>, Option<bool>) {
     (jid, member)
 }
 
+/// The id a room gives an occupant (XEP-0421).
+fn occupant_id(payloads: &[Element]) -> Option<&str> {
+    payloads
+        .iter()
+        .find(|p| p.is("occupant-id", crate::parse::NS_OCCUPANT_ID))
+        .and_then(|p| p.attr("id"))
+}
+
 /// Why a room did not let the user in (XEP-0045 §7.2), for the user.
 fn join_refusal(error: &StanzaError) -> String {
     let said = error
@@ -530,7 +565,7 @@ impl Session {
     }
 
     /// Answers `FindMembers` with the room's occupants other than the user,
-    /// by nickname, which is what other clients look for in the text.
+    /// by nickname, and with everyone at once, if the user may.
     pub(crate) fn find_members(&self, conversation: ConversationId, query: String) {
         let members = BareJid::new(&conversation.0)
             .ok()
@@ -540,6 +575,10 @@ impl Session {
                     .keys()
                     .filter(|nick| **nick != room.nick)
                     .map(|nick| Member::new(format!("{jid}/{nick}"), nick.clone()))
+                    .chain(
+                        room.may_call_everyone(room.own_power())
+                            .then(Member::everyone),
+                    )
                     .collect()
             })
             .unwrap_or_default();
@@ -557,12 +596,7 @@ impl Session {
             .ok()
             .and_then(|jid| Some((self.rooms.get(&jid)?, jid)))
             .map(|(room, jid)| {
-                let own_role = if room.moderator {
-                    Role::Moderator
-                } else {
-                    Role::Participant
-                };
-                let own_power = crate::moderation::power(&room.affiliation, &own_role);
+                let own_power = room.own_power();
                 // The user's own presence is not kept with the others'.
                 let own = room.joined.then_some(&room.nick);
                 room.occupants
@@ -958,12 +992,7 @@ impl Session {
                 }
             }
             PresenceType::None if is_self => {
-                if let Some(id) = presence
-                    .payloads
-                    .iter()
-                    .find(|p| p.is("occupant-id", crate::parse::NS_OCCUPANT_ID))
-                    .and_then(|p| p.attr("id"))
-                {
+                if let Some(id) = occupant_id(&presence.payloads) {
                     room.own_occupant_id = Some(id.to_owned());
                 }
                 let user = muc_user(&presence.payloads);
@@ -1021,6 +1050,9 @@ impl Session {
                 if let Some(nick) = nick {
                     let power = crate::moderation::item_power(&presence.payloads);
                     room.powers.insert(nick.clone(), power);
+                    if let Some(id) = occupant_id(&presence.payloads) {
+                        room.ids.insert(nick.clone(), id.to_owned());
+                    }
                     room.occupants.insert(nick, real.clone());
                 }
                 if let (Some(jid), Some(true)) = (real, member)
@@ -1040,6 +1072,7 @@ impl Session {
                 if let Some(old) = &nick {
                     room.occupants.remove(old);
                     room.powers.remove(old);
+                    room.ids.remove(old);
                 }
                 room.nick = new;
                 room.renaming = None;
@@ -1092,6 +1125,7 @@ impl Session {
                 if let Some(nick) = &nick {
                     room.occupants.remove(nick);
                     room.powers.remove(nick);
+                    room.ids.remove(nick);
                 }
                 // Their membership ended: kicked, banned or let go.
                 if let (Some(jid), Some(false)) = (real, member)

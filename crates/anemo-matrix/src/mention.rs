@@ -36,6 +36,7 @@ impl Session {
             .into_iter()
             .filter(|m| Some(m.user_id()) != own)
             .map(|m| member(&m))
+            .chain(call_everyone(&room).await.then(Member::everyone))
             .collect();
         self.ctx.events.send(RoomEvent::MemberMatches {
             conversation,
@@ -54,6 +55,14 @@ impl Session {
             open.members_listed.store(true, Ordering::Relaxed);
         }
         send_members(&room, conversation, &self.ctx.events).await
+    }
+}
+
+/// Whether the user may mention everyone in a room at once.
+async fn call_everyone(room: &matrix_sdk::Room) -> bool {
+    match room.power_levels().await {
+        Ok(levels) => levels.user_can_trigger_room_notification(room.own_user_id()),
+        Err(_) => false,
     }
 }
 
@@ -209,7 +218,8 @@ pub fn caption(body: String, mentions: &[Member]) -> (TextMessageEventContent, M
         text.formatted = Some(FormattedBody::html(html));
     }
     text.formatted = hide_marked(&text.body, text.formatted.take());
-    let all = Mentions::with_user_ids(mentioned.into_iter().map(|(user, _)| user));
+    let mut all = Mentions::with_user_ids(mentioned.into_iter().map(|(user, _)| user));
+    all.room = mentions.iter().any(Member::is_everyone);
     (text, all)
 }
 
@@ -345,6 +355,15 @@ mod tests {
         let (text, mentions) = sent("hi Ann", &[member("room@muc/Ann", "Ann")]);
         assert!(text.formatted.is_none());
         assert!(mentions.user_ids.is_empty());
+    }
+
+    #[test]
+    fn everyone_is_mentioned_by_the_room() {
+        let (text, mentions) = sent("@room lunch", &[Member::everyone()]);
+        assert!(mentions.room && mentions.user_ids.is_empty());
+        assert!(text.formatted.is_none());
+        let (_, mentions) = sent("@room lunch", &[]);
+        assert!(!mentions.room);
     }
 
     #[test]

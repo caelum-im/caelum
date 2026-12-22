@@ -13,6 +13,7 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use tokio_xmpp::jid::BareJid;
 use tokio_xmpp::parsers::caps::{self, Caps};
+use tokio_xmpp::parsers::disco::DiscoInfoResult;
 use tokio_xmpp::parsers::hashes::Algo;
 use tokio_xmpp::parsers::presence::{Presence, Show};
 
@@ -84,7 +85,7 @@ impl Session {
     /// for with "+notify", such as OMEMO device lists.
     pub(crate) fn own_available(&self) -> Presence {
         let mut presence =
-            match caps::hash_caps(&caps::compute_disco(&disco_info(None)), Algo::Sha_1) {
+            match caps::hash_caps(&verification_string(&disco_info(None)), Algo::Sha_1) {
                 Ok(hash) => Presence::available().with_payload(Caps::new(CAPS_NODE, hash)),
                 Err(_) => Presence::available(),
             };
@@ -155,6 +156,30 @@ impl Session {
     }
 }
 
+/// What entity capabilities hash of this client's service discovery info
+/// (XEP-0115 §5.1), which has no forms. xmpp-parsers' own gets the order
+/// wrong where one feature starts with another, and a server drops
+/// capabilities whose hash it cannot reproduce, and with them every
+/// "+notify".
+fn verification_string(info: &DiscoInfoResult) -> Vec<u8> {
+    let mut identities: Vec<String> = info
+        .identities
+        .iter()
+        .map(|i| {
+            let lang = i.lang.as_deref().unwrap_or_default();
+            let name = i.name.as_deref().unwrap_or_default();
+            format!("{}/{}/{lang}/{name}", i.category, i.type_)
+        })
+        .collect();
+    identities.sort();
+    let mut string = String::new();
+    for item in identities.iter().chain(&info.features) {
+        string.push_str(item);
+        string.push('<');
+    }
+    string.into_bytes()
+}
+
 /// The status message of a presence, in the user's language if given, else
 /// the first one.
 pub(crate) fn status_of(presence: &Presence) -> Option<String> {
@@ -164,4 +189,24 @@ pub(crate) fn status_of(presence: &Presence) -> Option<String> {
         .or_else(|| presence.statuses.values().next())
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio_xmpp::parsers::disco::Identity;
+
+    #[test]
+    fn capabilities_order_features_that_start_alike() {
+        let info = DiscoInfoResult {
+            node: None,
+            identities: vec![Identity::new("client", "pc", "en", "Anemo")],
+            features: ["b", "a:0#more", "a:0"].map(String::from).into(),
+            extensions: vec![],
+        };
+        assert_eq!(
+            verification_string(&info),
+            b"client/pc/en/Anemo<a:0<a:0#more<b<"
+        );
+    }
 }

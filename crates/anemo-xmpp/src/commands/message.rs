@@ -9,15 +9,14 @@ use crate::Session;
 impl Session {
     pub(super) async fn message_command(&mut self, command: MessageCommand) -> Result<()> {
         match command {
-            // Rooms see mentions by the nickname in the text.
             MessageCommand::SendText {
                 conversation,
                 body,
                 reply_to,
-                mentions: _,
+                mentions,
                 thread: _,
             } => {
-                self.send_text(BareJid::new(&conversation.0)?, body, reply_to)
+                self.send_text(BareJid::new(&conversation.0)?, body, reply_to, &mentions)
                     .await?;
             }
             MessageCommand::ToggleReaction {

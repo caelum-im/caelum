@@ -141,6 +141,8 @@ pub struct Parsed {
     pub reply: Option<ReplyRef>,
     /// Where the attachment can be downloaded (XEP-0066).
     pub media_url: Option<String>,
+    /// Whom it says it mentions; empty when it does not say.
+    pub mentions: Vec<crate::mention::Target>,
 }
 
 impl Parsed {
@@ -157,6 +159,7 @@ impl Parsed {
             occupant_id: None,
             reply: None,
             media_url: None,
+            mentions: Vec::new(),
         }
     }
 }
@@ -253,6 +256,7 @@ pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
         text.kind = MessageKind::Text;
         text.body.insert_str(0, "/me ");
     }
+    let mentions = crate::mention::targets(&message.payloads);
     let from = message.from.clone();
     let to = message.to.clone();
 
@@ -373,6 +377,7 @@ pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
         occupant_id,
         reply,
         media_url: media.as_ref().map(|(url, _)| url.clone()),
+        mentions,
         message: Message {
             id,
             event_id: None,
@@ -448,7 +453,7 @@ fn media(payloads: &[Element], body: &str) -> Option<(String, Attachment)> {
 }
 
 /// Decodes `%XX` escapes in a URL path segment, keeping invalid ones.
-fn percent_decode(segment: &str) -> String {
+pub fn percent_decode(segment: &str) -> String {
     let bytes = segment.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

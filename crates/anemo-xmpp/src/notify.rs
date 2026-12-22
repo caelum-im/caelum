@@ -8,7 +8,6 @@ use std::path::PathBuf;
 
 use anemo_core::{
     BackendEvent, ConversationId, Message, MessageKind, Notification, NotifyLevel, RoomEvent,
-    mentions,
 };
 use anyhow::Result;
 use tokio_xmpp::jid::BareJid;
@@ -115,7 +114,7 @@ impl Session {
                 !target.encrypted || self.encryption_enabled(&jid),
                 "Cannot reply until encryption is available."
             );
-            self.send_text(jid.clone(), body, None).await?;
+            self.send_text(jid.clone(), body, None, &[]).await?;
         }
         self.mark_read(jid).await
     }
@@ -219,8 +218,15 @@ impl Session {
     }
 
     /// Notifies about a new message from someone else, if its
-    /// conversation's level asks for it.
-    pub(crate) fn notify_message(&mut self, jid: &BareJid, group: bool, message: &Message) {
+    /// conversation's level asks for it. `mention` says whether it mentions
+    /// the user.
+    pub(crate) fn notify_message(
+        &mut self,
+        jid: &BareJid,
+        group: bool,
+        message: &Message,
+        mention: bool,
+    ) {
         // A push woke the app for messages that waited on the server: in a
         // stream left to it (group chats too), or offline. (Rooms send no
         // history on joining.)
@@ -234,11 +240,6 @@ impl Session {
             MessageKind::Emote => format!("* {}", message.open_text()),
             _ => message.preview(),
         };
-        let mention = group
-            && self
-                .rooms
-                .get(jid)
-                .is_some_and(|room| mentions(&message.body, &room.nick));
         if !wanted(self.effective_level(jid, group), mention) {
             return;
         }
