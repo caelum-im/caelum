@@ -180,6 +180,38 @@ struct PendingUpload {
     /// Encrypt the file and share it in an OMEMO message (XEP-0454,
     /// XEP-0448).
     encrypt: bool,
+    /// The message it goes in.
+    draft: Box<Draft>,
+}
+
+/// A file to send, and what goes with it.
+struct Outgoing {
+    path: PathBuf,
+    caption: String,
+    reply_to: Option<String>,
+    mentions: Vec<Member>,
+    voice: Option<Recording>,
+}
+
+impl Outgoing {
+    /// A file with nothing but this caption, which may be empty.
+    fn new(path: PathBuf, caption: String) -> Self {
+        Self {
+            path,
+            caption,
+            reply_to: None,
+            mentions: Vec::new(),
+            voice: None,
+        }
+    }
+}
+
+/// A text of the user's as a stanza that lacks its body, as that may have
+/// to be encrypted.
+struct Draft {
+    stanza: XmppMessage,
+    /// The body; empty for a file without a caption.
+    body: String,
 }
 
 /// Where an attachment's content is.
@@ -198,6 +230,7 @@ enum Internal {
         conversation: BareJid,
         id: String,
         share: Share,
+        draft: Box<Draft>,
     },
     UploadFailed {
         conversation: BareJid,
@@ -205,7 +238,11 @@ enum Internal {
         error: String,
     },
     /// A file to forward was downloaded to `path`: send it.
-    Forward { to: BareJid, path: PathBuf },
+    Forward {
+        to: BareJid,
+        path: PathBuf,
+        caption: String,
+    },
 }
 
 struct Session {
@@ -243,7 +280,10 @@ struct Session {
     /// The server has not yet said what services it offers.
     awaiting_items: bool,
     /// Files to send once the server's upload service is known.
-    waiting_files: Vec<(BareJid, PathBuf, Option<Recording>)>,
+    waiting_files: Vec<(BareJid, Outgoing)>,
+    /// Attachments the UI asked for whose address the sender has yet to
+    /// send: the message, and whether as a thumbnail.
+    waiting_media: Vec<(ConversationId, String, bool)>,
     /// Uploads waiting for a slot, by IQ id.
     slots: HashMap<String, PendingUpload>,
     /// The local file of each own upload, by message id, so it shows
@@ -374,6 +414,7 @@ impl Session {
             upload_probes: HashSet::new(),
             awaiting_items: false,
             waiting_files: Vec::new(),
+            waiting_media: Vec::new(),
             slots: HashMap::new(),
             uploads: HashMap::new(),
             internal_tx,
@@ -955,6 +996,7 @@ impl Session {
         self.index_change(&parsed);
         let messages = self.timelines.apply(parsed, &own_sender);
         self.index_messages(&conversation, &messages);
+        self.fetch_waiting_media();
         for message in &messages {
             let deleted = message.kind == anemo_core::MessageKind::Redacted;
             if deleted && message.own {
@@ -1133,6 +1175,7 @@ impl Session {
                     stanza,
                     body: wire,
                     deadline: Self::key_deadline(),
+                    then: None,
                 })
                 .await;
         }
@@ -1149,13 +1192,23 @@ impl Session {
         }
         self.own_message(&to, &id)?;
         let target = self.reference(&to, &id)?;
-        let (_, mut stanza) = self.stanza_to(&to);
+        let group = self.rooms.contains_key(&to);
+        self.send_retraction(&to, &target).await?;
+        for link in self.timelines.link_references(&to, &id, group) {
+            self.send_retraction(&to, &link).await?;
+        }
+        self.apply_own(&to, Action::Retraction { target }, None);
+        Ok(())
+    }
+
+    async fn send_retraction(&mut self, to: &BareJid, target: &str) -> Result<()> {
+        let (_, mut stanza) = self.stanza_to(to);
         stanza
             .bodies
             .insert(Lang(String::new()), RETRACT_FALLBACK.to_owned());
         stanza.payloads.push(
             Element::builder("retract", NS_RETRACT)
-                .attr(xml_ncname!("id").into(), target.as_str())
+                .attr(xml_ncname!("id").into(), target)
                 .build(),
         );
         stanza.payloads.push(
@@ -1164,9 +1217,7 @@ impl Session {
                 .build(),
         );
         stanza.payloads.push(hint("store"));
-        self.send(stanza.into()).await?;
-        self.apply_own(&to, Action::Retraction { target }, None);
-        Ok(())
+        self.send(stanza.into()).await
     }
 
     /// Handles chat states, receipts and markers of a received message.
@@ -1597,8 +1648,8 @@ impl Session {
         if !self.discovering() {
             self.create_waiting_rooms().await?;
             self.push_services_found().await;
-            for (to, path, voice) in std::mem::take(&mut self.waiting_files) {
-                if let Err(e) = self.send_file(to, path, voice).await {
+            for (to, file) in std::mem::take(&mut self.waiting_files) {
+                if let Err(e) = self.send_file(to, file).await {
                     self.ctx.events.error(format!("{e:#}"));
                 }
             }
@@ -1707,6 +1758,7 @@ impl Session {
                     conversation: upload.conversation,
                     id: upload.id,
                     share,
+                    draft: upload.draft,
                 },
                 Err(e) => Internal::UploadFailed {
                     conversation: upload.conversation,
@@ -1719,78 +1771,114 @@ impl Session {
 
     async fn on_internal(&mut self, internal: Internal) -> Result<()> {
         match internal {
-            Internal::Forward { to, path } => self.send_file(to, path, None).await?,
-            Internal::Uploaded {
-                conversation,
-                id,
-                share: share @ Share { key: Some(_), .. },
-            } => {
-                let fragment = share.key.as_ref().map(|key| key.fragment());
-                let fragment = fragment.unwrap_or_default();
-                let link = match media::encrypted_link(&share.url, &fragment) {
-                    Ok(link) => link,
-                    Err(e) => {
-                        self.upload_failed(&conversation, &id, &format!("{e:#}"));
-                        return Ok(());
-                    }
-                };
-                let mut stanza = self.stanza_with_id(&conversation, &id);
-                stanza.payloads.push(ChatState::Active.into());
-                stanza.payloads.push(receipts::Request.into());
-                stanza.payloads.push(Markable.into());
-                stanza.payloads.extend(share.elements());
-                self.timelines
-                    .set_media(&conversation, &id, Remote::link(link.clone()));
-                self.queue_encrypted(QueuedSend {
-                    to: conversation,
-                    id,
-                    stanza,
-                    body: link,
-                    deadline: Self::key_deadline(),
-                })
-                .await?;
+            Internal::Forward { to, path, caption } => {
+                self.send_file(to, Outgoing::new(path, caption)).await?
             }
             Internal::Uploaded {
                 conversation,
                 id,
                 share,
-            } => {
-                let url = share.url.clone();
-                let group = self.rooms.contains_key(&conversation);
-                let mut stanza = self.stanza_with_id(&conversation, &id);
-                stanza.bodies.insert(Lang(String::new()), url.clone());
-                stanza.payloads.push(
-                    Oob {
-                        url: url.clone(),
-                        desc: None,
-                    }
-                    .into(),
-                );
-                stanza.payloads.extend(share.elements());
-                stanza.payloads.push(ChatState::Active.into());
-                if !group {
-                    stanza.payloads.push(receipts::Request.into());
-                    stanza.payloads.push(Markable.into());
-                }
-                self.timelines
-                    .set_media(&conversation, &id, Remote::link(url));
-                let state = match self.send(stanza.into()).await {
-                    Ok(()) => {
-                        self.pending.insert(id.clone(), conversation.clone());
-                        if group {
-                            return Ok(());
-                        }
-                        MessageState::Sent
-                    }
-                    Err(_) => MessageState::Failed,
-                };
-                self.show_state(&conversation, &id, state);
-            }
+                draft,
+            } => self.send_uploaded(conversation, id, share, draft).await?,
             Internal::UploadFailed {
                 conversation,
                 id,
                 error,
             } => self.upload_failed(&conversation, &id, &error),
+        }
+        Ok(())
+    }
+
+    /// Sends the message of an uploaded file. One with a caption is
+    /// followed by the link, for clients that do not know the file from its
+    /// description.
+    async fn send_uploaded(
+        &mut self,
+        to: BareJid,
+        id: String,
+        share: Share,
+        draft: Box<Draft>,
+    ) -> Result<()> {
+        let encrypted = share.key.is_some();
+        let link = match &share.key {
+            Some(key) => match media::encrypted_link(&share.url, &key.fragment()) {
+                Ok(link) => link,
+                Err(e) => {
+                    self.upload_failed(&to, &id, &format!("{e:#}"));
+                    return Ok(());
+                }
+            },
+            None => share.url.clone(),
+        };
+        self.timelines
+            .set_media(&to, &id, Remote::link(link.clone()));
+        let group = self.rooms.contains_key(&to);
+        let Draft {
+            mut stanza,
+            body: caption,
+        } = *draft;
+        stanza.payloads.push(ChatState::Active.into());
+        if !group {
+            stanza.payloads.push(receipts::Request.into());
+            stanza.payloads.push(Markable.into());
+        }
+        // An out-of-band link would tell the server where the file is.
+        let oob = (!encrypted).then(|| {
+            Element::from(Oob {
+                url: link.clone(),
+                desc: None,
+            })
+        });
+        let (body, then) = if caption.is_empty() {
+            stanza.payloads.extend(oob);
+            stanza.payloads.extend(share.elements());
+            (link, None)
+        } else {
+            stanza.payloads.push(share.captioned());
+            let (link_id, mut second) = self.stanza_to(&to);
+            second.payloads.extend(oob);
+            second.payloads.extend(share.link(&id));
+            if !group {
+                // In a room it comes back, with the id that counts there.
+                self.timelines.link_sent(&to, &id, &link_id, now_ms());
+            }
+            (caption, Some((link_id, second, link)))
+        };
+        if encrypted {
+            let deadline = Self::key_deadline();
+            let then = then.map(|(id, stanza, body)| {
+                Box::new(QueuedSend {
+                    to: to.clone(),
+                    id,
+                    stanza,
+                    body,
+                    deadline,
+                    then: None,
+                })
+            });
+            return self
+                .queue_encrypted(QueuedSend {
+                    to,
+                    id,
+                    stanza,
+                    body,
+                    deadline,
+                    then,
+                })
+                .await;
+        }
+        stanza.bodies.insert(Lang(String::new()), body);
+        if self.send(stanza.into()).await.is_err() {
+            self.show_state(&to, &id, MessageState::Failed);
+            return Ok(());
+        }
+        self.pending.insert(id.clone(), to.clone());
+        if !group {
+            self.show_state(&to, &id, MessageState::Sent);
+        }
+        if let Some((_, mut second, link)) = then {
+            second.bodies.insert(Lang(String::new()), link);
+            self.send(second.into()).await?;
         }
         Ok(())
     }
@@ -1817,17 +1905,19 @@ impl Session {
     /// Shows the file as an own message and asks for an upload slot. A
     /// voice message comes with how long it lasts and its waveform, which
     /// only the own message shows.
-    async fn send_file(
-        &mut self,
-        to: BareJid,
-        path: PathBuf,
-        voice: Option<Recording>,
-    ) -> Result<()> {
+    async fn send_file(&mut self, to: BareJid, outgoing: Outgoing) -> Result<()> {
         self.require_encryption_state()?;
         if self.upload.is_none() && self.discovering() {
-            self.waiting_files.push((to, path, voice));
+            self.waiting_files.push((to, outgoing));
             return Ok(());
         }
+        let Outgoing {
+            path,
+            caption,
+            reply_to,
+            mentions,
+            voice,
+        } = outgoing;
         let file = LocalFile::read(&path)?;
         let service = self
             .upload
@@ -1848,8 +1938,11 @@ impl Session {
         }
         let group = self.rooms.contains_key(&to);
         let id = self.next_id("msg");
+        let (draft, shown, reply) = self.compose(&to, &id, caption, reply_to, &mentions)?;
         let own_sender = self.own_sender(&to);
-        let mut echo = Message::text(id.clone(), own_sender, "", now_ms());
+        let mut echo = Message::text(id.clone(), own_sender, shown.body, now_ms());
+        echo.kind = shown.kind;
+        echo.formatted = shown.formatted;
         echo.own = true;
         echo.state = MessageState::Sending;
         echo.encrypted = encrypt;
@@ -1872,6 +1965,7 @@ impl Session {
         self.touch_conversation(&to, group, &echo, false, false);
         self.apply(Parsed {
             stanza_id: Some(id.clone()),
+            reply,
             ..Parsed::own(to.clone(), group, echo, Action::New)
         });
         self.uploads.insert(id.clone(), path);
@@ -1908,6 +2002,7 @@ impl Session {
                 file,
                 duration_ms,
                 encrypt,
+                draft: Box::new(draft),
             },
         );
         self.send(Iq::from_get(iq_id, request).with_to(service.jid).into())
@@ -1918,11 +2013,16 @@ impl Session {
     /// from their URL. Previews from people not in the roster wait for the
     /// user to ask, since loading one tells the file's host our address.
     fn fetch_media(
-        &self,
+        &mut self,
         conversation: ConversationId,
         message_id: String,
         thumbnail: bool,
     ) -> Result<()> {
+        if self.awaits_address(&conversation, &message_id) {
+            self.waiting_media
+                .push((conversation, message_id, thumbnail));
+            return Ok(());
+        }
         let source = self.media_source(&conversation, &message_id)?;
         if thumbnail && let MediaSource::Remote(_) = source {
             let jid = BareJid::new(&conversation.0)?;
@@ -1964,6 +2064,27 @@ impl Session {
             });
         });
         Ok(())
+    }
+
+    /// Whether a message shares a file whose address the sender has yet to
+    /// send.
+    fn awaits_address(&self, conversation: &ConversationId, id: &str) -> bool {
+        BareJid::new(&conversation.0).is_ok_and(|jid| {
+            self.timelines
+                .get(&jid, id)
+                .is_some_and(|m| m.attachment.is_some())
+                && self.timelines.media(&jid, id).is_none()
+        }) && !self.uploads.contains_key(id)
+    }
+
+    /// Loads the attachments asked for whose address came since.
+    fn fetch_waiting_media(&mut self) {
+        for (conversation, id, thumbnail) in std::mem::take(&mut self.waiting_media) {
+            // Waits on if it still has none.
+            if let Err(e) = self.fetch_media(conversation, id, thumbnail) {
+                log::info!("an attachment asked for: {e:#}");
+            }
+        }
     }
 
     fn save_media(&self, conversation: ConversationId, message_id: String, path: PathBuf) {
@@ -2024,15 +2145,17 @@ impl Session {
         ) {
             anyhow::bail!("that message cannot be forwarded");
         }
+        let body = match message.kind {
+            MessageKind::Emote => format!("/me {}", message.body),
+            _ => message.body,
+        };
         let Some(attachment) = message.attachment else {
-            let body = match message.kind {
-                MessageKind::Emote => format!("/me {}", message.body),
-                _ => message.body,
-            };
             return self.send_text(to, body, None, &[]).await;
         };
         let remote = match self.media_source(&from, &message_id)? {
-            MediaSource::Local(path) => return self.send_file(to, path, None).await,
+            MediaSource::Local(path) => {
+                return self.send_file(to, Outgoing::new(path, body)).await;
+            }
             MediaSource::Remote(remote) => remote,
         };
         // Kept with the account, as the copy's own upload is shown from it.
@@ -2061,7 +2184,11 @@ impl Session {
             };
             match downloaded.await {
                 Ok(path) => {
-                    let _ = internal.send(Internal::Forward { to, path });
+                    let _ = internal.send(Internal::Forward {
+                        to,
+                        path,
+                        caption: body,
+                    });
                 }
                 Err(e) => {
                     events.error(format!("Could not forward {name}: {e:#}"));
@@ -2314,6 +2441,73 @@ impl Session {
         self.publish_displayed(&jid).await
     }
 
+    /// The stanza of a text the user wrote, or for an empty one of a file
+    /// without a caption; the text as it shows here; and what it answers.
+    fn compose(
+        &self,
+        to: &BareJid,
+        id: &str,
+        text: String,
+        reply_to: Option<String>,
+        mentions: &[Member],
+    ) -> Result<(Draft, Text, Option<ReplyRef>)> {
+        let mut stanza = self.stanza_with_id(to, id);
+        let Written {
+            wire,
+            spoiler,
+            shown,
+        } = Written::new(text);
+        let mut body = wire;
+        // The length of the quote in front, in characters.
+        let mut quote_length = 0;
+        // A reply names its original and quotes it for clients without
+        // XEP-0461, marking the quote as fallback (XEP-0428).
+        let reply = match reply_to {
+            Some(original) => {
+                let target = self.reference(to, &original)?;
+                let quoted = self
+                    .timelines
+                    .get(to, &original)
+                    .ok_or_else(|| anyhow!("that message is no longer loaded"))?;
+                stanza.payloads.push(
+                    Element::builder("reply", NS_REPLY)
+                        .attr(xml_ncname!("to").into(), quoted.sender_id.as_str())
+                        .attr(xml_ncname!("id").into(), target.as_str())
+                        .build(),
+                );
+                // The body of a file alone has to be its link only.
+                if !body.is_empty() {
+                    let quote = quote_fallback(&quoted.preview());
+                    quote_length = quote.chars().count();
+                    body.insert_str(0, &quote);
+                    stanza.payloads.push(
+                        Element::builder("fallback", NS_FALLBACK)
+                            .attr(xml_ncname!("for").into(), NS_REPLY)
+                            .append(
+                                Element::builder("body", NS_FALLBACK)
+                                    .attr(xml_ncname!("start").into(), "0")
+                                    .attr(xml_ncname!("end").into(), quote_length.to_string())
+                                    .build(),
+                            )
+                            .build(),
+                    );
+                }
+                Some(ReplyRef {
+                    id: target,
+                    quote: Some(quoted.preview()),
+                })
+            }
+            None => None,
+        };
+        stanza.payloads.extend(spoiler);
+        if let Some(room) = self.rooms.get(to) {
+            stanza
+                .payloads
+                .extend(mention::elements(&body, quote_length, mentions, &room.ids));
+        }
+        Ok((Draft { stanza, body }, shown, reply))
+    }
+
     async fn send_text(
         &mut self,
         to: BareJid,
@@ -2323,61 +2517,12 @@ impl Session {
     ) -> Result<()> {
         self.require_encryption_state()?;
         let group = self.rooms.contains_key(&to);
-        // A reply names its original and quotes it for clients without
-        // XEP-0461, marking the quote as fallback (XEP-0428).
-        let reply = match reply_to {
-            Some(original) => {
-                let target = self.reference(&to, &original)?;
-                let quoted = self
-                    .timelines
-                    .get(&to, &original)
-                    .cloned()
-                    .ok_or_else(|| anyhow!("that message is no longer loaded"))?;
-                Some((target, quoted))
-            }
-            None => None,
-        };
-        let (id, mut stanza) = self.stanza_to(&to);
-        let Written {
-            wire,
-            spoiler,
-            shown,
-        } = Written::new(body);
-        let mut wire_body = wire.clone();
-        // The length of the quote in front, in characters.
-        let mut quote_length = 0;
-        if let Some((target, quoted)) = &reply {
-            let quote = quote_fallback(&quoted.preview());
-            let end = quote.chars().count();
-            quote_length = end;
-            wire_body = format!("{quote}{wire}");
-            stanza.payloads.push(
-                Element::builder("reply", NS_REPLY)
-                    .attr(xml_ncname!("to").into(), quoted.sender_id.as_str())
-                    .attr(xml_ncname!("id").into(), target.as_str())
-                    .build(),
-            );
-            stanza.payloads.push(
-                Element::builder("fallback", NS_FALLBACK)
-                    .attr(xml_ncname!("for").into(), NS_REPLY)
-                    .append(
-                        Element::builder("body", NS_FALLBACK)
-                            .attr(xml_ncname!("start").into(), "0")
-                            .attr(xml_ncname!("end").into(), end.to_string())
-                            .build(),
-                    )
-                    .build(),
-            );
-        }
-        stanza.payloads.extend(spoiler);
-        if let Some(room) = self.rooms.get(&to) {
-            stanza.payloads.extend(mention::elements(
-                &wire_body,
-                quote_length,
-                mentions,
-                &room.ids,
-            ));
-        }
+        let id = self.next_id("msg");
+        let (draft, shown, reply) = self.compose(&to, &id, body, reply_to, mentions)?;
+        let Draft {
+            mut stanza,
+            body: wire_body,
+        } = draft;
         let encrypted = self.encryption_enabled(&to);
         if !encrypted {
             stanza.bodies.insert(Lang(String::new()), wire_body.clone());
@@ -2402,10 +2547,7 @@ impl Session {
         self.touch_conversation(&to, group, &echo, false, false);
         self.apply(Parsed {
             stanza_id: Some(id.clone()),
-            reply: reply.map(|(target, quoted)| ReplyRef {
-                id: target,
-                quote: Some(quoted.preview()),
-            }),
+            reply,
             ..Parsed::own(to.clone(), group, echo, Action::New)
         });
         if encrypted {
@@ -2416,6 +2558,7 @@ impl Session {
                     stanza,
                     body: wire_body,
                     deadline: Self::key_deadline(),
+                    then: None,
                 })
                 .await;
         }

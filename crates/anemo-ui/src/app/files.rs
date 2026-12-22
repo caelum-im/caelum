@@ -55,38 +55,21 @@ impl AnemoApp {
         cx.notify();
     }
 
-    /// Sends the attached files. The last one takes `text` as its caption
-    /// where the protocol has them; elsewhere it follows on its own.
+    /// Sends the attached files, the last one with `text` as its caption.
     pub(super) fn send_attached(
         &mut self,
         text: String,
         mentions: Vec<Member>,
         cx: &mut Context<Self>,
     ) {
-        let captions = self
-            .chat
-            .read(cx)
-            .active()
-            .is_some_and(|a| a.protocol.capabilities().captions);
         let mut files = std::mem::take(&mut self.open.attached);
-        let last = match captions {
-            true => files.pop(),
-            false => None,
-        };
-        // Without captions, what is replied to waits for some text.
-        let reply_to = match captions || !text.is_empty() {
-            true => self.open.replying_to.take().map(|(id, _)| id),
-            false => None,
-        };
+        let Some(last) = files.pop() else { return };
+        let reply_to = self.open.replying_to.take().map(|(id, _)| id);
         self.chat.update(cx, |chat, _| {
             for path in files {
                 chat.send_file(path, String::new(), None, Vec::new());
             }
-            match last {
-                Some(path) => chat.send_file(path, text, reply_to, mentions),
-                None if text.is_empty() => {}
-                None => chat.send_text(text, reply_to, mentions),
-            }
+            chat.send_file(last, text, reply_to, mentions);
         });
     }
 

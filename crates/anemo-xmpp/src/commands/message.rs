@@ -4,7 +4,7 @@ use anemo_core::{MessageCommand, Protocol};
 use anyhow::Result;
 use tokio_xmpp::jid::BareJid;
 
-use crate::Session;
+use crate::{Outgoing, Session};
 
 impl Session {
     pub(super) async fn message_command(&mut self, command: MessageCommand) -> Result<()> {
@@ -28,10 +28,21 @@ impl Session {
                     .await?
             }
             MessageCommand::SendFile {
-                conversation, path, ..
+                conversation,
+                path,
+                caption,
+                reply_to,
+                mentions,
+                thread: _,
             } => {
-                self.send_file(BareJid::new(&conversation.0)?, path, None)
-                    .await?
+                let file = Outgoing {
+                    path,
+                    caption,
+                    reply_to,
+                    mentions,
+                    voice: None,
+                };
+                self.send_file(BareJid::new(&conversation.0)?, file).await?
             }
             // XMPP has no voice messages of its own: Conversations and the
             // like send a recording as an audio file, and show it with a
@@ -43,12 +54,11 @@ impl Session {
                 waveform,
                 ..
             } => {
-                self.send_file(
-                    BareJid::new(&conversation.0)?,
-                    path,
-                    Some((duration_ms, waveform)),
-                )
-                .await?
+                let file = Outgoing {
+                    voice: Some((duration_ms, waveform)),
+                    ..Outgoing::new(path, String::new())
+                };
+                self.send_file(BareJid::new(&conversation.0)?, file).await?
             }
             MessageCommand::EditMessage {
                 conversation,

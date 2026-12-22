@@ -49,7 +49,7 @@ const SERVER_NAMESPACES: [&str; 4] = [
 /// corrections (XEP-0308), replies (XEP-0461) and their fallback marker
 /// (XEP-0428), what hides the text (XEP-0382), whom it mentions
 /// (XEP-0513, XEP-0372) and the file it shares (XEP-0447).
-const CONTENT_NAMESPACES: [&str; 7] = [
+const CONTENT_NAMESPACES: [&str; 8] = [
     "urn:xmpp:message-correct:0",
     "urn:xmpp:reply:0",
     "urn:xmpp:fallback:0",
@@ -57,6 +57,7 @@ const CONTENT_NAMESPACES: [&str; 7] = [
     crate::mention::NS_MARKUP,
     crate::mention::NS_REFERENCE,
     crate::sharing::NS_SHARING,
+    crate::sharing::NS_ATTACHING,
 ];
 /// How long an encrypted message waits for device lists and bundles.
 const KEY_WAIT: Duration = Duration::from_secs(15);
@@ -101,6 +102,8 @@ pub struct QueuedSend {
     pub stanza: XmppMessage,
     pub body: String,
     pub deadline: Instant,
+    /// Goes right after it, if it goes.
+    pub then: Option<Box<QueuedSend>>,
 }
 
 /// What became of an incoming message's encryption.
@@ -740,6 +743,7 @@ impl Session {
             id,
             mut stanza,
             body,
+            then,
             ..
         } = send;
         let own = self.own.clone();
@@ -836,18 +840,19 @@ impl Session {
                 .bodies
                 .insert(Lang(String::new()), oxml::FALLBACK_BODY.to_owned());
         }
-        let state = match self.send(stanza.into()).await {
+        match self.send(stanza.into()).await {
             Ok(()) => {
                 self.pending.insert(id.clone(), to.clone());
                 // Group messages stay "sending" until the room reflects them.
-                if group {
-                    return;
+                if !group {
+                    self.show_state(&to, &id, MessageState::Sent);
                 }
-                MessageState::Sent
+                if let Some(then) = then {
+                    Box::pin(self.send_encrypted(*then)).await;
+                }
             }
-            Err(_) => MessageState::Failed,
-        };
-        self.show_state(&to, &id, state);
+            Err(_) => self.show_state(&to, &id, MessageState::Failed),
+        }
     }
 
     /// Handles the answer to an OMEMO IQ.

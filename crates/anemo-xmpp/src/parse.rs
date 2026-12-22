@@ -29,7 +29,7 @@ use tokio_xmpp::parsers::reactions::Reactions;
 use tokio_xmpp::parsers::receipts;
 use tokio_xmpp::parsers::stanza_id::{OriginId, StanzaId};
 
-use crate::sharing::{self, Remote};
+use crate::sharing::{self, Described, Received, Remote};
 use crate::spoiler::Text;
 
 /// How a message reached us.
@@ -142,6 +142,9 @@ pub struct Parsed {
     pub reply: Option<ReplyRef>,
     /// Where the attachment can be downloaded.
     pub media: Option<Remote>,
+    /// What the message says of the file it shares, for an address that
+    /// comes later.
+    pub file: Option<Described>,
     /// Whom it says it mentions; empty when it does not say.
     pub mentions: Vec<crate::mention::Target>,
 }
@@ -160,6 +163,7 @@ impl Parsed {
             occupant_id: None,
             reply: None,
             media: None,
+            file: None,
             mentions: Vec::new(),
         }
     }
@@ -179,6 +183,13 @@ pub enum Action {
     Moderation { target: String },
     /// The sender's complete set of reactions to `target` (XEP-0444).
     Reactions { target: String, keys: Vec<String> },
+    /// Says where the file is that the sender's message `target` shares
+    /// (XEP-0447), of its files the one named `file`. For clients that do
+    /// not know this, the stanza shares the file by itself.
+    Source {
+        target: String,
+        file: Option<String>,
+    },
 }
 
 /// The message a reply answers (XEP-0461).
@@ -209,7 +220,11 @@ pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
         forwarded_delay,
     } = unwrapped;
     let body = message.get_best_body_cloned(vec![]).map(|(_, b)| b);
-    let action = action(&message.payloads);
+    let mut action = action(&message.payloads);
+    let attached = match action {
+        Action::New => sharing::attached(&message.payloads),
+        _ => None,
+    };
     // What an archive keeps of a deleted message (XEP-0424 §6).
     let tombstone = message
         .payloads
@@ -220,6 +235,7 @@ pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
         (Action::Retraction { .. } | Action::Reactions { .. }, _) => String::new(),
         _ if tombstone => String::new(),
         (_, Some(body)) => body,
+        (_, None) if attached.is_some() || sharing::shares(&message.payloads) => String::new(),
         (_, None) => return None,
     };
     let (body, reply) = match reply(&message.payloads) {
@@ -234,15 +250,25 @@ pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
     // that cannot show the file.
     let shared = (action == Action::New)
         .then(|| {
-            sharing::received(&message.payloads, &body).or_else(|| {
-                let (url, attachment) = media(&message.payloads, &body)?;
-                Some((String::new(), Remote::link(url), attachment))
-            })
+            sharing::received(&message.payloads, &body).or_else(|| media(&message.payloads, &body))
         })
         .flatten();
-    let (body, media, attachment) = match shared {
-        Some((body, remote, attachment)) => (body, Some(remote), Some(attachment)),
-        None => (body, None, None),
+    let (body, media, attachment, file) = match shared {
+        Some(file) => (
+            file.caption,
+            file.remote,
+            Some(file.attachment),
+            Some(file.described),
+        ),
+        None => (body, None, None, None),
+    };
+    let (body, media, attachment) = match attached {
+        Some((target, file, remote)) => {
+            action = Action::Source { target, file };
+            let attachment = attachment.unwrap_or_else(|| linked(&remote.url));
+            (String::new(), Some(remote), Some(attachment))
+        }
+        None => (body, media, attachment),
     };
     // An action, "/me waves" (XEP-0245), shows as one. A correction keeps
     // the command, for the message it changes to tell.
@@ -385,6 +411,7 @@ pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
         occupant_id,
         reply,
         media,
+        file,
         mentions,
         message: Message {
             id,
@@ -419,9 +446,18 @@ pub fn text_kind(body: String) -> (MessageKind, String) {
     }
 }
 
-/// The attachment of a message whose body is just an out-of-band URL.
-fn media(payloads: &[Element], body: &str) -> Option<(String, Attachment)> {
-    let body = body.trim();
+/// The file of a message whose body is just an out-of-band URL, or a
+/// caption with that URL marked as standing in for the file (XEP-0428).
+fn media(payloads: &[Element], body: &str) -> Option<Received> {
+    let ranges = fallback_ranges(payloads, tokio_xmpp::parsers::ns::OOB);
+    let (caption, link) = match &ranges[..] {
+        [range] => {
+            let link: String = body.chars().skip(range.0).take(range.1 - range.0).collect();
+            (cut_fallback(body, &ranges).0, link)
+        }
+        _ => (String::new(), body.to_owned()),
+    };
+    let body = link.trim();
     // An encrypted file (XEP-0454) comes as a lone `aesgcm://` link in an
     // encrypted body, without OOB, which would reveal it.
     let url = if body.starts_with("aesgcm://") && !body.contains(char::is_whitespace) {
@@ -436,21 +472,28 @@ fn media(payloads: &[Element], body: &str) -> Option<(String, Attachment)> {
         }
         url
     };
-    let name = name_in_url(&url);
+    Some(Received {
+        caption,
+        attachment: linked(&url),
+        remote: Some(Remote::link(url)),
+        described: Described::default(),
+    })
+}
+
+/// A file of which only the address is known.
+fn linked(url: &str) -> Attachment {
+    let name = name_in_url(url);
     let mime = anemo_core::media::guess_mime(&name);
     let kind = mime
         .as_deref()
         .map(AttachmentKind::from_mime)
         .unwrap_or(AttachmentKind::File);
-    Some((
-        url,
-        Attachment {
-            kind,
-            name,
-            mime,
-            ..Default::default()
-        },
-    ))
+    Attachment {
+        kind,
+        name,
+        mime,
+        ..Default::default()
+    }
 }
 
 /// The file name a URL ends with.
@@ -569,17 +612,22 @@ fn reply(payloads: &[Element]) -> Option<(String, Vec<(usize, usize)>)> {
         .find(|p| p.is("reply", NS_REPLY))?
         .attr("id")?
         .to_owned();
-    let ranges = payloads
+    Some((id, fallback_ranges(payloads, NS_REPLY)))
+}
+
+/// The ranges of the body, in code points, that stand in for the feature
+/// `feature` (XEP-0428).
+fn fallback_ranges(payloads: &[Element], feature: &str) -> Vec<(usize, usize)> {
+    payloads
         .iter()
-        .filter(|p| p.is("fallback", NS_FALLBACK) && p.attr("for") == Some(NS_REPLY))
+        .filter(|p| p.is("fallback", NS_FALLBACK) && p.attr("for") == Some(feature))
         .flat_map(|p| p.children().filter(|c| c.name() == "body"))
         .filter_map(|b| {
             let start = b.attr("start")?.parse().ok()?;
             let end = b.attr("end")?.parse().ok()?;
             (start < end).then_some((start, end))
         })
-        .collect();
-    Some((id, ranges))
+        .collect()
 }
 
 /// Removes the fallback ranges from a body. Returns the rest, trimmed, and
@@ -1060,6 +1108,17 @@ mod tests {
         )
         .unwrap();
         assert!(link.message.attachment.is_none());
+        // Unless the link is said to stand in for the file.
+        let captioned = run(
+            "<message xmlns='jabber:client' type='chat' from='friend@example.org/a' id='f2'>
+               <body>look: https://example.org/a.png</body>
+               <x xmlns='jabber:x:oob'><url>https://example.org/a.png</url></x>
+               <fallback xmlns='urn:xmpp:fallback:0' for='jabber:x:oob'><body start='6' end='31'/></fallback>
+             </message>",
+        )
+        .unwrap();
+        assert_eq!(captioned.message.body, "look:");
+        assert_eq!(captioned.message.attachment.unwrap().name, "a.png");
         // An encrypted file needs no OOB.
         let encrypted = run(
             "<message xmlns='jabber:client' type='chat' from='friend@example.org/a' id='f3'>

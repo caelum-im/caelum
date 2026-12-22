@@ -60,7 +60,6 @@ impl Protocol {
                 browser_sign_in: true,
                 registration_tokens: true,
                 bare_user_names: true,
-                captions: true,
                 polls: true,
                 room_previews: true,
                 spaces: true,
@@ -87,7 +86,6 @@ impl Protocol {
                 browser_sign_in: false,
                 registration_tokens: false,
                 bare_user_names: false,
-                captions: false,
                 polls: false,
                 room_previews: false,
                 spaces: false,
@@ -143,8 +141,6 @@ pub struct Capabilities {
     pub registration_tokens: bool,
     /// A user name without its server can sign in, given the server.
     pub bare_user_names: bool,
-    /// A file can be sent with text of its own.
-    pub captions: bool,
     /// The user can start polls.
     pub polls: bool,
     /// A room can be looked at before joining it.
@@ -177,7 +173,6 @@ impl Capabilities {
         browser_sign_in: false,
         registration_tokens: false,
         bare_user_names: false,
-        captions: false,
         polls: false,
         room_previews: false,
         spaces: false,

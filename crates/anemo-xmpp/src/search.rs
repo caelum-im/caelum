@@ -198,7 +198,7 @@ impl Session {
             Action::Correction { target } => (target, Change::Correct(&parsed.message)),
             Action::Retraction { target } => (target, Change::Delete),
             Action::Moderation { target } => (target, Change::Moderate),
-            Action::New | Action::Reactions { .. } => return,
+            Action::New | Action::Reactions { .. } | Action::Source { .. } => return,
         };
         if self.timelines.get(&parsed.conversation, target).is_none() {
             self.search.index.change(

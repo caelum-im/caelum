@@ -127,8 +127,7 @@ pub enum MessageCommand {
     SendFile {
         conversation: ConversationId,
         path: std::path::PathBuf,
-        /// Text that belongs to the file, or nothing. Only where
-        /// [`Capabilities::captions`](crate::Capabilities::captions).
+        /// Text that belongs to the file, or nothing.
         caption: String,
         /// As for `SendText`: about the caption.
         reply_to: Option<String>,

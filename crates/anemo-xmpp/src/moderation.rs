@@ -327,15 +327,25 @@ impl Session {
         if !joined.is_some_and(|r| r.moderator) {
             bail!("only the room's moderators can delete other people's messages");
         }
+        // With the messages that show as part of it.
+        let mut targets = vec![target];
+        targets.extend(self.timelines.link_references(&room, id, true));
+        for target in targets {
+            self.moderate(&room, &target, ns).await?;
+        }
+        Ok(())
+    }
+
+    async fn moderate(&mut self, room: &BareJid, target: &str, ns: &str) -> Result<()> {
         let retract = |ns| Element::builder("retract", ns).build();
         let payload = if ns == NS_MODERATE {
             Element::builder("moderate", NS_MODERATE)
-                .attr(xml_ncname!("id").into(), target.as_str())
+                .attr(xml_ncname!("id").into(), target)
                 .append(retract(NS_RETRACT))
                 .build()
         } else {
             Element::builder("apply-to", NS_FASTEN)
-                .attr(xml_ncname!("id").into(), target.as_str())
+                .attr(xml_ncname!("id").into(), target)
                 .append(
                     Element::builder("moderate", NS_MODERATE_0)
                         .append(retract(NS_RETRACT_0))
@@ -345,7 +355,7 @@ impl Session {
         };
         let id = self.next_id("moderate");
         self.moderation.iqs.insert(id.clone(), ModerationIq::Delete);
-        self.send(crate::iq_set(id, Some(Jid::from(room)), payload).into())
+        self.send(crate::iq_set(id, Some(Jid::from(room.clone())), payload).into())
             .await
     }
 

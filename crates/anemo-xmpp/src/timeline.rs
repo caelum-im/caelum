@@ -17,7 +17,7 @@ use tokio_xmpp::jid::BareJid;
 
 use crate::index::Known;
 use crate::parse::{Action, Parsed, ReplyRef};
-use crate::sharing::Remote;
+use crate::sharing::{Described, Remote};
 
 #[derive(Default)]
 pub struct Timelines {
@@ -34,6 +34,9 @@ struct Conversation {
     waiting: HashMap<String, Vec<Waiting>>,
     /// Replies whose original is not seen yet, by the id they refer to.
     unresolved_replies: HashMap<String, Vec<String>>,
+    /// Where the files are of messages not seen yet, by the id they refer
+    /// to.
+    sources: HashMap<String, Vec<Parsed>>,
 }
 
 struct Record {
@@ -47,11 +50,24 @@ struct Record {
     reply: Option<ReplyRef>,
     /// Where the attachment can be downloaded.
     media: Option<Remote>,
+    /// What the message said of its file.
+    file: Option<Described>,
+    /// The messages that brought the file's address, which show as part of
+    /// this one.
+    links: Vec<Link>,
     /// When the correction now shown was sent.
     corrected_at: i64,
     /// Each sender's reactions and when they set them, in the order the
     /// senders first reacted.
     reactions: Vec<(String, Vec<String>, i64)>,
+}
+
+/// A message that shows as part of another.
+struct Link {
+    stanza_id: Option<String>,
+    /// The id the conversation's archive knows it by.
+    archive_id: Option<String>,
+    at: i64,
 }
 
 struct Waiting {
@@ -75,13 +91,14 @@ impl Timelines {
         let at = parsed.message.timestamp_ms;
         match parsed.action {
             Action::New => conversation.add(parsed, own_sender),
+            Action::Source { .. } => conversation.attach(parsed, own_sender),
             action => {
                 let target = match &action {
                     Action::Correction { target }
                     | Action::Retraction { target }
                     | Action::Moderation { target }
                     | Action::Reactions { target, .. } => target.clone(),
-                    Action::New => unreachable!(),
+                    Action::New | Action::Source { .. } => unreachable!(),
                 };
                 let waiting = Waiting {
                     sender,
@@ -249,9 +266,38 @@ impl Timelines {
             .get(conversation)?
             .records
             .values()
-            .filter(|r| r.archive_id.is_some() && r.message.kind != MessageKind::Redacted)
-            .max_by_key(|r| r.message.timestamp_ms)
-            .and_then(|r| r.archive_id.clone())
+            .filter(|r| r.message.kind != MessageKind::Redacted)
+            .flat_map(|r| {
+                std::iter::once((r.message.timestamp_ms, &r.archive_id))
+                    .chain(r.links.iter().map(|link| (link.at, &link.archive_id)))
+            })
+            .filter_map(|(at, id)| Some((at, id.as_ref()?)))
+            .max_by_key(|(at, _)| *at)
+            .map(|(_, id)| id.clone())
+    }
+
+    /// The ids of the messages that show as part of `id`, as for
+    /// [`Timelines::reference`].
+    pub fn link_references(&self, conversation: &BareJid, id: &str, group: bool) -> Vec<String> {
+        self.record(conversation, id)
+            .map(|r| {
+                r.links
+                    .iter()
+                    .filter_map(|link| match group {
+                        true => link.archive_id.clone(),
+                        false => link.stanza_id.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Records that the own message `link` brought the address of the file
+    /// of message `id`.
+    pub fn link_sent(&mut self, conversation: &BareJid, id: &str, link: &str, at: i64) {
+        if let Some(conversation) = self.conversations.get_mut(conversation) {
+            conversation.link(id, Some(link.to_owned()), None, at);
+        }
     }
 
     /// How many messages from others came after the one the archive knows
@@ -275,6 +321,18 @@ impl Timelines {
         let conversation = self.conversations.get(conversation)?;
         let id = conversation.ids.get(id)?;
         conversation.records.get(id)
+    }
+}
+
+impl Record {
+    /// Whether it is by `sender`, whose id in the room is `occupant`: the
+    /// same person by that id where the room sets one, as a nickname may
+    /// change hands (XEP-0421), else by their address.
+    fn sent_by(&self, sender: &str, occupant: Option<&str>) -> bool {
+        match (self.occupant_id.as_deref(), occupant) {
+            (Some(theirs), Some(sender)) => theirs == sender,
+            _ => self.message.sender_id == sender,
+        }
     }
 }
 
@@ -304,6 +362,7 @@ impl Conversation {
             record.occupant_id = record.occupant_id.take().or(parsed.occupant_id);
             if record.message.kind != MessageKind::Redacted {
                 record.media = record.media.take().or(parsed.media);
+                record.file = record.file.take().or(parsed.file);
             }
             if matches!(
                 record.message.state,
@@ -339,6 +398,8 @@ impl Conversation {
                 occupant_id: parsed.occupant_id,
                 reply: parsed.reply,
                 media: parsed.media,
+                file: parsed.file,
+                links: Vec::new(),
                 corrected_at: i64::MIN,
                 reactions: Vec::new(),
             },
@@ -368,7 +429,76 @@ impl Conversation {
             .flatten()
             .collect();
         out.extend(replies.iter().map(|reply| self.render(reply, own_sender)));
+        let sources: Vec<Parsed> = ids
+            .iter()
+            .filter_map(|i| self.sources.remove(i))
+            .flatten()
+            .collect();
+        for source in sources {
+            out.extend(self.attach(source, own_sender));
+        }
         out
+    }
+
+    /// Takes the address of a file from the message `parsed`, which then
+    /// does not show by itself. It does when the file is not that of the
+    /// message it names, as with the further files of one with several.
+    fn attach(&mut self, mut parsed: Parsed, own_sender: &str) -> Vec<Message> {
+        let Action::Source { target, file } = &parsed.action else {
+            return Vec::new();
+        };
+        let Some(id) = self.ids.get(target).cloned() else {
+            let target = target.clone();
+            self.sources.entry(target).or_default().push(parsed);
+            return Vec::new();
+        };
+        let Some(record) = self.records.get_mut(&id) else {
+            return Vec::new();
+        };
+        if record.sent_by(&parsed.message.sender_id, parsed.occupant_id.as_deref()) {
+            if record.message.kind == MessageKind::Redacted {
+                return Vec::new();
+            }
+            if let Some(described) = record.file.as_ref().filter(|f| f.is(file.as_deref())) {
+                let missing = record.media.is_none();
+                if missing {
+                    record.media = parsed.media.take().map(|remote| described.at(remote));
+                }
+                let at = parsed.message.timestamp_ms;
+                self.link(&id, parsed.stanza_id, parsed.archive_id, at);
+                return match missing {
+                    true => vec![self.render(&id, own_sender)],
+                    false => Vec::new(),
+                };
+            }
+        }
+        parsed.action = Action::New;
+        self.add(parsed, own_sender)
+    }
+
+    /// Makes a message known by these ids part of message `id`.
+    fn link(&mut self, id: &str, stanza_id: Option<String>, archive_id: Option<String>, at: i64) {
+        let Some(record) = self.records.get_mut(id) else {
+            return;
+        };
+        for i in [&stanza_id, &archive_id].into_iter().flatten() {
+            self.ids.entry(i.clone()).or_insert_with(|| id.to_owned());
+        }
+        let known = record.links.iter_mut().find(|link| {
+            link.stanza_id.is_some() && link.stanza_id == stanza_id
+                || link.archive_id.is_some() && link.archive_id == archive_id
+        });
+        match known {
+            Some(link) => {
+                link.stanza_id = link.stanza_id.take().or(stanza_id);
+                link.archive_id = link.archive_id.take().or(archive_id);
+            }
+            None => record.links.push(Link {
+                stanza_id,
+                archive_id,
+                at,
+            }),
+        }
     }
 
     /// Applies an action to message `id`. Returns whether it changed.
@@ -376,12 +506,7 @@ impl Conversation {
         let Some(record) = self.records.get_mut(id) else {
             return false;
         };
-        // The same person: by their id in the room where it sets one, as
-        // a nickname may change hands (XEP-0421), else by their address.
-        let by_sender = match (&record.occupant_id, &action.occupant_id) {
-            (Some(theirs), Some(sender)) => theirs == sender,
-            _ => record.message.sender_id == action.sender,
-        };
+        let by_sender = record.sent_by(&action.sender, action.occupant_id.as_deref());
         let retracted = record.message.kind == MessageKind::Redacted;
         match action.action {
             Action::Correction { .. } => {
@@ -446,7 +571,7 @@ impl Conversation {
                 }
                 record.reactions.retain(|(_, keys, _)| !keys.is_empty());
             }
-            Action::New => return false,
+            Action::New | Action::Source { .. } => return false,
         }
         true
     }
@@ -721,6 +846,56 @@ mod tests {
         assert_eq!(t.media(&room(), "m1"), None);
         t.set_media(&room(), "m1", Remote::link("https://example.org/late.jpg"));
         assert_eq!(t.media(&room(), "m1"), None);
+    }
+
+    #[test]
+    fn a_files_address_may_come_in_a_message_of_its_own() {
+        let photo = |id: &str| {
+            let mut p = parsed(id, FRIEND, "Look", 1, Action::New);
+            p.message.attachment = Some(anemo_core::Attachment::default());
+            p.file = Some(Described::default());
+            p
+        };
+        let source = |id: &str, sender: &str, target: &str| {
+            let action = Action::Source {
+                target: target.into(),
+                file: None,
+            };
+            let mut p = parsed(id, sender, "", 2, action);
+            p.message.attachment = Some(anemo_core::Attachment::default());
+            p.media = Some(Remote::link("https://example.org/a.jpg"));
+            p.archive_id = Some(format!("arch-{id}"));
+            p
+        };
+        let mut t = Timelines::default();
+        t.apply(photo("m1"), ME);
+        // From someone else, it is a message of theirs.
+        let mut theirs = source("x", ME, "m1");
+        theirs.message.timestamp_ms = 1;
+        let out = t.apply(theirs, ME);
+        assert_eq!(out[0].id, "x");
+        assert_eq!(t.media(&room(), "m1"), None);
+        let out = t.apply(source("s1", FRIEND, "m1"), ME);
+        assert_eq!((out.len(), out[0].id.as_str()), (1, "m1"));
+        assert!(t.media(&room(), "m1").is_some());
+        assert!(t.apply(source("s1", FRIEND, "m1"), ME).is_empty());
+        // It is read, deleted and answered with the message.
+        assert_eq!(t.latest_archive_id(&room()).as_deref(), Some("arch-s1"));
+        assert_eq!(t.link_references(&room(), "m1", false), ["s1"]);
+        assert_eq!(t.get(&room(), "s1").unwrap().id, "m1");
+
+        // Paging backwards, the address comes first.
+        assert!(t.apply(source("s2", FRIEND, "m2"), ME).is_empty());
+        t.apply(photo("m2"), ME);
+        assert!(t.media(&room(), "m2").is_some());
+
+        // The second file of a message has no other place to show.
+        let mut second = source("s3", FRIEND, "m1");
+        second.action = Action::Source {
+            target: "m1".into(),
+            file: Some("second".into()),
+        };
+        assert_eq!(t.apply(second, ME)[0].id, "s3");
     }
 
     #[test]

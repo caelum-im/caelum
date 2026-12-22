@@ -2,7 +2,10 @@
 //! Sharing, XEP-0447), and with their key in encrypted chats (XEP-0448).
 //!
 //! Anemo sends such an element along with the link that older clients
-//! read, both for the same upload.
+//! read, both for the same upload. A file with a caption goes as the
+//! caption with that element, followed by a message with the link, which
+//! says it belongs to the first ("attaching a source", §3.3): so older
+//! clients show the text and then the file.
 
 use anemo_core::{Attachment, AttachmentKind};
 use anemo_omemo::payload::{FileCipher, FileKey};
@@ -20,6 +23,10 @@ pub const NS_SHARING: &str = "urn:xmpp:sfs:0";
 pub const NS_ENCRYPTED: &str = "urn:xmpp:esfs:0";
 const NS_METADATA: &str = "urn:xmpp:file:metadata:0";
 const NS_URL_DATA: &str = "http://jabber.org/protocol/url-data";
+/// Message Attaching (XEP-0367).
+pub const NS_ATTACHING: &str = "urn:xmpp:message-attaching:1";
+/// Names the file among those of its message, of which there is one.
+const FILE_ID: &str = "file";
 
 const CIPHERS: [(&str, FileCipher); 3] = [
     (
@@ -61,6 +68,43 @@ impl Remote {
     }
 }
 
+/// What a message says of the file it shares, to go by when the file's
+/// address comes in a later message.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Described {
+    /// Names the file among those of the message.
+    id: Option<String>,
+    hash: Option<Hash>,
+    size: Option<u64>,
+}
+
+impl Described {
+    /// Whether an address for the file `id` is for this one.
+    pub fn is(&self, id: Option<&str>) -> bool {
+        id.is_none() || self.id.as_deref() == id
+    }
+
+    /// The file at an address that came later.
+    pub fn at(&self, remote: Remote) -> Remote {
+        Remote {
+            hash: self.hash.clone(),
+            size: self.size,
+            ..remote
+        }
+    }
+}
+
+/// A file a message shares.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Received {
+    /// What else the body says: its caption.
+    pub caption: String,
+    /// Where it is, `None` while the sender has yet to say.
+    pub remote: Option<Remote>,
+    pub attachment: Attachment,
+    pub described: Described,
+}
+
 /// The hash of a file, `None` for algorithms Anemo does not know or trust.
 pub fn hash(data: &[u8], algo: &Algo) -> Option<Hash> {
     if *algo == Algo::Sha_1 {
@@ -91,6 +135,28 @@ impl Share {
     /// The elements that share it: the file, and that the message's body is
     /// only for clients that do not know them.
     pub fn elements(&self) -> [Element; 2] {
+        [self.sharing(None), fallback()]
+    }
+
+    /// The element that shares it in a message whose body is its caption.
+    pub fn captioned(&self) -> Element {
+        self.sharing(Some(FILE_ID))
+    }
+
+    /// The elements of the message with the link of a file that the message
+    /// `target` shared with a caption.
+    pub fn link(&self, target: &str) -> [Element; 3] {
+        let sources = Element::builder("sources", NS_SHARING)
+            .attr(xml_ncname!("id").into(), FILE_ID)
+            .append(self.source())
+            .build();
+        let attach = Element::builder("attach-to", NS_ATTACHING)
+            .attr(xml_ncname!("id").into(), target)
+            .build();
+        [attach, sources, fallback()]
+    }
+
+    fn sharing(&self, id: Option<&str>) -> Element {
         let meta = |name: &str, value: &dyn ToString| text(name, NS_METADATA, value.to_string());
         let mut file = Element::builder("file", NS_METADATA)
             .append(meta("media-type", &self.mime))
@@ -107,10 +173,28 @@ impl Share {
         if let Some(length) = self.duration_ms {
             file = file.append(meta("length", &length));
         }
+        let disposition = match AttachmentKind::from_mime(&self.mime) {
+            AttachmentKind::File => "attachment",
+            _ => "inline",
+        };
+        Element::builder("file-sharing", NS_SHARING)
+            .attr(xml_ncname!("disposition").into(), disposition)
+            .attr(xml_ncname!("id").into(), id)
+            .append(file.build())
+            .append(
+                Element::builder("sources", NS_SHARING)
+                    .append(self.source())
+                    .build(),
+            )
+            .build()
+    }
+
+    /// Where it can be downloaded, and its key if it has one.
+    fn source(&self) -> Element {
         let url = Element::builder("url-data", NS_URL_DATA)
             .attr(xml_ncname!("target").into(), self.url.as_str())
             .build();
-        let source = match &self.key {
+        match &self.key {
             None => url,
             Some(key) => Element::builder("encrypted", NS_ENCRYPTED)
                 .attr(xml_ncname!("cipher").into(), cipher_name(key.cipher))
@@ -118,26 +202,16 @@ impl Share {
                 .append(text("iv", NS_ENCRYPTED, BASE64_STANDARD.encode(&key.iv)))
                 .append(Element::builder("sources", NS_SHARING).append(url).build())
                 .build(),
-        };
-        let disposition = match AttachmentKind::from_mime(&self.mime) {
-            AttachmentKind::File => "attachment",
-            _ => "inline",
-        };
-        let sharing = Element::builder("file-sharing", NS_SHARING)
-            .attr(xml_ncname!("disposition").into(), disposition)
-            .append(file.build())
-            .append(
-                Element::builder("sources", NS_SHARING)
-                    .append(source)
-                    .build(),
-            )
-            .build();
-        let fallback = Element::builder("fallback", NS_FALLBACK)
-            .attr(xml_ncname!("for").into(), NS_SHARING)
-            .append(Element::builder("body", NS_FALLBACK).build())
-            .build();
-        [sharing, fallback]
+        }
     }
+}
+
+/// Says that a message's body only stands in for its file.
+fn fallback() -> Element {
+    Element::builder("fallback", NS_FALLBACK)
+        .attr(xml_ncname!("for").into(), NS_SHARING)
+        .append(Element::builder("body", NS_FALLBACK).build())
+        .build()
 }
 
 fn cipher_name(cipher: FileCipher) -> &'static str {
@@ -147,18 +221,48 @@ fn cipher_name(cipher: FileCipher) -> &'static str {
         .map_or("", |(name, _)| name)
 }
 
-/// Whether an element shares a file, or says that the body stands in for
-/// one. In an encrypted message these hold the file's key.
+/// Whether an element shares a file, says where one is, or that the body
+/// stands in for one. In an encrypted message these hold the file's key.
 pub fn is_sharing(element: &Element) -> bool {
-    element.is("file-sharing", NS_SHARING) || is_fallback(element)
+    element.is("file-sharing", NS_SHARING)
+        || element.is("sources", NS_SHARING)
+        || is_fallback(element)
 }
 
 fn is_fallback(element: &Element) -> bool {
     element.is("fallback", NS_FALLBACK) && element.attr("for") == Some(NS_SHARING)
 }
 
-/// The file a message shares, where it is, and what else its body says.
-pub fn received(payloads: &[Element], body: &str) -> Option<(String, Remote, Attachment)> {
+/// Whether a message shares a file with a description, so that it needs no
+/// body.
+pub fn shares(payloads: &[Element]) -> bool {
+    payloads.iter().any(|p| p.is("file-sharing", NS_SHARING))
+}
+
+/// Where a file is that an earlier message shared: the id of that message,
+/// and of the file in it, if it has one.
+pub fn attached(payloads: &[Element]) -> Option<(String, Option<String>, Remote)> {
+    let target = payloads
+        .iter()
+        .find(|p| p.is("attach-to", NS_ATTACHING))?
+        .attr("id")?;
+    let sources = payloads.iter().find(|p| p.is("sources", NS_SHARING))?;
+    let (url, key) = sources
+        .children()
+        .find_map(|source| usable(source, false))?;
+    let remote = Remote {
+        key,
+        ..Remote::link(url)
+    };
+    Some((
+        target.to_owned(),
+        sources.attr("id").map(str::to_owned),
+        remote,
+    ))
+}
+
+/// The file a message shares; of several, the first.
+pub fn received(payloads: &[Element], body: &str) -> Option<Received> {
     let sharing = payloads.iter().find(|p| p.is("file-sharing", NS_SHARING))?;
     let file = sharing.get_child("file", NS_METADATA)?;
     let meta = |name: &str| {
@@ -172,15 +276,26 @@ pub fn received(payloads: &[Element], body: &str) -> Option<(String, Remote, Att
         .children()
         .filter_map(|c| Hash::try_from(c.clone()).ok())
         .find(|h| self::hash(&[], &h.algo).is_some());
-    let sources = sharing.get_child("sources", NS_SHARING)?;
-    let (url, key) = sources
-        .children()
-        .find_map(|source| usable(source, hash.is_some()))?;
+    let remote = match sharing.get_child("sources", NS_SHARING) {
+        Some(sources) => {
+            let (url, key) = sources
+                .children()
+                .find_map(|source| usable(source, hash.is_some()))?;
+            Some(Remote {
+                url,
+                key,
+                hash: hash.clone(),
+                size,
+            })
+        }
+        None => None,
+    };
+    let url = remote.as_ref().map_or("", |r| &r.url);
 
     let name = meta("name")
         .map(|name| safe_name(&name))
         .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| crate::parse::name_in_url(&url));
+        .unwrap_or_else(|| crate::parse::name_in_url(url));
     let mime = meta("media-type").or_else(|| anemo_core::media::guess_mime(&name));
     let number = |name: &str| meta(name).and_then(|n| n.parse::<u32>().ok());
     let attachment = Attachment {
@@ -196,14 +311,16 @@ pub fn received(payloads: &[Element], body: &str) -> Option<(String, Remote, Att
         duration_ms: meta("length").and_then(|l| l.parse().ok()),
         ..Default::default()
     };
-    let rest = besides(payloads, body, &url);
-    let remote = Remote {
-        url,
-        key,
-        hash,
-        size,
-    };
-    Some((rest, remote, attachment))
+    Some(Received {
+        caption: besides(payloads, body, url),
+        remote,
+        attachment,
+        described: Described {
+            id: sharing.attr("id").map(str::to_owned),
+            hash,
+            size,
+        },
+    })
 }
 
 /// The address and key a source gives, if Anemo can use it and tell that
@@ -300,8 +417,9 @@ mod tests {
     #[test]
     fn a_shared_file_comes_with_what_is_known_about_it() {
         let share = share(None);
-        let (rest, remote, attachment) = received(&share.elements(), &share.url).unwrap();
-        assert_eq!(rest, "");
+        let received = received(&share.elements(), &share.url).unwrap();
+        assert_eq!(received.caption, "");
+        let (remote, attachment) = (received.remote.unwrap(), received.attachment);
         assert_eq!(remote.url, share.url);
         assert_eq!((remote.hash, remote.size), (share.hash, Some(7)));
         assert_eq!(attachment.name, "summit.jpg");
@@ -317,14 +435,48 @@ mod tests {
         let link = format!("aesgcm://up.example.org/a/x.jpg#{}", key.fragment());
         // The body is for older clients, also where nothing says so.
         for payloads in [&elements[..], &elements[..1]] {
-            let (rest, remote, _) = received(payloads, &link).unwrap();
-            assert_eq!(rest, "");
-            assert_eq!(remote.key.as_ref(), Some(&key));
+            let received = received(payloads, &link).unwrap();
+            assert_eq!(received.caption, "");
+            assert_eq!(received.remote.unwrap().key.as_ref(), Some(&key));
         }
     }
 
+    #[test]
+    fn a_captioned_files_link_names_the_file() {
+        let (_, key) = anemo_omemo::payload::seal_file(b"picture");
+        let share = share(Some(key.clone()));
+        let file = received(&[share.captioned()], "Look").unwrap();
+        assert_eq!(file.caption, "Look");
+        assert!(file.remote.is_some());
+
+        let link = share.link("m1");
+        // Nothing with the key stays outside the encryption.
+        let outside: Vec<&Element> = link.iter().filter(|e| !is_sharing(e)).collect();
+        assert_eq!(outside.len(), 1);
+        assert_eq!(outside[0].children().count(), 0);
+        let (target, id, remote) = attached(&link).unwrap();
+        assert_eq!(target, "m1");
+        assert!(file.described.is(id.as_deref()));
+        assert!(!file.described.is(Some("another")));
+        assert_eq!(file.described.at(remote), file.remote.unwrap());
+        assert!(attached(&share.elements()).is_none());
+    }
+
+    #[test]
+    fn a_file_may_be_announced_before_its_address() {
+        let announced: Element = format!(
+            "<file-sharing xmlns='{NS_SHARING}' id='a'><file xmlns='{NS_METADATA}'>\
+             <name>x.ogg</name></file></file-sharing>"
+        )
+        .parse()
+        .unwrap();
+        let file = received(&[announced], "").unwrap();
+        assert_eq!(file.remote, None);
+        assert_eq!(file.attachment.name, "x.ogg");
+    }
+
     /// A share with these sources, and with the hash of its file or not.
-    fn from(sources: &str, hashed: bool, body: &str) -> Option<(String, Remote, Attachment)> {
+    fn from(sources: &str, hashed: bool, body: &str) -> Option<Received> {
         let hash = match hashed {
             true => String::from(&Element::from(hash(b"x", &Algo::Sha_256).unwrap())),
             false => "<hash xmlns='urn:xmpp:hashes:2' algo='sha-1'>AAAA</hash>".to_owned(),
@@ -344,8 +496,9 @@ mod tests {
         assert!(from(&http, false, "").is_none());
         assert!(from(&http, true, "").is_some());
         let both = format!("{}{http}{}", url("ftp://x"), url("https://example.org/y"));
-        let (_, remote, attachment) = from(&both, false, "").unwrap();
-        assert_eq!(remote.url, "https://example.org/y");
+        let received = from(&both, false, "").unwrap();
+        assert_eq!(received.remote.unwrap().url, "https://example.org/y");
+        let attachment = received.attachment;
         assert_eq!(attachment.name, ".._.._etc_x.ogg");
         assert_eq!(attachment.kind, AttachmentKind::Audio);
         assert_eq!(attachment.duration_ms, Some(1500));
@@ -366,7 +519,7 @@ mod tests {
     #[test]
     fn other_text_stays_with_the_file() {
         let source = format!("<url-data xmlns='{NS_URL_DATA}' target='https://example.org/x'/>");
-        let rest = |body: &str| from(&source, false, body).unwrap().0;
+        let rest = |body: &str| from(&source, false, body).unwrap().caption;
         assert_eq!(rest("Look at this"), "Look at this");
         assert_eq!(rest("https://example.org/x"), "");
     }

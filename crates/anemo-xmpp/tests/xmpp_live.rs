@@ -25,7 +25,7 @@
 //! slixmpp-omemo test also needs `ANEMO_OMEMO_PYTHON`, a Python with
 //! `slixmpp-omemo` 2 installed.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -885,6 +885,122 @@ async fn forwarding_messages() {
     assert_eq!(*bytes, contents);
 
     for session in [alice, bob, carol] {
+        session.shutdown().await;
+    }
+}
+
+/// The attachments and texts of a conversation, by message, until one says
+/// `last`.
+async fn shown_until(who: &Anemo, peer: &str, last: &str) -> BTreeMap<String, Message> {
+    let mut shown = BTreeMap::new();
+    who.expect(last, |e| {
+        if let BackendEvent::Timeline(TimelineEvent::MessagesUpserted {
+            conversation,
+            messages,
+        }) = e
+            && conversation.0 == peer
+        {
+            for m in messages {
+                shown.insert(m.id.clone(), m.clone());
+            }
+        }
+        shown.values().any(|m| m.body == last).then_some(())
+    })
+    .await;
+    shown.retain(|_, m| m.body != last);
+    shown
+}
+
+/// A file with a caption is one message here, encrypted or not, though the
+/// link for other clients follows in one of its own.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a test XMPP server; see the module docs"]
+async fn captioned_files_are_one_message() {
+    let server = server();
+    let alice_jid = server.register("alice").await;
+    let bob_jid = server.register("bob").await;
+    server.befriend(&alice_jid, &bob_jid).await;
+    let alice = Anemo::sign_in(&server, &alice_jid);
+    let mut bob = Anemo::sign_in(&server, &bob_jid);
+    alice.online().await;
+    bob.online().await;
+    alice.open(&bob_jid);
+    bob.open(&alice_jid);
+    bob.say(&alice_jid, "What is the plan?");
+    let question = alice
+        .message("Bob's question", &bob_jid, |m| !m.own && !m.body.is_empty())
+        .await;
+    let path = alice.dir.path().join("plan.txt");
+    let contents = b"row 1: beans\n".repeat(50);
+    std::fs::write(&path, &contents).unwrap();
+
+    for encrypted in [true, false] {
+        alice.send(EncryptionCommand::SetEncryption {
+            conversation: conversation(&bob_jid),
+            enabled: encrypted,
+        });
+        alice.send(MessageCommand::SendFile {
+            conversation: conversation(&bob_jid),
+            path: path.clone(),
+            caption: "Beans first".into(),
+            reply_to: Some(question.id.clone()),
+            mentions: Vec::new(),
+            thread: None,
+        });
+        let sent = alice
+            .message("the file sent", &bob_jid, |m| {
+                m.own && m.attachment.is_some() && m.state == MessageState::Sent
+            })
+            .await;
+        assert_eq!(sent.body, "Beans first");
+        // Uploads take their time, so the text comes after.
+        let done = format!("done {encrypted}");
+        alice.say(&bob_jid, &done);
+
+        let shown = shown_until(&bob, &alice_jid, &done).await;
+        let files: Vec<&Message> = shown.values().filter(|m| !m.own).collect();
+        let [file] = files[..] else {
+            panic!("{files:?}");
+        };
+        assert_eq!(file.body, "Beans first");
+        assert_eq!(file.encrypted, encrypted);
+        assert_eq!(file.attachment.as_ref().unwrap().name, "plan.txt");
+        assert_eq!(file.reply_to.as_ref().unwrap().body, "What is the plan?");
+        let id = file.id.clone();
+        bob.send(MediaCommand::FetchMedia {
+            conversation: conversation(&alice_jid),
+            message_id: id.clone(),
+            thumbnail: false,
+        });
+        let bytes = bob
+            .expect("the file's contents", |e| match e {
+                BackendEvent::Media(MediaEvent::Media {
+                    message_id, result, ..
+                }) if *message_id == id => Some(result.clone()),
+                _ => None,
+            })
+            .await
+            .expect("download");
+        assert_eq!(*bytes, contents);
+
+        // It is one message in the archive too.
+        bob = bob.restart().await;
+        bob.open(&alice_jid);
+        let shown = shown_until(&bob, &alice_jid, &done).await;
+        let files = shown.values().filter(|m| m.attachment.is_some());
+        assert_eq!(files.count(), 1, "{shown:?}");
+
+        // Deleted, the link for other clients goes with it.
+        alice.send(MessageCommand::DeleteMessage {
+            conversation: conversation(&bob_jid),
+            message_id: sent.id.clone(),
+        });
+        bob.message("the file deleted", &alice_jid, |m| {
+            m.kind == MessageKind::Redacted && m.attachment.is_none()
+        })
+        .await;
+    }
+    for session in [alice, bob] {
         session.shutdown().await;
     }
 }
@@ -2969,6 +3085,38 @@ async fn moderating_messages() {
             assert_eq!(removed.id, spam.id);
         }
     }
+
+    // A file with a caption goes with the link that followed it.
+    let path = bob.dir.path().join("watches.txt");
+    std::fs::write(&path, "tick").unwrap();
+    bob.send(MessageCommand::SendFile {
+        conversation: conversation(&room),
+        path,
+        caption: "Our watches".into(),
+        reply_to: None,
+        mentions: Vec::new(),
+        thread: None,
+    });
+    let advert = bob
+        .message("Bob's file", &room, |m| {
+            m.attachment.is_some() && m.state == MessageState::Sent
+        })
+        .await;
+    assert_eq!(advert.body, "Our watches");
+    bob.say(&room, "That is all");
+    let shown = shown_until(&alice, &room, "That is all").await;
+    let files: Vec<&Message> = shown.values().filter(|m| m.attachment.is_some()).collect();
+    let [file] = files[..] else {
+        panic!("{files:?}");
+    };
+    alice.send(MessageCommand::DeleteMessage {
+        conversation: conversation(&room),
+        message_id: file.id.clone(),
+    });
+    bob.message("the file removed", &room, |m| {
+        m.id == advert.id && m.kind == MessageKind::Redacted
+    })
+    .await;
     // The room's archive has it removed too.
     let laptop = Anemo::sign_in(&server, &alice_jid);
     laptop.online().await;
@@ -2989,7 +3137,9 @@ async fn moderating_messages() {
                 messages,
             }) if conversation.0 == room => {
                 assert!(
-                    !messages.iter().any(|m| m.body.contains("watches")),
+                    !messages
+                        .iter()
+                        .any(|m| m.body.contains("watches") || m.attachment.is_some()),
                     "{messages:?}"
                 );
                 welcomed |= messages.iter().any(|m| m.body == "Welcome");

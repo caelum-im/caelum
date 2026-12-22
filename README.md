@@ -172,7 +172,9 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     retractions (XEP-0424), from a message's actions.
   - Shared images in the timeline, and sending files through HTTP File
     Upload (XEP-0363), with their name, size and hash (XEP-0447), which
-    received files are checked against.
+    received files are checked against. What you type goes with the file
+    as its caption; clients without XEP-0447 show it as a message before
+    the file.
   - OMEMO end-to-end encryption in one-to-one chats and private group
     chats (members-only rooms that show members' addresses): OMEMO 2
     with devices that speak it, and legacy OMEMO, as Conversations, Dino,
@@ -664,8 +666,7 @@ that expects a refusal there.
   about three months, less in very busy rooms, and further only in what
   this device has loaded.
 - **XMPP:** public rooms cannot be encrypted, as OMEMO needs to know every
-  member. Files have no captions: text typed with one follows as a message
-  of its own. The notification settings of one-to-one chats are not shared
+  member. The notification settings of one-to-one chats are not shared
   with your other clients. Searching public rooms reads the
   service's list a page at a time, as XMPP has no search for them, so
   on a service with thousands of rooms a search may stop short.
