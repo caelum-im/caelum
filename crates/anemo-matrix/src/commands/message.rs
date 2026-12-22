@@ -6,11 +6,13 @@ use anemo_core::{AttachmentKind, ConversationId, LocalFile, Member, MessageComma
 use anyhow::{Result, anyhow};
 use matrix_sdk::attachment::{AttachmentInfo, BaseAudioInfo, BaseFileInfo, BaseImageInfo};
 use matrix_sdk::room::edit::EditedContent;
-use matrix_sdk::ruma::UInt;
 use matrix_sdk::ruma::events::poll::unstable_end::UnstablePollEndEventContent;
 use matrix_sdk::ruma::events::poll::unstable_response::UnstablePollResponseEventContent;
-use matrix_sdk::ruma::events::room::message::RoomMessageEventContentWithoutRelation;
-use matrix_sdk_ui::timeline::AttachmentConfig;
+use matrix_sdk::ruma::events::room::message::{
+    MessageType, RoomMessageEventContentWithoutRelation,
+};
+use matrix_sdk::ruma::{OwnedEventId, UInt};
+use matrix_sdk_ui::timeline::{AttachmentConfig, Timeline};
 
 use crate::error::SdkResult as _;
 use crate::{Session, find_event, mention, packs, send_attachment};
@@ -42,8 +44,15 @@ impl Session {
             MessageCommand::SendFile {
                 conversation,
                 path,
+                caption,
+                reply_to,
+                mentions,
                 thread,
-            } => self.send_file(conversation, path, thread).await?,
+            } => {
+                let text = (caption, mentions);
+                self.send_file(conversation, path, text, reply_to, thread)
+                    .await?
+            }
             MessageCommand::SendVoice {
                 conversation,
                 path,
@@ -144,27 +153,46 @@ impl Session {
                     .into_anyhow()?;
             }
             Some(id) => {
-                let original = find_event(&timeline, &id).await?;
-                let event_id = original.event_id().ok_or_else(|| {
-                    anyhow!("that message is still sending; reply once it is sent")
-                })?;
-                timeline
-                    .send_reply(content, event_id.to_owned())
-                    .await
-                    .into_anyhow()?;
+                let original = replied_to(&timeline, &id).await?;
+                timeline.send_reply(content, original).await.into_anyhow()?;
             }
         }
         Ok(())
     }
 
+    /// Sends a file with its caption, which may be empty, and the members
+    /// that mentions.
     async fn send_file(
         &mut self,
         conversation: ConversationId,
         path: std::path::PathBuf,
+        (caption, mentions): (String, Vec<Member>),
+        reply_to: Option<String>,
         thread: Option<String>,
     ) -> Result<()> {
         let timeline = self.send_timeline(&conversation, thread).await?;
         let file = LocalFile::read(&path)?;
+        let in_reply_to = match reply_to {
+            Some(id) => Some(replied_to(&timeline, &id).await?),
+            None => None,
+        };
+        let (caption, mentions) = if caption.is_empty() {
+            (None, None)
+        } else {
+            let emoticons = Box::pin(packs::emoticons_for(
+                timeline.room(),
+                &self.spaces,
+                &caption,
+            ))
+            .await;
+            let (text, mentions) = mention::caption(caption, &mentions);
+            let mut message = MessageType::Text(text);
+            packs::add_emoticons(&mut message, &emoticons);
+            match message {
+                MessageType::Text(text) => (Some(text), Some(mentions)),
+                _ => (None, None),
+            }
+        };
         let mime: mime::Mime = file.mime.parse().unwrap_or(mime::APPLICATION_OCTET_STREAM);
         let size = UInt::try_from(file.size).ok();
         let image = file.kind == AttachmentKind::Image;
@@ -178,6 +206,9 @@ impl Session {
                 }),
                 _ => AttachmentInfo::File(BaseFileInfo { size }),
             }),
+            caption,
+            mentions,
+            in_reply_to,
             ..Default::default()
         };
         send_attachment(
@@ -227,4 +258,13 @@ impl Session {
         );
         Ok(())
     }
+}
+
+/// The event of the message `id` that something sent replies to.
+async fn replied_to(timeline: &Timeline, id: &str) -> Result<OwnedEventId> {
+    find_event(timeline, id)
+        .await?
+        .event_id()
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| anyhow!("that message is still sending; reply once it is sent"))
 }

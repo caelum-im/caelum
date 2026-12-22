@@ -73,7 +73,8 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     members; their clients notify them (`m.mentions`). `@room` mentions
     everyone, where your power level allows.
   - Images in the timeline, and sending files and images (encrypted in
-    encrypted rooms), large pictures with a thumbnail.
+    encrypted rooms), large pictures with a thumbnail. What you type goes
+    with the file as its caption.
   - Reactions (MSC2677), replies, and editing and deleting your own
     messages: tap or click a message for its actions.
   - Spaces: the rail at the window's edge holds Home and your spaces.
@@ -652,7 +653,8 @@ that expects a refusal there.
   device has received or loaded by scrolling back, not older history on
   the server.
 - **XMPP:** public rooms cannot be encrypted, as OMEMO needs to know every
-  member. The notification settings of one-to-one chats are not shared
+  member. Files have no captions: text typed with one follows as a message
+  of its own. The notification settings of one-to-one chats are not shared
   with your other clients. Searching public rooms reads the
   service's list a page at a time, as XMPP has no search for them, so
   on a service with thousands of rooms a search may stop short.

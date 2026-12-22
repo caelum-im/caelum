@@ -833,6 +833,9 @@ async fn forwarding_messages() {
     bob.send(MessageCommand::SendFile {
         conversation: conversation(&alice_jid),
         path: file,
+        caption: String::new(),
+        reply_to: None,
+        mentions: Vec::new(),
         thread: None,
     });
     let shared = alice
@@ -1093,6 +1096,9 @@ async fn omemo_between_anemo_users() {
     alice.send(MessageCommand::SendFile {
         conversation: conversation(&bob_jid),
         path: file,
+        caption: String::new(),
+        reply_to: None,
+        mentions: Vec::new(),
         thread: None,
     });
     let shared = bob
@@ -1366,6 +1372,9 @@ async fn omemo_with_python(legacy_only: bool) {
     me.send(MessageCommand::SendFile {
         conversation: conversation(&bot_jid),
         path: file,
+        caption: String::new(),
+        reply_to: None,
+        mentions: Vec::new(),
         thread: None,
     });
     bot.expect("SENT aesgcm://").await;

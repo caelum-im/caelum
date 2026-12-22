@@ -60,6 +60,7 @@ impl Protocol {
                 browser_sign_in: true,
                 registration_tokens: true,
                 bare_user_names: true,
+                captions: true,
             },
             Protocol::Xmpp => Capabilities {
                 user_directory: false,
@@ -83,6 +84,7 @@ impl Protocol {
                 browser_sign_in: false,
                 registration_tokens: false,
                 bare_user_names: false,
+                captions: false,
             },
         }
     }
@@ -135,6 +137,8 @@ pub struct Capabilities {
     pub registration_tokens: bool,
     /// A user name without its server can sign in, given the server.
     pub bare_user_names: bool,
+    /// A file can be sent with text of its own.
+    pub captions: bool,
 }
 
 impl Capabilities {
@@ -161,6 +165,7 @@ impl Capabilities {
         browser_sign_in: false,
         registration_tokens: false,
         bare_user_names: false,
+        captions: false,
     };
 }
 
@@ -894,6 +899,13 @@ impl AttachmentKind {
             Some("audio") => AttachmentKind::Audio,
             _ => AttachmentKind::File,
         }
+    }
+
+    /// The kind of a file, going by its name.
+    pub fn of_path(path: &std::path::Path) -> Self {
+        mime_guess::from_path(path)
+            .first_raw()
+            .map_or(AttachmentKind::File, Self::from_mime)
     }
 
     pub fn label(self) -> &'static str {

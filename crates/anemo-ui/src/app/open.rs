@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::ops::Range;
+use std::path::PathBuf;
 
 use anemo_core::{Member, ReplyPreview};
 use gpui::{Bounds, Pixels, Task};
@@ -37,6 +38,8 @@ pub(super) struct OpenConversation {
 
     /// The message the composer replies to.
     pub replying_to: Option<(String, ReplyPreview)>,
+    /// Files to send with what the composer holds.
+    pub attached: Vec<PathBuf>,
     /// The own message whose text the composer is editing.
     pub editing: Option<String>,
     /// The "@name" being typed in the composer of a group chat: its byte

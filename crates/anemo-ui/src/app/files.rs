@@ -2,18 +2,18 @@
 
 use std::path::PathBuf;
 
-use anemo_core::{AttachmentKind, Message};
+use anemo_core::{AttachmentKind, Member, Message};
 use gpui::{Context, Window};
 
 use super::AnemoApp;
 
 impl AnemoApp {
-    /// Lets the user pick a file and sends it to the open conversation.
+    /// Lets the user pick a file to send to the open conversation.
     pub(super) fn attach(&mut self, cx: &mut Context<Self>) {
         let Some(target) = self.chat.read(cx).draft_key() else {
             return;
         };
-        let picked = crate::pick_file(&self.hooks, "Send", cx);
+        let picked = crate::pick_file(&self.hooks, "Attach", cx);
         cx.spawn(async move |this, cx| {
             let path = match picked.await {
                 Ok(Some(path)) => path,
@@ -31,31 +31,66 @@ impl AnemoApp {
             let _ = this.update(cx, |this, cx| {
                 if this.chat.read(cx).draft_key().as_ref() != Some(&target) {
                     this.chat.update(cx, |chat, cx| {
-                        chat.set_notice("Chat changed. File not sent.".into(), cx)
+                        chat.set_notice("Chat changed. File not attached.".into(), cx)
                     });
                     return;
                 }
-                this.chat.update(cx, |chat, _| chat.send_file(path));
-                this.messages.jump_to_end();
+                this.attach_paths(&[path], cx);
             });
         })
         .detach();
     }
 
-    /// Sends files dropped on the conversation, or pasted into the composer.
-    pub(super) fn send_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
-        if paths.is_empty() || self.chat.read(cx).draft_key().is_none() {
+    /// Puts files picked, dropped on the conversation or pasted into the
+    /// composer over its text, to go when that is sent.
+    pub(super) fn attach_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        if self.chat.read(cx).draft_key().is_none() || self.open.editing.is_some() {
             return;
         }
         for path in paths.iter().filter(|p| anemo_core::fs::is_file(p)) {
-            let path = path.clone();
-            self.chat.update(cx, |chat, _| chat.send_file(path));
+            if !self.open.attached.contains(path) {
+                self.open.attached.push(path.clone());
+            }
         }
-        self.messages.jump_to_end();
         cx.notify();
     }
 
-    /// Sends what Paste would put in the composer when it is a file or a
+    /// Sends the attached files. The last one takes `text` as its caption
+    /// where the protocol has them; elsewhere it follows on its own.
+    pub(super) fn send_attached(
+        &mut self,
+        text: String,
+        mentions: Vec<Member>,
+        cx: &mut Context<Self>,
+    ) {
+        let captions = self
+            .chat
+            .read(cx)
+            .active()
+            .is_some_and(|a| a.protocol.capabilities().captions);
+        let mut files = std::mem::take(&mut self.open.attached);
+        let last = match captions {
+            true => files.pop(),
+            false => None,
+        };
+        // Without captions, what is replied to waits for some text.
+        let reply_to = match captions || !text.is_empty() {
+            true => self.open.replying_to.take().map(|(id, _)| id),
+            false => None,
+        };
+        self.chat.update(cx, |chat, _| {
+            for path in files {
+                chat.send_file(path, String::new(), None, Vec::new());
+            }
+            match last {
+                Some(path) => chat.send_file(path, text, reply_to, mentions),
+                None if text.is_empty() => {}
+                None => chat.send_text(text, reply_to, mentions),
+            }
+        });
+    }
+
+    /// Attaches what Paste would put in the composer when it is a file or a
     /// picture rather than text. Returns whether it did.
     pub(super) fn paste_attachment(&mut self, cx: &mut Context<Self>) -> bool {
         if self.open.editing.is_some() {
@@ -94,7 +129,7 @@ impl AnemoApp {
         if paths.is_empty() {
             return false;
         }
-        self.send_paths(&paths, cx);
+        self.attach_paths(&paths, cx);
         true
     }
 

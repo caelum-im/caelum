@@ -442,6 +442,10 @@ pub fn rich(msgtype: &MessageType) -> Option<Rich> {
         MessageType::Text(text) => text.formatted.as_ref(),
         MessageType::Notice(notice) => notice.formatted.as_ref(),
         MessageType::Emote(emote) => emote.formatted.as_ref(),
+        MessageType::Image(image) => image.formatted_caption(),
+        MessageType::Video(video) => video.formatted_caption(),
+        MessageType::Audio(audio) => audio.formatted_caption(),
+        MessageType::File(file) => file.formatted_caption(),
         _ => None,
     }?;
     (formatted.format == MessageFormat::Html)

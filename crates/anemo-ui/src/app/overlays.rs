@@ -939,6 +939,7 @@ impl AnemoApp {
                 && !self.media.recording()
                 && self.open.editing.is_none()
                 && self.open.replying_to.is_none()
+                && self.open.attached.is_empty()
         };
         if narrow || !bare_chat {
             self.system_back(window, cx);

@@ -434,11 +434,11 @@ impl AnemoApp {
             .min_w_0()
             .h_full()
             .bg(palette.background)
-            // Files dragged here from the desktop are sent when dropped.
+            // Files dragged here from the desktop are attached when dropped.
             .when(!pending, |d| {
                 d.drag_over::<gpui::ExternalPaths>(move |style, _, _, _| style.bg(drop_wash))
                     .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| {
-                        this.send_paths(paths.paths(), cx)
+                        this.attach_paths(paths.paths(), cx)
                     }))
             })
             .child(self.render_header(conversation, details, palette, narrow, window, cx))

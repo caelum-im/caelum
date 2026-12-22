@@ -22,7 +22,7 @@ use crate::mention;
 impl AnemoApp {
     pub(super) fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let body = self.composer.read(cx).value().trim().to_string();
-        if body.is_empty() {
+        if body.is_empty() && (self.open.attached.is_empty() || self.open.editing.is_some()) {
             return;
         }
         if let Some(id) = self.open.editing.take() {
@@ -42,11 +42,15 @@ impl AnemoApp {
             cx.notify();
             return;
         }
-        let reply_to = self.open.replying_to.take().map(|(id, _)| id);
         let mentions = mention::still_mentioned(&body, &std::mem::take(&mut self.open.mentions));
         self.open.mention_at = None;
-        self.chat
-            .update(cx, |chat, _| chat.send_text(body, reply_to, mentions));
+        if self.open.attached.is_empty() {
+            let reply_to = self.open.replying_to.take().map(|(id, _)| id);
+            self.chat
+                .update(cx, |chat, _| chat.send_text(body, reply_to, mentions));
+        } else {
+            self.send_attached(body, mentions, cx);
+        }
         self.composer
             .update(cx, |s, cx| s.set_value("", window, cx));
         if let Some(key) = self.composer_target.clone() {
@@ -97,6 +101,7 @@ impl AnemoApp {
         self.cancel_recording(cx);
         self.save_draft(cx);
         self.open.editing = None;
+        self.open.attached.clear();
         self.editing_draft = None;
         self.open.mention_at = None;
         self.open.mentions.clear();
@@ -311,6 +316,7 @@ impl AnemoApp {
                     .overflow_hidden()
                     .children(self.render_reply_strip(palette, cx))
                     .children(self.render_edit_strip(palette, cx))
+                    .children(self.render_attached(palette, cx))
                     .child(input_row),
             )
     }
@@ -333,7 +339,7 @@ impl AnemoApp {
                 Icon::CirclePlus,
                 20.,
                 palette.muted_foreground,
-                "Send a file",
+                "Attach a file",
                 palette,
                 cx.listener(|this, _, _, cx| this.attach(cx)),
             ))
@@ -346,7 +352,7 @@ impl AnemoApp {
                     // of text centers on their icons.
                     .min_h(target_size(32.))
                     .items_center()
-                    // A file or picture on the clipboard is sent
+                    // A file or picture on the clipboard is attached
                     // rather than pasted as text.
                     .capture_action(cx.listener(|this, _: &gpui_base::input::Paste, _, cx| {
                         if this.paste_attachment(cx) {
@@ -389,7 +395,8 @@ impl AnemoApp {
     /// The button at the end of the composer. With nothing typed, it records
     /// a voice message instead.
     fn render_send(&self, palette: &Palette, cx: &Context<Self>) -> HoverFade<gpui_base::Button> {
-        let written = !self.composer.read(cx).value().trim().is_empty();
+        let written = !self.composer.read(cx).value().trim().is_empty()
+            || (!self.open.attached.is_empty() && self.open.editing.is_none());
         let voice = self.hooks.audio.is_some() && self.open.editing.is_none() && !written;
         if voice {
             icon_button_in(
@@ -496,7 +503,7 @@ impl AnemoApp {
         self.open.replying_to.as_ref().map(|(_, preview)| {
             composer_strip(
                 Icon::Reply,
-                format!("Replying to {}", preview.sender_name),
+                Some(format!("Replying to {}", preview.sender_name)),
                 Some(
                     selectable_in_order("reply-preview", preview.body.clone(), BELOW_TIMELINE)
                         .min_w_0()
@@ -521,11 +528,69 @@ impl AnemoApp {
         })
     }
 
+    /// The files that go with the message, each with a way to leave it out.
+    fn render_attached(
+        &self,
+        palette: &Palette,
+        cx: &Context<Self>,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
+        if self.open.attached.is_empty() || self.open.editing.is_some() {
+            return None;
+        }
+        let files = self.open.attached.iter().enumerate().map(|(ix, path)| {
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let kind = match anemo_core::AttachmentKind::of_path(path) {
+                anemo_core::AttachmentKind::Image => Icon::Image,
+                _ => Icon::File,
+            };
+            composer_strip(
+                kind,
+                None,
+                Some(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(palette.foreground)
+                        .child(name)
+                        .into_any_element(),
+                ),
+                icon_button_in(
+                    ("detach", ix),
+                    Icon::X,
+                    16.,
+                    palette.muted_foreground,
+                    "Remove file",
+                    palette,
+                    cx.listener(move |this, _, _, cx| {
+                        if ix < this.open.attached.len() {
+                            this.open.attached.remove(ix);
+                        }
+                        cx.notify();
+                    }),
+                ),
+                palette,
+            )
+        });
+        Some(
+            div()
+                .id("attached")
+                .flex()
+                .flex_col()
+                .flex_none()
+                .max_h(px(160.))
+                .overflow_y_scroll()
+                .children(files),
+        )
+    }
+
     fn render_edit_strip(&self, palette: &Palette, cx: &Context<Self>) -> Option<gpui::Div> {
         self.open.editing.as_ref().map(|_| {
             composer_strip(
                 Icon::Pencil,
-                "Editing your message".to_owned(),
+                Some("Editing your message".to_owned()),
                 None,
                 icon_button_in(
                     "cancel-edit",
@@ -545,7 +610,7 @@ impl AnemoApp {
 /// A line over the composer's text, about what the message being written is.
 fn composer_strip(
     glyph: Icon,
-    label: String,
+    label: Option<String>,
     detail: Option<AnyElement>,
     close: HoverFade<gpui_base::Button>,
     palette: &Palette,
@@ -576,12 +641,12 @@ fn composer_strip(
                 .flex_1()
                 .min_w_0()
                 .t_small()
-                .child(
+                .children(label.map(|label| {
                     div()
                         .flex_none()
                         .text_color(palette.muted_foreground)
-                        .child(label),
-                )
+                        .child(label)
+                }))
                 .children(detail),
         )
         .child(close)

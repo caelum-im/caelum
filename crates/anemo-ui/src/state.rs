@@ -1351,11 +1351,21 @@ impl ChatState {
         }
     }
 
-    pub fn send_file(&mut self, path: PathBuf) {
+    /// Sends a file. Its caption may be empty; `mentions` are those in it.
+    pub fn send_file(
+        &mut self,
+        path: PathBuf,
+        caption: String,
+        reply_to: Option<String>,
+        mentions: Vec<Member>,
+    ) {
         let thread = self.thread_root();
         self.send_to_open(|conversation| MessageCommand::SendFile {
             conversation,
             path,
+            caption,
+            reply_to,
+            mentions,
             thread,
         });
     }

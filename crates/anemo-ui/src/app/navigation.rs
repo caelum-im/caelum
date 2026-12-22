@@ -163,6 +163,8 @@ impl AnemoApp {
                     self.cancel_recording(cx);
                 } else if self.open.editing.is_some() {
                     self.cancel_editing(window, cx);
+                } else if !self.open.attached.is_empty() {
+                    self.open.attached.clear();
                 } else if self.open.replying_to.is_some() {
                     self.open.replying_to = None;
                 } else {

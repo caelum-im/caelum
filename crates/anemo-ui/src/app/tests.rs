@@ -1150,6 +1150,94 @@ fn reselecting_active_account_preserves_conversation(cx: &mut TestAppContext) {
     );
 }
 
+/// The messages the app asked to send, in order.
+fn sent(rx: &async_channel::Receiver<BackendCommand>) -> Vec<MessageCommand> {
+    std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|command| match command {
+            BackendCommand::Message(command) => Some(command),
+            _ => None,
+        })
+        .collect()
+}
+
+#[gpui::test]
+fn an_attached_file_goes_with_the_text_as_its_caption(cx: &mut TestAppContext) {
+    let (mut cx, app, _chat, rx, dir, _id) = chat_fixture(cx);
+    let paths = ["one.txt", "two.txt"].map(|name| dir.path().join(name));
+    for path in &paths {
+        std::fs::write(path, "x").unwrap();
+    }
+    app.update_in(&mut cx, |app, window, cx| {
+        app.attach_paths(&paths, cx);
+        app.set_composer("both".into(), window, cx);
+    });
+    assert!(sent(&rx).is_empty(), "nothing goes before it is sent");
+    app.update_in(&mut cx, |app, window, cx| app.send(window, cx));
+    let captions: Vec<(PathBuf, String)> = sent(&rx)
+        .into_iter()
+        .map(|command| match command {
+            MessageCommand::SendFile { path, caption, .. } => (path, caption),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    let [one, two] = paths;
+    assert_eq!(captions, [(one, String::new()), (two, "both".into())]);
+    app.read_with(&cx, |app, cx| {
+        assert!(app.open.attached.is_empty() && app.written(cx).is_empty());
+    });
+}
+
+#[gpui::test]
+fn without_captions_the_text_follows_the_file(cx: &mut TestAppContext) {
+    let (mut cx, app, chat, _rx, dir, _id) = chat_fixture(cx);
+    let friend = Conversation::new("ana@example.org", "Ana", ConversationKind::Direct);
+    let to = friend.id.clone();
+    let (id, rx) = chat.update(&mut cx, |chat, cx| {
+        chat.add_offline_account(
+            Protocol::Xmpp,
+            "me@example.org",
+            vec![BackendEvent::Room(RoomEvent::ConversationUpserted(friend))],
+            cx,
+        )
+    });
+    chat.update(&mut cx, |chat, cx| {
+        chat.notification_opened(id, to, None, cx)
+    });
+    cx.run_until_parked();
+    let path = dir.path().join("one.txt");
+    std::fs::write(&path, "x").unwrap();
+    app.update_in(&mut cx, |app, window, cx| {
+        app.attach_paths(&[path], cx);
+        app.set_composer("look".into(), window, cx);
+        app.send(window, cx);
+    });
+    let sent = sent(&rx);
+    assert!(
+        matches!(
+            &sent[..],
+            [
+                MessageCommand::SendFile { caption, .. },
+                MessageCommand::SendText { body, .. },
+            ] if caption.is_empty() && body == "look"
+        ),
+        "{sent:?}"
+    );
+}
+
+#[gpui::test]
+fn attached_files_stay_out_of_other_conversations(cx: &mut TestAppContext) {
+    let (mut cx, app, chat, _rx, dir, id) = chat_fixture(cx);
+    let path = dir.path().join("one.txt");
+    std::fs::write(&path, "x").unwrap();
+    cx.run_until_parked();
+    app.update(&mut cx, |app, cx| app.attach_paths(&[path], cx));
+    chat.update(&mut cx, |chat, cx| {
+        chat.notification_opened(id, ConversationId("!b:example.org".into()), None, cx)
+    });
+    cx.run_until_parked();
+    assert!(app.read_with(&cx, |app, _| app.open.attached.is_empty()));
+}
+
 /// The commands about rooms the app sent, in order.
 fn room_commands(rx: &async_channel::Receiver<BackendCommand>) -> Vec<RoomCommand> {
     std::iter::from_fn(|| rx.try_recv().ok())

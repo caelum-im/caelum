@@ -1546,6 +1546,9 @@ async fn send_and_fetch_files() {
         anemo.handle.send(MessageCommand::SendFile {
             conversation: room_id.clone(),
             path: path.clone(),
+            caption: String::new(),
+            reply_to: None,
+            mentions: Vec::new(),
             thread: None,
         });
     }
@@ -1563,6 +1566,33 @@ async fn send_and_fetch_files() {
     assert_eq!(attachment.kind, AttachmentKind::Image);
     assert_eq!(attachment.dimensions, Some((1, 1)));
     assert_eq!(file.attachment.as_ref().unwrap().kind, AttachmentKind::File);
+    assert_eq!(file.body, "");
+
+    // A caption is formatted like a message, and a file can be a reply.
+    let captioned = dir.path().join("captioned.txt");
+    std::fs::write(&captioned, "more").unwrap();
+    anemo.handle.send(MessageCommand::SendFile {
+        conversation: room_id.clone(),
+        path: captioned,
+        caption: "the *whole* list".into(),
+        reply_to: Some(file.id.clone()),
+        mentions: Vec::new(),
+        thread: None,
+    });
+    let captioned = expect_timeline(&anemo, "the file with a caption", &room_id, |messages| {
+        messages
+            .iter()
+            .find(|m| {
+                m.state == MessageState::Sent
+                    && m.attachment
+                        .as_ref()
+                        .is_some_and(|a| a.name == "captioned.txt")
+            })
+            .cloned()
+    })
+    .await;
+    assert_eq!(captioned.body, "the *whole* list");
+    assert!(captioned.formatted.is_some() && captioned.reply_to.is_some());
 
     for (message, thumbnail) in [(&image, true), (&file, false)] {
         anemo.handle.send(MediaCommand::FetchMedia {
@@ -1659,6 +1689,9 @@ async fn send_and_fetch_files() {
     anemo.handle.send(MessageCommand::SendFile {
         conversation: room_id.clone(),
         path: big,
+        caption: String::new(),
+        reply_to: None,
+        mentions: Vec::new(),
         thread: None,
     });
     let thumbnail = tokio::time::timeout(STEP, async {
@@ -1737,6 +1770,9 @@ async fn forwarding_messages() {
     anemo.handle.send(MessageCommand::SendFile {
         conversation: from.clone(),
         path: notes.clone(),
+        caption: String::new(),
+        reply_to: None,
+        mentions: Vec::new(),
         thread: None,
     });
     let (text, file) = expect_timeline(&anemo, "both sent", &from, |messages| {
