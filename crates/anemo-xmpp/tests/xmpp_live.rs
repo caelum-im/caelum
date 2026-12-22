@@ -1817,6 +1817,7 @@ async fn managing_rooms_and_contacts() {
         name: "Garden club".into(),
         private: true,
         invite: vec![bob_jid.clone()],
+        space: None,
     });
     let room = alice
         .expect("the room created", |e| match e {
@@ -2604,6 +2605,7 @@ async fn reading_on_one_device_clears_the_others() {
         name: "Lunch club".into(),
         private: false,
         invite: vec![bob_jid.clone()],
+        space: None,
     });
     let room = laptop
         .expect("the room created", |e| match e {
@@ -2657,6 +2659,7 @@ async fn moderating_a_room() {
         name: "Book club".into(),
         private: false,
         invite: vec![bob_jid.clone(), carol_jid.clone()],
+        space: None,
     });
     let room = alice
         .expect("the room created", |e| match e {
@@ -2792,6 +2795,7 @@ async fn browsing_public_rooms() {
             name: name.clone(),
             private,
             invite: Vec::new(),
+            space: None,
         });
         let slug = name.to_lowercase().replace(' ', "-");
         let room = alice
@@ -2884,6 +2888,7 @@ async fn moderating_messages() {
         name: "Market".into(),
         private: false,
         invite: vec![bob_jid.clone()],
+        space: None,
     });
     let room = alice
         .expect("the room created", |e| match e {
@@ -2993,6 +2998,7 @@ async fn changing_nicknames() {
         name: "Porch".into(),
         private: false,
         invite: vec![bob_jid.clone()],
+        space: None,
     });
     let room = alice
         .expect("the room created", |e| match e {
@@ -3107,6 +3113,7 @@ async fn private_messages_in_a_room() {
         name: "Lobby".into(),
         private: false,
         invite: vec![bob_jid.clone()],
+        space: None,
     });
     let room = alice
         .expect("the room created", |e| match e {
@@ -3209,6 +3216,7 @@ async fn room_settings_and_notifications_follow_the_user() {
         name: "Workshop".into(),
         private: false,
         invite: Vec::new(),
+        space: None,
     });
     let room = laptop
         .expect("the room created", |e| match e {

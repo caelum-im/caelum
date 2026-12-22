@@ -221,6 +221,7 @@ impl AnemoApp {
             adding_account: false,
             composer,
             create_private: true,
+            create_in_space: true,
             add_box: None,
             confirm_sign_out: false,
             selected: None,

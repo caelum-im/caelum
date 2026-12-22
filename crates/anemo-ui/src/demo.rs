@@ -705,6 +705,9 @@ pub fn populate(chat: &Entity<ChatState>, cx: &mut App) -> ConversationId {
                 avatar: None,
                 level: 0,
                 rooms: vec![room.clone(), rust_room()],
+                can_edit: true,
+                can_rename: true,
+                can_invite: true,
             },
             Space {
                 id: ConversationId("!friends:example.org".into()),
@@ -712,6 +715,7 @@ pub fn populate(chat: &Entity<ChatState>, cx: &mut App) -> ConversationId {
                 avatar: None,
                 level: 0,
                 rooms: vec![ConversationId("!home:example.org".into())],
+                ..Default::default()
             },
         ])),
     ];

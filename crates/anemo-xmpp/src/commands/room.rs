@@ -13,6 +13,7 @@ impl Session {
                 name,
                 private,
                 invite,
+                space: _,
             } => self.create_room(&name, private, &invite).await?,
             RoomCommand::Invite {
                 conversation,
@@ -71,9 +72,9 @@ impl Session {
                     .await?
             }
             // Matrix spaces.
-            command @ RoomCommand::ListSpaceRooms { .. } => {
-                anemo_core::unsupported(Protocol::Xmpp, &command)
-            }
+            command @ (RoomCommand::ListSpaceRooms { .. }
+            | RoomCommand::CreateSpace { .. }
+            | RoomCommand::SetInSpace { .. }) => anemo_core::unsupported(Protocol::Xmpp, &command),
             command @ (RoomCommand::SetPinned { .. }
             | RoomCommand::SetJoinRule { .. }
             | RoomCommand::SetHistoryVisibility { .. }

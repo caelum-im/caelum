@@ -4,19 +4,40 @@ use std::sync::Arc;
 
 use anemo_core::{ConversationId, EventSink, Space, SpaceChild};
 use anemo_core::{RoomEvent, rt::JoinHandle};
+use anyhow::{Context as _, Result};
 use futures_util::StreamExt as _;
-use matrix_sdk::RoomState;
+use matrix_sdk::ruma::api::client::room::create_room;
+use matrix_sdk::ruma::events::room::history_visibility::{
+    HistoryVisibility, RoomHistoryVisibilityEventContent,
+};
+use matrix_sdk::ruma::events::room::power_levels::RoomPowerLevels;
+use matrix_sdk::ruma::events::{InitialStateEvent, StateEventType};
 use matrix_sdk::ruma::room::RoomType;
-use matrix_sdk::ruma::{OwnedRoomId, OwnedServerName};
+use matrix_sdk::ruma::serde::Raw;
+use matrix_sdk::ruma::{OwnedRoomId, OwnedServerName, UserId};
+use matrix_sdk::{Client, RoomState};
 use matrix_sdk_ui::spaces::room_list::SpaceRoomListPaginationState;
 use matrix_sdk_ui::spaces::{SpaceFilter, SpaceRoom, SpaceService};
 use tokio::sync::mpsc;
 
-/// The spaces to filter the room list by.
-pub fn spaces(filters: &[SpaceFilter]) -> Vec<Space> {
-    filters
-        .iter()
-        .map(|filter| Space {
+use crate::Session;
+use crate::error::SdkResult as _;
+
+/// The spaces to filter the room list by, and what the user may do in them.
+pub async fn spaces(client: &Client, filters: impl Iterator<Item = &SpaceFilter>) -> Vec<Space> {
+    let mut spaces = Vec::new();
+    for filter in filters {
+        let levels = match client.get_room(&filter.space_room.room_id) {
+            Some(room) => Some(room.power_levels_or_default().await),
+            None => None,
+        };
+        let may = |can: &dyn Fn(&RoomPowerLevels, &UserId) -> bool| {
+            levels
+                .as_ref()
+                .zip(client.user_id())
+                .is_some_and(|(levels, own)| can(levels, own))
+        };
+        spaces.push(Space {
             id: ConversationId(filter.space_room.room_id.to_string()),
             name: filter.space_room.display_name.clone(),
             avatar: filter.space_room.avatar_url.as_ref().map(|u| u.to_string()),
@@ -26,8 +47,103 @@ pub fn spaces(filters: &[SpaceFilter]) -> Vec<Space> {
                 .iter()
                 .map(|id| ConversationId(id.to_string()))
                 .collect(),
-        })
-        .collect()
+            can_edit: may(&|levels, own| {
+                levels.user_can_send_state(own, StateEventType::SpaceChild)
+            }),
+            can_rename: may(&|levels, own| {
+                levels.user_can_send_state(own, StateEventType::RoomName)
+            }),
+            can_invite: may(&|levels, own| levels.user_can_invite(own)),
+        });
+    }
+    spaces
+}
+
+impl Session {
+    /// Creates a space and invites people to it. Members only see what it
+    /// lists: posting to the space itself is for its owner, as other
+    /// clients set it up.
+    pub(crate) async fn create_space(
+        &mut self,
+        name: &str,
+        private: bool,
+        invite: &[String],
+    ) -> Result<()> {
+        let mut request = self.new_room(name, invite)?;
+        let mut kind = create_room::v3::CreationContent::new();
+        kind.room_type = Some(RoomType::Space);
+        request.creation_content = Some(Raw::new(&kind)?);
+        request.preset = Some(match private {
+            true => create_room::v3::RoomPreset::PrivateChat,
+            false => create_room::v3::RoomPreset::PublicChat,
+        });
+        request.power_level_content_override =
+            Some(Raw::new(&serde_json::json!({ "events_default": 100 }))?.cast_unchecked());
+        let history = match private {
+            true => HistoryVisibility::Shared,
+            false => HistoryVisibility::WorldReadable,
+        };
+        request.initial_state = vec![
+            InitialStateEvent::with_empty_state_key(RoomHistoryVisibilityEventContent::new(
+                history,
+            ))
+            .to_raw_any(),
+        ];
+        let space = self
+            .client
+            .create_room(request)
+            .await
+            .into_anyhow()
+            .with_context(|| format!("creating {}", name.trim()))?;
+        self.ctx
+            .events
+            .send(RoomEvent::ConversationReady(ConversationId(
+                space.room_id().to_string(),
+            )));
+        Ok(())
+    }
+
+    /// Lists a room in a space or takes it out, and lists the space's rooms
+    /// again if the user browses them.
+    pub(crate) async fn set_in_space(
+        &mut self,
+        space: ConversationId,
+        room: ConversationId,
+        listed: bool,
+    ) -> Result<()> {
+        let space_id = OwnedRoomId::try_from(space.0.as_str())?;
+        let room_id = OwnedRoomId::try_from(room.0.as_str())?;
+        match listed {
+            true => self
+                .spaces
+                .add_child_to_space(room_id, space_id)
+                .await
+                .into_anyhow()
+                .context("adding the room to the space")?,
+            false => self
+                .spaces
+                .remove_child_from_space(room_id, space_id)
+                .await
+                .into_anyhow()
+                .context("removing the room from the space")?,
+        }
+        if self
+            .space_listing
+            .as_ref()
+            .is_some_and(|listing| listing.space == space)
+        {
+            self.list_space(space).await?;
+        }
+        Ok(())
+    }
+
+    /// Lists the rooms of a space from the start.
+    pub(crate) async fn list_space(&mut self, space: ConversationId) -> Result<()> {
+        self.space_listing = None;
+        self.space_listing =
+            Some(Listing::start(&self.spaces, space, self.ctx.events.clone()).await?);
+        Ok(())
+    }
 }
 
 fn child(room: &SpaceRoom) -> SpaceChild {

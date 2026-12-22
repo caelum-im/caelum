@@ -6,9 +6,9 @@ use super::conversation::typing_line;
 use super::*;
 use anemo_core::{
     AccountId, Attachment, AttachmentKind, BackendCommand, BackendEvent, Conversation,
-    ConversationCommand, ConversationId, ConversationKind, MediaCommand, MediaEvent, Message,
-    MessageCommand, Protocol, RoomCommand, RoomEvent, SettingsField, SettingsForm, SettingsInput,
-    SettingsOption, Storage, ThreadCommand, TimelineEvent,
+    ConversationCommand, ConversationId, ConversationKind, JoinRule, MediaCommand, MediaEvent,
+    Message, MessageCommand, Protocol, RoomCommand, RoomEvent, SettingsField, SettingsForm,
+    SettingsInput, SettingsOption, Space, SpaceChild, Storage, ThreadCommand, TimelineEvent,
 };
 use gpui::{AppContext as _, TestAppContext, VisualTestContext};
 
@@ -1278,6 +1278,111 @@ fn room_commands(rx: &async_channel::Receiver<BackendCommand>) -> Vec<RoomComman
             _ => None,
         })
         .collect()
+}
+
+/// A space the user may change, holding `rooms`.
+fn own_space(rooms: &[&str]) -> Space {
+    Space {
+        id: ConversationId("!space:example.org".into()),
+        name: "Space".into(),
+        rooms: rooms.iter().map(|r| ConversationId((*r).into())).collect(),
+        can_edit: true,
+        can_rename: true,
+        can_invite: true,
+        ..Default::default()
+    }
+}
+
+#[gpui::test]
+fn who_may_join_can_go_by_a_space(cx: &mut TestAppContext) {
+    let (mut cx, app, chat, rx, _dir, id) = chat_fixture(cx);
+    let spaces = |cx: &mut VisualTestContext, rooms: &[&str]| {
+        chat.update(cx, |chat, cx| {
+            let event = RoomEvent::Spaces(vec![own_space(rooms)]);
+            chat.apply_test_event(id.clone(), BackendEvent::Room(event), cx);
+        });
+    };
+    // The room is in no space, so the user has to say which.
+    spaces(&mut cx, &[]);
+    app.update(&mut cx, |app, cx| {
+        app.pick_join_rule(JoinRule::Restricted, cx);
+        assert_eq!(app.open.restricting, Some(JoinRule::Restricted));
+    });
+    assert!(room_commands(&rx).is_empty());
+    // In one, that one is taken.
+    spaces(&mut cx, &["!a:example.org"]);
+    app.update(&mut cx, |app, cx| {
+        app.pick_join_rule(JoinRule::Restricted, cx);
+        assert_eq!(app.open.restricting, None);
+    });
+    assert!(matches!(
+        &room_commands(&rx)[..],
+        [RoomCommand::SetJoinRule { rule: JoinRule::Restricted, spaces, .. }]
+            if *spaces == [own_space(&[]).id]
+    ));
+}
+
+#[gpui::test]
+fn a_space_takes_new_rooms_and_changes(cx: &mut TestAppContext) {
+    let (mut cx, app, chat, rx, _dir, id) = chat_fixture(cx);
+    let space = own_space(&["!a:example.org"]);
+    chat.update(&mut cx, |chat, cx| {
+        let event = RoomEvent::Spaces(vec![space.clone()]);
+        chat.apply_test_event(id.clone(), BackendEvent::Room(event), cx);
+        chat.select_space(Some(space.id.clone()), cx);
+        chat.browse_space(space.id.clone(), cx);
+        let event = RoomEvent::SpaceRooms {
+            space: space.id.clone(),
+            rooms: vec![SpaceChild {
+                id: ConversationId("!a:example.org".into()),
+                name: "A".into(),
+                topic: None,
+                avatar: None,
+                members: 1,
+                joined: true,
+                space: false,
+                alias: None,
+            }],
+            more: false,
+            error: None,
+        };
+        chat.apply_test_event(id.clone(), BackendEvent::Room(event), cx);
+        let outside = chat.rooms_outside_space();
+        assert_eq!(
+            outside,
+            [(ConversationId("!b:example.org".into()), "B".into())]
+        );
+    });
+    room_commands(&rx);
+    app.update_in(&mut cx, |app, window, cx| {
+        app.start_space_edit(crate::state::SpaceEdit::Name, window, cx);
+        assert_eq!(app.rooms.space_name.read(cx).value().as_ref(), "Space");
+        app.rooms
+            .space_name
+            .update(cx, |s, cx| s.set_value("Garden", window, cx));
+    });
+    draw(&mut cx);
+    app.update(&mut cx, |app, cx| app.submit_space_edit(cx));
+    assert!(matches!(
+        &room_commands(&rx)[..],
+        [RoomCommand::Rename { conversation, name }]
+            if *conversation == space.id && name == "Garden"
+    ));
+    // A group chat created while the space shows goes in it, unless unticked.
+    for (ticked, expected) in [(true, Some(space.id.clone())), (false, None)] {
+        app.update_in(&mut cx, |app, window, cx| {
+            app.toggle_add_box(AddBox::Create, window, cx);
+            app.create_in_space = ticked;
+            app.fields
+                .create_name
+                .update(cx, |s, cx| s.set_value("New", window, cx));
+            app.submit_create(window, cx);
+        });
+        assert!(matches!(
+            &room_commands(&rx)[..],
+            [RoomCommand::CreateRoom { space, .. }] if *space == expected
+        ));
+    }
 }
 
 #[gpui::test]

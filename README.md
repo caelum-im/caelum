@@ -80,7 +80,9 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
   - Spaces: the rail at the window's edge holds Home and your spaces.
     A space's rooms show in the sidebar, those of its inner spaces under
     their own headings, and the grid button beside its name lists all of
-    its rooms, joined or not, to join them.
+    its rooms, joined or not, to join them. Create spaces, invite people
+    to them, and choose their rooms. A room can let the members of a
+    space join without an invitation.
   - Polls (MSC3381): start one from the attach button, vote, change your
     vote, and end your own polls. The votes show once you have voted, or
     for some polls once they end.
@@ -649,9 +651,10 @@ that expects a refusal there.
   verifying Anemo on a computer with another device that has no camera
   means comparing emojis. A recovery passphrase cannot be chosen; Anemo
   makes a recovery key.
-- **Matrix:** image packs cannot be made or changed, and spaces cannot be
-  created or changed. Search finds only messages this device has received
-  or loaded by scrolling back, not older history on the server.
+- **Matrix:** image packs cannot be made or changed. A space's picture,
+  topic and the order of its rooms cannot be changed. Search finds only
+  messages this device has received or loaded by scrolling back, not older
+  history on the server.
 - **XMPP:** public rooms cannot be encrypted, as OMEMO needs to know every
   member. Files have no captions: text typed with one follows as a message
   of its own. The notification settings of one-to-one chats are not shared

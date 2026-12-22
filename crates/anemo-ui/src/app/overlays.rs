@@ -296,7 +296,7 @@ impl AnemoApp {
     }
 
     fn new_chat_menu(&self, protocol: Protocol, cx: &Context<Self>) -> Vec<MenuItem> {
-        vec![
+        let mut items = vec![
             MenuItem::action(
                 "menu-contact",
                 Icon::UserPlus,
@@ -327,7 +327,19 @@ impl AnemoApp {
                     this.toggle_add_box(AddBox::Create, window, cx)
                 }),
             ),
-        ]
+        ];
+        if protocol.capabilities().spaces {
+            items.push(MenuItem::action(
+                "menu-create-space",
+                Icon::Layers,
+                "New space",
+                self.menu_action(cx, |this, window, cx| {
+                    this.add_box = None;
+                    this.toggle_add_box(AddBox::Space, window, cx)
+                }),
+            ));
+        }
+        items
     }
 
     fn room_menu(&self, narrow: bool, cx: &Context<Self>) -> Vec<MenuItem> {

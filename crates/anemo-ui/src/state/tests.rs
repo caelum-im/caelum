@@ -548,10 +548,15 @@ fn details_belong_to_the_open_conversation_and_changes_go_to_it(cx: &mut TestApp
         let room = ConversationId("garden@rooms.example.net".into());
         let (id, commands) =
             chat.add_offline_account(Protocol::Xmpp, "me@example.net", vec![listed(&room.0)], cx);
-        chat.create_room("Garden".into(), true, vec!["romeo@example.net".into()]);
+        chat.create_room(
+            "Garden".into(),
+            true,
+            vec!["romeo@example.net".into()],
+            None,
+        );
         assert!(matches!(
             commands.try_recv(),
-            Ok(BackendCommand::Room(RoomCommand::CreateRoom { name, private: true, invite }))
+            Ok(BackendCommand::Room(RoomCommand::CreateRoom { name, private: true, invite, space: None }))
                 if name == "Garden" && invite == ["romeo@example.net"]
         ));
         let details = ConversationDetails {
@@ -887,6 +892,7 @@ fn a_chosen_space_lists_only_its_rooms_while_it_exists(cx: &mut TestAppContext) 
             avatar: None,
             level: 0,
             rooms: vec![ConversationId("!b:example.org".into())],
+            ..Default::default()
         }]));
         chat.apply(id.clone(), spaces, cx);
         assert_eq!(chat.listed().count(), 2);

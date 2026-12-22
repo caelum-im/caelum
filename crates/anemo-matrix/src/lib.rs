@@ -814,9 +814,9 @@ impl Session {
         ])));
         let (filters, mut filter_updates) = self.spaces.subscribe_to_space_filters().await;
         let mut space_filters = filters;
-        events.send(RoomEvent::Spaces(spaces::spaces(
-            &space_filters.iter().cloned().collect::<Vec<_>>(),
-        )));
+        events.send(RoomEvent::Spaces(
+            spaces::spaces(&self.client, space_filters.iter()).await,
+        ));
         self.send_own_avatar();
         let mut room_stream = pin!(room_stream);
         // "Syncing…" lasts until the room list first loads, as it does for an
@@ -1032,9 +1032,7 @@ impl Session {
                     for diff in diffs {
                         diff.apply(&mut space_filters);
                     }
-                    events.send(RoomEvent::Spaces(spaces::spaces(
-                        &space_filters.iter().cloned().collect::<Vec<_>>(),
-                    )));
+                    events.send(RoomEvent::Spaces(spaces::spaces(&self.client, space_filters.iter()).await));
                 }
                 command = self.ctx.commands.recv() => {
                     let Ok(command) = command else { break };

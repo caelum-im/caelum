@@ -272,6 +272,24 @@ pub enum RoomCommand {
         name: String,
         private: bool,
         invite: Vec<String>,
+        /// The space to list it in, whose members may join a private one
+        /// without an invitation (Matrix).
+        space: Option<ConversationId>,
+    },
+    /// Create a space, a group of rooms, and invite people to it; answered
+    /// by `ConversationReady` (Matrix). Anyone who knows its address may
+    /// join one that is not `private`.
+    CreateSpace {
+        name: String,
+        private: bool,
+        invite: Vec<String>,
+    },
+    /// List a room the user joined in a space, or take a room out of it
+    /// (Matrix).
+    SetInSpace {
+        space: ConversationId,
+        room: ConversationId,
+        listed: bool,
     },
     /// List the rooms of a space the user joined, or load more of them;
     /// answered by `SpaceRooms`. `Join` joins one (Matrix).
@@ -357,6 +375,9 @@ pub enum RoomCommand {
     SetJoinRule {
         conversation: ConversationId,
         rule: JoinRule,
+        /// The spaces whose members may join, for the rules that go by
+        /// them.
+        spaces: Vec<ConversationId>,
     },
     SetHistoryVisibility {
         conversation: ConversationId,

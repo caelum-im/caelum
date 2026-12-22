@@ -6,8 +6,8 @@
 
 use crate::zoom::px;
 use anemo_core::{
-    Conversation, ConversationKind, ConversationTag, HistoryVisibility, JoinRule, Member,
-    Membership, Message, OWNER_POWER, ReportTarget, RoomSettings,
+    Conversation, ConversationId, ConversationKind, ConversationTag, HistoryVisibility, JoinRule,
+    Member, Membership, Message, OWNER_POWER, ReportTarget, RoomSettings,
 };
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
@@ -50,6 +50,9 @@ pub(super) struct RoomUi {
     pub report_reason: Entity<InputState>,
     /// What the user set in the room settings dialog.
     pub form: Option<super::room_form::RoomFormUi>,
+    /// A new name for the space being browsed, and whom to invite to it.
+    pub space_name: Entity<InputState>,
+    pub space_invite: Entity<InputState>,
     pub directory_query: Entity<InputState>,
     pub directory_server: Entity<InputState>,
     /// A user directory lookup waiting for the user to stop typing.
@@ -69,12 +72,14 @@ impl RoomUi {
         let alias = new("#name:server, or just a name", window, cx);
         let tag = new("Work, Family…", window, cx);
         let report_reason = new("What is wrong", window, cx);
+        let space_name = new("Name", window, cx);
+        let space_invite = new("@friend:example.org", window, cx);
         let directory_query = new("Search rooms", window, cx);
         let directory_server = new("Your server", window, cx);
-        for input in [&reason, &tag, &report_reason, &directory_query] {
+        for input in [&reason, &tag, &report_reason, &space_name, &directory_query] {
             hooks.bind_input(input, crate::ime::Field::Prose, window, cx);
         }
-        for input in [&alias, &directory_server] {
+        for input in [&alias, &space_invite, &directory_server] {
             hooks.bind_input(input, crate::ime::Field::Address, window, cx);
         }
         Self {
@@ -84,6 +89,8 @@ impl RoomUi {
             report: None,
             report_reason,
             form: None,
+            space_name,
+            space_invite,
             directory_query,
             directory_server,
             lookup: None,
@@ -127,6 +134,13 @@ impl RoomUi {
                 },
             ),
         ];
+        for input in [&self.space_name, &self.space_invite] {
+            subscriptions.push(cx.subscribe(input, |this, _, event: &InputEvent, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    this.submit_space_edit(cx);
+                }
+            }));
+        }
         for input in [&self.directory_query, &self.directory_server] {
             subscriptions.push(cx.subscribe(input, |this, _, event: &InputEvent, cx| {
                 if let InputEvent::PressEnter { .. } = event {
@@ -1145,9 +1159,23 @@ impl AnemoApp {
 
             // Who may join.
             let mut join = section("Who can join", palette);
-            let rule = settings.join_rule;
+            let rule = self.open.restricting.unwrap_or(settings.join_rule);
             if settings.can_change_join_rule {
                 let mut rules = vec![JoinRule::Invite, JoinRule::Knock, JoinRule::Public];
+                let spaces = self
+                    .chat
+                    .read(cx)
+                    .active()
+                    .map(|account| choosable_spaces(&account.spaces, settings))
+                    .unwrap_or_default();
+                if !spaces.is_empty() {
+                    if settings.can_knock_restrict {
+                        rules.insert(1, JoinRule::KnockRestricted);
+                    }
+                    if settings.can_restrict {
+                        rules.insert(1, JoinRule::Restricted);
+                    }
+                }
                 if !rules.contains(&rule) {
                     rules.insert(0, rule);
                 }
@@ -1160,23 +1188,23 @@ impl AnemoApp {
                     rule,
                     palette,
                     cx,
-                    |this, rule, cx| {
-                        if matches!(rule, JoinRule::Restricted | JoinRule::Other) {
-                            return;
-                        }
-                        this.command(cx, |conversation| anemo_core::RoomCommand::SetJoinRule {
-                            conversation,
-                            rule,
-                        })
+                    |this, rule, cx| this.pick_join_rule(rule, cx),
+                ));
+                if rule.by_space() {
+                    join = join.child(self.render_join_spaces(spaces, rule, settings, palette, cx));
+                }
+            } else {
+                let names: Vec<&str> = settings
+                    .join_spaces
+                    .iter()
+                    .filter_map(|space| space.name.as_deref())
+                    .collect();
+                join = join.child(div().t_small().text_color(palette.foreground).child(
+                    match rule.by_space() && !names.is_empty() {
+                        true => format!("{}: {}", rule.label(), names.join(", ")),
+                        false => rule.label().to_owned(),
                     },
                 ));
-            } else {
-                join = join.child(
-                    div()
-                        .t_small()
-                        .text_color(palette.foreground)
-                        .child(rule.label()),
-                );
             }
             sections.push(join);
         }
@@ -1379,6 +1407,107 @@ impl AnemoApp {
             sections.push(version);
         }
         sections
+    }
+
+    /// Changes who may join the open room. A rule that goes by a space
+    /// takes those it went by, else those the room is in; without any, the
+    /// user chooses one first.
+    pub(super) fn pick_join_rule(&mut self, rule: JoinRule, cx: &mut Context<Self>) {
+        self.open.restricting = None;
+        if rule == JoinRule::Other {
+            return;
+        }
+        let spaces = if rule.by_space() {
+            self.default_join_spaces(cx)
+        } else {
+            Vec::new()
+        };
+        if rule.by_space() && spaces.is_empty() {
+            self.open.restricting = Some(rule);
+            return;
+        }
+        self.command(cx, |conversation| anemo_core::RoomCommand::SetJoinRule {
+            conversation,
+            rule,
+            spaces,
+        });
+    }
+
+    fn default_join_spaces(&self, cx: &gpui::App) -> Vec<ConversationId> {
+        let chat = self.chat.read(cx);
+        let (Some(account), Some(open)) = (chat.active(), &chat.active_conversation) else {
+            return Vec::new();
+        };
+        let now: Vec<ConversationId> = account
+            .details
+            .get(open)
+            .and_then(|details| details.room.as_ref())
+            .map(|room| room.join_spaces.iter().map(|s| s.id.clone()).collect())
+            .unwrap_or_default();
+        if !now.is_empty() {
+            return now;
+        }
+        let mut holding: Vec<ConversationId> = account
+            .spaces
+            .iter()
+            .filter(|space| space.rooms.contains(open))
+            .map(|space| space.id.clone())
+            .collect();
+        holding.sort();
+        holding.dedup();
+        holding
+    }
+
+    /// The spaces whose members may join the room, to add or take out.
+    fn render_join_spaces(
+        &self,
+        spaces: Vec<(ConversationId, String)>,
+        rule: JoinRule,
+        settings: &RoomSettings,
+        palette: &Palette,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let chosen: Vec<ConversationId> =
+            settings.join_spaces.iter().map(|s| s.id.clone()).collect();
+        let chips = spaces.into_iter().map(|(id, name)| {
+            let on = chosen.contains(&id);
+            let mark = on.then(|| icon(Icon::Check, 14., palette.primary_foreground));
+            let mut spaces = chosen.clone();
+            match on {
+                true => spaces.retain(|space| *space != id),
+                false => spaces.push(id.clone()),
+            }
+            action_chip(format!("join-space-{id}"), name, mark, palette)
+                .when(on, |chip| {
+                    chip.colors(palette.primary, palette.primary_hover)
+                        .press(palette.primary_pressed)
+                        .text_color(palette.primary_foreground)
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    // One has to stay: without any, nobody could join so.
+                    if !spaces.is_empty() {
+                        this.open.restricting = None;
+                        let spaces = spaces.clone();
+                        this.command(cx, |conversation| anemo_core::RoomCommand::SetJoinRule {
+                            conversation,
+                            rule,
+                            spaces,
+                        });
+                    }
+                    cx.notify();
+                }))
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(div().t_meta().text_color(palette.muted_foreground).child(
+                match chosen.is_empty() {
+                    true => "Choose the space whose members may join",
+                    false => "Members of these spaces may join",
+                },
+            ))
+            .child(div().flex().flex_wrap().gap_1().children(chips))
     }
 
     /// Over the timeline: that the room was replaced, and its latest pinned
@@ -1606,7 +1735,7 @@ pub(super) fn section(title: impl Into<SharedString>, palette: &Palette) -> gpui
 
 /// A text field with a button that submits it.
 #[allow(clippy::too_many_arguments)]
-fn field_row(
+pub(super) fn field_row(
     id: &'static str,
     label: &'static str,
     input: &Entity<InputState>,
@@ -1734,12 +1863,35 @@ fn choices<T: Copy + PartialEq + 'static>(
     list
 }
 
+/// The spaces that can decide who may join a room: those the user is in, and
+/// those that do now.
+fn choosable_spaces(
+    joined: &[anemo_core::Space],
+    settings: &RoomSettings,
+) -> Vec<(ConversationId, String)> {
+    let mut spaces: Vec<(ConversationId, String)> = joined
+        .iter()
+        .map(|space| (space.id.clone(), space.name.clone()))
+        .collect();
+    for space in &settings.join_spaces {
+        let name = space.name.clone();
+        spaces.push((
+            space.id.clone(),
+            name.unwrap_or_else(|| "A space you are not in".to_owned()),
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    spaces.retain(|(id, _)| seen.insert(id.clone()));
+    spaces
+}
+
 fn join_rule_meaning(rule: JoinRule) -> &'static str {
     match rule {
         JoinRule::Invite => "Members invite the people who join",
         JoinRule::Knock => "Others ask, and members with the right let them in",
         JoinRule::Public => "Whoever finds it can join",
-        JoinRule::Restricted => "Set in another client",
+        JoinRule::Restricted => "They join without an invitation",
+        JoinRule::KnockRestricted => "Members with the right let the others in",
         JoinRule::Other => "Set in another client",
     }
 }

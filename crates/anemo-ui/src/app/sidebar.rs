@@ -411,7 +411,7 @@ impl AnemoApp {
         let space_rooms = chat
             .space_rooms
             .as_ref()
-            .map(|listing| self.render_space_rooms(account, listing, palette, cx))
+            .map(|listing| self.render_space_rooms(account, listing, palette, window, cx))
             .or_else(|| {
                 chat.directory
                     .as_ref()
@@ -852,9 +852,9 @@ impl AnemoApp {
     ) -> AnyElement {
         use crate::widgets::{ButtonKind, button, text_field};
         let (label, action) = match (kind, protocol) {
-            (AddBox::Create, _) => {
+            (AddBox::Create | AddBox::Space, _) => {
                 return self
-                    .render_create_box(protocol, palette, window, cx)
+                    .render_create_box(kind, protocol, palette, window, cx)
                     .into_any_element();
             }
             (AddBox::Room, Protocol::Matrix) => ("Room ID or alias", "Join"),

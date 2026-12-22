@@ -211,6 +211,19 @@ pub struct SpaceRooms {
     pub loading: bool,
     pub more: bool,
     pub error: Option<String>,
+    /// What about the space the user is changing.
+    pub edit: Option<SpaceEdit>,
+}
+
+/// A change to a space the user is making.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpaceEdit {
+    /// Listing more of the user's rooms in it.
+    Rooms,
+    Name,
+    Invite,
+    /// Leaving it, once confirmed.
+    Leave,
 }
 
 /// The settings a room's server offers, while the user changes them.
@@ -922,6 +935,7 @@ impl ChatState {
             loading: true,
             more: false,
             error: None,
+            edit: None,
         });
         cx.notify();
     }
@@ -937,6 +951,41 @@ impl ChatState {
             account.send(RoomCommand::ListSpaceRooms { space, more: true });
         }
         cx.notify();
+    }
+
+    /// Opens or closes a way to change the space being browsed.
+    pub fn toggle_space_edit(&mut self, edit: SpaceEdit, cx: &mut Context<Self>) {
+        if let Some(listing) = self.space_rooms.as_mut() {
+            listing.edit = (listing.edit != Some(edit)).then_some(edit);
+        }
+        cx.notify();
+    }
+
+    /// The user's own rooms and spaces that the space being browsed does
+    /// not list, by name.
+    pub fn rooms_outside_space(&self) -> Vec<(ConversationId, String)> {
+        let (Some(account), Some(listing)) = (self.active(), &self.space_rooms) else {
+            return Vec::new();
+        };
+        let rooms = account
+            .conversations
+            .items()
+            .iter()
+            .filter(|c| c.kind == anemo_core::ConversationKind::Group && !c.pending())
+            .map(|c| (c.id.clone(), c.name.clone()));
+        let spaces = account
+            .spaces
+            .iter()
+            .map(|s| (s.id.clone(), s.name.clone()));
+        let mut outside: Vec<_> = rooms
+            .chain(spaces)
+            .filter(|(id, _)| {
+                *id != listing.space && !listing.rooms.iter().any(|room| room.id == *id)
+            })
+            .collect();
+        outside.sort_by_key(|(id, name)| (name.to_lowercase(), id.clone()));
+        outside.dedup_by(|a, b| a.0 == b.0);
+        outside
     }
 
     pub fn close_space_rooms(&mut self, cx: &mut Context<Self>) {
@@ -1567,14 +1616,27 @@ impl ChatState {
 
     /// Creates a group chat on the active account; the backend reports it
     /// ready, and it opens.
-    pub fn create_room(&mut self, name: String, private: bool, invite: Vec<String>) {
-        if let Some(account) = self.active() {
-            account.send(RoomCommand::CreateRoom {
-                name,
-                private,
-                invite,
-            });
-        }
+    pub fn create_room(
+        &mut self,
+        name: String,
+        private: bool,
+        invite: Vec<String>,
+        space: Option<ConversationId>,
+    ) {
+        self.send_active(RoomCommand::CreateRoom {
+            name,
+            private,
+            invite,
+            space,
+        });
+    }
+
+    pub fn create_space(&mut self, name: String, private: bool, invite: Vec<String>) {
+        self.send_active(RoomCommand::CreateSpace {
+            name,
+            private,
+            invite,
+        });
     }
 
     pub fn invite(&mut self, address: String) {
@@ -1968,9 +2030,17 @@ impl ChatState {
         let Some((account_id, conversation, thread)) = self.open_when_listed.clone() else {
             return;
         };
-        let listed = self
-            .account(&account_id)
-            .is_some_and(|a| a.conversations.get(&conversation).is_some());
+        let account = self.account(&account_id);
+        // A space created or joined shows on the rail instead.
+        if account.is_some_and(|a| a.spaces.iter().any(|s| s.id == conversation)) {
+            self.open_when_listed = None;
+            if self.active_account.as_ref() == Some(&account_id) {
+                self.browse_space(conversation.clone(), cx);
+                self.select_space(Some(conversation), cx);
+            }
+            return;
+        }
+        let listed = account.is_some_and(|a| a.conversations.get(&conversation).is_some());
         if !listed {
             return;
         }

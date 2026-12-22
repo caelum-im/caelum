@@ -281,6 +281,7 @@ impl ChatState {
                 {
                     self.space = None;
                 }
+                self.open_ready_conversation(cx);
             }
             RoomEvent::SettingsForm {
                 conversation,

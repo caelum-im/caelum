@@ -62,6 +62,7 @@ impl Protocol {
                 bare_user_names: true,
                 captions: true,
                 polls: true,
+                spaces: true,
             },
             Protocol::Xmpp => Capabilities {
                 user_directory: false,
@@ -87,6 +88,7 @@ impl Protocol {
                 bare_user_names: false,
                 captions: false,
                 polls: false,
+                spaces: false,
             },
         }
     }
@@ -143,6 +145,8 @@ pub struct Capabilities {
     pub captions: bool,
     /// The user can start polls.
     pub polls: bool,
+    /// Rooms are grouped in spaces, which the user can create.
+    pub spaces: bool,
 }
 
 impl Capabilities {
@@ -171,6 +175,7 @@ impl Capabilities {
         bare_user_names: false,
         captions: false,
         polls: false,
+        spaces: false,
     };
 }
 
@@ -608,7 +613,7 @@ pub fn matches_query(text: &str, query: &str) -> bool {
 }
 
 /// A Matrix space the user joined: a group of rooms, to show only those.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Space {
     pub id: ConversationId,
     pub name: String,
@@ -619,6 +624,10 @@ pub struct Space {
     /// The joined rooms it holds: its own children for a space at the top,
     /// everything below it for one inside.
     pub rooms: Vec<ConversationId>,
+    /// The user may change which rooms it lists.
+    pub can_edit: bool,
+    pub can_rename: bool,
+    pub can_invite: bool,
 }
 
 /// A room listed in a space or in a server's room directory, joined or
@@ -1249,6 +1258,12 @@ pub struct RoomSettings {
     pub can_publish: bool,
     pub join_rule: JoinRule,
     pub can_change_join_rule: bool,
+    /// The spaces whose members may join, where `join_rule` goes by them.
+    pub join_spaces: Vec<JoinSpace>,
+    /// The room's version knows [`JoinRule::Restricted`], and
+    /// [`JoinRule::KnockRestricted`].
+    pub can_restrict: bool,
+    pub can_knock_restrict: bool,
     pub history: HistoryVisibility,
     pub can_change_history: bool,
     pub encrypted: bool,
@@ -1326,6 +1341,14 @@ pub struct SettingsOption {
     pub label: String,
 }
 
+/// A space whose members may join a room.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JoinSpace {
+    pub id: ConversationId,
+    /// Its name, where the user is in it.
+    pub name: Option<String>,
+}
+
 /// How long a room keeps its messages (Matrix MSC1763).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MessageLifetime {
@@ -1371,6 +1394,8 @@ pub enum JoinRule {
     Knock,
     /// Members of certain spaces, or people invited.
     Restricted,
+    /// As `Restricted`, and anyone else may ask to join.
+    KnockRestricted,
     /// A rule Anemo does not know.
     Other,
 }
@@ -1381,9 +1406,20 @@ impl JoinRule {
             JoinRule::Invite => "Only people invited",
             JoinRule::Public => "Anyone",
             JoinRule::Knock => "Anyone can ask to join",
-            JoinRule::Restricted => "Members of its spaces",
+            JoinRule::Restricted => "Members of a space",
+            JoinRule::KnockRestricted => "Members of a space, others can ask",
             JoinRule::Other => "Custom",
         }
+    }
+
+    /// Whether it lets members of some spaces in.
+    pub fn by_space(self) -> bool {
+        matches!(self, JoinRule::Restricted | JoinRule::KnockRestricted)
+    }
+
+    /// Whether joining may take asking first.
+    pub fn takes_requests(self) -> bool {
+        matches!(self, JoinRule::Knock | JoinRule::KnockRestricted)
     }
 }
 

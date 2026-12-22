@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::ops::Range;
 use std::path::PathBuf;
 
-use anemo_core::{Member, ReplyPreview};
+use anemo_core::{JoinRule, Member, ReplyPreview};
 use gpui::{Bounds, Pixels, Task};
 
 use super::MenuKind;
@@ -80,6 +80,9 @@ pub(super) struct OpenConversation {
     pub all_pinned: bool,
     /// The member whose actions show under their name.
     pub member: Option<String>,
+    /// The rule chosen for who may join, while the space it goes by still
+    /// has to be.
+    pub restricting: Option<JoinRule>,
     /// What about the room or a member asks to be confirmed.
     pub confirm: Option<Confirm>,
 }

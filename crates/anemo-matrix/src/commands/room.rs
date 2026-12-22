@@ -6,7 +6,7 @@ use matrix_sdk::ruma::RoomOrAliasId;
 use matrix_sdk::ruma::api::error::ErrorKind;
 
 use crate::error::SdkResult as _;
-use crate::{Session, manage, spaces};
+use crate::{Session, manage};
 
 impl Session {
     pub(super) async fn room_command(&mut self, command: RoomCommand) -> Result<()> {
@@ -15,7 +15,18 @@ impl Session {
                 name,
                 private,
                 invite,
-            } => self.create_room(&name, private, &invite).await?,
+                space,
+            } => self.create_room(&name, private, &invite, space).await?,
+            RoomCommand::CreateSpace {
+                name,
+                private,
+                invite,
+            } => self.create_space(&name, private, &invite).await?,
+            RoomCommand::SetInSpace {
+                space,
+                room,
+                listed,
+            } => self.set_in_space(space, room, listed).await?,
             RoomCommand::Invite {
                 conversation,
                 address,
@@ -36,13 +47,7 @@ impl Session {
             }
             RoomCommand::ListSpaceRooms { space, more } => match &self.space_listing {
                 Some(listing) if more && listing.space == space => listing.more(),
-                _ => {
-                    self.space_listing = None;
-                    self.space_listing = Some(
-                        spaces::Listing::start(&self.spaces, space, self.ctx.events.clone())
-                            .await?,
-                    );
-                }
+                _ => self.list_space(space).await?,
             },
             RoomCommand::Join(target) => self.join(target).await?,
             // Room nicknames are not offered, and settings have their own
@@ -90,9 +95,11 @@ impl Session {
                 user,
                 level,
             } => self.set_power_level(&conversation, &user, level).await?,
-            RoomCommand::SetJoinRule { conversation, rule } => {
-                self.set_join_rule(&conversation, rule).await?
-            }
+            RoomCommand::SetJoinRule {
+                conversation,
+                rule,
+                spaces,
+            } => self.set_join_rule(&conversation, rule, spaces).await?,
             RoomCommand::SetHistoryVisibility {
                 conversation,
                 visibility,

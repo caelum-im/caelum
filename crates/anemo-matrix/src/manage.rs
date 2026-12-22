@@ -6,7 +6,7 @@
 use crate::error::SdkResult as _;
 use anemo_core::{
     AccountEvent, BackendEvent, ConversationDetails, ConversationId, ConversationTag,
-    HistoryVisibility, JoinRule, MessageLifetime, OWNER_POWER, ReportTarget, RoomEvent,
+    HistoryVisibility, JoinRule, JoinSpace, MessageLifetime, OWNER_POWER, ReportTarget, RoomEvent,
     RoomSettings,
 };
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -17,9 +17,13 @@ use matrix_sdk::ruma::api::client::room::{Visibility, create_room, upgrade_room}
 use matrix_sdk::ruma::directory::Filter;
 use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
 use matrix_sdk::ruma::events::room::history_visibility::HistoryVisibility as MxHistory;
-use matrix_sdk::ruma::events::room::join_rules::JoinRule as MxJoinRule;
+use matrix_sdk::ruma::events::room::join_rules::{
+    AllowRule, JoinRule as MxJoinRule, Restricted, RoomJoinRulesEventContent,
+};
 use matrix_sdk::ruma::events::room::power_levels::{RoomPowerLevels, UserPowerLevel};
 use matrix_sdk::ruma::events::room::tombstone::RoomTombstoneEventContent;
+use matrix_sdk::ruma::events::space::child::SpaceChildEventContent;
+use matrix_sdk::ruma::events::space::parent::SpaceParentEventContent;
 use matrix_sdk::ruma::events::tag::{TagInfo, TagName, UserTagName};
 use matrix_sdk::ruma::events::{InitialStateEvent, StateEventType};
 use matrix_sdk::ruma::{
@@ -36,14 +40,12 @@ pub(crate) fn user_id(address: &str) -> Result<OwnedUserId> {
 }
 
 impl Session {
-    /// Creates a group room and invites people to it. A private one is
-    /// invite-only and encrypted; a public one anyone can join by its ID.
-    pub(crate) async fn create_room(
-        &mut self,
+    /// The request for a room called `name` with these people invited.
+    pub(crate) fn new_room(
+        &self,
         name: &str,
-        private: bool,
         invite: &[String],
-    ) -> Result<()> {
+    ) -> Result<create_room::v3::Request> {
         let name = name.trim();
         if name.is_empty() {
             bail!("give the group chat a name");
@@ -59,23 +61,64 @@ impl Session {
         let mut request = create_room::v3::Request::new();
         request.name = Some(name.to_owned());
         request.invite = invited;
+        Ok(request)
+    }
+
+    /// Creates a group room and invites people to it. A private one is
+    /// invite-only and encrypted; a public one anyone can join by its ID.
+    /// One in a `space` is listed there, and a private one lets the space's
+    /// members in too.
+    pub(crate) async fn create_room(
+        &mut self,
+        name: &str,
+        private: bool,
+        invite: &[String],
+        space: Option<ConversationId>,
+    ) -> Result<()> {
+        let mut request = self.new_room(name, invite)?;
+        let own_server = self.client.user_id().map(|u| u.server_name().to_owned());
+        let via: Vec<OwnedServerName> = own_server.into_iter().collect();
+        let space = space.map(|space| self.room(&space)).transpose()?;
+        request.preset = Some(match private {
+            true => create_room::v3::RoomPreset::PrivateChat,
+            false => create_room::v3::RoomPreset::PublicChat,
+        });
         if private {
-            request.preset = Some(create_room::v3::RoomPreset::PrivateChat);
-            request.initial_state = vec![
+            request.initial_state.push(
                 InitialStateEvent::with_empty_state_key(
                     RoomEncryptionEventContent::with_recommended_defaults(),
                 )
                 .to_raw_any(),
-            ];
-        } else {
-            request.preset = Some(create_room::v3::RoomPreset::PublicChat);
+            );
+        }
+        if let Some(space) = &space {
+            let id = space.room_id().to_owned();
+            if private {
+                let members = AllowRule::room_membership(id.clone());
+                request.initial_state.push(
+                    InitialStateEvent::with_empty_state_key(RoomJoinRulesEventContent::restricted(
+                        vec![members],
+                    ))
+                    .to_raw_any(),
+                );
+            }
+            request.initial_state.push(
+                InitialStateEvent::new(id, SpaceParentEventContent::new(via.clone())).to_raw_any(),
+            );
         }
         let room = self
             .client
             .create_room(request)
             .await
             .into_anyhow()
-            .with_context(|| format!("creating {name}"))?;
+            .with_context(|| format!("creating {}", name.trim()))?;
+        if let Some(space) = space {
+            space
+                .send_state_event_for_key(room.room_id(), SpaceChildEventContent::new(via))
+                .await
+                .into_anyhow()
+                .context("listing the new room in its space")?;
+        }
         self.ctx
             .events
             .send(RoomEvent::ConversationReady(ConversationId(
@@ -233,17 +276,43 @@ impl Session {
         &self,
         conversation: &ConversationId,
         rule: JoinRule,
+        spaces: Vec<ConversationId>,
     ) -> Result<()> {
+        let room = self.room(conversation)?;
         let rule = match rule {
+            JoinRule::Restricted | JoinRule::KnockRestricted => {
+                let mut allow = Vec::new();
+                for space in spaces {
+                    let space = OwnedRoomId::try_from(space.0.as_str())
+                        .map_err(|_| anyhow!("{space} is not a space"))?;
+                    allow.push(AllowRule::room_membership(space));
+                }
+                // Conditions other than being in a space stay as they are.
+                if let Some(MxJoinRule::Restricted(now) | MxJoinRule::KnockRestricted(now)) =
+                    room.join_rule()
+                {
+                    allow.extend(
+                        now.allow
+                            .into_iter()
+                            .filter(|rule| !matches!(rule, AllowRule::RoomMembership(_))),
+                    );
+                }
+                if allow.is_empty() {
+                    bail!("choose a space whose members may join");
+                }
+                match rule {
+                    JoinRule::Restricted => MxJoinRule::Restricted(Restricted::new(allow)),
+                    _ => MxJoinRule::KnockRestricted(Restricted::new(allow)),
+                }
+            }
             JoinRule::Invite => MxJoinRule::Invite,
             JoinRule::Public => MxJoinRule::Public,
             JoinRule::Knock => MxJoinRule::Knock,
-            JoinRule::Restricted | JoinRule::Other => {
+            JoinRule::Other => {
                 bail!("Anemo cannot set that rule; change it in another client")
             }
         };
-        self.room(conversation)?
-            .privacy_settings()
+        room.privacy_settings()
             .update_join_rule(rule)
             .await
             .into_anyhow()
@@ -785,7 +854,8 @@ fn settings(
         None | Some(MxJoinRule::Invite | MxJoinRule::Private) => JoinRule::Invite,
         Some(MxJoinRule::Public) => JoinRule::Public,
         Some(MxJoinRule::Knock) => JoinRule::Knock,
-        Some(MxJoinRule::Restricted(_) | MxJoinRule::KnockRestricted(_)) => JoinRule::Restricted,
+        Some(MxJoinRule::Restricted(_)) => JoinRule::Restricted,
+        Some(MxJoinRule::KnockRestricted(_)) => JoinRule::KnockRestricted,
         Some(_) => JoinRule::Other,
     };
     let history = match room.history_visibility_or_default() {
@@ -794,6 +864,27 @@ fn settings(
         MxHistory::Joined => HistoryVisibility::Joined,
         _ => HistoryVisibility::Shared,
     };
+    let join_spaces = match room.join_rule() {
+        Some(MxJoinRule::Restricted(rule) | MxJoinRule::KnockRestricted(rule)) => rule
+            .allow
+            .into_iter()
+            .filter_map(|rule| match rule {
+                AllowRule::RoomMembership(space) => Some(JoinSpace {
+                    name: room
+                        .client()
+                        .get_room(&space.room_id)
+                        .and_then(|space| space.name()),
+                    id: ConversationId(space.room_id.to_string()),
+                }),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let rules = room
+        .version()
+        .and_then(|version| version.rules())
+        .map(|rules| rules.authorization);
     let encrypted = room.encryption_state().is_encrypted();
     let can_aliases = can(StateEventType::RoomCanonicalAlias);
     let change_power = levels
@@ -809,6 +900,9 @@ fn settings(
         can_publish: can_aliases,
         join_rule,
         can_change_join_rule: can(StateEventType::RoomJoinRules),
+        join_spaces,
+        can_restrict: rules.as_ref().is_some_and(|r| r.restricted_join_rule),
+        can_knock_restrict: rules.as_ref().is_some_and(|r| r.knock_restricted_join_rule),
         history,
         can_change_history: can(StateEventType::RoomHistoryVisibility),
         encrypted,

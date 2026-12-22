@@ -1775,6 +1775,7 @@ async fn forwarding_messages() {
             name: name.into(),
             private: true,
             invite: vec![],
+            space: None,
         });
         rooms.push(
             anemo
@@ -2559,6 +2560,7 @@ async fn creating_and_managing_group_rooms() {
         name: "Garden club".into(),
         private: true,
         invite: vec![bob_id.clone()],
+        space: None,
     });
     let room = alice_anemo
         .expect("the new room", |e| match e {
@@ -2649,6 +2651,7 @@ async fn creating_and_managing_group_rooms() {
         name: "Open garden".into(),
         private: false,
         invite: vec![],
+        space: None,
     });
     let open = alice_anemo
         .expect("the public room", |e| match e {
@@ -2674,6 +2677,121 @@ async fn creating_and_managing_group_rooms() {
     for anemo in [alice_anemo, bob_anemo, carol_anemo] {
         anemo.stop().await;
     }
+}
+
+/// Waits for the space `id` among the user's, as `want` accepts it.
+async fn expect_space(
+    anemo: &Anemo,
+    what: &str,
+    id: &ConversationId,
+    want: impl Fn(&anemo_core::Space) -> bool,
+) {
+    anemo
+        .expect(what, |e| match e {
+            BackendEvent::Room(RoomEvent::Spaces(spaces)) => {
+                spaces.iter().any(|s| s.id == *id && want(s)).then_some(())
+            }
+            _ => None,
+        })
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ANEMO_TEST_HOMESERVER"]
+async fn members_of_a_space_join_its_rooms() {
+    use anemo_core::JoinRule;
+
+    let hs = homeserver();
+    let (alice, bob) = (unique("alice"), unique("bob"));
+    for user in [&alice, &bob] {
+        register(&hs, user).await;
+    }
+    let bob_id = format!("@{bob}:{}", hs_name(&hs).await);
+    let alice_anemo = Anemo::sign_in(&hs, &alice);
+    let bob_anemo = Anemo::sign_in(&hs, &bob);
+
+    // Alice makes a space, and a room in it that is for its members.
+    alice_anemo.handle.send(RoomCommand::CreateSpace {
+        name: "Garden".into(),
+        private: true,
+        invite: vec![bob_id],
+    });
+    let space = alice_anemo.ready("the new space").await;
+    expect_space(&alice_anemo, "her space", &space, |s| {
+        s.name == "Garden" && s.can_edit && s.can_rename && s.can_invite
+    })
+    .await;
+    alice_anemo.handle.send(RoomCommand::CreateRoom {
+        name: "Beds".into(),
+        private: true,
+        invite: Vec::new(),
+        space: Some(space.clone()),
+    });
+    let room = alice_anemo.ready("the room in the space").await;
+    expect_space(&alice_anemo, "the room listed in it", &space, |s| {
+        s.rooms.contains(&room)
+    })
+    .await;
+    alice_anemo
+        .handle
+        .send(ConversationCommand::OpenConversation(room.clone()));
+    expect_details(
+        &alice_anemo,
+        "a room for the space's members",
+        &room,
+        room_settings(|r| {
+            r.join_rule == JoinRule::Restricted
+                && r.can_restrict
+                && r.join_spaces.iter().map(|s| &s.id).eq([&space])
+        }),
+    )
+    .await;
+
+    // Bob is invited to the space only, and may not change it.
+    expect_listed(
+        &bob_anemo,
+        "the invitation",
+        &space,
+        Some(&|c| c.invite.is_some()),
+    )
+    .await;
+    bob_anemo.handle.send(ConversationCommand::AnswerInvite {
+        conversation: space.clone(),
+        accept: true,
+    });
+    expect_space(&bob_anemo, "Bob's space", &space, |s| {
+        !s.can_edit && !s.can_rename
+    })
+    .await;
+    bob_anemo.handle.send(RoomCommand::Join(room.0.clone()));
+    assert_eq!(bob_anemo.ready("joined without an invitation").await, room);
+
+    // Alice takes the room out of the space and puts it back.
+    for listed in [false, true] {
+        alice_anemo.handle.send(RoomCommand::SetInSpace {
+            space: space.clone(),
+            room: room.clone(),
+            listed,
+        });
+        expect_space(&alice_anemo, "the changed space", &space, |s| {
+            s.rooms.contains(&room) == listed
+        })
+        .await;
+    }
+    alice_anemo.handle.send(RoomCommand::SetJoinRule {
+        conversation: room.clone(),
+        rule: JoinRule::KnockRestricted,
+        spaces: vec![space.clone()],
+    });
+    expect_details(
+        &alice_anemo,
+        "requests to join too",
+        &room,
+        room_settings(|r| r.join_rule == JoinRule::KnockRestricted && r.join_spaces.len() == 1),
+    )
+    .await;
+    alice_anemo.stop().await;
+    bob_anemo.stop().await;
 }
 
 /// Waits for the room's member list with someone `want` accepts.
@@ -2719,6 +2837,7 @@ async fn asking_to_join_a_room() {
         name: "Workshop".into(),
         private: true,
         invite: vec![],
+        space: None,
     });
     let room = alice_anemo
         .expect("the new room", |e| match e {
@@ -2743,6 +2862,7 @@ async fn asking_to_join_a_room() {
     alice_anemo.handle.send(RoomCommand::SetJoinRule {
         conversation: room.clone(),
         rule: JoinRule::Knock,
+        spaces: Vec::new(),
     });
     expect_details(&alice_anemo, "requests to join", &room, |d| {
         d.room
@@ -3466,6 +3586,7 @@ async fn pushes_name_what_notified_while_away() {
         name: "Night owls".into(),
         private: true,
         invite: vec![alice_id],
+        space: None,
     });
     let room = bob_anemo
         .expect("the new room", |e| match e {
@@ -3620,6 +3741,7 @@ async fn rooms_are_filed_marked_unread_and_pinned() {
         name: "Notes".into(),
         private: false,
         invite: Vec::new(),
+        space: None,
     });
     let room = anemo.ready("the new room").await;
     expect_listed(&anemo, "the room", &room, Some(&|c| !c.favourite)).await;
@@ -3748,6 +3870,7 @@ async fn moderators_manage_members_addresses_and_access() {
         name: "Town square".into(),
         private: false,
         invite: Vec::new(),
+        space: None,
     });
     let room = alice_anemo.ready("the new room").await;
     alice_anemo
@@ -3948,6 +4071,7 @@ async fn moderators_manage_members_addresses_and_access() {
     alice_anemo.handle.send(RoomCommand::SetJoinRule {
         conversation: room.clone(),
         rule: JoinRule::Knock,
+        spaces: Vec::new(),
     });
     expect_details(
         &alice_anemo,
@@ -4408,6 +4532,7 @@ async fn pictures_password_and_closing_the_account() {
         name: "Picture club".into(),
         private: true,
         invite: vec![],
+        space: None,
     });
     let room = anemo.ready("the room").await;
     anemo

@@ -192,8 +192,11 @@ pub struct AnemoApp {
     open: OpenConversation,
     adding_account: bool,
     composer: Entity<TextareaState>,
-    /// The new group chat is private: members only, encrypted.
+    /// The new group chat or space is private: members only, and a group
+    /// chat encrypted.
     create_private: bool,
+    /// The new group chat goes in the space whose rooms the list shows.
+    create_in_space: bool,
     /// The box under the account header that joins a room or adds a contact.
     add_box: Option<AddBox>,
     confirm_sign_out: bool,
