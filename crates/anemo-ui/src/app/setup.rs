@@ -448,7 +448,8 @@ impl AnemoApp {
             ChatEvent::PreviewChanged(account, conversation, message_id) => {
                 if self.chat.read(cx).is_open(account, conversation) {
                     // The row changes height once the image is in.
-                    if self.messages.remeasure(|m| &m.id == message_id) {
+                    let (message, _) = anemo_core::file_of(message_id);
+                    if self.messages.remeasure(|m| m.id == message) {
                         cx.notify();
                     }
                 }

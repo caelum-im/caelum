@@ -652,6 +652,7 @@ impl Session {
                     duration_ms: None,
                     url: slot.get.url,
                     key: None,
+                    thumbnail: None,
                 };
                 crate::media::upload(&http, &slot.put.url, &headers, bytes, &file.mime).await?;
                 anyhow::Ok(share)
@@ -842,6 +843,7 @@ mod tests {
             duration_ms: None,
             url: format!("https://up.example.org/{name}"),
             key: None,
+            thumbnail: None,
         }
     }
 

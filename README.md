@@ -183,7 +183,9 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     retractions (XEP-0424), from a message's actions.
   - Shared images in the timeline, and sending files through HTTP File
     Upload (XEP-0363), with their name, size and hash (XEP-0447), which
-    received files are checked against. What you type goes with the file
+    received files are checked against. Large pictures go with a small copy
+    in the message (XEP-0264), which shows before the picture loads, and
+    for people outside your contacts instead of it. What you type goes with the file
     as its caption; clients without XEP-0447 show it as a message before
     the file.
   - Stickers (XEP-0449): the sticker button in the emoji picker sends

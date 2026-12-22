@@ -105,7 +105,7 @@ const PULL_TO_CLOSE: f32 = 100.;
 
 /// A picture shown over the window.
 pub(super) struct Viewer {
-    key: MediaKey,
+    pub(super) key: MediaKey,
     message: Message,
     whole: Whole,
     /// How much larger than fitted the picture shows: 1 when it fits.
@@ -402,35 +402,51 @@ impl AnemoApp {
 
     /// The pictures before and after the one showing, as the timeline
     /// lists them.
-    fn neighbors(&self, cx: &App) -> (Option<&Message>, Option<&Message>) {
+    fn neighbors(&self, cx: &App) -> (Option<Message>, Option<Message>) {
         let Some(viewer) = &self.viewer else {
             return (None, None);
         };
-        let Some(ix) = self
-            .messages
-            .shown
-            .iter()
-            .position(|m| m.id == viewer.key.message_id)
-        else {
+        let (message, file) = anemo_core::file_of(&viewer.key.message_id);
+        let Some(ix) = self.messages.shown.iter().position(|m| m.id == message) else {
             return (None, None);
         };
         let chat = self.chat.read(cx);
         let plays = self.hooks.video.is_some();
-        let viewable = |m: &&Message| viewable(m, chat.preview(&m.id), plays);
+        let viewable = |m: &Message| viewable(m, chat.preview(&m.id), plays);
+        // The files of one message come one after the other.
+        let files = |m: &Message| -> Vec<Message> {
+            std::iter::once(m.clone())
+                .chain(m.further_files())
+                .collect()
+        };
+        let here = files(&self.messages.shown[ix]);
+        let mut earlier = here.iter().take(file).rev();
+        let mut later = here.iter().skip(file + 1);
         (
-            self.messages.shown[..ix].iter().rev().find(viewable),
-            self.messages.shown[ix + 1..].iter().find(viewable),
+            earlier.find(|m| viewable(m)).cloned().or_else(|| {
+                let mut before = self.messages.shown[..ix].iter().rev();
+                before.find_map(|m| files(m).into_iter().rev().find(viewable))
+            }),
+            later.find(|m| viewable(m)).cloned().or_else(|| {
+                let mut after = self.messages.shown[ix + 1..].iter();
+                after.find_map(|m| files(m).into_iter().find(viewable))
+            }),
         )
     }
 
     /// Goes to the picture `step` (-1 or 1) from the one showing.
-    fn show_neighbor(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn show_neighbor(
+        &mut self,
+        step: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.viewing() {
             return;
         }
         let (before, after) = self.neighbors(cx);
         let next = if step < 0 { before } else { after };
-        if let Some(next) = next.cloned() {
+        if let Some(next) = next {
             self.view_media(&next, window, cx);
         }
     }
@@ -598,7 +614,11 @@ impl AnemoApp {
         let pixels = match known {
             Some(pixels) => Some(pixels),
             None => match self.chat.read(cx).preview(&viewer.key.message_id) {
-                Some(Preview::Ready { size, .. }) => Some(*size),
+                Some(Preview::Ready { size, whole, .. }) => {
+                    let known = viewer.message.attachment.as_ref();
+                    let dimensions = known.and_then(|a| a.dimensions);
+                    Some(super::message::full_size(*size, *whole, dimensions))
+                }
                 _ => None,
             }
             .or(viewer

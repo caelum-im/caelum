@@ -146,6 +146,9 @@ pub struct Parsed {
     /// What the message says of the file it shares, for an address that
     /// comes later.
     pub file: Option<Described>,
+    /// The same of the files after the first, in the order of the
+    /// message's.
+    pub more: Vec<(Option<Remote>, Described)>,
     /// The pack of a sticker, if it names one.
     pub pack: Option<PackRef>,
     /// Whom it says it mentions; empty when it does not say.
@@ -167,6 +170,7 @@ impl Parsed {
             reply: None,
             media: None,
             file: None,
+            more: Vec::new(),
             pack: None,
             mentions: Vec::new(),
         }
@@ -260,15 +264,17 @@ pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
     let pack = shared
         .as_mut()
         .and_then(|file| stickers::received(&message.payloads, file));
-    let (body, media, attachment, file) = match shared {
+    let (body, media, attachment, file, more) = match shared {
         Some(file) => (
             file.caption,
             file.remote,
             Some(file.attachment),
             Some(file.described),
+            file.more,
         ),
-        None => (body, None, None, None),
+        None => (body, None, None, None, Vec::new()),
     };
+    let more_files = more.iter().map(|file| file.attachment.clone()).collect();
     let (body, media, attachment) = match attached {
         Some((target, file, remote)) => {
             action = Action::Source { target, file };
@@ -414,6 +420,10 @@ pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
         reply,
         media,
         file,
+        more: more
+            .into_iter()
+            .map(|file| (file.remote, file.described))
+            .collect(),
         pack,
         mentions,
         message: Message {
@@ -431,6 +441,7 @@ pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
             reactions: Vec::new(),
             reply_to: None,
             attachment,
+            more_files,
             thread: None,
             sender_avatar: None,
             poll: None,
@@ -480,6 +491,7 @@ fn media(payloads: &[Element], body: &str) -> Option<Received> {
         attachment: linked(&url),
         remote: Some(Remote::link(url)),
         described: Described::default(),
+        more: Vec::new(),
     })
 }
 

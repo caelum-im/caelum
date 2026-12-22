@@ -1712,7 +1712,7 @@ impl ChatState {
     }
 
     /// Asks for the previews of the open conversation's images that have
-    /// none yet, and of its videos where they come with one (Matrix).
+    /// none yet, and of its videos where they come with one.
     fn request_previews(&mut self, account: &AccountId, conversation: &ConversationId) {
         if self.active_account.as_ref() != Some(account)
             || self.active_conversation.as_ref() != Some(conversation)
@@ -1726,19 +1726,24 @@ impl ChatState {
             return;
         };
         let videos = account.protocol.capabilities().video_thumbnails;
-        let wanted: Vec<String> = timeline
-            .messages()
-            .iter()
-            .filter(|m| {
-                m.attachment.as_ref().is_some_and(|a| {
-                    a.kind == AttachmentKind::Image || (videos && a.kind == AttachmentKind::Video)
-                }) && matches!(
-                    m.state,
-                    MessageState::Sent | MessageState::Delivered | MessageState::Read
-                ) && !self.previews.contains_key(&m.id)
-            })
-            .map(|m| m.id.clone())
-            .collect();
+        let wanted = |m: &Message| {
+            m.attachment.as_ref().is_some_and(|a| match a.kind {
+                AttachmentKind::Image => true,
+                AttachmentKind::Video => videos || a.has_thumbnail,
+                _ => false,
+            }) && matches!(
+                m.state,
+                MessageState::Sent | MessageState::Delivered | MessageState::Read
+            ) && !self.previews.contains_key(&m.id)
+        };
+        let mut ids: Vec<String> = Vec::new();
+        for message in timeline.messages() {
+            if wanted(message) {
+                ids.push(message.id.clone());
+            }
+            ids.extend(message.further_files().filter(&wanted).map(|file| file.id));
+        }
+        let wanted = ids;
         for message_id in &wanted {
             account.send(MediaCommand::FetchMedia {
                 conversation: conversation.clone(),

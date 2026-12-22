@@ -413,6 +413,7 @@ pub fn message(item: &TimelineItem, own: &UserId) -> Option<Message> {
             .collect(),
         reply_to: reply_preview(event),
         attachment,
+        more_files: Vec::new(),
         thread: thread_summary(event),
         sender_avatar: match event.sender_profile() {
             TimelineDetails::Ready(profile) => profile.avatar_url.as_ref().map(|u| u.to_string()),

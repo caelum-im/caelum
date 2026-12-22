@@ -777,6 +777,54 @@ fn viewing_two_pictures(
     (cx, app, pictures, dir)
 }
 
+#[gpui::test]
+fn the_files_of_one_message_show_and_step_as_pictures(cx: &mut TestAppContext) {
+    let (mut cx, app, chat, rx, _dir, id) = chat_fixture(cx);
+    let conversation = ConversationId("!a:example.org".into());
+    let mut message = photo();
+    message.more_files = vec![message.attachment.clone().unwrap(); 2];
+    while rx.try_recv().is_ok() {}
+    chat.update(&mut cx, |chat, cx| {
+        let event = TimelineEvent::TimelineReset {
+            conversation: conversation.clone(),
+            messages: vec![message.clone()],
+        };
+        chat.apply_test_event(id.clone(), BackendEvent::Timeline(event), cx);
+    });
+    let mut asked = Vec::new();
+    while let Ok(command) = rx.try_recv() {
+        if let BackendCommand::Media(MediaCommand::FetchMedia { message_id, .. }) = command {
+            asked.push(message_id);
+        }
+    }
+    let files: Vec<Message> = message.further_files().collect();
+    assert_eq!(asked, ["42", &files[0].id, &files[1].id]);
+    chat.update(&mut cx, |chat, cx| {
+        for message_id in asked {
+            let event = MediaEvent::Media {
+                conversation: conversation.clone(),
+                message_id,
+                thumbnail: true,
+                whole: true,
+                result: Ok(std::sync::Arc::new(png(300, 200))),
+            };
+            chat.apply_test_event(id.clone(), BackendEvent::Media(event), cx);
+        }
+    });
+    draw(&mut cx);
+    app.update_in(&mut cx, |app, window, cx| {
+        app.view_media(&message, window, cx);
+        for expected in [&files[0].id, &files[1].id, &files[1].id] {
+            app.show_neighbor(1, window, cx);
+            assert_eq!(&app.viewer.as_ref().unwrap().key.message_id, expected);
+        }
+        app.show_neighbor(-1, window, cx);
+        app.show_neighbor(-1, window, cx);
+        assert_eq!(app.viewer.as_ref().unwrap().key.message_id, "42");
+    });
+    draw(&mut cx);
+}
+
 fn clip(id: &str) -> Message {
     let mut m = Message::text(id, "@bo:example.org", "", 100);
     m.attachment = Some(Attachment {

@@ -201,8 +201,8 @@ pub enum MediaEvent {
         message_id: String,
         thumbnail: bool,
         /// The content is the whole file, not a smaller copy, even where a
-        /// thumbnail was asked for (XMPP has none, and Matrix animations
-        /// come whole).
+        /// thumbnail was asked for. (Matrix animations come whole, and
+        /// XMPP pictures do after the small copy their message holds.)
         whole: bool,
         result: Result<std::sync::Arc<Vec<u8>>, String>,
     },

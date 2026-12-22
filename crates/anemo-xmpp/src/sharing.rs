@@ -7,6 +7,8 @@
 //! says it belongs to the first ("attaching a source", §3.3): so older
 //! clients show the text and then the file.
 
+use std::sync::Arc;
+
 use anemo_core::{Attachment, AttachmentKind};
 use anemo_omemo::payload::{FileCipher, FileKey};
 use base64::Engine as _;
@@ -23,9 +25,17 @@ pub const NS_SHARING: &str = "urn:xmpp:sfs:0";
 pub const NS_ENCRYPTED: &str = "urn:xmpp:esfs:0";
 pub const NS_METADATA: &str = "urn:xmpp:file:metadata:0";
 const NS_URL_DATA: &str = "http://jabber.org/protocol/url-data";
+/// Thumbnails (XEP-0264), here held in the message itself.
+const NS_THUMBNAIL: &str = "urn:xmpp:thumbs:1";
+/// The sizes of the thumbnails to send, in pixels each way, of which the
+/// first goes that is no larger than [`THUMBNAIL_BYTES`].
+const THUMBNAIL_SIZES: [u32; 3] = [256, 160, 96];
+const THUMBNAIL_BYTES: usize = 16 * 1024;
+/// The largest thumbnail to read from a message, encoded.
+const THUMBNAIL_LIMIT: usize = 256 * 1024;
 /// Message Attaching (XEP-0367).
 pub const NS_ATTACHING: &str = "urn:xmpp:message-attaching:1";
-/// Names the file among those of its message, of which there is one.
+/// Names the file in its message, which holds one when Anemo sends it.
 const FILE_ID: &str = "file";
 
 const CIPHERS: [(&str, FileCipher); 3] = [
@@ -76,9 +86,19 @@ pub struct Described {
     id: Option<String>,
     hash: Option<Hash>,
     size: Option<u64>,
+    /// A small picture of it.
+    pub thumbnail: Option<Arc<Vec<u8>>>,
 }
 
 impl Described {
+    #[cfg(test)]
+    pub fn named(id: &str) -> Self {
+        Self {
+            id: Some(id.to_owned()),
+            ..Default::default()
+        }
+    }
+
     /// Whether an address for the file `id` is for this one.
     pub fn is(&self, id: Option<&str>) -> bool {
         id.is_none() || self.id.as_deref() == id
@@ -103,6 +123,61 @@ pub struct Received {
     pub remote: Option<Remote>,
     pub attachment: Attachment,
     pub described: Described,
+    /// The files after the first.
+    pub more: Vec<Further>,
+}
+
+/// A file that a message shares besides its first.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Further {
+    pub remote: Option<Remote>,
+    pub attachment: Attachment,
+    pub described: Described,
+}
+
+/// A picture that goes in a message, for a larger one or a video.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Thumbnail {
+    data: Vec<u8>,
+    mime: &'static str,
+    width: u32,
+    height: u32,
+}
+
+/// A thumbnail for a picture, unless that is small itself or not one Anemo
+/// can read. It decodes the picture, so it belongs on a background thread.
+pub fn thumbnail(picture: &[u8]) -> Option<Thumbnail> {
+    THUMBNAIL_SIZES
+        .iter()
+        .map_while(|size| anemo_image::thumbnail(picture, *size).ok().flatten())
+        .find(|made| made.data.len() <= THUMBNAIL_BYTES)
+        .map(|made| Thumbnail {
+            data: made.data,
+            mime: made.mime,
+            width: made.width,
+            height: made.height,
+        })
+}
+
+/// The first thumbnail a file's metadata holds. Those kept elsewhere are
+/// left there: loading one would tell its host who reads the message.
+fn held_thumbnail(file: &Element) -> Option<Arc<Vec<u8>>> {
+    file.children()
+        .filter(|c| c.is("thumbnail", NS_THUMBNAIL))
+        .find_map(|thumbnail| {
+            let (kind, data) = thumbnail
+                .attr("uri")?
+                .strip_prefix("data:image/")?
+                .split_once(',')?;
+            // Not a picture, but a hash to paint a blurred one from.
+            if data.len() > THUMBNAIL_LIMIT || kind.starts_with("thumbhash") {
+                return None;
+            }
+            let data = data.split_whitespace().collect::<String>();
+            kind.ends_with(";base64")
+                .then(|| BASE64_STANDARD.decode(data).ok())?
+                .map(Arc::new)
+        })
 }
 
 /// The hash of a file, `None` for algorithms Anemo does not know or trust.
@@ -125,6 +200,7 @@ pub struct Share {
     pub duration_ms: Option<u64>,
     pub url: String,
     pub key: Option<FileKey>,
+    pub thumbnail: Option<Thumbnail>,
 }
 
 fn text(name: &str, ns: &str, text: impl ToString) -> Element {
@@ -192,6 +268,20 @@ impl Share {
         }
         if let Some(length) = self.duration_ms {
             file = file.append(meta("length", &length));
+        }
+        if let Some(made) = &self.thumbnail {
+            let data = BASE64_STANDARD.encode(&made.data);
+            file = file.append(
+                Element::builder("thumbnail", NS_THUMBNAIL)
+                    .attr(
+                        xml_ncname!("uri").into(),
+                        format!("data:{};base64,{data}", made.mime),
+                    )
+                    .attr(xml_ncname!("media-type").into(), made.mime)
+                    .attr(xml_ncname!("width").into(), made.width.to_string())
+                    .attr(xml_ncname!("height").into(), made.height.to_string())
+                    .build(),
+            );
         }
         file.build()
     }
@@ -276,9 +366,29 @@ pub fn attached(payloads: &[Element]) -> Option<(String, Option<String>, Remote)
     ))
 }
 
-/// The file a message shares; of several, the first.
+/// The files a message shares.
 pub fn received(payloads: &[Element], body: &str) -> Option<Received> {
-    let sharing = payloads.iter().find(|p| p.is("file-sharing", NS_SHARING))?;
+    let mut files = payloads
+        .iter()
+        .filter(|p| p.is("file-sharing", NS_SHARING))
+        .filter_map(shared);
+    let first = files.next()?;
+    let more: Vec<Further> = files.collect();
+    let urls: Vec<&str> = std::iter::once(&first)
+        .chain(&more)
+        .filter_map(|file| Some(file.remote.as_ref()?.url.as_str()))
+        .collect();
+    Some(Received {
+        caption: besides(payloads, body, &urls),
+        remote: first.remote,
+        attachment: first.attachment,
+        described: first.described,
+        more,
+    })
+}
+
+/// The file an element shares, unless Anemo can use no source it gives.
+fn shared(sharing: &Element) -> Option<Further> {
     let file = sharing.get_child("file", NS_METADATA)?;
     let meta = |name: &str| {
         file.get_child(name, NS_METADATA)
@@ -312,6 +422,7 @@ pub fn received(payloads: &[Element], body: &str) -> Option<Received> {
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| crate::parse::name_in_url(url));
     let mime = meta("media-type").or_else(|| anemo_core::media::guess_mime(&name));
+    let thumbnail = held_thumbnail(file);
     let number = |name: &str| meta(name).and_then(|n| n.parse::<u32>().ok());
     let attachment = Attachment {
         kind: mime
@@ -331,16 +442,17 @@ pub fn received(payloads: &[Element], body: &str) -> Option<Received> {
             })
             .filter(|(w, h)| *w > 0 && *h > 0),
         duration_ms: meta("length").and_then(|l| l.parse().ok()),
+        has_thumbnail: thumbnail.is_some(),
         ..Default::default()
     };
-    Some(Received {
-        caption: besides(payloads, body, url),
+    Some(Further {
         remote,
         attachment,
         described: Described {
             id: sharing.attr("id").map(str::to_owned),
             hash,
             size,
+            thumbnail,
         },
     })
 }
@@ -380,8 +492,8 @@ fn usable(source: &Element, hashed: bool) -> Option<(String, Option<FileKey>)> {
     Some((url, Some(key)))
 }
 
-/// The body without what stands in for the file.
-fn besides(payloads: &[Element], body: &str, url: &str) -> String {
+/// The body without what stands in for the files at `urls`.
+fn besides(payloads: &[Element], body: &str, urls: &[&str]) -> String {
     let ranges: Vec<(usize, usize)> = payloads
         .iter()
         .filter(|p| is_fallback(p))
@@ -393,7 +505,8 @@ fn besides(payloads: &[Element], body: &str, url: &str) -> String {
         .collect();
     let rest = cut_fallback(body, &ranges).0;
     let lone = rest.trim();
-    let link = lone == url
+    let link = lone.is_empty()
+        || lone.split_whitespace().all(|word| urls.contains(&word))
         || lone.starts_with("aesgcm://") && !lone.contains(char::is_whitespace)
         || payloads
             .iter()
@@ -433,6 +546,12 @@ mod tests {
             duration_ms: None,
             url: "https://up.example.org/a/x.jpg".into(),
             key,
+            thumbnail: Some(Thumbnail {
+                data: b"small".to_vec(),
+                mime: "image/jpeg",
+                width: 2,
+                height: 1,
+            }),
         }
     }
 
@@ -447,6 +566,53 @@ mod tests {
         assert_eq!(attachment.name, "summit.jpg");
         assert_eq!(attachment.kind, AttachmentKind::Image);
         assert_eq!(attachment.dimensions, Some((4, 3)));
+        assert!(attachment.has_thumbnail);
+        assert_eq!(**received.described.thumbnail.unwrap(), *b"small");
+    }
+
+    #[test]
+    fn only_thumbnails_in_the_message_are_read() {
+        let held = |uri: &str| {
+            let file = format!(
+                "<file xmlns='{NS_METADATA}'>\
+                 <thumbnail xmlns='{NS_THUMBNAIL}' uri='https://example.org/t.png'/>\
+                 <thumbnail xmlns='{NS_THUMBNAIL}' uri='{uri}'/></file>"
+            );
+            held_thumbnail(&file.parse().unwrap()).map(|data| data.to_vec())
+        };
+        assert_eq!(held("data:image/png;base64,aGk="), Some(b"hi".to_vec()));
+        assert_eq!(held("data:image/thumbhash;base64,aGk="), None);
+        assert_eq!(held("data:text/plain;base64,aGk="), None);
+        assert_eq!(held("cid:sha1+00@bob.xmpp.org"), None);
+    }
+
+    #[test]
+    fn a_message_may_share_several_files() {
+        let file = |id: &str, target: &str| -> Element {
+            format!(
+                "<file-sharing xmlns='{NS_SHARING}' id='{id}'><file xmlns='{NS_METADATA}'>\
+                 <name>{id}.jpg</name></file><sources>\
+                 <url-data xmlns='{NS_URL_DATA}' target='{target}'/></sources></file-sharing>"
+            )
+            .parse()
+            .unwrap()
+        };
+        let payloads = [
+            file("lost", "ftp://example.org/lost"),
+            file("a", "https://example.org/a"),
+            file("b", "https://example.org/b"),
+        ];
+        let shared = received(&payloads, "Two views").unwrap();
+        assert_eq!(shared.caption, "Two views");
+        assert_eq!(shared.attachment.name, "a.jpg");
+        let [second] = &shared.more[..] else {
+            panic!("{:?}", shared.more);
+        };
+        assert_eq!(second.attachment.name, "b.jpg");
+        assert!(second.described.is(Some("b")));
+        assert_eq!(second.remote.as_ref().unwrap().url, "https://example.org/b");
+        let links = "https://example.org/a\nhttps://example.org/b";
+        assert_eq!(received(&payloads, links).unwrap().caption, "");
     }
 
     #[test]

@@ -10,6 +10,7 @@
 //! up.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use anemo_core::markup::Rich;
 use anemo_core::{Message, MessageKind, MessageState, Reaction, Reader, ReplyPreview};
@@ -93,6 +94,8 @@ struct Record {
     media: Option<Remote>,
     /// What the message said of its file.
     file: Option<Described>,
+    /// The same of its further files.
+    more: Vec<(Option<Remote>, Described)>,
     /// The pack of a sticker.
     pack: Option<PackRef>,
     /// The messages that brought the file's address, which show as part of
@@ -214,9 +217,24 @@ impl Timelines {
         Some(conversation.render(id))
     }
 
-    /// Where a message's attachment can be downloaded.
+    /// Where a message's attachment can be downloaded, or the one of its
+    /// files that `id` names.
     pub fn media(&self, conversation: &BareJid, id: &str) -> Option<Remote> {
-        self.record(conversation, id)?.media.clone()
+        let record = self.record(conversation, id)?;
+        match anemo_core::file_of(id).1 {
+            0 => record.media.clone(),
+            further => record.more.get(further - 1)?.0.clone(),
+        }
+    }
+
+    /// The small picture that a message holds of the same.
+    pub fn thumbnail(&self, conversation: &BareJid, id: &str) -> Option<Arc<Vec<u8>>> {
+        let record = self.record(conversation, id)?;
+        let described = match anemo_core::file_of(id).1 {
+            0 => record.file.as_ref()?,
+            further => &record.more.get(further - 1)?.1,
+        };
+        described.thumbnail.clone()
     }
 
     /// The pack a sticker says it is from.
@@ -382,7 +400,7 @@ impl Timelines {
 
     fn record(&self, conversation: &BareJid, id: &str) -> Option<&Record> {
         let conversation = self.conversations.get(conversation)?;
-        let id = conversation.ids.get(id)?;
+        let id = conversation.ids.get(anemo_core::file_of(id).0)?;
         conversation.records.get(id)
     }
 }
@@ -391,6 +409,14 @@ impl Record {
     /// Whether it is by `author`.
     fn sent_by(&self, author: &Author) -> bool {
         author.is(&self.message.sender_id, self.occupant_id.as_deref())
+    }
+
+    fn remove_files(&mut self) {
+        self.message.attachment = None;
+        self.message.more_files.clear();
+        self.media = None;
+        self.file = None;
+        self.more.clear();
     }
 }
 
@@ -421,6 +447,10 @@ impl Conversation {
             if record.message.kind != MessageKind::Redacted {
                 record.media = record.media.take().or(parsed.media);
                 record.file = record.file.take().or(parsed.file);
+                if record.more.is_empty() {
+                    record.more = parsed.more;
+                    record.message.more_files = parsed.message.more_files;
+                }
                 record.pack = record.pack.take().or(parsed.pack);
             }
             if matches!(
@@ -470,6 +500,7 @@ impl Conversation {
                 reply: parsed.reply,
                 media: parsed.media,
                 file: parsed.file,
+                more: parsed.more,
                 pack: parsed.pack,
                 links: Vec::new(),
                 corrected_at: i64::MIN,
@@ -550,8 +581,8 @@ impl Conversation {
     }
 
     /// Takes the address of a file from the message `parsed`, which then
-    /// does not show by itself. It does when the file is not that of the
-    /// message it names, as with the further files of one with several.
+    /// does not show by itself. It does when the file is not of the
+    /// message it names.
     fn attach(&mut self, mut parsed: Parsed) -> Vec<Message> {
         let Action::Source { target, file } = &parsed.action else {
             return Vec::new();
@@ -572,10 +603,13 @@ impl Conversation {
             if record.message.kind == MessageKind::Redacted {
                 return Vec::new();
             }
-            if let Some(described) = record.file.as_ref().filter(|f| f.is(file.as_deref())) {
-                let missing = record.media.is_none();
+            let first = record.file.as_ref().map(|file| (&mut record.media, file));
+            let more = record.more.iter_mut().map(|(media, file)| (media, &*file));
+            let mut files = first.into_iter().chain(more);
+            if let Some((media, described)) = files.find(|(_, f)| f.is(file.as_deref())) {
+                let missing = media.is_none();
                 if missing {
-                    record.media = parsed.media.take().map(|remote| described.at(remote));
+                    *media = parsed.media.take().map(|remote| described.at(remote));
                 }
                 let at = parsed.message.timestamp_ms;
                 self.link(&id, parsed.stanza_id, parsed.archive_id, at);
@@ -639,8 +673,7 @@ impl Conversation {
                 record.message.body = "Message deleted".to_owned();
                 record.message.formatted = None;
                 record.message.edited = false;
-                record.message.attachment = None;
-                record.media = None;
+                record.remove_files();
                 record.reply = None;
                 record.reactions.clear();
             }
@@ -661,8 +694,7 @@ impl Conversation {
                 };
                 record.message.formatted = None;
                 record.message.edited = false;
-                record.message.attachment = None;
-                record.media = None;
+                record.remove_files();
                 record.reply = None;
                 record.reactions.clear();
             }
@@ -1005,13 +1037,37 @@ mod tests {
         t.apply(photo("m2"));
         assert!(t.media(&room(), "m2").is_some());
 
-        // The second file of a message has no other place to show.
+        // A file the message did not name has no other place to show.
         let mut second = source("s3", FRIEND, "m1");
         second.action = Action::Source {
             target: "m1".into(),
             file: Some("second".into()),
         };
-        assert_eq!(t.apply(second)[0].id, "s3");
+        assert_eq!(t.apply(second.clone())[0].id, "s3");
+
+        // One it named is part of it, and is deleted with it.
+        let mut two = photo("m3");
+        two.message.more_files = vec![anemo_core::Attachment::default()];
+        two.more = vec![(None, Described::named("second"))];
+        let shown = t.apply(two);
+        let files: Vec<Message> = shown[0].further_files().collect();
+        assert_eq!(anemo_core::file_of(&files[0].id), ("m3", 1));
+        assert!(t.media(&room(), &files[0].id).is_none());
+        (second.message.id, second.stanza_id) = ("s4".into(), Some("s4".into()));
+        second.archive_id = Some("arch-s4".into());
+        second.action = Action::Source {
+            target: "m3".into(),
+            file: Some("second".into()),
+        };
+        assert_eq!(t.apply(second)[0].id, "m3");
+        assert!(t.media(&room(), &files[0].id).is_some());
+        assert!(t.media(&room(), "m3").is_none());
+        let deleted = Action::Retraction {
+            target: "m3".into(),
+        };
+        let out = t.apply(parsed("r", FRIEND, "", 9, deleted));
+        assert!(out[0].more_files.is_empty());
+        assert!(t.media(&room(), &files[0].id).is_none());
     }
 
     #[test]

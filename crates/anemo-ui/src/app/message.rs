@@ -292,13 +292,17 @@ impl AnemoApp {
             .map(|poll| self.render_poll(message, poll, fg, palette, cx));
         let link = self.render_link_preview(message, palette, cx);
         // Attachments keep their own width rather than the row's.
-        let attachment = message.attachment.as_ref().map(|a| {
-            div()
-                .flex()
-                .w_full()
-                .max_w(px(480.))
-                .child(self.render_attachment(message, a, fg, palette, cx))
-        });
+        let mut attachments = Vec::new();
+        let further: Vec<Message> = message.further_files().collect();
+        for file in std::iter::once(message).chain(&further) {
+            attachments.extend(file.attachment.as_ref().map(|a| {
+                div()
+                    .flex()
+                    .w_full()
+                    .max_w(px(480.))
+                    .child(self.render_attachment(file, a, fg, palette, cx))
+            }));
+        }
         let rich = self.message_rich(message, cx);
         // An emote shows its sender's name before its text.
         let has_text = !message.body.is_empty() || message.kind == MessageKind::Emote;
@@ -319,7 +323,7 @@ impl AnemoApp {
             .min_w_0()
             .text_color(fg)
             .when(first, |d| d.child(sender_line(message, order, palette)))
-            .children(attachment)
+            .children(attachments)
             .children(poll)
             .when(undecryptable, |d| {
                 d.child(self.render_unreadable(message, palette, cx))
@@ -864,7 +868,9 @@ impl AnemoApp {
             || (video && matches!(preview, Some(Preview::Ready { .. })))
         {
             let (w, h) = image_box(match &preview {
-                Some(Preview::Ready { size, .. }) => Some(*size),
+                Some(Preview::Ready { size, whole, .. }) => {
+                    Some(full_size(*size, *whole, attachment.dimensions))
+                }
                 _ => attachment.dimensions,
             });
             let (w, h) = if attachment.sticker {
@@ -1144,6 +1150,27 @@ impl AnemoApp {
         }
         Some(row.into_any_element())
     }
+}
+
+/// The size to show a preview of `size` at: the picture's own, which
+/// `dimensions` tells where the preview is a smaller copy. That keeps the
+/// copy's shape, as its sender may have turned it.
+pub(super) fn full_size(
+    size: (u32, u32),
+    whole: bool,
+    dimensions: Option<(u32, u32)>,
+) -> (u32, u32) {
+    let Some((w, h)) = dimensions.filter(|_| !whole) else {
+        return size;
+    };
+    let scale = w.max(h) as f32 / size.0.max(size.1).max(1) as f32;
+    if scale <= 1. {
+        return size;
+    }
+    (
+        (size.0 as f32 * scale).round() as u32,
+        (size.1 as f32 * scale).round() as u32,
+    )
 }
 
 /// The size an image shows at: its own, scaled down to fit, or a default

@@ -959,6 +959,9 @@ pub struct Message {
     pub reply_to: Option<ReplyPreview>,
     /// A file sent with the message; `body` is then its caption, if any.
     pub attachment: Option<Attachment>,
+    /// The files after the first, in a message with several (XMPP). See
+    /// [`Message::further_files`].
+    pub more_files: Vec<Attachment>,
     /// The thread of replies this message starts, if it has any.
     pub thread: Option<ThreadSummary>,
     /// The sender's picture, as for [`Conversation::avatar`], where the
@@ -1003,7 +1006,44 @@ pub struct ThreadSummary {
     pub latest: Option<(String, String)>,
 }
 
+/// Between a message's id and the place of one of its further files.
+const FILE_MARK: char = '\u{1f}';
+
+/// The message an id names, and which of its files: 0 for the first or
+/// only one. See [`Message::further_files`].
+pub fn file_of(id: &str) -> (&str, usize) {
+    id.rsplit_once(FILE_MARK)
+        .and_then(|(message, file)| Some((message, file.parse().ok()?)))
+        .unwrap_or((id, 0))
+}
+
 impl Message {
+    /// Each file after the first as a message of its own, with an id that
+    /// backends load and save that file by.
+    pub fn further_files(&self) -> impl Iterator<Item = Message> + '_ {
+        self.more_files.iter().zip(1..).map(|(file, n)| Message {
+            id: format!("{}{FILE_MARK}{n}", self.id),
+            body: String::new(),
+            formatted: None,
+            attachment: Some(file.clone()),
+            more_files: Vec::new(),
+            reactions: Vec::new(),
+            reply_to: None,
+            read_by: Vec::new(),
+            ..self.clone()
+        })
+    }
+
+    /// The message with only the file that `id` names, as
+    /// [`Message::further_files`] gives them: the message itself for the
+    /// first or only one.
+    pub fn file(&self, id: &str) -> Option<Message> {
+        match file_of(id).1 {
+            0 => Some(self.clone()),
+            further => self.further_files().nth(further - 1),
+        }
+    }
+
     /// One line for conversation lists and reply quotes: the text, or a
     /// summary of the attachment when there is no caption.
     pub fn preview(&self) -> String {
@@ -1011,7 +1051,10 @@ impl Message {
             return format!("Poll: {}", poll.question);
         }
         match &self.attachment {
-            Some(attachment) if self.body.is_empty() => attachment.summary(),
+            Some(attachment) if self.body.is_empty() => match self.more_files.len() {
+                0 => attachment.summary(),
+                more => format!("{} and {more} more", attachment.summary()),
+            },
             _ => self.open_text(),
         }
     }
@@ -1101,6 +1144,8 @@ pub struct Attachment {
     /// The id of the sticker's pack, where the user can add that to theirs
     /// (XMPP).
     pub sticker_pack: Option<String>,
+    /// The message holds a small picture of the file (XMPP).
+    pub has_thumbnail: bool,
 }
 
 impl Attachment {
@@ -1193,6 +1238,7 @@ impl Message {
             reactions: Vec::new(),
             reply_to: None,
             attachment: None,
+            more_files: Vec::new(),
             thread: None,
             sender_avatar: None,
             poll: None,

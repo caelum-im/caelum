@@ -911,6 +911,92 @@ async fn shown_until(who: &Anemo, peer: &str, last: &str) -> BTreeMap<String, Me
     shown
 }
 
+/// A picture larger than a thumbnail: a gradient, as BMP.
+fn large_picture() -> Vec<u8> {
+    let (width, height) = (800u32, 600u32);
+    let size = width * height * 3;
+    let mut bmp = b"BM".to_vec();
+    for value in [54 + size, 0, 54, 40, width, height, 1 | 24 << 16, 0, size] {
+        bmp.extend(value.to_le_bytes());
+    }
+    bmp.extend([0; 16]);
+    for y in 0..height {
+        for x in 0..width {
+            bmp.extend([(x / 4) as u8, (y / 3) as u8, 90]);
+        }
+    }
+    bmp
+}
+
+/// A picture's message holds a small copy, which shows without asking the
+/// server the file is at, as for someone outside the contacts.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a test XMPP server; see the module docs"]
+async fn pictures_come_with_a_small_copy() {
+    let server = server();
+    let alice_jid = server.register("alice").await;
+    let bob_jid = server.register("bob").await;
+    let alice = Anemo::sign_in(&server, &alice_jid);
+    let bob = Anemo::sign_in(&server, &bob_jid);
+    alice.online().await;
+    bob.online().await;
+    alice.open(&bob_jid);
+    bob.open(&alice_jid);
+    let path = alice.dir.path().join("view.bmp");
+    std::fs::write(&path, large_picture()).unwrap();
+
+    for encrypted in [false, true] {
+        alice.send(EncryptionCommand::SetEncryption {
+            conversation: conversation(&bob_jid),
+            enabled: encrypted,
+        });
+        alice.send(MessageCommand::SendFile {
+            conversation: conversation(&bob_jid),
+            path: path.clone(),
+            caption: String::new(),
+            reply_to: None,
+            mentions: Vec::new(),
+            thread: None,
+        });
+        let shared = bob
+            .message("the picture", &alice_jid, |m| {
+                !m.own && m.attachment.is_some() && m.encrypted == encrypted
+            })
+            .await;
+        let attachment = shared.attachment.as_ref().unwrap();
+        assert!(attachment.has_thumbnail, "{attachment:?}");
+        assert_eq!(attachment.dimensions, Some((800, 600)));
+        let load = |thumbnail| {
+            bob.send(MediaCommand::FetchMedia {
+                conversation: conversation(&alice_jid),
+                message_id: shared.id.clone(),
+                thumbnail,
+            });
+        };
+        let loaded = |e: &BackendEvent| match e {
+            BackendEvent::Media(MediaEvent::Media {
+                message_id,
+                whole,
+                result,
+                ..
+            }) if *message_id == shared.id => Some((*whole, result.clone())),
+            _ => None,
+        };
+        load(true);
+        let (whole, small) = bob.expect("the small copy", loaded).await;
+        assert!(!whole);
+        let small = small.expect("a picture");
+        assert!(small.len() <= 16 * 1024 && small.starts_with(b"\xff\xd8"));
+        load(false);
+        let (whole, picture) = bob.expect("the picture itself", loaded).await;
+        assert!(whole);
+        assert_eq!(*picture.expect("download"), large_picture());
+    }
+    for session in [alice, bob] {
+        session.shutdown().await;
+    }
+}
+
 /// A file with a caption is one message here, encrypted or not, though the
 /// link for other clients follows in one of its own.
 #[tokio::test(flavor = "multi_thread")]

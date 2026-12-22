@@ -53,10 +53,10 @@ use web_time::Instant;
 
 use anemo_core::{AccountEvent, MediaEvent, RoomEvent, TimelineEvent, media::PREVIEW_LIMIT};
 use anemo_core::{
-    Attachment, BackendCommand, BackendContext, BackendEvent, ContactStatus, Conversation,
-    ConversationId, ConversationKind, LocalFile, Member, Message, MessageKind, MessageState,
-    NotifyLevel, Presence as Availability, Protocol, StartMode, StoredAccount, format_size, now_ms,
-    secret_keys,
+    Attachment, AttachmentKind, BackendCommand, BackendContext, BackendEvent, ContactStatus,
+    Conversation, ConversationId, ConversationKind, LocalFile, Member, Message, MessageKind,
+    MessageState, NotifyLevel, Presence as Availability, Protocol, StartMode, StoredAccount,
+    format_size, now_ms, secret_keys,
 };
 use anyhow::{Context as _, Result, anyhow};
 use futures_util::StreamExt as _;
@@ -232,7 +232,7 @@ enum Internal {
     Uploaded {
         conversation: BareJid,
         id: String,
-        share: Share,
+        share: Box<Share>,
         draft: Box<Draft>,
     },
     UploadFailed {
@@ -1747,18 +1747,20 @@ impl Session {
             let result = async {
                 let path = upload.file.path.clone();
                 let encrypt = upload.encrypt;
-                let (body, size, hash, key) = anemo_core::rt::spawn_blocking(move || {
+                let picture = upload.file.kind == AttachmentKind::Image;
+                let sealed = anemo_core::rt::spawn_blocking(move || {
                     let body = anemo_core::fs::read(path)?;
+                    let thumbnail = picture.then(|| sharing::thumbnail(&body)).flatten();
                     let size = body.len() as u64;
                     let hash = sharing::hash(&body, &Algo::Sha_256);
                     std::io::Result::Ok(if encrypt {
                         let (sealed, key) = anemo_omemo::payload::seal_file(&body);
-                        (sealed, size, hash, Some(key))
+                        (sealed, size, hash, Some(key), thumbnail)
                     } else {
-                        (body, size, hash, None)
+                        (body, size, hash, None, thumbnail)
                     })
-                })
-                .await?;
+                });
+                let (body, size, hash, key, thumbnail) = sealed.await?;
                 let mime = match key {
                     Some(_) => ENCRYPTED_MIME,
                     None => &upload.file.mime,
@@ -1773,6 +1775,7 @@ impl Session {
                     duration_ms: upload.duration_ms,
                     url: slot.get.url,
                     key,
+                    thumbnail,
                 })
             }
             .await;
@@ -1780,7 +1783,7 @@ impl Session {
                 Ok(share) => Internal::Uploaded {
                     conversation: upload.conversation,
                     id: upload.id,
-                    share,
+                    share: Box::new(share),
                     draft: upload.draft,
                 },
                 Err(e) => Internal::UploadFailed {
@@ -1803,7 +1806,7 @@ impl Session {
                 id,
                 share,
                 draft,
-            } => self.send_uploaded(conversation, id, share, draft).await?,
+            } => self.send_uploaded(conversation, id, *share, draft).await?,
             Internal::UploadFailed {
                 conversation,
                 id,
@@ -2004,6 +2007,7 @@ impl Session {
             voice: voice_message,
             sticker: false,
             sticker_pack: None,
+            has_thumbnail: false,
         });
         if let Some(room) = self.rooms.get(&to) {
             echo.sender_name = room.nick.clone();
@@ -2064,6 +2068,28 @@ impl Session {
         message_id: String,
         thumbnail: bool,
     ) -> Result<()> {
+        let jid = BareJid::new(&conversation.0)?;
+        // The small picture its message holds, if any, shows at once, and
+        // alone where the file does not load by itself.
+        let held = thumbnail
+            .then(|| self.timelines.thumbnail(&jid, &message_id))
+            .flatten()
+            .filter(|_| !self.uploads.contains_key(&message_id));
+        let shown = held.is_some();
+        if let Some(data) = held {
+            self.ctx.events.send(MediaEvent::Media {
+                conversation: conversation.clone(),
+                message_id: message_id.clone(),
+                thumbnail,
+                whole: false,
+                result: Ok(data),
+            });
+            let message = self.timelines.get(&jid, &message_id);
+            let file = message.and_then(|m| m.file(&message_id)?.attachment);
+            if file.is_none_or(|file| file.kind != AttachmentKind::Image) {
+                return Ok(());
+            }
+        }
         if self.awaits_address(&conversation, &message_id) {
             self.waiting_media
                 .push((conversation, message_id, thumbnail));
@@ -2071,9 +2097,11 @@ impl Session {
         }
         let source = self.media_source(&conversation, &message_id)?;
         if thumbnail && let MediaSource::Remote(_) = source {
-            let jid = BareJid::new(&conversation.0)?;
             let trusted = self.rooms.contains_key(&jid)
                 || self.roster.contains_key(&jid) && self.subscriptions.contains_key(&jid);
+            if !trusted && shown {
+                return Ok(());
+            }
             if !trusted {
                 self.ctx.events.send(MediaEvent::Media {
                     conversation,
@@ -2100,7 +2128,13 @@ impl Session {
                     media::download(&http, &remote, thumbnail.then_some(PREVIEW_LIMIT)).await
                 }
             };
-            // XMPP files have no thumbnails: a preview is the whole file.
+            // The small picture stays where the file is too large, or gone.
+            if let Err(e) = &result
+                && shown
+            {
+                log::info!("the picture behind a thumbnail: {e:#}");
+                return;
+            }
             events.send(MediaEvent::Media {
                 conversation,
                 message_id,
@@ -2125,8 +2159,11 @@ impl Session {
 
     /// Loads the attachments asked for whose address came since.
     fn fetch_waiting_media(&mut self) {
-        for (conversation, id, thumbnail) in std::mem::take(&mut self.waiting_media) {
-            // Waits on if it still has none.
+        let (waiting, there) = std::mem::take(&mut self.waiting_media)
+            .into_iter()
+            .partition(|(conversation, id, _)| self.awaits_address(conversation, id));
+        self.waiting_media = waiting;
+        for (conversation, id, thumbnail) in there {
             if let Err(e) = self.fetch_media(conversation, id, thumbnail) {
                 log::info!("an attachment asked for: {e:#}");
             }
@@ -2180,10 +2217,31 @@ impl Session {
         to: BareJid,
     ) -> Result<()> {
         let jid = BareJid::new(&from.0)?;
+        let further: Vec<Message> = self
+            .timelines
+            .get(&jid, &message_id)
+            .map(|m| m.further_files().collect())
+            .unwrap_or_default();
+        self.forward_one(from.clone(), message_id, to.clone())
+            .await?;
+        for file in further {
+            self.forward_one(from.clone(), file.id, to.clone()).await?;
+        }
+        Ok(())
+    }
+
+    /// Forwards a message with its first file, or a further file of one.
+    async fn forward_one(
+        &mut self,
+        from: ConversationId,
+        message_id: String,
+        to: BareJid,
+    ) -> Result<()> {
+        let jid = BareJid::new(&from.0)?;
         let message = self
             .timelines
             .get(&jid, &message_id)
-            .cloned()
+            .and_then(|m| m.file(&message_id))
             .ok_or_else(|| anyhow!("that message is no longer loaded"))?;
         if matches!(
             message.kind,

@@ -298,13 +298,20 @@ impl AnemoApp {
         // Android has no dialog to ask where; it saves to the downloads.
         let can_save = self.hooks.save_download.is_some() || !cfg!(target_os = "android");
         if message.attachment.is_some() && can_save && message.state != MessageState::Sending {
-            let message = message.clone();
-            items.push(MenuItem::action(
-                format!("save-{}", message.id),
-                Icon::Download,
-                "Save",
-                self.menu_action(cx, move |this, _, cx| this.save(&message, cx)),
-            ));
+            for file in std::iter::once(message.clone()).chain(message.further_files()) {
+                let label = match &file.attachment {
+                    Some(attachment) if !message.more_files.is_empty() => {
+                        format!("Save {}", attachment.name)
+                    }
+                    _ => "Save".to_owned(),
+                };
+                items.push(MenuItem::action(
+                    format!("save-{}", file.id),
+                    Icon::Download,
+                    label,
+                    self.menu_action(cx, move |this, _, cx| this.save(&file, cx)),
+                ));
+            }
         }
         // Pinning, for those the room lets, reporting others' messages
         // (Matrix), and deleting them for moderators.
