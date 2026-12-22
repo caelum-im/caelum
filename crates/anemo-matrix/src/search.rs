@@ -94,6 +94,17 @@ pub(crate) async fn fill_index(
     }
 }
 
+/// The file that says when [`fill_index`] last did, in the account's
+/// directory. It goes with the stores natively. The browser keeps those
+/// elsewhere, and no file in their folder.
+pub(crate) fn marker(account_dir: &std::path::Path) -> std::path::PathBuf {
+    if cfg!(target_family = "wasm") {
+        account_dir.join("matrix-search-filled")
+    } else {
+        account_dir.join("matrix").join("search-filled")
+    }
+}
+
 /// How long no more rooms come in before the index is filled.
 const ROOMS_SETTLE: Duration = Duration::from_secs(5);
 

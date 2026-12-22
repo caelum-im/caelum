@@ -185,7 +185,11 @@ async fn connect(ctx: &BackendContext) -> Result<Client> {
             std::fs::remove_dir_all(&store_dir)?;
         }
         #[cfg(target_family = "wasm")]
-        web::delete_stores(&store_dir.to_string_lossy()).await?;
+        {
+            web::delete_stores(&store_dir.to_string_lossy()).await?;
+            let _ =
+                anemo_core::fs::remove_file(search::marker(&storage.account_dir(&ctx.account)?));
+        }
     }
     let client = match &ctx.mode {
         StartMode::Login(request) => {
@@ -837,7 +841,7 @@ impl Session {
         let client = self.client.clone();
         let check = self.retention_check.clone();
         self.index_filling = Some(anemo_core::rt::spawn(async move {
-            search::fill_index(client, dir.join("matrix").join("search-filled"), reach).await;
+            search::fill_index(client, search::marker(&dir), reach).await;
             // Some of what loaded may have expired.
             check.notify_one();
         }));
