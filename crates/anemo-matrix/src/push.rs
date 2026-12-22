@@ -16,11 +16,12 @@ use std::time::Duration;
 use anemo_core::BackendEvent;
 use anemo_core::{EventSink, PushEndpoint, PushKeys};
 use anyhow::{Context as _, Result};
-use matrix_sdk::Client;
+use matrix_sdk::deserialized_responses::TimelineEvent;
 use matrix_sdk::ruma::api::client::push::{PusherIds, PusherInit, PusherKind};
 use matrix_sdk::ruma::events::{AnySyncMessageLikeEvent, AnySyncTimelineEvent};
 use matrix_sdk::ruma::push::{HttpPusherData, PushFormat};
 use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedRoomId, OwnedUserId};
+use matrix_sdk::{Client, Room};
 use serde::Deserialize;
 
 use crate::notify;
@@ -242,8 +243,23 @@ pub async fn notify_pushed(
     }
 }
 
+/// The event as this device can read it: one still encrypted is fetched
+/// again a few times, as the sync may be bringing its key.
+pub async fn with_key(room: &Room, id: &EventId, mut event: TimelineEvent) -> TimelineEvent {
+    for _ in 1..FETCH_ATTEMPTS {
+        if !encrypted(&event) {
+            break;
+        }
+        anemo_core::rt::time::sleep(FETCH_RETRY).await;
+        if let Ok(again) = room.event(id, None).await {
+            event = again;
+        }
+    }
+    event
+}
+
 /// Whether an event is still encrypted: this device lacks its key so far.
-fn encrypted(event: &matrix_sdk::deserialized_responses::TimelineEvent) -> bool {
+pub fn encrypted(event: &TimelineEvent) -> bool {
     matches!(
         event.raw().deserialize(),
         Ok(AnySyncTimelineEvent::MessageLike(

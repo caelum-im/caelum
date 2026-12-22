@@ -33,6 +33,8 @@ public final class Push {
     /** The accounts asked for an endpoint in this run. */
     private static final Set<String> registered = ConcurrentHashMap.newKeySet();
     private static final String KEYS = "push-keys";
+    /** The accounts that have an endpoint, kept between runs. */
+    private static final String ACCOUNTS = "push-accounts";
 
     private Push() {}
 
@@ -77,6 +79,7 @@ public final class Push {
         Notifications.dismissAccount(context, account);
         registered.remove(account);
         keys(context).edit().remove(account).apply();
+        accountsKept(context).edit().remove(account).apply();
         UnifiedPush.unregister(context, account);
     }
 
@@ -102,6 +105,15 @@ public final class Push {
         return context.getSharedPreferences(KEYS, Context.MODE_PRIVATE);
     }
 
+    private static SharedPreferences accountsKept(Context context) {
+        return context.getSharedPreferences(ACCOUNTS, Context.MODE_PRIVATE);
+    }
+
+    /** The accounts that have an endpoint. */
+    static Set<String> accounts(Context context) {
+        return accountsKept(context).getAll().keySet();
+    }
+
     /**
      * The distributor gave the account an endpoint, with the keys to
      * encrypt pushes for it when it gave them. It may do so at any time, as
@@ -123,6 +135,9 @@ public final class Push {
 
     private static void changed(
             Context context, String account, String url, String p256dh, String auth) {
+        SharedPreferences.Editor kept = accountsKept(context).edit();
+        if (url == null) kept.remove(account).apply();
+        else kept.putBoolean(account, true).apply();
         if (nativeLoaded && nativeEndpoint(account, url, p256dh, auth)) return;
         EndpointJob.schedule(context, account, url, p256dh, auth);
     }

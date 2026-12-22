@@ -4161,6 +4161,121 @@ async fn pushes_name_what_notified_while_away() {
     bob_anemo.stop().await;
 }
 
+/// Without the pushes for them, as when they expired while the phone was
+/// off, messages from meanwhile notify once a session starts for that.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ANEMO_TEST_HOMESERVER"]
+async fn messages_from_while_away_notify_without_their_push() {
+    use matrix_sdk::ruma::api::client::receipt::create_receipt::v3::ReceiptType;
+    use matrix_sdk::ruma::events::receipt::ReceiptThread;
+    use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
+
+    let hs = homeserver();
+    let alice = unique("alice");
+    let bob = unique("bob");
+    for user in [&alice, &bob] {
+        register(&hs, user).await;
+    }
+    let alice_anemo = Anemo::sign_in(&hs, &alice);
+    let bob_anemo = Anemo::sign_in(&hs, &bob);
+    let alice_other = Client::builder().homeserver_url(&hs).build().await.unwrap();
+    alice_other
+        .matrix_auth()
+        .login_username(&alice, PASSWORD)
+        .await
+        .unwrap();
+    let alice_id = alice_other.user_id().unwrap().to_string();
+    let mut rooms = Vec::new();
+    for (name, private) in [("Night owls", true), ("Early birds", false)] {
+        bob_anemo.handle.send(RoomCommand::CreateRoom {
+            name: name.into(),
+            private,
+            invite: vec![alice_id.clone()],
+            space: None,
+        });
+        let room = bob_anemo.ready("the new room").await;
+        expect_listed(
+            &alice_anemo,
+            "the invitation",
+            &room,
+            Some(&|c| c.invite.is_some()),
+        )
+        .await;
+        alice_anemo.handle.send(ConversationCommand::AnswerInvite {
+            conversation: room.clone(),
+            accept: true,
+        });
+        expect_listed(&alice_anemo, "joined", &room, Some(&|c| c.invite.is_none())).await;
+        // The default for a larger room is mentions only on some servers.
+        alice_anemo.handle.send(ConversationCommand::SetNotify {
+            conversation: room.clone(),
+            level: NotifyLevel::All,
+        });
+        rooms.push(room);
+    }
+    let [owls, birds] = &rooms[..] else {
+        unreachable!()
+    };
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    let (alice_dir, alice_account) = alice_anemo.stop_keeping_data().await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let say = |room: &ConversationId, body: &str| MessageCommand::SendText {
+        conversation: room.clone(),
+        body: body.into(),
+        reply_to: None,
+        mentions: Vec::new(),
+        thread: None,
+    };
+    bob_anemo.handle.send(say(owls, "Are you awake?"));
+    bob_anemo.handle.send(say(owls, "Never mind."));
+    bob_anemo.handle.send(say(birds, "Good morning"));
+    // She reads the other room elsewhere.
+    alice_other.sync_once(Default::default()).await.unwrap();
+    let id = matrix_sdk::ruma::RoomId::parse(&birds.0).unwrap();
+    let read = tokio::time::timeout(STEP, async {
+        loop {
+            let options = matrix_sdk::room::MessagesOptions::backward();
+            let page = alice_other.get_room(&id).unwrap().messages(options).await;
+            let page = page.unwrap();
+            let last = page.chunk.iter().find(|event| {
+                let raw = event.raw();
+                raw.get_field::<RoomMessageEventContent>("content")
+                    .is_ok_and(|c| c.is_some_and(|c| c.body() == "Good morning"))
+            });
+            if let Some(last) = last {
+                return last.event_id().unwrap().to_owned();
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .unwrap();
+    alice_other
+        .get_room(&id)
+        .unwrap()
+        .send_single_receipt(ReceiptType::Read, ReceiptThread::Unthreaded, read)
+        .await
+        .unwrap();
+
+    // Too late for the sync to notify them.
+    tokio::time::sleep(Duration::from_secs(62)).await;
+    let alice_anemo = Anemo::restore(alice_dir, alice_account);
+    alice_anemo.handle.send(BackendCommand::Pushed(Vec::new()));
+    let mut said = Vec::new();
+    while let Ok(event) =
+        tokio::time::timeout(Duration::from_secs(15), alice_anemo.events.recv()).await
+    {
+        if let (_, BackendEvent::Notify(notification)) = event.unwrap() {
+            said.push((notification.title, notification.text));
+        }
+    }
+    let owls = |text: &str| ("Night owls".to_owned(), text.to_owned());
+    assert_eq!(said, [owls("Are you awake?"), owls("Never mind.")]);
+    alice_anemo.stop().await;
+    bob_anemo.stop().await;
+}
+
 impl Anemo {
     async fn ready(&self, what: &str) -> ConversationId {
         self.expect(what, |e| match e {

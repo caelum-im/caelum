@@ -22,13 +22,15 @@ import java.util.Map;
  * any time, as when it expires, and pushes to the old one then stop
  * arriving. Unlike a push, a new endpoint does not let the app start its
  * foreground service; a job keeps the process running, with the network,
- * until the account is done.
+ * until the account is done. After the device started, a job looks for the
+ * messages of the time it was off the same way.
  */
 public class EndpointJob extends JobService {
     private static final String ACCOUNT = "account";
     private static final String ENDPOINT = "endpoint";
     private static final String P256DH = "p256dh";
     private static final String AUTH = "auth";
+    private static final String CATCH_UP = "catch-up";
     /**
      * The longest a job runs. The accounts stop sooner on their own, and
      * end the jobs then, unless the UI took them over.
@@ -49,21 +51,36 @@ public class EndpointJob extends JobService {
         extras.putString(ENDPOINT, url);
         extras.putString(P256DH, p256dh);
         extras.putString(AUTH, auth);
+        schedule(context, account.hashCode(), extras);
+    }
+
+    /**
+     * Schedules the account to notify what came while the device was off:
+     * its push server may have dropped the pushes for that since.
+     */
+    static void scheduleCatchUp(Context context, String account) {
+        PersistableBundle extras = new PersistableBundle();
+        extras.putString(ACCOUNT, account);
+        extras.putInt(CATCH_UP, 1);
+        schedule(context, (CATCH_UP + account).hashCode(), extras);
+    }
+
+    private static void schedule(Context context, int id, PersistableBundle extras) {
         JobScheduler scheduler = context.getSystemService(JobScheduler.class);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             // Runs at once, unless the app used up its quota for these.
-            JobInfo expedited = job(context, account, extras).setExpedited(true).build();
+            JobInfo expedited = job(context, id, extras).setExpedited(true).build();
             if (scheduler.schedule(expedited) == JobScheduler.RESULT_SUCCESS) return;
         }
-        if (scheduler.schedule(job(context, account, extras).build())
+        if (scheduler.schedule(job(context, id, extras).build())
                 != JobScheduler.RESULT_SUCCESS) {
-            Log.w("anemo", "cannot schedule telling the server of a new endpoint");
+            Log.w("anemo", "cannot schedule running an account in the background");
         }
     }
 
     private static JobInfo.Builder job(
-            Context context, String account, PersistableBundle extras) {
-        return new JobInfo.Builder(account.hashCode(),
+            Context context, int id, PersistableBundle extras) {
+        return new JobInfo.Builder(id,
                 new ComponentName(context, EndpointJob.class))
                 .setExtras(extras)
                 .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY);
@@ -74,8 +91,14 @@ public class EndpointJob extends JobService {
             running.put(params, this);
         }
         PersistableBundle extras = params.getExtras();
-        ConnectionService.endpointNative(this, extras.getString(ACCOUNT),
-                extras.getString(ENDPOINT), extras.getString(P256DH), extras.getString(AUTH));
+        String account = extras.getString(ACCOUNT);
+        if (extras.getInt(CATCH_UP) != 0) {
+            // As a push without content: only to look what waits.
+            ConnectionService.wakeNative(this, account, new byte[0]);
+        } else {
+            ConnectionService.endpointNative(this, account, extras.getString(ENDPOINT),
+                    extras.getString(P256DH), extras.getString(AUTH));
+        }
         new Handler(Looper.getMainLooper()).postDelayed(() -> finish(params), LONGEST);
         return true;
     }

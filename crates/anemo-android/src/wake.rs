@@ -99,11 +99,9 @@ impl Background {
             if self.until.is_none() {
                 // Nobody looks: what is not urgent may wait.
                 handle.send(BackendCommand::SetInForeground(false));
-                if stored.protocol == Protocol::Xmpp {
-                    // As for a push: messages that waited on the server
-                    // notify, however old.
-                    handle.send(BackendCommand::Pushed(Vec::new()));
-                }
+                // As for a push: messages that waited on the server
+                // notify, however old.
+                handle.send(BackendCommand::Pushed(Vec::new()));
             }
             self.accounts.insert(id.clone(), (handle, task));
         }

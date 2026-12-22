@@ -709,8 +709,9 @@ that expects a refusal there.
 - **Notifications:** without a UnifiedPush distributor there is no push:
   on Android, Anemo then offers to stay connected while it is closed, which
   uses more battery; otherwise notifications come only while it runs, and
-  removing it from the recent apps quits it. Matrix messages from while the
-  phone was off show as unread, but do not notify. XMPP pushes need a server
+  removing it from the recent apps quits it. Of the Matrix messages from
+  while the phone was off, at most the last ten of each room notify. XMPP
+  pushes need a server
   with XEP-0357, and for group chats one that lets streams be resumed
   (XEP-0198) for long enough.
   Until its battery limits are lifted, Doze may delay messages. Windows

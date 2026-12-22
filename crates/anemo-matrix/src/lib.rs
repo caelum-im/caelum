@@ -20,6 +20,7 @@ mod identity;
 mod manage;
 mod media;
 mod mention;
+mod missed;
 mod notify;
 mod packs;
 mod permissions;
@@ -594,6 +595,8 @@ struct Session {
     started_ms: i64,
     /// Events notified, from the sync or from pushes.
     notified: push::Notified,
+    /// How far earlier sessions got, to notify what came after them.
+    missed: missed::Missed,
     /// The spaces the user joined, and the rooms in them.
     spaces: Arc<SpaceService>,
     /// The rooms of the space the user browses.
@@ -749,6 +752,7 @@ impl Session {
         let notify_settings = client.notification_settings().await;
         let spaces = Arc::new(SpaceService::new(client.clone()).await);
         let settings = account::Settings::load(&ctx.storage.account_dir(&ctx.account)?);
+        let missed = missed::Missed::load(ctx.storage.account_dir(&ctx.account).ok());
         // The SDK reads only a room's favourite and low priority tags
         // without being asked; the user's own groups are read when the tags
         // change.
@@ -778,6 +782,7 @@ impl Session {
             notify_settings,
             started_ms,
             notified,
+            missed,
             spaces,
             space_listing: None,
             avatar_fetches: Arc::new(tokio::sync::Semaphore::new(AVATAR_FETCHES)),
@@ -903,6 +908,9 @@ impl Session {
                     match update {
                         Ok(update) => {
                             for (room, changes) in update.joined {
+                                if let Some(since) = self.missed.synced(&room, &changes.timeline.events) {
+                                    self.notify_missed(&room, since);
+                                }
                                 let mut replies = Vec::new();
                                 for event in changes.timeline.events {
                                     if let Some(root) = matrix_sdk_common::serde_helpers::extract_thread_root(event.raw()) {
@@ -914,6 +922,7 @@ impl Session {
                                     self.notify_thread_replies(&room, replies);
                                 }
                             }
+                            self.missed.save(false);
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         Err(e) => log::warn!("thread updates: {e}"),
@@ -1551,6 +1560,7 @@ impl Session {
     }
 
     async fn shutdown(mut self) {
+        self.missed.save(true);
         self.grant = None;
         if let Some(filling) = self.index_filling.take() {
             filling.abort();
@@ -1787,6 +1797,18 @@ impl Session {
                 }
             }
         });
+    }
+
+    /// Notifies what came to a room since `since_ms`, before this session.
+    fn notify_missed(&self, room: &RoomId, since_ms: i64) {
+        if let Some(room) = self.client.get_room(room) {
+            anemo_core::rt::spawn(missed::notify_missed(
+                room,
+                since_ms,
+                self.notified.clone(),
+                self.ctx.events.clone(),
+            ));
+        }
     }
 
     /// Tells the UI what notifies the user where a room does not say.

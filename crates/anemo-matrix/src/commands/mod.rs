@@ -34,6 +34,12 @@ impl Session {
                 push::set_pusher(&self.client, &dir, endpoint).await?;
             }
             BackendCommand::Pushed(content) => {
+                // This session is to notify, so also what no push told.
+                if let Some((rooms, since)) = self.missed.woken() {
+                    for room in rooms {
+                        self.notify_missed(&room, since);
+                    }
+                }
                 let Some((room, event)) = push::pushed_event(&content) else {
                     return Ok(());
                 };

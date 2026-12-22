@@ -19,6 +19,8 @@ import org.unifiedpush.android.connector.UnifiedPush;
  * without a UnifiedPush distributor to wake them: {@link ConnectionService}
  * then goes on after the app leaves the recent apps, and starts again with
  * the device, which this receiver hears of, and after an update of the app.
+ * Accounts that push instead look once, when the device started, for what
+ * came while it was off.
  */
 public final class StayConnected extends BroadcastReceiver {
     private static final String PREFERENCES = "background";
@@ -92,7 +94,13 @@ public final class StayConnected extends BroadcastReceiver {
                 && !Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)) {
             return;
         }
-        if (isOn(context)) ConnectionService.stay(context);
+        if (isOn(context)) {
+            ConnectionService.stay(context);
+        } else if (Intent.ACTION_BOOT_COMPLETED.equals(action)) {
+            for (String account : Push.accounts(context)) {
+                EndpointJob.scheduleCatchUp(context, account);
+            }
+        }
     }
 
     private static SharedPreferences preferences(Context context) {

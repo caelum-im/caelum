@@ -56,7 +56,7 @@ public class ConnectionService extends Service {
         }
     }
 
-    private static void wakeNative(Context context, String account, byte[] content) {
+    static void wakeNative(Context context, String account, byte[] content) {
         loadNative(context);
         nativeWake(context, context.getFilesDir().getAbsolutePath(), account, content);
     }
