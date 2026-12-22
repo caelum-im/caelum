@@ -24,6 +24,14 @@ impl Session {
                 room,
                 listed,
             } => self.set_in_space(space, room, listed).await?,
+            RoomCommand::MoveInSpace { space, room, after } => {
+                self.move_in_space(space, room, after).await?
+            }
+            RoomCommand::SetSuggested {
+                space,
+                room,
+                suggested,
+            } => self.set_suggested(space, room, suggested).await?,
             RoomCommand::PreviewRoom(target) => self.preview_room(target),
             RoomCommand::Invite {
                 conversation,

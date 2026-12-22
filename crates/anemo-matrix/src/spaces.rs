@@ -2,6 +2,7 @@
 //! show one at a time, and the rooms a space lists, joined or not. Also
 //! finding a room to join it: looking at it first, and through which servers.
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use anemo_core::{BackendEvent, RoomEvent, rt::JoinHandle};
 use anemo_core::{ConversationId, EventSink, JoinRule, RoomPreview, Space, SpaceChild};
@@ -9,6 +10,7 @@ use anyhow::{Context as _, Result, anyhow};
 use futures_util::StreamExt as _;
 use matrix_sdk::room_preview::RoomPreview as SdkPreview;
 use matrix_sdk::ruma::api::client::room::create_room;
+use matrix_sdk::ruma::api::client::space::get_hierarchy;
 use matrix_sdk::ruma::api::error::ErrorKind;
 use matrix_sdk::ruma::events::room::history_visibility::{
     HistoryVisibility, RoomHistoryVisibilityEventContent,
@@ -17,7 +19,7 @@ use matrix_sdk::ruma::events::room::power_levels::RoomPowerLevels;
 use matrix_sdk::ruma::events::{InitialStateEvent, StateEventType};
 use matrix_sdk::ruma::room::{JoinRuleSummary, RoomType};
 use matrix_sdk::ruma::serde::Raw;
-use matrix_sdk::ruma::{OwnedRoomId, OwnedServerName, RoomOrAliasId, UserId};
+use matrix_sdk::ruma::{OwnedRoomId, OwnedServerName, RoomOrAliasId, UserId, uint};
 use matrix_sdk::{Client, RoomState};
 use matrix_sdk_ui::spaces::room_list::SpaceRoomListPaginationState;
 use matrix_sdk_ui::spaces::{SpaceFilter, SpaceRoom, SpaceService};
@@ -25,6 +27,7 @@ use tokio::sync::mpsc;
 
 use crate::Session;
 use crate::error::SdkResult as _;
+use crate::space_order::{self, Entry};
 
 /// The spaces to filter the room list by, and what the user may do in them.
 pub async fn spaces(client: &Client, filters: impl Iterator<Item = &SpaceFilter>) -> Vec<Space> {
@@ -57,6 +60,17 @@ pub async fn spaces(client: &Client, filters: impl Iterator<Item = &SpaceFilter>
                 levels.user_can_send_state(own, StateEventType::RoomName)
             }),
             can_invite: may(&|levels, own| levels.user_can_invite(own)),
+            topic: filter
+                .space_room
+                .topic
+                .clone()
+                .filter(|t| !t.trim().is_empty()),
+            can_set_topic: may(&|levels, own| {
+                levels.user_can_send_state(own, StateEventType::RoomTopic)
+            }),
+            can_set_avatar: may(&|levels, own| {
+                levels.user_can_send_state(own, StateEventType::RoomAvatar)
+            }),
         });
     }
     spaces
@@ -130,21 +144,117 @@ impl Session {
                 .into_anyhow()
                 .context("removing the room from the space")?,
         }
-        if self
-            .space_listing
-            .as_ref()
-            .is_some_and(|listing| listing.space == space)
-        {
-            self.list_space(space).await?;
+        self.list_again(space).await
+    }
+
+    /// Puts a room of a space right after another, or first, and lists the
+    /// space's rooms again if the user browses them, also when that fails.
+    pub(crate) async fn move_in_space(
+        &mut self,
+        space: ConversationId,
+        room: ConversationId,
+        after: Option<ConversationId>,
+    ) -> Result<()> {
+        let result = self.place_in_space(&space, &room, after.as_ref()).await;
+        self.list_again(space).await?;
+        result.context("moving the room in the space")
+    }
+
+    async fn place_in_space(
+        &self,
+        space: &ConversationId,
+        room: &ConversationId,
+        after: Option<&ConversationId>,
+    ) -> Result<()> {
+        let children = self.children(space).await?;
+        let entries = children.iter().map(Child::entry).collect();
+        let orders = space_order::place(entries, &room.0, after.map(|a| a.0.as_str()))
+            .ok_or_else(|| anyhow!("the space no longer lists it"))?;
+        for (room, order) in orders {
+            if let Some(child) = children.iter().find(|child| child.room == room) {
+                let mut content = child.content.clone();
+                content.insert("order".into(), order.into());
+                self.set_child(space, &room, content).await?;
+            }
         }
+        Ok(())
+    }
+
+    /// Suggests a room of a space to its members or no longer does, and
+    /// lists the space's rooms again as [`Self::move_in_space`] does.
+    pub(crate) async fn set_suggested(
+        &mut self,
+        space: ConversationId,
+        room: ConversationId,
+        suggested: bool,
+    ) -> Result<()> {
+        let result = async {
+            let mut child = self
+                .children(&space)
+                .await?
+                .into_iter()
+                .find(|child| child.room == room.0)
+                .ok_or_else(|| anyhow!("the space no longer lists it"))?;
+            child.content.insert("suggested".into(), suggested.into());
+            self.set_child(&space, &room.0, child.content).await
+        }
+        .await;
+        self.list_again(space).await?;
+        result.context("suggesting the room")
+    }
+
+    /// How a space lists its rooms, as the server has it now: a change
+    /// made a moment ago may not have synced yet.
+    async fn children(&self, space: &ConversationId) -> Result<Vec<Child>> {
+        let space_id = OwnedRoomId::try_from(space.0.as_str())?;
+        let mut request = get_hierarchy::v1::Request::new(space_id.clone());
+        request.limit = Some(uint!(1));
+        request.max_depth = Some(uint!(1));
+        let response = self.client.send(request).await.into_anyhow()?;
+        let space = response
+            .rooms
+            .into_iter()
+            .find(|room| room.summary.room_id == space_id)
+            .ok_or_else(|| anyhow!("the server does not know the space"))?;
+        Ok(space
+            .children_state
+            .iter()
+            .filter_map(|event| event.deserialize_as_unchecked::<Child>().ok())
+            .collect())
+    }
+
+    async fn set_child(
+        &self,
+        space: &ConversationId,
+        room: &str,
+        content: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<()> {
+        self.room(space)?
+            .send_state_event_raw("m.space.child", room, serde_json::Value::Object(content))
+            .await
+            .into_anyhow()?;
         Ok(())
     }
 
     /// Lists the rooms of a space from the start.
     pub(crate) async fn list_space(&mut self, space: ConversationId) -> Result<()> {
+        self.start_listing(space, 1).await
+    }
+
+    /// Lists the rooms of the space again, as far as the user got, if it
+    /// is the one they browse.
+    async fn list_again(&mut self, space: ConversationId) -> Result<()> {
+        let pages = match &self.space_listing {
+            Some(listing) if listing.space == space => listing.loaded.load(Relaxed),
+            _ => return Ok(()),
+        };
+        self.start_listing(space, pages.max(1)).await
+    }
+
+    async fn start_listing(&mut self, space: ConversationId, pages: usize) -> Result<()> {
         self.space_listing = None;
         self.space_listing =
-            Some(Listing::start(&self.spaces, space, self.ctx.events.clone()).await?);
+            Some(Listing::start(&self.spaces, space, pages, self.ctx.events.clone()).await?);
         Ok(())
     }
 
@@ -217,6 +327,32 @@ impl Session {
     }
 }
 
+/// A room as its space lists it (`m.space.child`).
+#[derive(serde::Deserialize)]
+struct Child {
+    #[serde(rename = "state_key")]
+    room: String,
+    /// Kept whole, as other clients may add to it.
+    content: serde_json::Map<String, serde_json::Value>,
+    #[serde(default)]
+    origin_server_ts: u64,
+}
+
+impl Child {
+    fn entry(&self) -> Entry {
+        Entry {
+            room: self.room.clone(),
+            order: self
+                .content
+                .get("order")
+                .and_then(|order| order.as_str())
+                .filter(|order| space_order::valid(order))
+                .map(str::to_owned),
+            since: self.origin_server_ts,
+        }
+    }
+}
+
 /// A room as the user sees it before joining.
 fn preview(room: SdkPreview) -> RoomPreview {
     let id = room.room_id.to_string();
@@ -234,6 +370,7 @@ fn preview(room: SdkPreview) -> RoomPreview {
             members: room.num_joined_members,
             joined: room.state == Some(RoomState::Joined),
             space: room.room_type == Some(RoomType::Space),
+            suggested: false,
             alias,
         },
         join_rule: room.join_rule.map(|rule| match rule {
@@ -257,6 +394,7 @@ fn child(room: &SpaceRoom) -> SpaceChild {
         members: room.num_joined_members,
         joined: room.state == Some(RoomState::Joined),
         space: room.room_type == Some(RoomType::Space),
+        suggested: room.suggested,
         alias: room.canonical_alias.as_ref().map(|a| a.to_string()),
     }
 }
@@ -270,6 +408,8 @@ pub struct Listing {
     /// The servers that know each room listed, to join it through.
     via: Via,
     pages: mpsc::Sender<()>,
+    /// How many pages the user has.
+    loaded: Arc<AtomicUsize>,
     task: JoinHandle<()>,
 }
 
@@ -280,14 +420,18 @@ impl Drop for Listing {
 }
 
 impl Listing {
+    /// Lists the first `pages` pages.
     pub async fn start(
         service: &SpaceService,
         space: ConversationId,
+        pages: usize,
         events: EventSink,
     ) -> anyhow::Result<Self> {
         let room_id = OwnedRoomId::try_from(space.0.as_str())?;
         let list = service.space_room_list(room_id.clone()).await;
-        let (pages, mut requests) = mpsc::channel(1);
+        let (requested, mut requests) = mpsc::channel(1);
+        let loaded = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&loaded);
         let via: Via = Arc::default();
         let known = Arc::clone(&via);
         let id = space.clone();
@@ -295,7 +439,24 @@ impl Listing {
             let (_, mut updates) = list.subscribe_to_room_updates().await;
             loop {
                 let error = tokio::select! {
-                    Some(()) = requests.recv() => list.paginate().await.err().map(|e| e.to_string()),
+                    Some(()) = requests.recv() => {
+                        // The first request is for all the pages.
+                        let pages = match count.load(Relaxed) {
+                            0 => pages,
+                            _ => 1,
+                        };
+                        let mut error = None;
+                        for _ in 0..pages {
+                            match list.paginate().await {
+                                Ok(()) => count.fetch_add(1, Relaxed),
+                                Err(e) => {
+                                    error = Some(e.to_string());
+                                    break;
+                                }
+                            };
+                        }
+                        error
+                    }
                     Some(_) = updates.next() => None,
                     else => break,
                 };
@@ -330,7 +491,8 @@ impl Listing {
         let listing = Self {
             space,
             via,
-            pages,
+            pages: requested,
+            loaded,
             task,
         };
         listing.more();

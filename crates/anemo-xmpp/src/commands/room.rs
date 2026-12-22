@@ -75,6 +75,8 @@ impl Session {
             command @ (RoomCommand::ListSpaceRooms { .. }
             | RoomCommand::CreateSpace { .. }
             | RoomCommand::SetInSpace { .. }
+            | RoomCommand::MoveInSpace { .. }
+            | RoomCommand::SetSuggested { .. }
             | RoomCommand::PreviewRoom(_)) => anemo_core::unsupported(Protocol::Xmpp, &command),
             command @ (RoomCommand::SetPinned { .. }
             | RoomCommand::SetJoinRule { .. }

@@ -728,6 +728,9 @@ pub struct Space {
     pub can_edit: bool,
     pub can_rename: bool,
     pub can_invite: bool,
+    pub topic: Option<String>,
+    pub can_set_topic: bool,
+    pub can_set_avatar: bool,
 }
 
 /// A room listed in a space or in a server's room directory, joined or
@@ -743,6 +746,8 @@ pub struct SpaceChild {
     pub joined: bool,
     /// It is a space itself.
     pub space: bool,
+    /// The space's owners suggest joining it.
+    pub suggested: bool,
     /// Its main address, such as `#room:example.org`, when it has one.
     pub alias: Option<String>,
 }

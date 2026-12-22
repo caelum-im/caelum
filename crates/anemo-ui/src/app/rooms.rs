@@ -64,6 +64,7 @@ pub(super) struct RoomUi {
     pub form: Option<super::room_form::RoomFormUi>,
     /// A new name for the space being browsed, and whom to invite to it.
     pub space_name: Entity<InputState>,
+    pub space_topic: Entity<InputState>,
     pub space_invite: Entity<InputState>,
     pub directory_query: Entity<InputState>,
     pub directory_server: Entity<InputState>,
@@ -86,10 +87,18 @@ impl RoomUi {
         let tag = new("Work, Family…", window, cx);
         let report_reason = new("What is wrong", window, cx);
         let space_name = new("Name", window, cx);
+        let space_topic = new("What it is about", window, cx);
         let space_invite = new("@friend:example.org", window, cx);
         let directory_query = new("Search rooms", window, cx);
         let directory_server = new("Your server", window, cx);
-        for input in [&reason, &tag, &report_reason, &space_name, &directory_query] {
+        for input in [
+            &reason,
+            &tag,
+            &report_reason,
+            &space_name,
+            &space_topic,
+            &directory_query,
+        ] {
             hooks.bind_input(input, crate::ime::Field::Prose, window, cx);
         }
         for input in [&level, &alias, &space_invite, &directory_server] {
@@ -104,6 +113,7 @@ impl RoomUi {
             report_reason,
             form: None,
             space_name,
+            space_topic,
             space_invite,
             directory_query,
             directory_server,
@@ -153,7 +163,7 @@ impl RoomUi {
                 },
             ),
         ];
-        for input in [&self.space_name, &self.space_invite] {
+        for input in [&self.space_name, &self.space_topic, &self.space_invite] {
             subscriptions.push(cx.subscribe(input, |this, _, event: &InputEvent, cx| {
                 if let InputEvent::PressEnter { .. } = event {
                     this.submit_space_edit(cx);
@@ -638,9 +648,13 @@ impl AnemoApp {
 
     /// Lets the user pick a picture for the open room.
     pub(super) fn pick_room_picture(&mut self, cx: &mut Context<Self>) {
-        let Some(target) = self.chat.read(cx).active_conversation.clone() else {
-            return;
-        };
+        if let Some(target) = self.chat.read(cx).active_conversation.clone() {
+            self.pick_picture_of(target, cx);
+        }
+    }
+
+    /// Lets the user pick a picture for a room or a space.
+    pub(super) fn pick_picture_of(&mut self, target: ConversationId, cx: &mut Context<Self>) {
         let picked = crate::pick_file(&self.hooks, "Use as picture", cx);
         cx.spawn(async move |this, cx| {
             let path = match picked.await {

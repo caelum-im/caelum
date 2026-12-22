@@ -1344,6 +1344,8 @@ fn own_space(rooms: &[&str]) -> Space {
         can_edit: true,
         can_rename: true,
         can_invite: true,
+        can_set_topic: true,
+        can_set_avatar: true,
         ..Default::default()
     }
 }
@@ -1373,6 +1375,7 @@ fn a_room_is_shown_before_it_is_joined(cx: &mut TestAppContext) {
                 members: 3,
                 joined: false,
                 space: false,
+                suggested: false,
                 alias: Some(target.to_owned()),
             },
             join_rule: Some(JoinRule::Public),
@@ -1447,6 +1450,7 @@ fn a_space_takes_new_rooms_and_changes(cx: &mut TestAppContext) {
                 members: 1,
                 joined: true,
                 space: false,
+                suggested: false,
                 alias: None,
             }],
             more: false,
@@ -1473,6 +1477,52 @@ fn a_space_takes_new_rooms_and_changes(cx: &mut TestAppContext) {
         &room_commands(&rx)[..],
         [RoomCommand::Rename { conversation, name }]
             if *conversation == space.id && name == "Garden"
+    ));
+    app.update_in(&mut cx, |app, window, cx| {
+        app.start_space_edit(crate::state::SpaceEdit::Topic, window, cx);
+        app.rooms
+            .space_topic
+            .update(cx, |s, cx| s.set_value("What grows", window, cx));
+    });
+    draw(&mut cx);
+    app.update(&mut cx, |app, cx| app.submit_space_edit(cx));
+    assert!(matches!(
+        &room_commands(&rx)[..],
+        [RoomCommand::SetTopic { conversation, topic }]
+            if *conversation == space.id && topic == "What grows"
+    ));
+    app.update_in(&mut cx, |app, window, cx| {
+        app.start_space_edit(crate::state::SpaceEdit::Picture, window, cx);
+    });
+    draw(&mut cx);
+    // Its rooms move past each other, and not past the ends.
+    let [a, b] = ["!a:example.org", "!b:example.org"].map(|id| ConversationId(id.into()));
+    app.update_in(&mut cx, |app, window, cx| {
+        app.start_space_edit(crate::state::SpaceEdit::Order, window, cx);
+    });
+    chat.update(&mut cx, |chat, cx| {
+        let listing = chat.space_rooms.as_mut().unwrap();
+        listing.rooms.push(SpaceChild {
+            id: b.clone(),
+            name: "B".into(),
+            ..Default::default()
+        });
+        chat.move_space_room(&b, false, cx);
+        chat.move_space_room(&b, true, cx);
+        chat.move_space_room(&b, true, cx);
+        chat.move_space_room(&b, false, cx);
+        chat.suggest_space_room(&b, true, cx);
+        let listing = chat.space_rooms.as_ref().unwrap();
+        assert!(listing.rooms[1].id == b && listing.rooms[1].suggested);
+    });
+    draw(&mut cx);
+    assert!(matches!(
+        &room_commands(&rx)[..],
+        [
+            RoomCommand::MoveInSpace { room: first, after: None, .. },
+            RoomCommand::MoveInSpace { room: second, after: Some(after), .. },
+            RoomCommand::SetSuggested { room: third, suggested: true, .. },
+        ] if [first, second, third] == [&b; 3] && *after == a
     ));
     // A group chat created while the space shows goes in it, unless unticked.
     for (ticked, expected) in [(true, Some(space.id.clone())), (false, None)] {

@@ -49,6 +49,8 @@ mod tests {
             Icon::ChevronDown,
             Icon::ChevronRight,
             Icon::ChevronUp,
+            Icon::ListOrdered,
+            Icon::TextAlignStart,
             Icon::Circle,
             Icon::CircleCheck,
             Icon::Clock,

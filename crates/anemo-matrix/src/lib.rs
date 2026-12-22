@@ -33,6 +33,7 @@ mod recovery;
 mod register;
 mod retention;
 mod search;
+mod space_order;
 mod spaces;
 mod threads;
 #[cfg(target_family = "wasm")]

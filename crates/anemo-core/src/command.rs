@@ -311,6 +311,20 @@ pub enum RoomCommand {
         room: ConversationId,
         listed: bool,
     },
+    /// Move a room in a space's list to right after another, or to its
+    /// start, for all who see the space (Matrix).
+    MoveInSpace {
+        space: ConversationId,
+        room: ConversationId,
+        after: Option<ConversationId>,
+    },
+    /// Suggest one of a space's rooms to its members, or no longer
+    /// (Matrix).
+    SetSuggested {
+        space: ConversationId,
+        room: ConversationId,
+        suggested: bool,
+    },
     /// List the rooms of a space the user joined, or load more of them;
     /// answered by `SpaceRooms`. `Join` joins one (Matrix).
     ListSpaceRooms { space: ConversationId, more: bool },

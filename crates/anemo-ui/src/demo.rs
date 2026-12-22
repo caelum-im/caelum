@@ -192,6 +192,7 @@ pub fn space_rooms() -> BackendEvent {
         members,
         joined,
         space,
+        suggested: id == "!releases:example.org",
     };
     BackendEvent::Room(RoomEvent::SpaceRooms {
         space: space(),
@@ -749,6 +750,9 @@ pub fn populate(chat: &Entity<ChatState>, cx: &mut App) -> ConversationId {
                 can_edit: true,
                 can_rename: true,
                 can_invite: true,
+                topic: Some("Everything about the app".into()),
+                can_set_topic: true,
+                can_set_avatar: true,
             },
             Space {
                 id: ConversationId("!friends:example.org".into()),

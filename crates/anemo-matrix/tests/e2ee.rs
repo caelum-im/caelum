@@ -3184,6 +3184,104 @@ async fn expect_space(
         .await
 }
 
+/// Waits for the rooms `space` lists, as names, `*` marking suggested ones.
+async fn expect_space_rooms(anemo: &Anemo, what: &str, space: &ConversationId, want: &[&str]) {
+    anemo
+        .expect(what, |e| match e {
+            BackendEvent::Room(RoomEvent::SpaceRooms {
+                space: s, rooms, ..
+            }) if s == space => rooms
+                .iter()
+                .map(|r| match r.suggested {
+                    true => format!("{}*", r.name),
+                    false => r.name.clone(),
+                })
+                .eq(want.iter().map(|w| w.to_string()))
+                .then_some(()),
+            _ => None,
+        })
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ANEMO_TEST_HOMESERVER"]
+async fn a_space_is_arranged_and_described() {
+    let hs = homeserver();
+    let alice = unique("alice");
+    register(&hs, &alice).await;
+    let anemo = Anemo::sign_in(&hs, &alice);
+    anemo.handle.send(RoomCommand::CreateSpace {
+        name: "Garden".into(),
+        private: true,
+        invite: Vec::new(),
+    });
+    let space = anemo.ready("the space").await;
+    expect_space(&anemo, "her rights in it", &space, |s| {
+        s.can_set_topic && s.can_set_avatar && s.topic.is_none() && s.avatar.is_none()
+    })
+    .await;
+
+    anemo.handle.send(RoomCommand::SetTopic {
+        conversation: space.clone(),
+        topic: "What grows".into(),
+    });
+    expect_space(&anemo, "its topic", &space, |s| {
+        s.topic.as_deref() == Some("What grows")
+    })
+    .await;
+    let png = anemo.dir.path().join("garden.png");
+    std::fs::write(&png, PIXEL_PNG).unwrap();
+    anemo.handle.send(RoomCommand::SetRoomAvatar {
+        conversation: space.clone(),
+        path: Some(png),
+    });
+    expect_space(&anemo, "its picture", &space, |s| s.avatar.is_some()).await;
+
+    let mut rooms = Vec::new();
+    for name in ["A", "B", "C"] {
+        anemo.handle.send(RoomCommand::CreateRoom {
+            name: name.into(),
+            private: true,
+            invite: Vec::new(),
+            space: Some(space.clone()),
+        });
+        rooms.push(anemo.ready("a room in the space").await);
+    }
+    let [a, b, c] = &rooms[..] else {
+        unreachable!()
+    };
+    anemo.handle.send(RoomCommand::ListSpaceRooms {
+        space: space.clone(),
+        more: false,
+    });
+    expect_space_rooms(&anemo, "the oldest first", &space, &["A", "B", "C"]).await;
+    let place = |room: &ConversationId, after: Option<&ConversationId>| {
+        anemo.handle.send(RoomCommand::MoveInSpace {
+            space: space.clone(),
+            room: room.clone(),
+            after: after.cloned(),
+        });
+    };
+    place(c, None);
+    expect_space_rooms(&anemo, "the last one first", &space, &["C", "A", "B"]).await;
+    // Two moves in a row, the second before the first syncs.
+    place(a, Some(b));
+    place(c, Some(b));
+    expect_space_rooms(&anemo, "both moved", &space, &["B", "C", "A"]).await;
+    let suggest = |suggested| {
+        anemo.handle.send(RoomCommand::SetSuggested {
+            space: space.clone(),
+            room: c.clone(),
+            suggested,
+        });
+    };
+    suggest(true);
+    expect_space_rooms(&anemo, "one suggested", &space, &["B", "C*", "A"]).await;
+    suggest(false);
+    expect_space_rooms(&anemo, "none suggested", &space, &["B", "C", "A"]).await;
+    anemo.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs ANEMO_TEST_HOMESERVER"]
 async fn members_of_a_space_join_its_rooms() {

@@ -293,7 +293,11 @@ pub struct SpaceRooms {
 pub enum SpaceEdit {
     /// Listing more of the user's rooms in it.
     Rooms,
+    /// The order of its rooms, and which it suggests.
+    Order,
     Name,
+    Topic,
+    Picture,
     Invite,
     /// Leaving it, once confirmed.
     Leave,
@@ -1069,6 +1073,52 @@ impl ChatState {
         if let Some(listing) = self.space_rooms.as_mut() {
             listing.edit = (listing.edit != Some(edit)).then_some(edit);
         }
+        cx.notify();
+    }
+
+    /// Moves a room of the space being browsed one up or down.
+    pub fn move_space_room(&mut self, room: &ConversationId, up: bool, cx: &mut Context<Self>) {
+        let Some(listing) = self.space_rooms.as_mut() else {
+            return;
+        };
+        let Some(from) = listing.rooms.iter().position(|r| r.id == *room) else {
+            return;
+        };
+        let to = match up {
+            true => from.checked_sub(1),
+            false => Some(from + 1).filter(|to| *to < listing.rooms.len()),
+        };
+        let Some(to) = to else { return };
+        // Shown at once; the backend lists them again after.
+        listing.rooms.swap(from, to);
+        let command = RoomCommand::MoveInSpace {
+            space: listing.space.clone(),
+            room: room.clone(),
+            after: to.checked_sub(1).map(|ix| listing.rooms[ix].id.clone()),
+        };
+        self.send_active(command);
+        cx.notify();
+    }
+
+    /// Suggests a room of the space being browsed, or no longer.
+    pub fn suggest_space_room(
+        &mut self,
+        room: &ConversationId,
+        suggested: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(listing) = self.space_rooms.as_mut() else {
+            return;
+        };
+        if let Some(listed) = listing.rooms.iter_mut().find(|r| r.id == *room) {
+            listed.suggested = suggested;
+        }
+        let command = RoomCommand::SetSuggested {
+            space: listing.space.clone(),
+            room: room.clone(),
+            suggested,
+        };
+        self.send_active(command);
         cx.notify();
     }
 

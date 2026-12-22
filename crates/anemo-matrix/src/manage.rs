@@ -748,6 +748,7 @@ impl Session {
                             .room_type
                             .as_ref()
                             .is_some_and(|t| *t == matrix_sdk::ruma::room::RoomType::Space),
+                        suggested: false,
                         alias: chunk.canonical_alias.as_ref().map(|a| a.to_string()),
                     });
                 }

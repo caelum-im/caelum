@@ -914,6 +914,7 @@ fn a_chosen_space_lists_only_its_rooms_while_it_exists(cx: &mut TestAppContext) 
             members: 3,
             joined: false,
             space: false,
+            suggested: false,
             alias: None,
         };
         chat.apply(

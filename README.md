@@ -83,7 +83,8 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     A space's rooms show in the sidebar, those of its inner spaces under
     their own headings, and the grid button beside its name lists all of
     its rooms, joined or not, to join them. Create spaces, invite people
-    to them, and choose their rooms. A room can let the members of a
+    to them, change their name, topic and picture, and choose their rooms,
+    the order of these and which to suggest. A room can let the members of a
     space join without an invitation.
   - Polls (MSC3381): start one from the attach button, vote, change your
     vote, and end your own polls. The votes show once you have voted, or
@@ -694,10 +695,9 @@ that expects a refusal there.
   means comparing emojis. A recovery passphrase cannot be chosen; Anemo
   makes a recovery key. Message keys cannot be saved to a file or read
   from one in the browser.
-- **Matrix:** image packs cannot be made or changed. A space's picture,
-  topic and the order of its rooms cannot be changed. Search reaches back
-  about three months, less in very busy rooms, and further only in what
-  this device has loaded.
+- **Matrix:** image packs cannot be made or changed. Search reaches
+  back about three months, less in very busy rooms, and further only in
+  what this device has loaded.
 - **XMPP:** public rooms cannot be encrypted, as OMEMO needs to know every
   member. The notification settings of one-to-one chats are not shared
   with your other clients. Searching public rooms reads the
