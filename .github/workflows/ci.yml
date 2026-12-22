@@ -84,10 +84,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo install cargo-ndk --locked
       # With the APK's profile, so that its build reuses the dependencies.
+      # The runner sets the NDK's path in the shell; expressions do not see it.
       - name: Clippy
-        env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
         run: >
+          ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
           cargo ndk -t arm64-v8a -P 26
           clippy -p anemo-android --profile android-dev --locked -- -D warnings
       - name: Build debug APK (arm64)
