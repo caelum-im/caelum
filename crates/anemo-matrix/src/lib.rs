@@ -749,9 +749,26 @@ impl Session {
                         }
                         RawAnySyncOrStrippedTimelineEvent::Stripped(_) => None,
                     };
-                    if let Some(described) = described
-                        && event_id.is_none_or(|id| notified.first_time(&id))
+                    let Some(described) = described else {
+                        return;
+                    };
+                    // Keys sync apart from the rooms, and may come after
+                    // the message they are for.
+                    if let RawAnySyncOrStrippedTimelineEvent::Sync(raw) = &notification.event
+                        && push::is_encrypted(raw)
+                        && let Some(event_id) = event_id
                     {
+                        anemo_core::rt::spawn(push::notify_pushed(
+                            room.client(),
+                            room.room_id().to_owned(),
+                            event_id,
+                            own,
+                            notified,
+                            events,
+                        ));
+                        return;
+                    }
+                    if event_id.is_none_or(|id| notified.first_time(&id)) {
                         events.send(BackendEvent::Notify(described));
                     }
                 }

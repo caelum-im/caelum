@@ -20,6 +20,7 @@ use matrix_sdk::deserialized_responses::TimelineEvent;
 use matrix_sdk::ruma::api::client::push::{PusherIds, PusherInit, PusherKind};
 use matrix_sdk::ruma::events::{AnySyncMessageLikeEvent, AnySyncTimelineEvent};
 use matrix_sdk::ruma::push::{HttpPusherData, PushFormat};
+use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedRoomId, OwnedUserId};
 use matrix_sdk::{Client, Room};
 use serde::Deserialize;
@@ -190,9 +191,9 @@ impl Notified {
     }
 }
 
-/// Fetches the event a push named and notifies it, whatever its age: the
-/// server sent the push because the push rules say it notifies. The room
-/// or the key to read the event may still be on its way in the sync, so
+/// Fetches the event a push named, or one that synced without its key, and
+/// notifies it, whatever its age: the push rules say that it notifies. The
+/// room or the key to read the event may still be on its way in the sync, so
 /// this waits for them a little.
 pub async fn notify_pushed(
     client: Client,
@@ -260,8 +261,12 @@ pub async fn with_key(room: &Room, id: &EventId, mut event: TimelineEvent) -> Ti
 
 /// Whether an event is still encrypted: this device lacks its key so far.
 pub fn encrypted(event: &TimelineEvent) -> bool {
+    is_encrypted(event.raw())
+}
+
+pub fn is_encrypted(event: &Raw<AnySyncTimelineEvent>) -> bool {
     matches!(
-        event.raw().deserialize(),
+        event.deserialize(),
         Ok(AnySyncTimelineEvent::MessageLike(
             AnySyncMessageLikeEvent::RoomEncrypted(_)
         ))
