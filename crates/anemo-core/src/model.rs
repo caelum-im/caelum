@@ -68,6 +68,7 @@ impl Protocol {
                 // The SDK leaves this out in the browser.
                 key_files: true,
                 linked_addresses: true,
+                searches_further: true,
             },
             Protocol::Xmpp => Capabilities {
                 user_directory: true,
@@ -98,6 +99,7 @@ impl Protocol {
                 spaces: false,
                 key_files: false,
                 linked_addresses: false,
+                searches_further: false,
             },
         }
     }
@@ -166,6 +168,8 @@ pub struct Capabilities {
     pub key_files: bool,
     /// Email addresses and phone numbers can be linked to the account.
     pub linked_addresses: bool,
+    /// A search can go on through history the device does not hold.
+    pub searches_further: bool,
 }
 
 impl Capabilities {
@@ -199,6 +203,7 @@ impl Capabilities {
         spaces: false,
         key_files: false,
         linked_addresses: false,
+        searches_further: false,
     };
 }
 

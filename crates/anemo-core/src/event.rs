@@ -120,6 +120,20 @@ pub enum TimelineEvent {
         note: Option<String>,
         error: Option<String>,
     },
+    /// How a `SearchFurther` goes on, sent as it does.
+    SearchedFurther {
+        conversation: ConversationId,
+        query: String,
+        /// Matches found since the last time, in no order.
+        messages: Vec<Message>,
+        /// The time of the oldest message searched, where any was.
+        back_to_ms: Option<i64>,
+        /// The whole history has been searched.
+        whole: bool,
+        /// It has stopped: enough was found, nothing is left, or it failed.
+        done: bool,
+        error: Option<String>,
+    },
 }
 
 /// The conversation list, and what is known about conversations.

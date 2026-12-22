@@ -84,6 +84,17 @@ pub enum ConversationCommand {
         conversation: ConversationId,
         query: String,
     },
+    /// Go on with a search through older history than the device holds, back
+    /// to the start, until enough is found; answered by `SearchedFurther`s.
+    /// Another search ends it.
+    SearchFurther {
+        conversation: ConversationId,
+        query: String,
+        /// The ids of the messages already found.
+        known: Vec<String>,
+    },
+    /// Stop a `SearchFurther`.
+    StopSearch(ConversationId),
     /// Choose what in a conversation notifies the user.
     SetNotify {
         conversation: ConversationId,

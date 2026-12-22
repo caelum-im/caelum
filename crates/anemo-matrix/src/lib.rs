@@ -488,8 +488,6 @@ async fn build_client(server: &str, store_dir: &Path, passphrase: &str) -> Resul
                 passphrase.to_owned(),
             ),
         )
-        // For `search::fill_index`, the only thing that uses it.
-        .with_enable_automatic_back_pagination(true)
         // Only one process opens an account's stores. The lock against others
         // writes to the database 20 times a second, all the time, which a
         // phone that stays connected pays for with its battery.
@@ -499,6 +497,8 @@ async fn build_client(server: &str, store_dir: &Path, passphrase: &str) -> Resul
     #[cfg(target_family = "wasm")]
     let builder = builder.indexeddb_store(&store_dir.to_string_lossy(), Some(passphrase));
     builder
+        // For `search::fill_index`, the only thing that uses it.
+        .with_enable_automatic_back_pagination(true)
         .server_name_or_homeserver_url(server)
         .handle_refresh_tokens()
         // Thread summaries, timelines of one thread, and following threads
@@ -633,6 +633,8 @@ struct Session {
     /// How far back a search goes, and what extends that.
     index_reach: tokio::sync::watch::Receiver<search::Reach>,
     index_filling: Option<JoinHandle<()>>,
+    /// Going on with a search through older history.
+    searching_further: Option<JoinHandle<()>>,
 }
 
 /// A person's availability, or `None` where the server does not share it.
@@ -804,27 +806,24 @@ impl Session {
             retention_check,
             index_reach: tokio::sync::watch::channel(search::Reach::default()).1,
             index_filling: None,
+            searching_further: None,
         })
     }
 
-    /// Starts loading the last months of every room into the search index.
-    /// The browser has none.
+    /// Starts loading the last months of every room to search them.
     fn fill_search_index(&mut self) {
-        #[cfg(not(target_family = "wasm"))]
-        {
-            let Ok(dir) = self.ctx.storage.account_dir(&self.ctx.account) else {
-                return;
-            };
-            let (reach, index_reach) = tokio::sync::watch::channel(search::Reach::Filling);
-            self.index_reach = index_reach;
-            let client = self.client.clone();
-            let check = self.retention_check.clone();
-            self.index_filling = Some(anemo_core::rt::spawn(async move {
-                search::fill_index(client, dir.join("matrix").join("search-filled"), reach).await;
-                // Some of what loaded may have expired.
-                check.notify_one();
-            }));
-        }
+        let Ok(dir) = self.ctx.storage.account_dir(&self.ctx.account) else {
+            return;
+        };
+        let (reach, index_reach) = tokio::sync::watch::channel(search::Reach::Filling);
+        self.index_reach = index_reach;
+        let client = self.client.clone();
+        let check = self.retention_check.clone();
+        self.index_filling = Some(anemo_core::rt::spawn(async move {
+            search::fill_index(client, dir.join("matrix").join("search-filled"), reach).await;
+            // Some of what loaded may have expired.
+            check.notify_one();
+        }));
     }
 
     async fn run(mut self) -> Result<()> {
@@ -1569,6 +1568,7 @@ impl Session {
     async fn shutdown(mut self) {
         self.missed.save(true);
         self.grant = None;
+        self.stop_searching();
         if let Some(filling) = self.index_filling.take() {
             filling.abort();
         }

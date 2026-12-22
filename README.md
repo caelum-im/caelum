@@ -100,9 +100,9 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     sticker button in the picker switches to the stickers, sent with a
     tap. A message of custom emoji alone shows their pictures large;
     among words they show a line tall, and copy as their shortcodes.
-  - Search through an encrypted index, on the device, of about the last
-    three months of your rooms and whatever else it has loaded, encrypted
-    rooms included.
+  - Search, on the device, of about the last three months of your rooms
+    and whatever else it has loaded, encrypted rooms included, and with
+    **Search older messages** back to the start of the room.
   - Link previews come from your homeserver; in encrypted rooms only
     once you tap them, as the server learns the link.
   - Threads (MSC3440): replies in a thread stay out of the room's
@@ -709,8 +709,9 @@ that expects a refusal there.
   comparing emojis. In the browser, scanning needs a page served over
   HTTPS or from localhost.
 - **Matrix:** image packs cannot be made or changed. Search reaches
-  back about three months, less in very busy rooms, and further only in
-  what this device has loaded.
+  back about three months, less in very busy rooms; further back you
+  start it for one room at a time, and it takes as long as loading the
+  room's history does.
 - **XMPP:** public rooms cannot be encrypted, as OMEMO needs to know every
   member. The notification settings of one-to-one chats are not shared
   with your other clients. Searching public rooms reads the
@@ -762,10 +763,9 @@ that expects a refusal there.
   profile can read them. The passphrase does not cover the addresses of
   your accounts and unsent drafts, nor does it keep out scripts running on
   the same origin while Anemo is open; serve Anemo from an origin of its
-  own. XMPP works only with servers that offer WebSocket or BOSH. Search
-  in Matrix rooms covers only the messages loaded in the room, as there is
-  no search index. Files to send are read into memory, and saved files go
-  to the browser's downloads.
+  own. XMPP works only with servers that offer WebSocket or BOSH. Files to
+  send are read into memory, and saved files go to the browser's
+  downloads.
 
 ## License
 

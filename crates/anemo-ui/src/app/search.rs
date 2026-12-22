@@ -14,7 +14,7 @@ use gpui::{
 use gpui_base::InputBase;
 use gpui_base::input::Input;
 
-use super::{AnemoApp, format_day, format_time};
+use super::{AnemoApp, format_day, format_time, local};
 use crate::icons::{Icon, icon};
 use crate::motion::HoverFadeExt as _;
 use crate::state::Search;
@@ -68,6 +68,29 @@ pub(super) fn match_ranges(text: &str, query: &str) -> Vec<Range<usize>> {
     merged
 }
 
+/// How many results the first answer has at most.
+const FULL: usize = 50;
+
+/// What is said about how far a search went.
+fn reach_note(search: &Search) -> Option<String> {
+    if search.whole {
+        return Some("Searched the whole conversation.".into());
+    }
+    let Some(ms) = search.back_to_ms else {
+        return if search.further {
+            Some("Searching older messages…".into())
+        } else {
+            search.note.clone()
+        };
+    };
+    let day = local(ms)?.format("%B %-d, %Y");
+    Some(if search.further {
+        format!("Searching older messages, now at {day}…")
+    } else {
+        format!("Searched back to {day}.")
+    })
+}
+
 impl AnemoApp {
     /// Shows the search of the open conversation, its field focused.
     pub(super) fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -102,9 +125,13 @@ impl AnemoApp {
         }));
     }
 
-    /// Loads older messages, then searches again, for a server that only
-    /// lets the loaded messages be searched.
+    /// Goes on through older messages. Where the backend does not do that
+    /// itself, loads a page of them and searches again.
     fn search_further_back(&mut self, cx: &mut Context<Self>) {
+        if self.chat.read(cx).capabilities().searches_further {
+            self.chat.update(cx, |chat, cx| chat.search_further(cx));
+            return;
+        }
         self.open.search_reload = true;
         self.chat.update(cx, |chat, cx| chat.load_older(cx));
         cx.notify();
@@ -312,7 +339,19 @@ impl AnemoApp {
                     n => format!("{n} results"),
                 })
         });
-        let fetching_older = loading_older || self.open.search_reload;
+        let goes_on = self.chat.read(cx).capabilities().searches_further;
+        let fetching_older = if goes_on {
+            search.further
+        } else {
+            loading_older || self.open.search_reload
+        };
+        let more = if goes_on {
+            // All that is loaded may still match more than was listed.
+            !search.whole && (search.back_to_ms.is_some() || !at_start || found >= FULL)
+        } else {
+            !at_start
+        };
+        let note = reach_note(search);
         let searched = !search.query.is_empty() && !search.loading;
         div()
             .size_full()
@@ -374,7 +413,8 @@ impl AnemoApp {
                                         palette,
                                         cx.listener(|this, _, window, cx| {
                                             this.fields.search.update(cx, |input, cx| {
-                                                input.set_value("", window, cx)
+                                                input.set_value("", window, cx);
+                                                input.focus(window, cx);
                                             });
                                             this.search_debounce = None;
                                             this.submit_search(cx);
@@ -391,7 +431,7 @@ impl AnemoApp {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .when_some(search.note.clone().filter(|_| searched), |d, note| {
+                    .when_some(note.filter(|_| searched), |d, note| {
                         d.child(
                             div()
                                 .flex()
@@ -409,22 +449,31 @@ impl AnemoApp {
                                         .text_color(palette.muted_foreground)
                                         .child(note),
                                 )
-                                .when(!at_start, |d| {
+                                .when(more || search.further, |d| {
+                                    let stops = search.further;
                                     d.child(
                                         button(
                                             "search-older",
-                                            if loading_older || self.open.search_reload {
+                                            if stops {
+                                                "Stop"
+                                            } else if fetching_older {
                                                 "Loading older messages…"
                                             } else {
                                                 "Search older messages"
                                             },
                                             ButtonKind::Secondary,
                                             palette,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.search_further_back(cx)
+                                            cx.listener(move |this, _, _, cx| {
+                                                if stops {
+                                                    this.chat.update(cx, |chat, cx| {
+                                                        chat.stop_searching(cx)
+                                                    });
+                                                } else {
+                                                    this.search_further_back(cx)
+                                                }
                                             }),
                                         )
-                                        .disabled(loading_older || self.open.search_reload)
+                                        .disabled(fetching_older && !stops)
                                         .colors(palette.background, palette.fill_selected)
                                         .h(target_size(32.)),
                                     )
@@ -460,17 +509,21 @@ impl AnemoApp {
                                 } else {
                                     Icon::SearchX
                                 },
-                                if search.note.is_some() {
+                                if search.whole || search.note.is_none() {
+                                    "No messages match"
+                                } else if search.back_to_ms.is_some() {
+                                    "No matches so far"
+                                } else if search.note.is_some() {
                                     "No matches in loaded messages"
                                 } else {
                                     "No messages match"
                                 },
-                                if search.note.is_some() {
+                                if search.note.is_some() && !search.whole {
                                     if fetching_older {
                                         "Looking further back. Matches show here as older \
                                          messages load."
                                             .to_owned()
-                                    } else if at_start {
+                                    } else if !more {
                                         format!(
                                             "No results for “{}” in the available history.",
                                             search.query
@@ -506,7 +559,31 @@ impl AnemoApp {
 
 #[cfg(test)]
 mod tests {
-    use super::match_ranges;
+    use super::{Search, match_ranges, reach_note};
+
+    #[test]
+    fn the_note_says_how_far_a_search_went() {
+        let mut search = Search {
+            note: Some("Loaded ones.".into()),
+            ..Search::default()
+        };
+        assert_eq!(reach_note(&search).unwrap(), "Loaded ones.");
+        search.further = true;
+        assert_eq!(reach_note(&search).unwrap(), "Searching older messages…");
+        search.back_to_ms = Some(1_700_000_000_000);
+        assert!(reach_note(&search).unwrap().contains("November 1"));
+        search.further = false;
+        assert!(
+            reach_note(&search)
+                .unwrap()
+                .starts_with("Searched back to November 1")
+        );
+        search.whole = true;
+        assert_eq!(
+            reach_note(&search).unwrap(),
+            "Searched the whole conversation."
+        );
+    }
 
     #[test]
     fn match_ranges_find_every_word_ignoring_case() {

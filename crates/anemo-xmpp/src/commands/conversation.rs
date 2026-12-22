@@ -103,6 +103,8 @@ impl Session {
                     .await?
             }
             command @ (ConversationCommand::SetMarkedUnread { .. }
+            | ConversationCommand::SearchFurther { .. }
+            | ConversationCommand::StopSearch(_)
             | ConversationCommand::SetTag { .. }) => {
                 anemo_core::unsupported(Protocol::Xmpp, &command)
             }

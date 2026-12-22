@@ -3912,6 +3912,154 @@ async fn message_keys_go_to_another_device_in_a_file() {
     second.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a test homeserver; see the module docs"]
+async fn a_search_goes_on_to_the_start_of_a_room() {
+    let hs = homeserver();
+    let user = unique("further");
+    register(&hs, &user).await;
+    let first = Anemo::sign_in(&hs, &user);
+    first
+        .expect_trust(DeviceTrust::Verified, RecoveryStatus::Disabled)
+        .await;
+    first
+        .handle
+        .send(EncryptionCommand::EnableRecovery { passphrase: None });
+    let key = expect_recovery_key(&first).await;
+    first.handle.send(RoomCommand::CreateRoom {
+        name: "Kitchen".into(),
+        private: true,
+        invite: Vec::new(),
+        space: None,
+    });
+    let room = first.ready("the room").await;
+    first
+        .handle
+        .send(ConversationCommand::OpenConversation(room.clone()));
+    let say = async |body: String| {
+        first.handle.send(MessageCommand::SendText {
+            conversation: room.clone(),
+            body: body.clone(),
+            reply_to: None,
+            mentions: Vec::new(),
+            thread: None,
+        });
+        first
+            .expect("a message sent", |e| match e {
+                BackendEvent::Timeline(
+                    TimelineEvent::TimelineReset { messages, .. }
+                    | TimelineEvent::MessagesUpserted { messages, .. },
+                ) => messages
+                    .iter()
+                    .find(|m| m.body == body && m.state == MessageState::Sent)
+                    .cloned(),
+                _ => None,
+            })
+            .await
+    };
+    say("Tomato soup".into()).await;
+    let edited = say("plain bread".into()).await;
+    // More than one page, and more than one key.
+    for n in 0..130 {
+        say(format!("filler {n}")).await;
+    }
+    first.handle.send(MessageCommand::EditMessage {
+        conversation: room.clone(),
+        message_id: edited.id,
+        body: "bread, then more soup".into(),
+    });
+    first
+        .expect("the edit", |e| match e {
+            BackendEvent::Timeline(
+                TimelineEvent::TimelineReset { messages, .. }
+                | TimelineEvent::MessagesUpserted { messages, .. },
+            ) => messages.iter().any(|m| m.edited).then_some(()),
+            _ => None,
+        })
+        .await;
+    // Its keys go to the backup with one of its next syncs.
+    let other = OtherDevice::sign_in(&hs, &user).await;
+    tokio::time::timeout(STEP, async {
+        use matrix_sdk::ruma::api::client::backup::get_latest_backup_info::v3::Request;
+        while other.client.send(Request::new()).await.unwrap().count < 2_u8.into() {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .expect("the keys were not backed up");
+    first.stop().await;
+
+    let second = Anemo::sign_in(&hs, &user);
+    second
+        .expect_trust(DeviceTrust::Unverified, RecoveryStatus::Incomplete)
+        .await;
+    second.handle.send(EncryptionCommand::Recover(key));
+    second
+        .expect_trust(DeviceTrust::Verified, RecoveryStatus::Enabled)
+        .await;
+    // Started again, it believes it has the last months already.
+    let (dir, account) = second.stop_keeping_data().await;
+    let matrix = dir.path().join("accounts").join(&account.0).join("matrix");
+    let now = anemo_core::now_ms().to_string();
+    std::fs::write(matrix.join("search-filled"), now).unwrap();
+    let second = Anemo::restore(dir, account);
+    expect_listed(&second, "the room there", &room, Some(&|_| true)).await;
+    second
+        .handle
+        .send(ConversationCommand::OpenConversation(room.clone()));
+    second
+        .expect("the newest messages", |e| match e {
+            BackendEvent::Timeline(
+                TimelineEvent::TimelineReset { messages, .. }
+                | TimelineEvent::MessagesUpserted { messages, .. },
+            ) => messages
+                .iter()
+                .any(|m| m.body == "filler 129")
+                .then_some(()),
+            _ => None,
+        })
+        .await;
+    second.handle.send(ConversationCommand::Search {
+        conversation: room.clone(),
+        query: "soup".into(),
+    });
+    let messages = second
+        .expect("the first answer", |e| match e {
+            BackendEvent::Timeline(TimelineEvent::SearchResults { messages, .. }) => {
+                Some(messages.clone())
+            }
+            _ => None,
+        })
+        .await;
+    assert!(messages.is_empty(), "found without going on: {messages:?}");
+    second.handle.send(ConversationCommand::SearchFurther {
+        conversation: room.clone(),
+        query: "soup".into(),
+        known: Vec::new(),
+    });
+    let mut found = Vec::new();
+    let whole = second
+        .expect("the end of the search", |e| match e {
+            BackendEvent::Timeline(TimelineEvent::SearchedFurther {
+                messages,
+                whole,
+                done,
+                error,
+                ..
+            }) => {
+                assert_eq!(*error, None);
+                found.extend(messages.iter().map(|m| m.body.clone()));
+                done.then_some(*whole)
+            }
+            _ => None,
+        })
+        .await;
+    found.sort();
+    assert_eq!(found, ["Tomato soup", "bread, then more soup"]);
+    assert!(whole);
+    second.stop().await;
+}
+
 /// The other device scans the QR code Anemo shows.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs ANEMO_TEST_HOMESERVER"]

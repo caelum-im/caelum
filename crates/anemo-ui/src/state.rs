@@ -356,6 +356,12 @@ pub struct Search {
     pub messages: Vec<Message>,
     pub note: Option<String>,
     pub error: Option<String>,
+    /// It is going on through older history than the device holds.
+    pub further: bool,
+    /// How far back it went on.
+    pub back_to_ms: Option<i64>,
+    /// It went through the whole history.
+    pub whole: bool,
 }
 
 /// What a link in a message shows under it.
@@ -1174,19 +1180,20 @@ impl ChatState {
     }
 
     pub fn close_search(&mut self, cx: &mut Context<Self>) {
+        self.stop_searching(cx);
         self.search = None;
         cx.notify();
     }
 
     /// Searches the open conversation for `query`.
     pub fn search(&mut self, query: String, cx: &mut Context<Self>) {
+        self.stop_searching(cx);
         let query = query.trim().to_owned();
-        let search = self.search.get_or_insert_with(Search::default);
-        search.messages.clear();
-        search.note = None;
-        search.error = None;
-        search.loading = !query.is_empty();
-        search.query = query.clone();
+        self.search = Some(Search {
+            loading: !query.is_empty(),
+            query: query.clone(),
+            ..Search::default()
+        });
         if !query.is_empty() {
             self.send_to_open(|conversation| ConversationCommand::Search {
                 conversation,
@@ -1194,6 +1201,36 @@ impl ChatState {
             });
         }
         cx.notify();
+    }
+
+    /// Goes on with the search through older history than the device holds.
+    pub fn search_further(&mut self, cx: &mut Context<Self>) {
+        let Some(search) = self
+            .search
+            .as_mut()
+            .filter(|s| !s.further && !s.loading && !s.query.is_empty())
+        else {
+            return;
+        };
+        search.further = true;
+        search.error = None;
+        let query = search.query.clone();
+        let known = search.messages.iter().map(|m| m.id.clone()).collect();
+        self.send_to_open(|conversation| ConversationCommand::SearchFurther {
+            conversation,
+            query,
+            known,
+        });
+        cx.notify();
+    }
+
+    /// Stops [`Self::search_further`], keeping what it found.
+    pub fn stop_searching(&mut self, cx: &mut Context<Self>) {
+        if let Some(search) = self.search.as_mut().filter(|s| s.further) {
+            search.further = false;
+            self.send_to_open(ConversationCommand::StopSearch);
+            cx.notify();
+        }
     }
 
     /// Votes in a poll of the open conversation, replacing the user's vote.

@@ -985,6 +985,86 @@ fn search_results_answer_the_open_conversation_and_query(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+fn a_search_goes_on_through_older_history(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::new(dir.path(), false).unwrap();
+    let chat = cx.new(|cx| ChatState::new(storage, cx));
+    chat.update(cx, |chat, cx| {
+        let room = ConversationId("!room:example.org".into());
+        let (id, commands) = chat.add_offline_account(
+            Protocol::Matrix,
+            "@me:example.org",
+            vec![listed(&room.0)],
+            cx,
+        );
+        chat.open_conversation(room.clone(), cx);
+        chat.open_search(cx);
+        chat.search("lunch".into(), cx);
+        // Not before the first answer.
+        chat.search_further(cx);
+        assert!(!chat.search.as_ref().unwrap().further);
+        let found = |id: &str, ms| Message::text(id, "@ann:example.org", "lunch?", ms);
+        chat.apply(
+            id.clone(),
+            BackendEvent::Timeline(TimelineEvent::SearchResults {
+                conversation: room.clone(),
+                query: "lunch".into(),
+                messages: vec![found("new", 9)],
+                note: Some("Only loaded messages.".into()),
+                error: None,
+            }),
+            cx,
+        );
+        while commands.try_recv().is_ok() {}
+        chat.search_further(cx);
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(BackendCommand::Conversation(ConversationCommand::SearchFurther {
+                conversation, query, known,
+            })) if conversation == room && query == "lunch" && known == ["new"]
+        ));
+        let further = |messages, back_to_ms, done| {
+            BackendEvent::Timeline(TimelineEvent::SearchedFurther {
+                conversation: room.clone(),
+                query: "lunch".into(),
+                messages,
+                back_to_ms: Some(back_to_ms),
+                whole: done,
+                done,
+                error: None,
+            })
+        };
+        let first = vec![found("oldest", 1), found("new", 9), found("old", 4)];
+        chat.apply(id.clone(), further(first, 1, false), cx);
+        let ids = |chat: &ChatState| {
+            let search = chat.search.as_ref().unwrap();
+            search
+                .messages
+                .iter()
+                .map(|m| m.id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(chat), ["new", "old", "oldest"]);
+        assert_eq!(chat.search.as_ref().unwrap().back_to_ms, Some(1));
+        chat.stop_searching(cx);
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(BackendCommand::Conversation(ConversationCommand::StopSearch(c))) if c == room
+        ));
+        // One that was on its way.
+        chat.apply(id.clone(), further(vec![found("late", 0)], 0, false), cx);
+        assert_eq!(ids(chat).len(), 3);
+        chat.search_further(cx);
+        chat.apply(id.clone(), further(Vec::new(), 0, true), cx);
+        let search = chat.search.as_ref().unwrap();
+        assert!(search.whole && !search.further);
+        // Another search starts over.
+        chat.search("dinner".into(), cx);
+        assert!(!chat.search.as_ref().unwrap().whole);
+    });
+}
+
+#[gpui::test]
 fn rooms_in_common_leave_out_the_open_chat(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let storage = Storage::new(dir.path(), false).unwrap();

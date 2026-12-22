@@ -29,6 +29,7 @@ impl Session {
                 if self.is_invite(&conversation) => {}
             ConversationCommand::OpenConversation(id) => self.open(id).await?,
             ConversationCommand::CloseConversation(id) => {
+                self.stop_searching();
                 self.open_invites.remove(&id);
                 self.thread_list = None;
                 self.close_thread(&id);
@@ -46,6 +47,12 @@ impl Session {
                 conversation,
                 query,
             } => self.on_search(conversation, query).await?,
+            ConversationCommand::SearchFurther {
+                conversation,
+                query,
+                known,
+            } => self.search_further(conversation, query, known)?,
+            ConversationCommand::StopSearch(_) => self.stop_searching(),
             ConversationCommand::SetTyping {
                 conversation,
                 typing,
@@ -128,6 +135,7 @@ impl Session {
     }
 
     async fn on_search(&mut self, conversation: ConversationId, query: String) -> Result<()> {
+        self.stop_searching();
         let room = self.room(&conversation)?;
         let own = self.client.user_id().context("no user id")?.to_owned();
         let events = self.ctx.events.clone();
@@ -150,6 +158,53 @@ impl Session {
             });
         });
         Ok(())
+    }
+
+    /// Goes on with a search through history this device may not hold.
+    fn search_further(
+        &mut self,
+        conversation: ConversationId,
+        query: String,
+        known: Vec<String>,
+    ) -> Result<()> {
+        self.stop_searching();
+        let room = self.room(&conversation)?;
+        let own = self.client.user_id().context("no user id")?.to_owned();
+        let events = self.ctx.events.clone();
+        let retention = self.retention.clone();
+        self.searching_further = Some(anemo_core::rt::spawn(async move {
+            let mut last = search::Progress::default();
+            let send = |progress: search::Progress, done, error| {
+                let mut messages = progress.messages;
+                retention.borrow().keep_current(&mut messages);
+                events.send(TimelineEvent::SearchedFurther {
+                    conversation: conversation.clone(),
+                    query: query.clone(),
+                    messages,
+                    back_to_ms: progress.back_to_ms,
+                    whole: progress.whole,
+                    done,
+                    error,
+                });
+            };
+            let known = known.into_iter().collect();
+            let searched = search::further(&room, &query, known, &own, |progress| {
+                last = search::Progress {
+                    messages: Vec::new(),
+                    ..progress
+                };
+                send(progress, false, None);
+            })
+            .await;
+            send(last, true, searched.err().map(|e| format!("{e:#}")));
+        }));
+        Ok(())
+    }
+
+    pub(crate) fn stop_searching(&mut self) {
+        if let Some(searching) = self.searching_further.take() {
+            searching.abort();
+        }
     }
 
     async fn on_load_older(&mut self, id: ConversationId) -> Result<()> {

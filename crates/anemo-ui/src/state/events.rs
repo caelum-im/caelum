@@ -221,6 +221,35 @@ impl ChatState {
                     search.loading = false;
                 }
             }
+            TimelineEvent::SearchedFurther {
+                conversation,
+                query,
+                messages,
+                back_to_ms,
+                whole,
+                done,
+                error,
+            } => {
+                let open = is_active && active_conversation.as_ref() == Some(&conversation);
+                if let Some(search) = self
+                    .search
+                    .as_mut()
+                    .filter(|s| open && s.further && s.query == query)
+                {
+                    for message in messages {
+                        if search.messages.iter().all(|m| m.id != message.id) {
+                            search.messages.push(message);
+                        }
+                    }
+                    search
+                        .messages
+                        .sort_by_key(|m| std::cmp::Reverse(m.timestamp_ms));
+                    search.back_to_ms = back_to_ms.or(search.back_to_ms);
+                    search.whole |= whole;
+                    search.further = !done;
+                    search.error = error;
+                }
+            }
         }
     }
 
