@@ -28,11 +28,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake pkg-config libdbus-1-dev libxkbcommon-x11-dev libfontconfig-dev libasound2-dev
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+      - name: Rust, at the version rust-toolchain.toml names
+        run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
+      - name: Vendored crates are upstream's plus our patches
+        run: scripts/vendor.py check
+      - name: Java and Rust agree on the native methods
+        run: scripts/check-android-java.py
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
 
@@ -41,10 +44,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-          components: clippy
+      - run: rustup toolchain install && rustup target add wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       # Clippy lints only the packages named, so each of Anemo's crates in
       # the browser build is.
@@ -58,7 +58,7 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - run: scripts/build-macos.sh --debug
 
@@ -67,12 +67,12 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - run: cargo build -p anemo-desktop --locked
 
   android:
-    name: Android (APK)
+    name: Android (clippy, APK)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -80,11 +80,16 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android
+      - run: rustup toolchain install && rustup target add aarch64-linux-android
       - uses: Swatinem/rust-cache@v2
       - run: cargo install cargo-ndk --locked
+      # With the APK's profile, so that its build reuses the dependencies.
+      - name: Clippy
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
+        run: >
+          cargo ndk -t arm64-v8a -P 26
+          clippy -p anemo-android --profile android-dev --locked -- -D warnings
       - name: Build debug APK (arm64)
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}

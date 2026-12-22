@@ -1,6 +1,6 @@
 // Vendored unchanged from gpui-mobile (https://github.com/itsbalamurali/gpui-mobile),
-// example/android/gradle/app/src/main/java/dev/gpui/mobile/GpuiPathPicker.java
-// at commit eb213cfacd95458f2a40a2b1562f4051a69ce7ad.
+// src/android/java/dev/gpui/mobile/GpuiPathPicker.java
+// at commit fc9bd578b6e8966955b5888e8544bb3822b90701.
 // gpui-mobile is licensed GPL-3.0-or-later OR AGPL-3.0-or-later OR Apache-2.0;
 // Anemo uses it under AGPL-3.0-or-later.
 //

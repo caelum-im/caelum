@@ -248,7 +248,8 @@ them in the same commit.
 
 ## Building
 
-You need Rust 1.98 or newer (`rustup`), a C compiler, CMake and pkg-config.
+You need `rustup`, which installs the Rust version `rust-toolchain.toml`
+names, a C compiler, CMake and pkg-config.
 matrix-sdk bundles SQLite, and the TLS stack (aws-lc-rs) compiles C.
 
 ### Linux
@@ -459,6 +460,9 @@ crates/
   anemo-core/     protocol-neutral model, backend bridge, storage and secrets
   anemo-matrix/   Matrix backend (matrix-sdk + matrix-sdk-ui)
   anemo-xmpp/     XMPP backend (tokio-xmpp + xmpp-parsers)
+  anemo-omemo/    OMEMO encryption for the XMPP backend, legacy and OMEMO 2
+  anemo-audio/    playing audio and recording voice messages on the desktop
+  anemo-image/    decoding pictures, sized for the screen
   anemo-video/    video decoding and playback for the desktop
   anemo-ui/       GPUI views and app state; `--features demo` adds sample data
   anemo-desktop/  the `anemo` binary for Linux, macOS and Windows
@@ -468,6 +472,7 @@ android/            Gradle project that packages the APK
 docs/               compatibility lists and screenshots
 patches/            crates patched for Anemo; each has a README on why, and a
                     `.patch` with every change
+scripts/            builds, checks and live tests
 ```
 
 Each account's backend runs on a shared tokio runtime and talks to the UI
@@ -502,7 +507,12 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy --target wasm32-unknown-unknown -p anemo-web -p anemo-ui -p anemo-matrix \
   -p anemo-xmpp -p anemo-core -p anemo-omemo -- -D warnings
 cargo test --workspace
-# Matrix tests against a server need one with open registration, such as a
+# For Android (needs the NDK and cargo-ndk):
+cargo ndk -t arm64-v8a -P 26 clippy -p anemo-android --profile android-dev -- -D warnings
+scripts/check-android-java.py   # Java and Rust agree on the native methods
+# The tests against real servers, which it starts in Podman or Docker:
+scripts/test-live.sh            # or some of: matrix oauth xmpp omemo
+# By hand, Matrix tests against a server need one with open registration, such as a
 # local Synapse with enable_registration_without_verification (and, for the
 # push test's gateway on this machine, ip_range_whitelist: ["127.0.0.0/8"]):
 ANEMO_TEST_HOMESERVER=http://localhost:8008 cargo test -p anemo-matrix --test e2ee -- --ignored
@@ -514,7 +524,14 @@ ANEMO_OMEMO_PYTHON=/path/to/venv/bin/python cargo test -p anemo-omemo --test int
 cargo run -p anemo-ui --features demo --example screenshots -- docs/screenshots
 ```
 
-### Live XMPP tests
+### Live tests
+
+`scripts/test-live.sh` runs all the tests below against throwaway servers on
+loopback, and stops them afterwards. The workflow `live.yml` does so every
+night. The rest of this section says what they cover, and how to set the
+servers up by hand.
+
+#### XMPP
 
 `crates/anemo-xmpp/tests/xmpp_live.rs` runs against a real server: contact
 requests, presence after a reconnect, a session pushed off by another on
@@ -560,7 +577,7 @@ uploads, WebSocket, BOSH and host-meta, 5347 for the push test's app server, the
 `push.localhost`). With the server running, `cargo test -p anemo-xmpp --lib -- --ignored`
 also reads its host-meta (XEP-0156).
 
-### Live Matrix sign-in tests
+#### Matrix sign-in
 
 `crates/anemo-matrix/tests/oauth.rs` signs in with the browser against a
 Synapse that delegates sign-in to the
