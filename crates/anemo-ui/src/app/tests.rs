@@ -1203,6 +1203,29 @@ fn attached_files_stay_out_of_other_conversations(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_conversation_asks_for_its_members_once_however_it_opens(cx: &mut TestAppContext) {
+    let (mut cx, app, chat, rx, _dir, id) = chat_fixture(cx);
+    let asked = || {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|cmd| match cmd {
+                BackendCommand::Room(RoomCommand::ListMembers(room)) => Some(room.0),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    chat.update(&mut cx, |chat, cx| {
+        chat.notification_opened(id, ConversationId("!b:example.org".into()), None, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(asked(), ["!b:example.org"]);
+    app.update(&mut cx, |app, cx| {
+        app.open_conversation(ConversationId("!a:example.org".into()), cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(asked(), ["!a:example.org"]);
+}
+
+#[gpui::test]
 fn a_poll_starts_once_it_has_a_question_and_answers(cx: &mut TestAppContext) {
     let (mut cx, app, _chat, rx, _dir, _id) = chat_fixture(cx);
     let write = |cx: &mut VisualTestContext, field: usize, text: &'static str| {

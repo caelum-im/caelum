@@ -131,6 +131,9 @@ impl AnemoApp {
         };
         self.composer
             .update(cx, |s, cx| s.set_placeholder(hint, window, cx));
+        // Here, as a notification opens a conversation without a click in
+        // the list, and so does joining a room.
+        self.load_members(cx);
         cx.notify();
     }
 

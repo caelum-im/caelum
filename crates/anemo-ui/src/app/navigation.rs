@@ -45,7 +45,6 @@ impl AnemoApp {
         self.chat
             .update(cx, |chat, cx| chat.open_conversation(id, cx));
         self.sync_timeline(cx);
-        self.load_members(cx);
     }
 
     /// Asks for the open group chat's members, for the list beside it.
