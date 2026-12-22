@@ -16,7 +16,10 @@ import android.util.Log;
  * Keeps the app's process, and so its chat connections, running while the
  * activity is in the background. It does nothing itself: a foreground
  * service only raises the process's priority and keeps network access in
- * Doze. Removing the app from the recent apps still quits it.
+ * Doze. Removing the app from the recent apps still quits it, unless the user
+ * chose to stay connected ({@link StayConnected}): then Android starts the
+ * service again in a new process, where the Rust library runs the accounts
+ * without the UI until the app opens.
  *
  * <p>A push while the app does not run starts it too, to wake the app in the
  * background: the Rust library then runs the pushed account without the
@@ -76,6 +79,16 @@ public class ConnectionService extends Service {
         Push.nativeLoaded = true;
     }
 
+    /** Starts the accounts without the UI, to stay connected. */
+    static void stay(Context context) {
+        try {
+            context.startForegroundService(new Intent(context, ConnectionService.class));
+        } catch (RuntimeException e) {
+            // Android 12+ may refuse while battery limits apply.
+            Log.w("anemo", "cannot stay connected in the background", e);
+        }
+    }
+
     /** Starts the service while accounts are signed in. Called from Rust. */
     public static void setRunning(boolean running) {
         Context context = AnemoActivity.appContext();
@@ -102,10 +115,41 @@ public class ConnectionService extends Service {
         // Without the activity, the answer starts the account in the background.
         boolean answer = ACTION_ANSWER.equals(action);
         boolean answering = answer && AnemoActivity.current() == null;
-        int title = wake ? R.string.checking
+        boolean stay = StayConnected.isOn(this);
+        // Staying connected, it goes on after what it does now.
+        int title = stay ? R.string.connected
+                : wake ? R.string.checking
                 : answering ? R.string.answering : R.string.connected;
-        int detail = wake ? R.string.checking_detail
+        int detail = stay ? R.string.connected_detail
+                : wake ? R.string.checking_detail
                 : answering ? R.string.answering_detail : R.string.connected_detail;
+        runInForeground(title, detail);
+        if (wake) {
+            wakeNative(this, intent.getStringExtra(EXTRA_ACCOUNT),
+                    intent.getByteArrayExtra(EXTRA_CONTENT));
+        }
+        if (answer) answer(intent);
+        // Unless the user chose to stay connected, the app starts the service
+        // again when it runs again; nothing would connect in a process
+        // Android restarted for the service alone.
+        return stay ? START_STICKY : START_NOT_STICKY;
+    }
+
+    /**
+     * To stay connected, the accounts run without the UI when Android made
+     * the service without the activity: after the app was closed, or the
+     * device started. This is where to begin, as Android 16 starts a sticky
+     * service again without calling onStartCommand.
+     */
+    @Override public void onCreate() {
+        super.onCreate();
+        if (AnemoActivity.current() != null || !StayConnected.isOn(this)) return;
+        runInForeground(R.string.connected, R.string.connected_detail);
+        loadNative(this);
+        nativeStay(this, getFilesDir().getAbsolutePath());
+    }
+
+    private void runInForeground(int title, int detail) {
         NotificationManager manager = getSystemService(NotificationManager.class);
         Notifications.ensureChannels(this, manager);
         PendingIntent open = PendingIntent.getActivity(this, 0,
@@ -119,19 +163,17 @@ public class ConnectionService extends Service {
                 .setOngoing(true)
                 .setContentIntent(open)
                 .build();
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
-        } else {
-            startForeground(ID, notification);
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+            } else {
+                startForeground(ID, notification);
+            }
+        } catch (IllegalStateException e) {
+            // Android 12+ may refuse this to a service it started again
+            // while battery limits apply. Go on as long as it lets us.
+            Log.w("anemo", "cannot run in the foreground", e);
         }
-        if (wake) {
-            wakeNative(this, intent.getStringExtra(EXTRA_ACCOUNT),
-                    intent.getByteArrayExtra(EXTRA_CONTENT));
-        }
-        if (answer) answer(intent);
-        // The app starts the service again when it runs again; nothing would
-        // connect in a process Android restarted for the service alone.
-        return START_NOT_STICKY;
     }
 
     /**
@@ -153,8 +195,11 @@ public class ConnectionService extends Service {
     }
 
     @Override public void onTaskRemoved(Intent rootIntent) {
-        stopSelf();
+        // The app ends its process with the activity. To stay connected,
+        // Android starts this service again in a new one.
+        if (!StayConnected.isOn(this)) stopSelf();
     }
+
 
     @Override public IBinder onBind(Intent intent) {
         return null;
@@ -162,6 +207,8 @@ public class ConnectionService extends Service {
 
     private static native void nativeWake(
             Context context, String filesDir, String account, byte[] content);
+
+    private static native void nativeStay(Context context, String filesDir);
 
     private static native void nativeAnswer(Context context, String filesDir,
             String tag, String kind, String reply);

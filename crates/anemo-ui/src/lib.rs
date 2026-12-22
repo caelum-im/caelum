@@ -179,6 +179,8 @@ pub struct PlatformHooks {
     /// Keeps the app connected while it is in the background, with `true`
     /// while any account is signed in (Android's foreground service).
     pub keep_alive: Option<Arc<dyn Fn(bool)>>,
+    /// Staying connected while the app is closed (Android).
+    pub background: Option<BackgroundHooks>,
     /// Puts a file saved at the path into the device's downloads under the
     /// name, and says where it went, where no dialog asks (Android).
     pub save_download: Option<DownloadSaver>,
@@ -365,6 +367,32 @@ pub struct PushHooks {
     pub endpoints: async_channel::Receiver<(String, Option<PushEndpoint>)>,
 }
 
+/// See [`PlatformHooks::background`]. The choice is the device's, for all
+/// its accounts.
+#[derive(Clone)]
+pub struct BackgroundHooks {
+    pub state: Arc<dyn Fn() -> BackgroundState>,
+    /// Chooses whether to stay connected, which may ask the user to lift
+    /// battery limits.
+    pub set: Arc<dyn Fn(bool)>,
+    /// Asks the user to lift battery limits.
+    pub ask_unrestricted: Arc<dyn Fn()>,
+}
+
+/// How messages can arrive while the app is closed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BackgroundState {
+    /// The accounts stay connected.
+    pub stay_connected: bool,
+    /// The user chose whether they do.
+    pub decided: bool,
+    /// Something on the device can wake the app instead (a UnifiedPush
+    /// distributor).
+    pub push: bool,
+    /// The system does not limit what the app does in the background.
+    pub unrestricted: bool,
+}
+
 /// See [`PlatformHooks::save_download`].
 pub type DownloadSaver =
     Arc<dyn Fn(&std::path::Path, &str) -> Result<String, String> + Send + Sync>;
@@ -406,6 +434,33 @@ impl PlatformHooks {
             .pb(zoom::px(margin + insets.bottom + self.keyboard_height()))
             .pl(zoom::px(margin + insets.left))
             .pr(zoom::px(margin + insets.right))
+    }
+
+    /// Chooses whether the accounts stay connected while the app is closed.
+    pub(crate) fn stay_connected(&self, on: bool, chat: &gpui::Entity<ChatState>, cx: &mut App) {
+        if let Some(background) = &self.background {
+            (background.set)(on);
+            self.update_background(chat, cx);
+        }
+    }
+
+    /// Has the state know how messages arrive while the app is closed, which
+    /// may have changed in the system's settings.
+    pub(crate) fn update_background(&self, chat: &gpui::Entity<ChatState>, cx: &mut App) {
+        let state = self.background.as_ref().map(|b| (b.state)());
+        chat.update(cx, |chat, cx| {
+            if chat.background != state {
+                chat.background = state;
+                cx.notify();
+            }
+        });
+    }
+
+    /// Whether the accounts go on without the window once the app closes.
+    fn stays_connected(&self) -> bool {
+        self.background
+            .as_ref()
+            .is_some_and(|b| (b.state)().stay_connected)
     }
 
     pub fn keep_alive(&self, on: bool) {
@@ -502,9 +557,13 @@ pub fn open_main_window(
     let quit_hooks = hooks.clone();
     // GPUI waits up to its SHUTDOWN_TIMEOUT (200 ms) for this.
     cx.on_app_quit(move |cx| {
-        // Notifications would outlive the app that opens their chats.
+        // Notifications would outlive the app that opens their chats,
+        // unless its accounts go on in the background.
+        let stays = quit_hooks.stays_connected();
         let notified = shutdown_chat.update(cx, |chat, _| chat.take_notified());
-        if let Some(notifier) = &quit_hooks.notifier {
+        if let Some(notifier) = &quit_hooks.notifier
+            && !stays
+        {
             for (account, conversation, thread) in notified {
                 notifier.dismiss(
                     &notification_tag(&account, &conversation, thread.as_deref()),
@@ -512,7 +571,9 @@ pub fn open_main_window(
                 );
             }
         }
-        quit_hooks.keep_alive(false);
+        if !stays {
+            quit_hooks.keep_alive(false);
+        }
         shutdown_chat.update(cx, |chat, _| chat.shutdown())
     })
     .detach();

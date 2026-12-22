@@ -752,6 +752,83 @@ impl SettingsPanel {
         list
     }
 
+    /// Staying connected while the app is closed, for every account on the
+    /// device.
+    fn render_background(
+        &self,
+        state: crate::BackgroundState,
+        palette: &Palette,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let mut list = crate::widgets::radio_list();
+        for (value, label, meaning) in [
+            (
+                true,
+                "Stay connected",
+                "Messages arrive while Anemo is closed; uses more battery",
+            ),
+            (
+                false,
+                "Do not stay connected",
+                if state.push {
+                    "Your push service wakes Anemo for new messages"
+                } else {
+                    "Messages arrive only while Anemo is open or in your recent apps"
+                },
+            ),
+        ] {
+            let on = state.stay_connected == value;
+            list = list.child(
+                crate::widgets::radio_row(
+                    gpui::ElementId::Name(format!("background-{value}").into()),
+                    label,
+                    meaning,
+                    on,
+                    palette,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !on {
+                        this.hooks.clone().stay_connected(value, &this.chat, cx);
+                    }
+                })),
+            );
+        }
+        let note = if state.push {
+            "Goes for all your accounts on this device."
+        } else {
+            "Goes for all your accounts on this device. To save battery, install a UnifiedPush \
+             app such as ntfy instead: it wakes Anemo when a message arrives."
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(list)
+            .child(
+                div()
+                    .t_meta()
+                    .text_color(palette.muted_foreground)
+                    .child(note),
+            )
+            .when(state.stay_connected && !state.unrestricted, |d| {
+                d.child(div().t_small().text_color(palette.foreground).child(
+                    "Android limits what Anemo does in the background, which can delay \
+                     messages or stop them.",
+                ))
+                .child(div().flex().child(button(
+                    "background-unrestricted",
+                    "Lift the limits",
+                    ButtonKind::Secondary,
+                    palette,
+                    cx.listener(|this, _, _, _| {
+                        if let Some(background) = &this.hooks.background {
+                            (background.ask_unrestricted)();
+                        }
+                    }),
+                )))
+            })
+    }
+
     fn render_sessions(
         &self,
         account: &Account,
@@ -1126,7 +1203,7 @@ impl Render for SettingsPanel {
             }
             return div().into_any_element();
         };
-        let sections = match account.protocol {
+        let mut sections = match account.protocol {
             Protocol::Matrix => vec![
                 (
                     "Profile",
@@ -1163,6 +1240,15 @@ impl Render for SettingsPanel {
                 ),
             ],
         };
+        if let Some(state) = chat.background {
+            sections.insert(
+                1,
+                (
+                    "While Anemo is closed",
+                    self.render_background(state, &palette, cx),
+                ),
+            );
+        }
         let body = sections.into_iter().map(|(title, content)| {
             div()
                 .flex()

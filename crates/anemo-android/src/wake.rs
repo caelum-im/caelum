@@ -6,8 +6,11 @@
 //! read or Reply. An account's stores take one user at a
 //! time, so when the activity opens meanwhile, the background run stops
 //! before the UI starts its accounts.
+//!
+//! Where the user chose to stay connected while the app is closed, a
+//! background run starts every account and goes on until the UI starts.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -25,6 +28,19 @@ use anemo_ui::NotificationAction;
 const LINGER: Duration = Duration::from_secs(30);
 /// How long stopping waits for the accounts to finish.
 const STOPPING: Duration = Duration::from_secs(10);
+/// When staying connected, how long after a Matrix account failed to start,
+/// as without a network, it starts again: the first time, and at most.
+const RETRY: (Duration, Duration) = (Duration::from_secs(15), Duration::from_secs(5 * 60));
+
+/// Why the loop in [`run`] has to act.
+enum Next {
+    /// The UI took the accounts over.
+    TakenOver,
+    /// No push came for a while.
+    Idle,
+    /// An account that failed to start is due again.
+    Restart(AccountId),
+}
 
 struct State {
     /// The UI runs, and has the accounts.
@@ -51,10 +67,9 @@ struct Background {
     runtime: Runtime,
     events: async_channel::Sender<(AccountId, BackendEvent)>,
     accounts: HashMap<AccountId, (AccountHandle, BackendTask)>,
-    until: Arc<Mutex<Instant>>,
+    /// When to stop, unless a push comes before; `None` to stay connected.
+    until: Option<Arc<Mutex<Instant>>>,
     stop: async_channel::Sender<()>,
-    /// The Matrix accounts running, whose room counts say what was read.
-    matrix: Arc<Mutex<HashSet<AccountId>>>,
 }
 
 impl Background {
@@ -77,19 +92,37 @@ impl Background {
                 self.events.clone(),
                 self.storage.clone(),
             );
-            if stored.protocol == Protocol::Matrix {
-                self.matrix
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(id.clone());
-            }
             let task = match stored.protocol {
                 Protocol::Matrix => self.runtime.spawn(anemo_matrix::run(ctx)),
                 Protocol::Xmpp => self.runtime.spawn(anemo_xmpp::run(ctx)),
             };
+            if self.until.is_none() {
+                // Nobody looks: what is not urgent may wait.
+                handle.send(BackendCommand::SetInForeground(false));
+                if stored.protocol == Protocol::Xmpp {
+                    // As for a push: messages that waited on the server
+                    // notify, however old.
+                    handle.send(BackendCommand::Pushed(Vec::new()));
+                }
+            }
             self.accounts.insert(id.clone(), (handle, task));
         }
         self.accounts.get(&id).map(|(handle, _)| handle)
+    }
+
+    /// Starts an account again whose task ended. XMPP accounts end only when
+    /// the server refuses the password, and otherwise connect again
+    /// themselves.
+    fn restart(&mut self, id: &AccountId) {
+        let matrix = self
+            .storage
+            .load_accounts()
+            .iter()
+            .any(|a| &a.id == id && a.protocol == Protocol::Matrix);
+        if matrix {
+            self.accounts.remove(id);
+            self.account(&id.0);
+        }
     }
 
     /// Stops the accounts, keeping their sessions, and waits for them.
@@ -162,9 +195,25 @@ pub fn answer(files_dir: PathBuf, tag: String, action: NotificationAction) {
     }
 }
 
+/// Runs every account in the background until the UI starts, where the user
+/// chose to stay connected. Runs on a thread of its own, as [`push`] does.
+pub fn stay(files_dir: PathBuf) {
+    in_background(files_dir, |_| {});
+}
+
 /// Hands `command` to the account `instance`, started in the background
 /// unless the UI runs: then it returns `false`, and the UI has the accounts.
 fn run_for(files_dir: PathBuf, instance: &str, command: BackendCommand) -> bool {
+    in_background(files_dir, |background| {
+        if let Some(account) = background.account(instance) {
+            account.send(command);
+        }
+    })
+}
+
+/// Calls `f` with the background run, started if there is none, unless the
+/// UI runs: then it returns `false`.
+fn in_background(files_dir: PathBuf, f: impl FnOnce(&mut Background)) -> bool {
     let mut state = state();
     loop {
         if state.ui {
@@ -187,7 +236,8 @@ fn run_for(files_dir: PathBuf, instance: &str, command: BackendCommand) -> bool 
                 state.thread = Some(thread);
             }
             Err(e) => {
-                log::error!("cannot wake for a push: {e:#}");
+                log::error!("cannot run in the background: {e:#}");
+                crate::android::keep_alive(false);
                 return true;
             }
         }
@@ -195,112 +245,147 @@ fn run_for(files_dir: PathBuf, instance: &str, command: BackendCommand) -> bool 
     let Some(background) = state.background.as_mut() else {
         return true;
     };
-    *background.until.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now() + LINGER;
-    if let Some(account) = background.account(instance) {
-        account.send(command);
+    if let Some(until) = &background.until {
+        *until.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now() + LINGER;
     }
+    f(background);
     true
 }
 
 fn start(files_dir: PathBuf) -> anyhow::Result<(Background, JoinHandle<()>)> {
-    log::info!("waking the accounts in the background");
+    let stay = crate::android::background_state().stay_connected;
+    log::info!(
+        "waking the accounts in the background{}",
+        if stay { ", to stay connected" } else { "" }
+    );
     let sealer = Arc::new(crate::keystore::KeystoreSealer);
     let storage = Storage::sealed(files_dir.join("anemo"), sealer)?;
+    if stay && storage.load_accounts().is_empty() {
+        anyhow::bail!("no account to connect");
+    }
     let runtime = Runtime::new()?;
     let (events, received) = async_channel::unbounded();
     let (stop, stopped) = async_channel::bounded(1);
-    let until = Arc::new(Mutex::new(Instant::now() + LINGER));
-    let matrix = Arc::new(Mutex::new(HashSet::new()));
+    let until = (!stay).then(|| Arc::new(Mutex::new(Instant::now() + LINGER)));
     let handle = runtime.handle();
     let thread_until = until.clone();
-    let thread_matrix = matrix.clone();
     let thread = std::thread::Builder::new()
         .name("anemo-wake".into())
-        .spawn(move || run(handle, received, stopped, thread_until, thread_matrix))?;
-    Ok((
-        Background {
-            storage,
-            runtime,
-            events,
-            accounts: HashMap::new(),
-            until,
-            stop,
-            matrix,
-        },
-        thread,
-    ))
+        .spawn(move || run(handle, received, stopped, thread_until))?;
+    let mut background = Background {
+        storage,
+        runtime,
+        events,
+        accounts: HashMap::new(),
+        until,
+        stop,
+    };
+    if stay {
+        for stored in background.storage.load_accounts() {
+            background.account(&stored.id.0);
+        }
+    }
+    Ok((background, thread))
 }
 
 /// Shows what the accounts notify until no push came for [`LINGER`], then
-/// stops them, unless the UI took them over first.
+/// stops them, unless the UI took them over first. Without `until`, only the
+/// UI ends it.
 fn run(
     runtime: tokio::runtime::Handle,
     events: async_channel::Receiver<(AccountId, BackendEvent)>,
     stop: async_channel::Receiver<()>,
-    until: Arc<Mutex<Instant>>,
-    matrix: Arc<Mutex<HashSet<AccountId>>>,
+    until: Option<Arc<Mutex<Instant>>>,
 ) {
     let mut rooms: HashMap<AccountId, HashMap<ConversationId, Conversation>> = HashMap::new();
-    let is_matrix = |account: &AccountId| {
-        matrix
+    let left = || match &until {
+        Some(until) => until
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains(account)
+            .saturating_duration_since(Instant::now()),
+        None => Duration::from_secs(24 * 60 * 60),
     };
-    let left = || {
-        until
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .saturating_duration_since(Instant::now())
-    };
+    // Accounts to start again, and how long they waited.
+    let mut due: HashMap<AccountId, Instant> = HashMap::new();
+    let mut waits: HashMap<AccountId, Duration> = HashMap::new();
     let background = loop {
-        let stopped = runtime.block_on(async {
+        let next = runtime.block_on(async {
             loop {
                 let left = left();
                 if left.is_zero() {
-                    return false;
+                    return Next::Idle;
                 }
+                let first = due.iter().min_by_key(|(_, at)| **at);
+                let restart = first.map(|(id, at)| (id.clone(), *at));
+                let sleep = restart.as_ref().map_or(left, |(_, at)| {
+                    at.saturating_duration_since(Instant::now()).min(left)
+                });
                 tokio::select! {
-                    _ = stop.recv() => return true,
-                    _ = tokio::time::sleep(left) => {}
+                    _ = stop.recv() => return Next::TakenOver,
+                    _ = tokio::time::sleep(sleep) => {
+                        if let Some((id, at)) = restart && at <= Instant::now() {
+                            return Next::Restart(id);
+                        }
+                    }
                     event = events.recv() => match event {
                         Ok((account, BackendEvent::Notify(notification))) => {
                             let tag =
                                 anemo_ui::notification_tag(&account, &notification.conversation, notification.thread.as_deref());
                             crate::android::show_notification(&tag, &notification);
                         }
-                        Ok((_, BackendEvent::Error(e) | BackendEvent::LoginFailed(e))) => {
+                        Ok((account, BackendEvent::LoginFailed(e))) => {
+                            log::warn!("in the background: {e}");
+                            if until.is_none() {
+                                let wait = waits
+                                    .get(&account)
+                                    .map_or(RETRY.0, |last| (*last * 2).min(RETRY.1));
+                                waits.insert(account.clone(), wait);
+                                due.insert(account, Instant::now() + wait);
+                            }
+                        }
+                        Ok((account, BackendEvent::LoggedIn { .. })) => {
+                            waits.remove(&account);
+                        }
+                        Ok((_, BackendEvent::Error(e))) => {
                             log::warn!("in the background: {e}");
                         }
                         // Kept for the account's next registration.
                         Ok((account, BackendEvent::Account(AccountEvent::PushKey(key)))) => {
                             crate::android::set_push_key(&account.0, key.as_deref());
                         }
-                        // Rooms read elsewhere since: the server pushed
-                        // the new unread count, and the sync brings it.
-                        Ok((account, BackendEvent::Room(RoomEvent::ConversationsReset(list)))) if is_matrix(&account) => {
+                        // Chats read elsewhere since: the sync brings the
+                        // new unread count, which Matrix servers push, too.
+                        Ok((account, BackendEvent::Room(RoomEvent::ConversationsReset(list)))) => {
                             let known = rooms.entry(account.clone()).or_default();
                             for room in list {
                                 dismiss_read(&account, known, room);
                             }
                         }
-                        Ok((account, BackendEvent::Room(RoomEvent::ConversationUpserted(room)))) if is_matrix(&account) => {
+                        Ok((account, BackendEvent::Room(RoomEvent::ConversationUpserted(room)))) => {
                             dismiss_read(&account, rooms.entry(account.clone()).or_default(), room);
                         }
                         Ok(_) => {}
-                        Err(_) => return true,
+                        Err(_) => return Next::TakenOver,
                     },
                 }
             }
         });
-        if stopped {
-            // The UI took the accounts over.
-            return;
-        }
-        // Pushes extend the time under this lock: one may just have come.
-        let mut state = state();
-        if left().is_zero() {
-            break state.background.take();
+        match next {
+            Next::TakenOver => return,
+            Next::Restart(id) => {
+                due.remove(&id);
+                if let Some(background) = &mut state().background {
+                    background.restart(&id);
+                }
+            }
+            Next::Idle => {
+                // Pushes extend the time under this lock: one may just have
+                // come.
+                let mut state = state();
+                if left().is_zero() {
+                    break state.background.take();
+                }
+            }
         }
     };
     if let Some(background) = background {

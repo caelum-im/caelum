@@ -126,6 +126,12 @@ fn section(label: &str, add: Option<SectionAdd>) -> SidebarRow {
     }
 }
 
+/// Whether to ask about staying connected while the app is closed: once, and
+/// only where nothing else would bring messages then.
+pub(super) fn asks_to_stay_connected(state: &crate::BackgroundState) -> bool {
+    !state.decided && !state.push
+}
+
 impl AnemoApp {
     /// The sidebar's rows: the open space's conversations, or all of them
     /// on Home, narrowed by the filter and the search field, in sections.
@@ -466,7 +472,12 @@ impl AnemoApp {
             );
         }
         let entity = cx.entity();
-        let security = crate::security::SecurityPanel::banner(&self.security, account, palette, cx);
+        // One question at a time, this one first: it can be waved away.
+        let background = self.render_background_question(palette, cx);
+        let security = match background {
+            Some(_) => None,
+            None => crate::security::SecurityPanel::banner(&self.security, account, palette, cx),
+        };
         let field_ring = palette.ring;
         let filter_focused = self
             .fields
@@ -707,6 +718,7 @@ impl AnemoApp {
         let any_tools = search.is_some()
             || list_filter.is_some()
             || security.is_some()
+            || background.is_some()
             || self.confirm_sign_out
             || self.add_box.is_some();
         let tools = div()
@@ -722,6 +734,7 @@ impl AnemoApp {
             .children(search)
             .children(list_filter)
             .children(security)
+            .children(background)
             .when(self.confirm_sign_out, |d| {
                 d.child(self.render_sign_out_confirm(&user_id, palette, cx))
             })
@@ -746,6 +759,78 @@ impl AnemoApp {
             .child(tools)
             .child(body)
             .into_any_element()
+    }
+
+    /// Asks whether to stay connected while the app is closed.
+    fn render_background_question(
+        &self,
+        palette: &Palette,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        self.chat
+            .read(cx)
+            .background
+            .filter(asks_to_stay_connected)?;
+        let answer = |id: &'static str, label: &'static str, kind, on: bool| {
+            crate::widgets::button(
+                id,
+                label,
+                kind,
+                palette,
+                cx.listener(move |this, _, _, cx| this.hooks.stay_connected(on, &this.chat, cx)),
+            )
+            .h(crate::widgets::target_size(32.))
+            .px_3()
+        };
+        use crate::widgets::ButtonKind;
+        Some(
+            div()
+                .flex()
+                .items_start()
+                .gap_3()
+                .p_3()
+                .rounded(px(10.))
+                .bg(palette.brand_wash)
+                .child(icon(Icon::Bell, 18., palette.brand).flex_none())
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .gap_2()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .w_full()
+                                .t_small()
+                                .text_color(palette.foreground)
+                                .child(
+                                    "Stay connected when you close Anemo? Otherwise you miss new \
+                                     messages until you open it again.",
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(answer(
+                                    "background-stay",
+                                    "Stay connected",
+                                    ButtonKind::Primary,
+                                    true,
+                                ))
+                                .child(answer(
+                                    "background-not",
+                                    "Not now",
+                                    ButtonKind::Outline,
+                                    false,
+                                )),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 
     /// The rail and the sidebar beside it, with the account bar across the

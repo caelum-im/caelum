@@ -1573,3 +1573,51 @@ fn only_changed_room_settings_are_saved(cx: &mut TestAppContext) {
     assert!(chat.read_with(&cx, |chat, _| chat.room_form.is_none()));
     assert!(app.read_with(&cx, |app, _| app.rooms.form.is_none()));
 }
+
+/// Staying connected is asked about once, and only where nothing else wakes
+/// the app.
+#[gpui::test]
+fn staying_connected_is_asked_once(cx: &mut TestAppContext) {
+    cx.update(gpui_base::init);
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::new(dir.path(), false).unwrap();
+    let chat = cx.new(|cx| ChatState::new(storage, cx));
+    let state = std::sync::Arc::new(std::sync::Mutex::new(crate::BackgroundState::default()));
+    let (read, write) = (state.clone(), state.clone());
+    let hooks = PlatformHooks {
+        background: Some(crate::BackgroundHooks {
+            state: std::sync::Arc::new(move || *read.lock().unwrap()),
+            set: std::sync::Arc::new(move |on| {
+                let mut state = write.lock().unwrap();
+                state.stay_connected = on;
+                state.decided = true;
+            }),
+            ask_unrestricted: std::sync::Arc::new(|| {}),
+        }),
+        ..Default::default()
+    };
+    let window = cx.add_window(|window, cx| {
+        let app = cx.new(|cx| AnemoApp::new(chat.clone(), hooks.clone(), window, cx));
+        gpui_base::Root::new(app, window, cx)
+    });
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    chat.update(&mut cx, |chat, cx| {
+        chat.add_demo_account(Protocol::Xmpp, "me@example.org", Vec::new(), cx);
+    });
+    draw(&mut cx);
+    let asks = |cx: &VisualTestContext| {
+        chat.read_with(cx, |chat, _| {
+            chat.background
+                .is_some_and(|b| crate::app::sidebar::asks_to_stay_connected(&b))
+        })
+    };
+    assert!(asks(&cx));
+    // A push service on the device wakes the app instead.
+    state.lock().unwrap().push = true;
+    cx.update(|_, cx| hooks.update_background(&chat, cx));
+    assert!(!asks(&cx));
+    state.lock().unwrap().push = false;
+    cx.update(|_, cx| hooks.stay_connected(false, &chat, cx));
+    draw(&mut cx);
+    assert!(!asks(&cx), "the user said no");
+}

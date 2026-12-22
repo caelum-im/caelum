@@ -12,6 +12,12 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
 
+    <!-- Staying connected while the app is closed, if the user chose so
+         (StayConnected.java): starting with the device, and asking to run
+         without battery limits. -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
     <!-- wgpu prefers Vulkan and falls back to OpenGL ES 3.0. -->
     <uses-feature android:name="android.hardware.vulkan.level" android:required="false" android:version="0" />
     <uses-feature android:glEsVersion="0x00030000" android:required="true" />
@@ -55,6 +61,17 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Keeps Matrix and XMPP connections open to receive chat messages" />
         </service>
+
+        <!-- Connects again after the device started or the app was updated,
+             if the user chose to stay connected. -->
+        <receiver
+            android:name=".StayConnected"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
 
         <!-- Lends downloaded images, videos and audio to the app the user
              opens them in. -->

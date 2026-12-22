@@ -436,6 +436,9 @@ pub struct ChatState {
     pub directory: Option<Directory>,
     /// Which conversations the list shows.
     pub list_filter: ListFilter,
+    /// How messages arrive while the app is closed, where the platform
+    /// gives a choice (see [`crate::PlatformHooks::background`]).
+    pub background: Option<crate::BackgroundState>,
     /// What links show, by account, conversation and link.
     link_previews: HashMap<(AccountId, ConversationId, String), LinkPreview>,
     /// Recent emojis and the skin tone, kept on this device.
@@ -530,6 +533,7 @@ impl ChatState {
             search: None,
             directory: None,
             list_filter: ListFilter::All,
+            background: None,
             link_previews: HashMap::new(),
             emoji_prefs,
             _pump: pump,

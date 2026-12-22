@@ -213,7 +213,10 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
   private group chats, and messages mentioning you in public rooms.
 - On Android, Anemo stays connected in the background while an account is
   signed in, through a foreground service with a silent "Connected"
-  notification.
+  notification. It can stay connected after it is closed too, and after
+  the phone restarts, so that messages notify without a push distributor:
+  Anemo asks once when the phone has none, and **Account settings → While Anemo is
+  closed** changes it.
 - Push notifications on Android through
   [UnifiedPush](https://unifiedpush.org), with a distributor app such as
   ntfy. Once Anemo is closed, the server still tells the phone of each
@@ -666,12 +669,14 @@ that expects a refusal there.
   on a service with thousands of rooms a search may stop short.
   Contacts' roster groups cannot be edited.
 - **Notifications:** without a UnifiedPush distributor there is no push:
-  notifications come only while Anemo runs. XMPP pushes need a server
+  on Android, Anemo then offers to stay connected while it is closed, which
+  uses more battery; otherwise notifications come only while it runs, and
+  removing it from the recent apps quits it. Matrix messages from while the
+  phone was off show as unread, but do not notify. XMPP pushes need a server
   with XEP-0357, and for group chats one that lets streams be resumed
   (XEP-0198) for long enough.
-  On Android, removing Anemo from the recent apps then quits it until it
-  is opened again, and Doze may delay messages. Windows notifications are
-  silent. On Wayland, clicking a notification may not
+  Until its battery limits are lifted, Doze may delay messages. Windows
+  notifications are silent. On Wayland, clicking a notification may not
   bring the window forward, as the compositor decides.
 - **Media:** only one audio message plays at a time, while its
   conversation is open. Videos download whole before they play. Desktop

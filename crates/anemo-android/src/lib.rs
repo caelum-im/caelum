@@ -25,8 +25,8 @@ mod android {
     use ::jni::objects::JValue;
     use anemo_core::{Notification, PushEndpoint, PushKeys, Storage};
     use anemo_ui::{
-        BackHooks, Insets, NotificationAction, NotificationResponse, Notifier, PlatformHooks,
-        PushHooks,
+        BackHooks, BackgroundHooks, BackgroundState, Insets, NotificationAction,
+        NotificationResponse, Notifier, PlatformHooks, PushHooks,
     };
     use gpui::{App, Application, TaskExt as _};
     use gpui_mobile::android::jni;
@@ -374,6 +374,72 @@ mod android {
         }
     }
 
+    /// Whether the accounts stay connected while the app is closed, as
+    /// `im.anemo.app.StayConnected` keeps it.
+    pub(crate) fn background_state() -> BackgroundState {
+        let state = jni::with_env(|env| {
+            let class = jni::find_app_class(env, "im.anemo.app.StayConnected")?;
+            env.call_static_method(
+                &class,
+                ::jni::jni_str!("state"),
+                ::jni::jni_sig!("()I"),
+                &[],
+            )
+            .and_then(|state| state.i())
+            .map_err(|e| {
+                env.exception_describe();
+                env.exception_clear();
+                e.to_string()
+            })
+        })
+        .unwrap_or_else(|e| {
+            log::warn!("asking whether to stay connected: {e}");
+            0
+        });
+        BackgroundState {
+            stay_connected: state & 1 != 0,
+            decided: state & 2 != 0,
+            push: state & 4 != 0,
+            unrestricted: state & 8 != 0,
+        }
+    }
+
+    fn set_stay_connected(on: bool) {
+        let result = jni::with_env(|env| {
+            let class = jni::find_app_class(env, "im.anemo.app.StayConnected")?;
+            env.call_static_method(
+                &class,
+                ::jni::jni_str!("set"),
+                ::jni::jni_sig!("(Z)V"),
+                &[JValue::Bool(on)],
+            )
+            .map_err(|e| {
+                env.exception_describe();
+                env.exception_clear();
+                e.to_string()
+            })?;
+            Ok(())
+        });
+        if let Err(e) = result {
+            log::warn!("choosing whether to stay connected: {e}");
+        }
+        // Started again, the service knows whether Android should restart
+        // it after the app is closed.
+        keep_alive(true);
+    }
+
+    fn ask_unrestricted() {
+        let result = call_static(
+            "im.anemo.app.StayConnected",
+            ::jni::jni_str!("askUnrestricted"),
+            ::jni::jni_sig!("()V"),
+            &[],
+        );
+        if let Err(e) = result {
+            log::warn!("asking to run without battery limits: {e}");
+        }
+    }
+
     fn hooks() -> PlatformHooks {
         let (opened_tx, notification_actions) = async_channel::unbounded();
         {
@@ -414,6 +480,11 @@ mod android {
             notifier: Some(Rc::new(AndroidNotifier)),
             notification_actions: Some(notification_actions),
             keep_alive: Some(Arc::new(keep_alive)),
+            background: Some(BackgroundHooks {
+                state: Arc::new(background_state),
+                set: Arc::new(set_stay_connected),
+                ask_unrestricted: Arc::new(ask_unrestricted),
+            }),
             save_download: Some(Arc::new(save_download)),
             push: Some(push_hooks()),
             audio: Some(Rc::new(crate::audio::AndroidAudio)),
@@ -604,6 +675,31 @@ mod android {
         };
         load_trust_store();
         background(move || crate::wake::push(files_dir.into(), account, content));
+    }
+
+    /// Called by `im.anemo.app.ConnectionService` when it runs without the
+    /// activity to keep the accounts connected, with the service as the
+    /// context for calls into Java.
+    #[unsafe(no_mangle)]
+    extern "system" fn Java_im_anemo_app_ConnectionService_nativeStay<'local>(
+        mut env: ::jni::EnvUnowned<'local>,
+        _class: ::jni::objects::JClass<'local>,
+        context: ::jni::objects::JObject<'local>,
+        files_dir: ::jni::objects::JString<'local>,
+    ) {
+        init_logging();
+        jni::install_panic_hook();
+        let files_dir = env
+            .with_env(|env| -> ::jni::errors::Result<_> {
+                background_context(env, &context);
+                Ok(Some(files_dir.try_to_string(env)?))
+            })
+            .resolve::<::jni::errors::LogErrorAndDefault>();
+        let Some(files_dir) = files_dir else {
+            return;
+        };
+        load_trust_store();
+        background(move || crate::wake::stay(files_dir.into()));
     }
 
     /// Called by `im.anemo.app.ConnectionService` when the user pressed

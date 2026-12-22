@@ -201,7 +201,8 @@ impl AnemoApp {
         // A conversation open from the start gets its draft and placeholder
         // too.
         cx.defer_in(window, |this: &mut Self, window, cx| {
-            this.follow_composer(window, cx)
+            this.follow_composer(window, cx);
+            this.hooks.update_background(&this.chat, cx);
         });
 
         let messages = MessageList::new(Self::new_message_list(&chat, cx));
@@ -395,6 +396,9 @@ impl AnemoApp {
         }
         self.chat
             .update(cx, |chat, cx| chat.set_window_active(active, cx));
+        if active {
+            self.hooks.update_background(&self.chat, cx);
+        }
     }
 
     fn follow_chat(
