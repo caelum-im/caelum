@@ -493,6 +493,8 @@ mod android {
             qr_scanner: Some(crate::qr::scanner()),
             // GPUI's prompt opens gpui-mobile's picker.
             pick_file: None,
+            // The Keystore keeps the secrets.
+            passphrase_changed: None,
         }
     }
 
