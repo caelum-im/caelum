@@ -168,7 +168,7 @@ pub fn endpoint(files_dir: PathBuf, instance: String, endpoint: Option<PushEndpo
 /// the account starts in the background for it. Runs on a thread of its
 /// own, as [`push`] does.
 pub fn answer(files_dir: PathBuf, tag: String, action: NotificationAction) {
-    let Some((account, conversation, thread)) = anemo_ui::parse_notification_tag(&tag) else {
+    let Some((account, conversation, thread)) = anemo_core::parse_notification_tag(&tag) else {
         log::warn!("answered a notification with an unknown tag");
         return;
     };
@@ -328,7 +328,7 @@ fn run(
                     event = events.recv() => match event {
                         Ok((account, BackendEvent::Notify(notification))) => {
                             let tag =
-                                anemo_ui::notification_tag(&account, &notification.conversation, notification.thread.as_deref());
+                                anemo_core::notification_tag(&account, &notification.conversation, notification.thread.as_deref());
                             crate::android::show_notification(&tag, &notification);
                         }
                         Ok((account, BackendEvent::LoginFailed(e))) => {
@@ -405,8 +405,8 @@ fn dismiss_read(
     room: Conversation,
 ) {
     if let Some(old) = known.get(&room.id) {
-        for thread in anemo_ui::read_between(old, &room) {
-            let tag = anemo_ui::notification_tag(account, &room.id, thread.as_deref());
+        for thread in anemo_core::read_between(old, &room) {
+            let tag = anemo_core::notification_tag(account, &room.id, thread.as_deref());
             crate::android::dismiss_notification(&tag);
         }
     }

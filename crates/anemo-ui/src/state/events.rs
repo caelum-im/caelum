@@ -645,7 +645,7 @@ fn read_since(
         let Some(old) = account.conversations.get(&c.id) else {
             continue;
         };
-        for thread in crate::read_between(old, c) {
+        for thread in anemo_core::read_between(old, c) {
             read.push((c.id.clone(), thread));
         }
     }

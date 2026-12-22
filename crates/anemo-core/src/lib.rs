@@ -20,6 +20,7 @@ mod passphrase;
 pub mod rt;
 pub mod storage;
 pub mod store;
+mod tags;
 pub mod tls;
 
 pub use backend::{
@@ -37,3 +38,4 @@ pub use media::LocalFile;
 pub use model::*;
 pub use storage::{SecretSealer, Storage, StoredAccount, secret_keys};
 pub use store::{ConversationList, Timeline, Timelines};
+pub use tags::{notification_tag, parse_notification_tag, read_between};

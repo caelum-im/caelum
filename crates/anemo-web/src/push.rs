@@ -284,6 +284,17 @@ impl WebPush {
             JsFuture::from(self.0.workers.register_with_options(WORKER, &options))
                 .await?
                 .dyn_into()?;
+        // The browser looks for a newer script when someone visits the
+        // scope, which has no pages.
+        if registration.active().is_some()
+            && let Ok(update) = registration.update()
+        {
+            spawn_local(async move {
+                if let Err(e) = JsFuture::from(update).await {
+                    log::info!("cannot look for a newer service worker: {e:?}");
+                }
+            });
+        }
         for _ in 0..START_ATTEMPTS {
             if registration.active().is_some() {
                 return Ok(registration);

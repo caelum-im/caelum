@@ -31,17 +31,26 @@ if [[ "$have" != "$wanted" ]]; then
     exit 1
 fi
 
-cargo build -p anemo-web --target wasm32-unknown-unknown "${cargo_flags[@]}"
+cargo build -p anemo-web -p anemo-web-wake --target wasm32-unknown-unknown "${cargo_flags[@]}"
 
 out=target/web
 rm -rf "$out"
 wasm-bindgen --target web --no-typescript --out-dir "$out" \
     "target/wasm32-unknown-unknown/$profile/anemo_web.wasm"
+# What the service worker runs, as a script: Firefox has no modules there.
+wasm-bindgen --target no-modules --no-typescript --out-dir "$out" \
+    "target/wasm32-unknown-unknown/$profile/anemo_web_wake.wasm"
 if [[ "$profile" == release ]] && command -v wasm-opt >/dev/null; then
-    wasm-opt -O2 --enable-bulk-memory --enable-nontrapping-float-to-int \
-        "$out/anemo_web_bg.wasm" -o "$out/anemo_web_bg.wasm"
+    for module in anemo_web anemo_web_wake; do
+        wasm-opt -O2 --enable-bulk-memory --enable-nontrapping-float-to-int \
+            "$out/${module}_bg.wasm" -o "$out/${module}_bg.wasm"
+    done
 fi
-cp crates/anemo-web/index.html crates/anemo-web/sw.js "$out/"
+cp crates/anemo-web/index.html crates/anemo-web/manifest.webmanifest "$out/"
+cp -r crates/anemo-web/icons "$out/"
+# The service worker keeps the module it goes with, by this name.
+build="$(cat "$out/anemo_web_wake_bg.wasm" "$out/anemo_web_wake.js" | sha256sum | cut -c1-16)"
+sed "s/__BUILD__/$build/" crates/anemo-web/sw.js >"$out/sw.js"
 cp crates/anemo-ui/assets/logo.svg "$out/favicon.svg"
 
 # Serve the same Inter faces as the native builds.

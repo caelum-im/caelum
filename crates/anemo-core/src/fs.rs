@@ -132,7 +132,10 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
 }
 
 #[cfg(target_family = "wasm")]
-pub use web::{create_dir_all, load, read, read_to_string, remove_dir_all, remove_file, rename};
+pub use web::{
+    close, create_dir_all, indexed_db, load, read, read_to_string, remove_dir_all, remove_file,
+    rename,
+};
 
 #[cfg(target_family = "wasm")]
 mod web {
@@ -144,7 +147,9 @@ mod web {
 
     use wasm_bindgen::JsCast as _;
     use wasm_bindgen::prelude::*;
-    use web_sys::{IdbDatabase, IdbOpenDbRequest, IdbRequest, IdbTransaction, IdbTransactionMode};
+    use web_sys::{
+        IdbDatabase, IdbFactory, IdbOpenDbRequest, IdbRequest, IdbTransaction, IdbTransactionMode,
+    };
     use web_time::SystemTime;
 
     use super::{DirEntry, TRANSIENT_DIRS};
@@ -243,11 +248,7 @@ mod web {
     }
 
     async fn open() -> Result<IdbDatabase, String> {
-        let factory = web_sys::window()
-            .ok_or("no browser window")?
-            .indexed_db()
-            .map_err(|e| describe(&e))?
-            .ok_or("this browser keeps no IndexedDB here")?;
+        let factory = indexed_db().ok_or("this browser keeps no IndexedDB here")?;
         let request: IdbOpenDbRequest = factory
             .open_with_u32(DATABASE, 1)
             .map_err(|e| describe(&e))?;
@@ -274,8 +275,28 @@ mod web {
             .map_err(|_| "IndexedDB opened no database".to_owned())
     }
 
+    /// The browser's databases, in a page as in a service worker.
+    pub fn indexed_db() -> Option<IdbFactory> {
+        js_sys::Reflect::get(&js_sys::global(), &"indexedDB".into())
+            .ok()?
+            .dyn_into()
+            .ok()
+    }
+
+    /// Lets the database go, and forgets the files read from it: another
+    /// page or worker may change them now. Until the next [`load`], nothing
+    /// is kept.
+    pub fn close() {
+        if let Some(db) = DB.take() {
+            // After the writes under way.
+            db.database.close();
+        }
+        *files() = None;
+    }
+
     /// Reads the files kept in IndexedDB, and keeps writes there from now
-    /// on. Call it once, before anything reads a file.
+    /// on. Call it before anything reads a file, once, or again after
+    /// [`close`].
     pub async fn load() -> Result<(), String> {
         let database = open()
             .await

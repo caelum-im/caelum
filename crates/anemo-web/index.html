@@ -4,12 +4,19 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
 <meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#222225" media="(prefers-color-scheme: dark)">
 <title>Anemo</title>
 <!-- The Matrix push gateway for messages that come while Anemo is closed:
      the anemo-push server's HTTPS address. Without one, Matrix accounts
      have no push. XMPP accounts find their app server themselves. -->
 <meta name="anemo-push-gateway" content="https://push.anemo.im">
 <link rel="icon" type="image/svg+xml" href="favicon.svg">
+<!-- To install it as an app: on iPhones and iPads, only one on the Home
+     Screen gets push. -->
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<meta name="apple-mobile-web-app-title" content="Anemo">
 <style>
   @font-face {
     font-family: Inter;
@@ -115,6 +122,28 @@
     });
   }
 
+  // The service worker may be reading messages for a push, with accounts
+  // that take one user at a time: has it stop, and holds the lock that
+  // keeps it from starting while this page is open. Tabs share it.
+  function takeAccounts() {
+    if (!navigator.locks) return;
+    const channel = new BroadcastChannel('anemo-wake');
+    const ask = () => channel.postMessage('stop');
+    const asking = setInterval(ask, 500);
+    ask();
+    return new Promise((resolve) => {
+      const done = () => {
+        clearInterval(asking);
+        channel.close();
+        resolve();
+      };
+      navigator.locks.request('anemo-accounts', { mode: 'shared' }, () => {
+        done();
+        return new Promise(() => {});
+      }).catch(done);
+    });
+  }
+
   // Deletes what Anemo keeps here, before anything of it is open.
   async function reset() {
     // Accounts that are gone need no push.
@@ -149,6 +178,7 @@
     window.close();
   } else {
     try {
+      await takeAccounts();
       if (sessionStorage.getItem(RESET)) await reset();
       const { default: init, load, run } = await import('./anemo_web.js');
       await init();

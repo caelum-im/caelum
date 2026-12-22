@@ -67,9 +67,12 @@ fn ask_permission_on_first_gesture(push: Option<WebPush>) {
     };
     let asked = std::cell::Cell::new(false);
     let ask = Closure::<dyn FnMut()>::new(move || {
-        if asked.replace(true) {
+        // A touch counts as a gesture only once the finger is up, and a
+        // browser refuses, for good, to ask before one.
+        if asked.get() || !in_gesture() {
             return;
         }
+        asked.set(true);
         match web_sys::Notification::request_permission() {
             Ok(promise) => {
                 let push = push.clone();
@@ -83,11 +86,20 @@ fn ask_permission_on_first_gesture(push: Option<WebPush>) {
             Err(e) => log::warn!("cannot ask to notify: {e:?}"),
         }
     });
-    for event in ["pointerdown", "keydown"] {
+    for event in ["pointerdown", "pointerup", "touchend", "click", "keydown"] {
         let _ = window.add_event_listener_with_callback(event, ask.as_ref().unchecked_ref());
     }
     // It listens as long as the page lives.
     ask.forget();
+}
+
+/// Whether the browser lets the page ask for something now, or does not say.
+fn in_gesture() -> bool {
+    let get = |of: &JsValue, name: &str| js_sys::Reflect::get(of, &name.into()).ok();
+    web_sys::window()
+        .and_then(|w| get(&w.navigator(), "userActivation"))
+        .and_then(|activation| get(&activation, "isActive")?.as_bool())
+        .unwrap_or(true)
 }
 
 /// Some browsers, such as Safari on iPhone outside a home screen app,

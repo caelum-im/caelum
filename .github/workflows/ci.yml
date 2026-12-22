@@ -50,7 +50,7 @@ jobs:
       # the browser build is.
       - run: >
           cargo clippy --target wasm32-unknown-unknown --locked
-          -p anemo-web -p anemo-ui -p anemo-matrix -p anemo-xmpp -p anemo-core -p anemo-omemo
+          -p anemo-web -p anemo-web-wake -p anemo-ui -p anemo-matrix -p anemo-xmpp -p anemo-core -p anemo-omemo
           -- -D warnings
 
   macos:

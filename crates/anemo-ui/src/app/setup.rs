@@ -303,7 +303,7 @@ impl AnemoApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((account, conversation, thread)) = crate::parse_notification_tag(tag) else {
+        let Some((account, conversation, thread)) = anemo_core::parse_notification_tag(tag) else {
             return;
         };
         match action {
@@ -472,7 +472,7 @@ impl AnemoApp {
             | ChatEvent::SignInQr(_) => {}
             ChatEvent::Notify(account, notification) => {
                 if let Some(notifier) = self.hooks.notifier.clone() {
-                    let tag = crate::notification_tag(
+                    let tag = anemo_core::notification_tag(
                         account,
                         &notification.conversation,
                         notification.thread.as_deref(),
@@ -482,7 +482,8 @@ impl AnemoApp {
             }
             ChatEvent::DismissNotification(account, conversation, thread) => {
                 if let Some(notifier) = self.hooks.notifier.clone() {
-                    let tag = crate::notification_tag(account, conversation, thread.as_deref());
+                    let tag =
+                        anemo_core::notification_tag(account, conversation, thread.as_deref());
                     notifier.dismiss(&tag, cx);
                 }
             }

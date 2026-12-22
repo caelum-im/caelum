@@ -16,9 +16,8 @@ const REDIRECT_CHANNEL: &str = "anemo-oauth";
 /// Deletes the IndexedDB databases of the stores named `prefix`: those the
 /// browser lists under that name, or else those matrix-sdk 0.20 opens.
 pub async fn delete_stores(prefix: &str) -> Result<()> {
-    let factory = web_sys::window()
-        .and_then(|w| w.indexed_db().ok().flatten())
-        .ok_or_else(|| anyhow!("this browser keeps no IndexedDB"))?;
+    let factory =
+        anemo_core::fs::indexed_db().ok_or_else(|| anyhow!("this browser keeps no IndexedDB"))?;
     let names = match listed_databases(&factory).await {
         Some(names) => names
             .into_iter()
