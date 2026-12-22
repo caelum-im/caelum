@@ -1545,7 +1545,7 @@ impl Session {
         }
         self.client.remove_event_handler(self.tags_handler.clone());
         self.close_timelines();
-        self.sync.stop().await;
+        self.stop_sync().await;
         if let Err(e) = self.client.logout().await {
             log::warn!("server logout failed, removing local data anyway: {e}");
         }
@@ -1580,7 +1580,27 @@ impl Session {
         }
         self.client.remove_event_handler(self.tags_handler.clone());
         self.close_timelines();
-        self.sync.stop().await;
+        self.stop_sync().await;
+    }
+
+    /// Stops syncing. The SDK tells its room list only once, which is lost
+    /// on one that has yet to start, and then waits for it for good: this
+    /// tells it again.
+    async fn stop_sync(&self) {
+        const AGAIN: Duration = Duration::from_millis(500);
+        const ATTEMPTS: u32 = 20;
+        let mut stopping = pin!(self.sync.stop());
+        for _ in 0..ATTEMPTS {
+            if anemo_core::rt::time::timeout(AGAIN, &mut stopping)
+                .await
+                .is_ok()
+            {
+                return;
+            }
+            // Fails where it has stopped by now.
+            let _ = self.sync.room_list_service().stop_sync();
+        }
+        log::warn!("the sync did not stop in time");
     }
 
     fn close_timelines(&mut self) {
