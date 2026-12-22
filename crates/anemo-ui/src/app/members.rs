@@ -175,12 +175,12 @@ impl AnemoApp {
 
     /// The room's details, with `member`'s actions open.
     fn show_member(&mut self, member: String, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.show_details {
+        if !self.open.show_details {
             self.toggle_details(window, cx);
         }
-        self.all_members = true;
-        self.rooms.member = Some(member);
-        self.rooms.confirm = None;
+        self.open.all_members = true;
+        self.open.member = Some(member);
+        self.open.confirm = None;
         cx.notify();
     }
 }

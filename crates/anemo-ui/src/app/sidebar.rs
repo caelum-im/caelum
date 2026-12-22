@@ -134,7 +134,13 @@ impl AnemoApp {
         let Some(account) = chat.active() else {
             return Vec::new();
         };
-        let query = self.list_filter.read(cx).value().trim().to_lowercase();
+        let query = self
+            .fields
+            .list_filter
+            .read(cx)
+            .value()
+            .trim()
+            .to_lowercase();
         let filter = &chat.list_filter;
         let shown = |c: &Conversation| {
             (query.is_empty()
@@ -391,7 +397,7 @@ impl AnemoApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let rows = Rc::new(self.sidebar_rows(cx));
-        let filtering = !self.list_filter.read(cx).value().trim().is_empty();
+        let filtering = !self.fields.list_filter.read(cx).value().trim().is_empty();
         let chat = self.chat.read(cx);
         let Some(account) = chat.active() else {
             return div().into_any_element();
@@ -444,7 +450,12 @@ impl AnemoApp {
             let mut context = std::collections::hash_map::DefaultHasher::new();
             account.id.hash(&mut context);
             chat.space.hash(&mut context);
-            self.list_filter.read(cx).value().trim().hash(&mut context);
+            self.fields
+                .list_filter
+                .read(cx)
+                .value()
+                .trim()
+                .hash(&mut context);
             let keys: Vec<ConversationId> = rows.iter().map(|r| r.key().clone()).collect();
             let heights: Vec<Pixels> = sizes.iter().map(|s| s.height).collect();
             self.reorder.borrow_mut().update(
@@ -458,6 +469,7 @@ impl AnemoApp {
         let security = crate::security::SecurityPanel::banner(&self.security, account, palette, cx);
         let field_ring = palette.ring;
         let filter_focused = self
+            .fields
             .list_filter
             .read(cx)
             .focus_handle(cx)
@@ -540,7 +552,7 @@ impl AnemoApp {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(Input::new(&self.list_filter)),
+                        .child(Input::new(&self.fields.list_filter)),
                 )
                 .when(filtering, |d| {
                     d.child(
@@ -552,7 +564,8 @@ impl AnemoApp {
                             "Clear the search",
                             palette,
                             cx.listener(|this, _, window, cx| {
-                                this.list_filter
+                                this.fields
+                                    .list_filter
                                     .update(cx, |input, cx| input.set_value("", window, cx));
                             }),
                         )
@@ -564,7 +577,7 @@ impl AnemoApp {
         let body = if let Some(space_rooms) = space_rooms {
             space_rooms
         } else if total == 0 && filtering {
-            let query = self.list_filter.read(cx).value().trim().to_owned();
+            let query = self.fields.list_filter.read(cx).value().trim().to_owned();
             sidebar_empty(
                 Icon::SearchX,
                 "No matches".into(),
@@ -817,8 +830,7 @@ impl AnemoApp {
                             palette,
                             cx.listener(|this, _, _, cx| {
                                 this.confirm_sign_out = false;
-                                this.shown.clear();
-                                this.timeline.reset(0);
+                                this.messages.clear();
                                 this.chat.update(cx, |chat, cx| chat.sign_out(cx));
                             }),
                         )
@@ -870,12 +882,12 @@ impl AnemoApp {
                     .into_any_element(),
             ),
             AddBox::Contact if directory => self.render_user_matches(
-                &self.contact_input,
+                &self.fields.contact,
                 "contact-match",
                 palette,
                 cx,
                 |this, member, window, cx| {
-                    this.contact_input.update(cx, |input, cx| {
+                    this.fields.contact.update(cx, |input, cx| {
                         input.set_value(member.id.clone(), window, cx)
                     });
                     this.submit_add_box(window, cx);

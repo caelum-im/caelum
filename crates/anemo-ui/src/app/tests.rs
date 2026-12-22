@@ -1,0 +1,1150 @@
+//! The main window as a whole, driven through a test window.
+
+use std::rc::Rc;
+
+use super::conversation::typing_line;
+use super::*;
+use anemo_core::{
+    AccountId, Attachment, AttachmentKind, BackendCommand, BackendEvent, Conversation,
+    ConversationCommand, ConversationId, ConversationKind, MediaCommand, MediaEvent, Message,
+    MessageCommand, Protocol, RoomEvent, Storage, ThreadCommand, TimelineEvent,
+};
+use gpui::{AppContext as _, TestAppContext, VisualTestContext};
+
+#[gpui::test]
+fn system_back_unwinds_one_layer_at_a_time(cx: &mut TestAppContext) {
+    cx.update(gpui_base::init);
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::new(dir.path(), false).unwrap();
+    let chat = cx.new(|cx| ChatState::new(storage, cx));
+    let (press, requested) = async_channel::unbounded();
+    let (enabled, changes) = async_channel::unbounded();
+    let hooks = PlatformHooks {
+        back: Some(crate::BackHooks {
+            requested,
+            set_enabled: Rc::new(move |on| enabled.try_send(on).unwrap()),
+        }),
+        ..Default::default()
+    };
+    let mut view = None;
+    let window = cx.add_window(|window, cx| {
+        let app = cx.new(|cx| AnemoApp::new(chat.clone(), hooks, window, cx));
+        view = Some(app.clone());
+        gpui_base::Root::new(app, window, cx)
+    });
+    let app = view.unwrap();
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    let draw = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    };
+    let back = |cx: &mut VisualTestContext| {
+        press.try_send(()).unwrap();
+        draw(cx);
+    };
+    draw(&mut cx);
+    assert!(changes.is_empty(), "initial sign-in is a root screen");
+
+    let room = Conversation::new("!room:example.org", "Room", ConversationKind::Group);
+    let id = room.id.clone();
+    chat.update(&mut cx, |chat, cx| {
+        chat.add_demo_account(
+            Protocol::Matrix,
+            "@me:example.org",
+            vec![BackendEvent::Room(RoomEvent::ConversationUpserted(room))],
+            cx,
+        );
+    });
+    draw(&mut cx);
+    assert!(changes.is_empty(), "the conversation list is a root screen");
+    app.update_in(&mut cx, |app, window, cx| {
+        app.open_conversation(id.clone(), cx);
+        app.open_thread("$root".into(), window, cx);
+        app.open.panel = Some(Panel::Notify);
+    });
+    draw(&mut cx);
+    assert!(changes.try_recv().unwrap());
+    back(&mut cx);
+    assert!(!app.read_with(&cx, |app, _| app.open.shows(Panel::Notify)));
+    assert!(chat.read_with(&cx, |chat, _| chat.thread.is_some()));
+    back(&mut cx);
+    chat.read_with(&cx, |chat, _| {
+        assert!(chat.thread.is_none());
+        assert_eq!(chat.active_conversation.as_ref(), Some(&id));
+    });
+    chat.update(&mut cx, |chat, cx| chat.list_threads(false, cx));
+    back(&mut cx);
+    chat.read_with(&cx, |chat, _| {
+        assert!(chat.thread_list.is_none());
+        assert_eq!(chat.active_conversation.as_ref(), Some(&id));
+    });
+    assert!(changes.is_empty(), "Back stays enabled inside the chat");
+    back(&mut cx);
+    assert!(chat.read_with(&cx, |chat, _| chat.active_conversation.is_none()));
+    assert!(!changes.try_recv().unwrap());
+
+    app.update_in(&mut cx, |app, window, cx| {
+        app.start_adding_account(window, cx)
+    });
+    draw(&mut cx);
+    assert!(changes.try_recv().unwrap());
+    back(&mut cx);
+    assert!(!app.read_with(&cx, |app, _| app.adding_account));
+    assert!(!changes.try_recv().unwrap());
+
+    app.update_in(&mut cx, |app, window, cx| {
+        let account = chat.read(cx).active_account.clone().unwrap();
+        app.security
+            .update(cx, |panel, cx| panel.open(&account, window, cx));
+    });
+    draw(&mut cx);
+    assert!(changes.try_recv().unwrap());
+    back(&mut cx);
+    assert!(!changes.try_recv().unwrap());
+
+    chat.update(&mut cx, |chat, cx| {
+        chat.accounts[0].recovery = crate::state::RecoveryTask::NewKey("test key".into());
+        cx.notify();
+    });
+    draw(&mut cx);
+    assert!(changes.try_recv().unwrap());
+    back(&mut cx);
+    assert!(chat.read_with(&cx, |chat, _| matches!(
+        chat.accounts[0].recovery,
+        crate::state::RecoveryTask::NewKey(_)
+    )));
+    assert!(changes.is_empty());
+}
+
+#[gpui::test]
+fn each_conversation_keeps_its_own_draft(cx: &mut TestAppContext) {
+    cx.update(gpui_base::init);
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::new(dir.path(), false).unwrap();
+    let chat = cx.new(|cx| ChatState::new(storage, cx));
+    let mut view = None;
+    let window = cx.add_window(|window, cx| {
+        let app = cx.new(|cx| AnemoApp::new(chat.clone(), PlatformHooks::default(), window, cx));
+        view = Some(app.clone());
+        gpui_base::Root::new(app, window, cx)
+    });
+    let app = view.unwrap();
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    let ana = Conversation::new("ana@example.net", "Ana", ConversationKind::Direct);
+    let bo = Conversation::new("bo@example.net", "Bo", ConversationKind::Direct);
+    let (a, b) = (ana.id.clone(), bo.id.clone());
+    chat.update(&mut cx, |chat, cx| {
+        chat.add_demo_account(
+            Protocol::Xmpp,
+            "me@example.net",
+            vec![
+                BackendEvent::Room(RoomEvent::ConversationUpserted(ana)),
+                BackendEvent::Room(RoomEvent::ConversationUpserted(bo)),
+            ],
+            cx,
+        );
+    });
+    let write = |cx: &mut VisualTestContext, text: &str| {
+        app.update_in(cx, |app, window, cx| {
+            app.composer
+                .update(cx, |s, cx| s.set_value(text.to_owned(), window, cx))
+        });
+    };
+    let open = |cx: &mut VisualTestContext, id: &anemo_core::ConversationId| {
+        app.update(cx, |app, cx| app.open_conversation(id.clone(), cx));
+        cx.run_until_parked();
+    };
+    let written = |cx: &mut VisualTestContext| {
+        app.read_with(cx, |app, cx| app.composer.read(cx).value().to_string())
+    };
+
+    open(&mut cx, &a);
+    write(&mut cx, "for Ana");
+    open(&mut cx, &b);
+    assert_eq!(
+        written(&mut cx),
+        "",
+        "Ana's text does not follow into Bo's chat"
+    );
+    write(&mut cx, "for Bo");
+    open(&mut cx, &a);
+    assert_eq!(written(&mut cx), "for Ana");
+
+    // Editing a message borrows the composer; leaving keeps the draft
+    // from before the edit, not the edited text.
+    let mut own = Message::text("m1", "me@example.net", "sent earlier", 1);
+    own.own = true;
+    app.update_in(&mut cx, |app, window, cx| {
+        app.start_editing(&own, window, cx)
+    });
+    assert_eq!(written(&mut cx), "sent earlier");
+    open(&mut cx, &b);
+    assert_eq!(written(&mut cx), "for Bo");
+    open(&mut cx, &a);
+    assert_eq!(written(&mut cx), "for Ana");
+
+    // Drafts outlive the app.
+    chat.read_with(&cx, |chat, _| {
+        let account = chat.active_account.clone().unwrap();
+        let reloaded = crate::drafts::Drafts::load(dir.path().join("drafts.json"));
+        assert_eq!(reloaded.get(&(account, b.clone(), None)), Some("for Bo"));
+    });
+}
+
+#[test]
+fn typing_line_names_up_to_three() {
+    let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert_eq!(typing_line(&[]), None);
+    assert_eq!(typing_line(&names(&["Ana"])).unwrap(), "Ana is typing…");
+    assert_eq!(
+        typing_line(&names(&["Ana", "Kofi"])).unwrap(),
+        "Ana and Kofi are typing…"
+    );
+    assert_eq!(
+        typing_line(&names(&["A", "B", "C", "D"])).unwrap(),
+        "Several people are typing…"
+    );
+}
+
+struct DummyAudio;
+impl crate::AudioDevice for DummyAudio {
+    fn play(&self, _: &std::path::Path) -> Result<(), String> {
+        Ok(())
+    }
+    fn pause(&self) {}
+    fn resume(&self) {}
+    fn stop(&self) {}
+    fn seek(&self, _: u64) {}
+    fn status(&self) -> Option<crate::PlaybackStatus> {
+        None
+    }
+    fn recording_extension(&self) -> String {
+        "ogg".into()
+    }
+    fn start_recording(&self, _: &std::path::Path) -> Result<(), String> {
+        Ok(())
+    }
+    fn level(&self) -> f32 {
+        0.7
+    }
+    fn finish_recording(&self) -> Result<u64, String> {
+        Ok(2400)
+    }
+    fn cancel_recording(&self) {}
+}
+
+/// A player whose video, 16 × 8 for 4 seconds, moves only when told.
+#[derive(Default)]
+struct DummyVideo {
+    /// What it was asked to do.
+    asked: std::cell::RefCell<Vec<String>>,
+    state: std::cell::RefCell<Option<crate::VideoStatus>>,
+    new_frame: std::cell::Cell<bool>,
+}
+
+impl DummyVideo {
+    fn ask(&self, what: impl Into<String>, change: impl FnOnce(&mut crate::VideoStatus)) {
+        self.asked.borrow_mut().push(what.into());
+        change(self.state.borrow_mut().as_mut().unwrap());
+    }
+
+    fn asked(&self) -> Vec<String> {
+        self.asked.take()
+    }
+}
+
+struct DummyDevice(Rc<DummyVideo>);
+
+impl crate::VideoDevice for DummyDevice {
+    fn open(
+        &self,
+        path: &std::path::Path,
+        mime: &str,
+    ) -> Result<Rc<dyn crate::VideoPlayer>, String> {
+        assert!(path.is_file());
+        self.0.state.replace(Some(crate::VideoStatus {
+            playback: crate::PlaybackStatus {
+                position_ms: 0,
+                duration_ms: Some(4000),
+                playing: true,
+                finished: false,
+            },
+            loading: false,
+            muted: false,
+            size: Some((16, 8)),
+            error: None,
+        }));
+        self.0.new_frame.set(true);
+        self.0.ask(format!("open {mime}"), |_| {});
+        Ok(self.0.clone())
+    }
+}
+
+impl crate::VideoPlayer for DummyVideo {
+    fn play(&self) {
+        self.ask("play", |s| s.playback.playing = true);
+    }
+    fn pause(&self) {
+        self.ask("pause", |s| s.playback.playing = false);
+    }
+    fn seek(&self, ms: u64) {
+        self.ask(format!("seek {ms}"), |s| s.playback.position_ms = ms);
+    }
+    fn set_muted(&self, muted: bool) {
+        self.ask(format!("mute {muted}"), |s| s.muted = muted);
+    }
+    fn status(&self) -> crate::VideoStatus {
+        self.state.borrow().clone().unwrap()
+    }
+    fn frame(&self, _: (u32, u32)) -> Option<crate::VideoFrame> {
+        self.new_frame.take().then(|| crate::VideoFrame {
+            width: 16,
+            height: 8,
+            bgra: vec![255; 16 * 8 * 4],
+        })
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn chat_fixture(
+    cx: &mut TestAppContext,
+) -> (
+    VisualTestContext,
+    Entity<AnemoApp>,
+    Entity<ChatState>,
+    async_channel::Receiver<BackendCommand>,
+    tempfile::TempDir,
+    AccountId,
+) {
+    cx.update(gpui_base::init);
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::new(dir.path(), false).unwrap();
+    let chat = cx.new(|cx| ChatState::new(storage, cx));
+    let mut view = None;
+    let window = cx.add_window(|window, cx| {
+        let app = cx.new(|cx| {
+            AnemoApp::new(
+                chat.clone(),
+                PlatformHooks {
+                    audio: Some(Rc::new(DummyAudio)),
+                    ..Default::default()
+                },
+                window,
+                cx,
+            )
+        });
+        view = Some(app.clone());
+        gpui_base::Root::new(app, window, cx)
+    });
+    let app = view.unwrap();
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    let (id, rx) = chat.update(&mut vcx, |chat, cx| {
+        chat.add_offline_account(
+            Protocol::Matrix,
+            "@me:example.org",
+            vec![
+                BackendEvent::Room(RoomEvent::ConversationUpserted(Conversation::new(
+                    "!a:example.org",
+                    "A",
+                    ConversationKind::Group,
+                ))),
+                BackendEvent::Room(RoomEvent::ConversationUpserted(Conversation::new(
+                    "!b:example.org",
+                    "B",
+                    ConversationKind::Group,
+                ))),
+            ],
+            cx,
+        )
+    });
+    app.update(&mut vcx, |app, cx| {
+        app.open_conversation(ConversationId("!a:example.org".into()), cx)
+    });
+    vcx.run_until_parked();
+    while rx.try_recv().is_ok() {}
+    (vcx, app, chat, rx, dir, id)
+}
+
+fn photo() -> Message {
+    let mut m = Message::text("42", "@bo:example.org", "", 100);
+    m.attachment = Some(Attachment {
+        kind: AttachmentKind::Image,
+        name: "photo.jpg".into(),
+        mime: Some("image/jpeg".into()),
+        ..Default::default()
+    });
+    m
+}
+
+#[gpui::test]
+fn failed_download_preserves_existing_file(cx: &mut TestAppContext) {
+    let (mut cx, app, chat, rx, dir, id) = chat_fixture(cx);
+    let p = dir.path().join("photo.jpg");
+    std::fs::write(&p, b"original").unwrap();
+    app.update(&mut cx, |app, cx| app.save(&photo(), cx));
+    cx.simulate_new_path_selection(|_| Some(p.clone()));
+    cx.run_until_parked();
+    let mut failed = false;
+    while let Ok(cmd) = rx.try_recv() {
+        if let BackendCommand::Media(MediaCommand::SaveMedia { path, .. }) = cmd {
+            assert_eq!(path, p);
+            failed = true;
+            chat.update(&mut cx, |chat, cx| {
+                chat.apply_test_event(
+                    id.clone(),
+                    BackendEvent::Media(MediaEvent::SaveFailed {
+                        path,
+                        error: "download failed".into(),
+                    }),
+                    cx,
+                )
+            });
+        }
+    }
+    cx.run_until_parked();
+    assert!(failed);
+    assert_eq!(
+        std::fs::read(&p).ok().as_deref(),
+        Some(b"original".as_slice()),
+        "original file should survive download failure"
+    );
+}
+
+#[gpui::test]
+fn changing_conversation_cancels_pending_file_picker(cx: &mut TestAppContext) {
+    let (mut cx, app, chat, rx, dir, id) = chat_fixture(cx);
+    app.update(&mut cx, |app, cx| app.attach(cx));
+    assert!(cx.did_prompt_for_paths());
+    chat.update(&mut cx, |chat, cx| {
+        chat.notification_opened(id, ConversationId("!b:example.org".into()), None, cx)
+    });
+    cx.run_until_parked();
+    cx.simulate_path_prompt_response(|_| Some(vec![dir.path().join("photo.jpg")]));
+    cx.run_until_parked();
+    assert!(
+        !std::iter::from_fn(|| rx.try_recv().ok()).any(|cmd| matches!(
+            cmd,
+            BackendCommand::Message(MessageCommand::SendFile { .. })
+        ))
+    );
+}
+
+#[gpui::test]
+fn changing_threads_cancels_pending_save_as(cx: &mut TestAppContext) {
+    let (mut cx, app, _chat, rx, dir, _id) = chat_fixture(cx);
+    app.update_in(&mut cx, |app, window, cx| {
+        app.open_thread("$one".into(), window, cx);
+        app.save(&photo(), cx);
+    });
+    app.update_in(&mut cx, |app, window, cx| {
+        app.open_thread("$two".into(), window, cx);
+    });
+    cx.simulate_new_path_selection(|_| Some(dir.path().join("photo.jpg")));
+    cx.run_until_parked();
+    assert!(
+        !std::iter::from_fn(|| rx.try_recv().ok())
+            .any(|cmd| matches!(cmd, BackendCommand::Media(MediaCommand::SaveMedia { .. })))
+    );
+}
+
+#[gpui::test]
+fn leaving_thread_cancels_recording(cx: &mut TestAppContext) {
+    let (mut cx, app, _chat, rx, _dir, _id) = chat_fixture(cx);
+    app.update_in(&mut cx, |app, window, cx| {
+        app.open_thread("$one".into(), window, cx)
+    });
+    app.update(&mut cx, |app, cx| app.start_recording(cx));
+    cx.executor().advance_clock(Duration::from_secs(2));
+    assert!(app.read_with(&cx, |app, _| app.media.recording()));
+    app.update_in(&mut cx, |app, window, cx| app.back(window, cx));
+    cx.executor().advance_clock(Duration::from_secs(1));
+    assert!(!app.read_with(&cx, |app, _| app.media.recording()));
+    assert!(
+        !std::iter::from_fn(|| rx.try_recv().ok()).any(|cmd| matches!(
+            cmd,
+            BackendCommand::Message(MessageCommand::SendVoice { .. })
+        ))
+    );
+}
+
+#[gpui::test]
+fn reopening_room_restarts_history_pagination(cx: &mut TestAppContext) {
+    let (mut cx, app, chat, rx, _dir, id) = chat_fixture(cx);
+    let room = ConversationId("!a:example.org".into());
+    let page = |start| {
+        BackendEvent::Timeline(TimelineEvent::TimelineReset {
+            conversation: room.clone(),
+            messages: (start..60)
+                .map(|n| Message::text(n.to_string(), "@bo:example.org", "text", n))
+                .collect(),
+        })
+    };
+    chat.update(&mut cx, |chat, cx| {
+        chat.apply_test_event(id.clone(), page(0), cx);
+        chat.apply_test_event(
+            id.clone(),
+            BackendEvent::Timeline(TimelineEvent::HistoryExhausted(room.clone())),
+            cx,
+        );
+    });
+    app.update(&mut cx, |app, cx| {
+        app.open_conversation(ConversationId("!b:example.org".into()), cx)
+    });
+    while rx.try_recv().is_ok() {}
+    app.update(&mut cx, |app, cx| app.open_conversation(room.clone(), cx));
+    chat.update(&mut cx, |chat, cx| {
+        chat.apply_test_event(id, page(40), cx);
+        chat.load_older(cx);
+        assert_eq!(chat.active_timeline().unwrap().len(), 20);
+    });
+    let mut loaded = false;
+    while let Ok(cmd) = rx.try_recv() {
+        if matches!(cmd, BackendCommand::Conversation(ConversationCommand::LoadOlder(ref r)) if r == &room)
+        {
+            loaded = true
+        }
+    }
+    assert!(
+        loaded,
+        "reopening room with shorter timeline prevented automatic and manual pagination"
+    );
+}
+
+#[gpui::test]
+fn reselecting_room_preserves_edit(cx: &mut TestAppContext) {
+    let (mut cx, app, _chat, rx, _dir, _id) = chat_fixture(cx);
+    let mut m = Message::text("m1", "@me:example.org", "sent earlier", 1);
+    m.own = true;
+    app.update_in(&mut cx, |app, window, cx| {
+        app.set_composer("saved draft".into(), window, cx);
+        app.start_editing(&m, window, cx);
+        app.set_composer("edited".into(), window, cx);
+    });
+    app.update(&mut cx, |app, cx| {
+        app.open_conversation(ConversationId("!a:example.org".into()), cx)
+    });
+    cx.run_until_parked();
+    app.update_in(&mut cx, |app, window, cx| app.send(window, cx));
+    assert!(std::iter::from_fn(|| rx.try_recv().ok()).any(|cmd| {
+        matches!(cmd, BackendCommand::Message(MessageCommand::EditMessage { message_id, body, .. })
+            if message_id == "m1" && body == "edited")
+    }));
+}
+
+#[gpui::test]
+fn logging_out_discards_unsaved_draft(cx: &mut TestAppContext) {
+    let (mut cx, app, chat, _rx, dir, id) = chat_fixture(cx);
+    app.update_in(&mut cx, |app, window, cx| {
+        app.set_composer("unsubmitted".into(), window, cx)
+    });
+    chat.update(&mut cx, |chat, cx| {
+        chat.apply_test_event(id.clone(), BackendEvent::LoggedOut, cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let reloaded = crate::drafts::Drafts::load(dir.path().join("drafts.json"));
+    assert_eq!(
+        reloaded.get(&(id, ConversationId("!a:example.org".into()), None)),
+        None
+    );
+}
+
+#[gpui::test]
+fn thread_media_cache_distinguishes_events(cx: &mut TestAppContext) {
+    use std::sync::{Arc, Mutex};
+    let (mut cx, app, chat, rx, _dir, id) = chat_fixture(cx);
+    let opened = Arc::new(Mutex::new(Vec::new()));
+    app.update(&mut cx, |app, _| {
+        let record = opened.clone();
+        app.hooks.open_file = Some(Arc::new(move |p, _| {
+            record.lock().unwrap().push(std::fs::read(p).unwrap());
+            Ok(())
+        }));
+    });
+    for (root, event, bytes) in [("$one", "$photo1", "first"), ("$two", "$photo2", "second")] {
+        let mut m = photo();
+        m.id = "thread-1".into();
+        m.event_id = Some(event.into());
+        app.update_in(&mut cx, |app, window, cx| {
+            app.open_thread(root.into(), window, cx)
+        });
+        chat.update(&mut cx, |chat, cx| {
+            chat.apply_test_event(
+                id.clone(),
+                BackendEvent::Timeline(TimelineEvent::ThreadReset {
+                    conversation: ConversationId("!a:example.org".into()),
+                    root: root.into(),
+                    messages: vec![m.clone()],
+                }),
+                cx,
+            )
+        });
+        app.update(&mut cx, |app, cx| app.open_media(&m, cx));
+        while let Ok(cmd) = rx.try_recv() {
+            if let BackendCommand::Media(MediaCommand::SaveMedia { path, .. }) = cmd {
+                std::fs::write(&path, bytes).unwrap();
+                chat.update(&mut cx, |chat, cx| {
+                    chat.apply_test_event(
+                        id.clone(),
+                        BackendEvent::Media(MediaEvent::Saved(path)),
+                        cx,
+                    )
+                });
+            }
+        }
+        cx.run_until_parked();
+        app.update_in(&mut cx, |app, window, cx| app.back(window, cx));
+    }
+    let seen = opened
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|s| String::from_utf8_lossy(s).to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(seen, vec!["first", "second"]);
+}
+
+fn png(width: u32, height: u32) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    image::RgbaImage::from_pixel(width, height, image::Rgba([40, 120, 200, 255]))
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+    bytes
+}
+
+fn saves(rx: &async_channel::Receiver<BackendCommand>) -> Vec<std::path::PathBuf> {
+    std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|cmd| match cmd {
+            BackendCommand::Media(MediaCommand::SaveMedia { path, .. }) => Some(path),
+            _ => None,
+        })
+        .collect()
+}
+
+#[gpui::test]
+fn a_viewed_picture_downloads_once_and_back_closes_it(cx: &mut TestAppContext) {
+    let (mut cx, app, chat, rx, _dir, id) = chat_fixture(cx);
+    let m = photo();
+    chat.update(&mut cx, |chat, cx| {
+        chat.apply_test_event(
+            id.clone(),
+            BackendEvent::Timeline(TimelineEvent::TimelineReset {
+                conversation: ConversationId("!a:example.org".into()),
+                messages: vec![m.clone()],
+            }),
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    while rx.try_recv().is_ok() {}
+    // Two quick taps share one download.
+    app.update_in(&mut cx, |app, window, cx| {
+        app.view_media(&m, window, cx);
+        app.view_media(&m, window, cx);
+    });
+    let saved = saves(&rx);
+    assert_eq!(saved.len(), 1, "{saved:?}");
+    assert!(app.read_with(&cx, |app, _| app.viewing()));
+    assert_eq!(app.read_with(&cx, |app, _| app.viewed_pixels()), None);
+    std::fs::write(&saved[0], png(6, 4)).unwrap();
+    chat.update(&mut cx, |chat, cx| {
+        chat.apply_test_event(
+            id.clone(),
+            BackendEvent::Media(MediaEvent::Saved(saved[0].clone())),
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        app.read_with(&cx, |app, _| app.viewed_pixels()),
+        Some((6, 4))
+    );
+    // Viewed again, it comes from the cache.
+    app.update_in(&mut cx, |app, window, cx| app.view_media(&m, window, cx));
+    cx.run_until_parked();
+    assert_eq!(saves(&rx), Vec::<std::path::PathBuf>::new());
+    assert_eq!(
+        app.read_with(&cx, |app, _| app.viewed_pixels()),
+        Some((6, 4))
+    );
+    app.update_in(&mut cx, |app, window, cx| app.system_back(window, cx));
+    assert!(!app.read_with(&cx, |app, _| app.viewing()));
+}
+
+#[gpui::test]
+fn a_whole_preview_is_viewed_without_downloading(cx: &mut TestAppContext) {
+    let (mut cx, app, chat, rx, _dir, id) = chat_fixture(cx);
+    let m = photo();
+    let conversation = ConversationId("!a:example.org".into());
+    chat.update(&mut cx, |chat, cx| {
+        chat.apply_test_event(
+            id.clone(),
+            BackendEvent::Timeline(TimelineEvent::TimelineReset {
+                conversation: conversation.clone(),
+                messages: vec![m.clone()],
+            }),
+            cx,
+        );
+        chat.load_media(m.id.clone());
+        // As XMPP sends every preview.
+        chat.apply_test_event(
+            id.clone(),
+            BackendEvent::Media(MediaEvent::Media {
+                conversation,
+                message_id: m.id.clone(),
+                thumbnail: true,
+                whole: true,
+                result: Ok(std::sync::Arc::new(png(5, 3))),
+            }),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    while rx.try_recv().is_ok() {}
+    app.update_in(&mut cx, |app, window, cx| app.view_media(&m, window, cx));
+    cx.run_until_parked();
+    assert_eq!(saves(&rx), Vec::<std::path::PathBuf>::new());
+    assert_eq!(
+        app.read_with(&cx, |app, _| app.viewed_pixels()),
+        Some((5, 3))
+    );
+}
+
+fn draw(cx: &mut VisualTestContext) {
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+}
+
+/// The viewer open on the first of two pictures, 1200 × 900, whose
+/// previews are whole.
+fn viewing_two_pictures(
+    cx: &mut TestAppContext,
+) -> (
+    VisualTestContext,
+    Entity<AnemoApp>,
+    Vec<Message>,
+    tempfile::TempDir,
+) {
+    cx.update(bind_keys);
+    let (mut cx, app, chat, _rx, dir, id) = chat_fixture(cx);
+    let conversation = ConversationId("!a:example.org".into());
+    let pictures: Vec<Message> = ["p1", "p2"]
+        .into_iter()
+        .map(|name| {
+            let mut m = photo();
+            m.id = name.into();
+            m
+        })
+        .collect();
+    chat.update(&mut cx, |chat, cx| {
+        chat.apply_test_event(
+            id.clone(),
+            BackendEvent::Timeline(TimelineEvent::TimelineReset {
+                conversation: conversation.clone(),
+                messages: pictures.clone(),
+            }),
+            cx,
+        );
+        for m in &pictures {
+            chat.load_media(m.id.clone());
+            chat.apply_test_event(
+                id.clone(),
+                BackendEvent::Media(MediaEvent::Media {
+                    conversation: conversation.clone(),
+                    message_id: m.id.clone(),
+                    thumbnail: true,
+                    whole: true,
+                    result: Ok(std::sync::Arc::new(png(1200, 900))),
+                }),
+                cx,
+            );
+        }
+    });
+    draw(&mut cx);
+    app.update_in(&mut cx, |app, window, cx| {
+        app.view_media(&pictures[0], window, cx)
+    });
+    draw(&mut cx);
+    (cx, app, pictures, dir)
+}
+
+fn clip(id: &str) -> Message {
+    let mut m = Message::text(id, "@bo:example.org", "", 100);
+    m.attachment = Some(Attachment {
+        kind: AttachmentKind::Video,
+        name: "clip.mp4".into(),
+        mime: Some("video/mp4".into()),
+        ..Default::default()
+    });
+    m
+}
+
+#[gpui::test]
+fn a_video_plays_in_the_viewer(cx: &mut TestAppContext) {
+    cx.update(bind_keys);
+    let (mut cx, app, chat, rx, _dir, id) = chat_fixture(cx);
+    let video = Rc::new(DummyVideo::default());
+    let device = Rc::new(DummyDevice(video.clone()));
+    app.update(&mut cx, |app, _| app.hooks.video = Some(device));
+    let conversation = ConversationId("!a:example.org".into());
+    let clips = [clip("v1"), clip("v2")];
+    chat.update(&mut cx, |chat, cx| {
+        chat.apply_test_event(
+            id.clone(),
+            BackendEvent::Timeline(TimelineEvent::TimelineReset {
+                conversation: conversation.clone(),
+                messages: clips.to_vec(),
+            }),
+            cx,
+        );
+    });
+    draw(&mut cx);
+    while rx.try_recv().is_ok() {}
+
+    app.update_in(&mut cx, |app, window, cx| {
+        app.open_attachment(&clips[0], window, cx)
+    });
+    draw(&mut cx);
+    assert!(app.read_with(&cx, |app, _| app.viewing()));
+    assert_eq!(app.read_with(&cx, |app, _| app.film_status()), None);
+    let saved = saves(&rx);
+    assert_eq!(saved.len(), 1, "{saved:?}");
+    std::fs::write(&saved[0], b"a video").unwrap();
+    chat.update(&mut cx, |chat, cx| {
+        chat.apply_test_event(
+            id.clone(),
+            BackendEvent::Media(MediaEvent::Saved(saved[0].clone())),
+            cx,
+        )
+    });
+    draw(&mut cx);
+    assert_eq!(video.asked(), ["open video/mp4"]);
+
+    // The space bar and a click on the picture pause it and go on.
+    cx.simulate_keystrokes("space");
+    draw(&mut cx);
+    let middle = app.update_in(&mut cx, |app, window, cx| app.viewer_middle(window, cx));
+    cx.simulate_click(middle, gpui::Modifiers::default());
+    draw(&mut cx);
+    cx.simulate_keystrokes("m");
+    assert_eq!(video.asked(), ["pause", "play", "mute true"]);
+
+    // What the player says shows a tick later.
+    video
+        .state
+        .borrow_mut()
+        .as_mut()
+        .unwrap()
+        .playback
+        .position_ms = 2500;
+    cx.executor().advance_clock(Duration::from_millis(20));
+    draw(&mut cx);
+    let status = app.read_with(&cx, |app, _| app.film_status()).unwrap();
+    assert_eq!(status.playback.position_ms, 2500);
+
+    // Dragging the slider pauses, and lets it play on after.
+    app.update(&mut cx, |app, cx| {
+        app.drag_film(1., cx);
+        app.drag_film(2., cx);
+        app.drop_film(3., cx);
+    });
+    assert_eq!(
+        video.asked(),
+        ["pause", "seek 1000", "seek 2000", "seek 3000", "play"]
+    );
+
+    // One that turns out not to be playable stops, and stays so: its
+    // sound would play alone.
+    video.state.borrow_mut().as_mut().unwrap().error = Some("no decoder".into());
+    cx.executor().advance_clock(Duration::from_millis(20));
+    draw(&mut cx);
+    cx.simulate_keystrokes("space");
+    assert_eq!(video.asked(), ["pause"]);
+
+    // The next one stops this one, and closing the viewer both.
+    cx.simulate_keystrokes("right");
+    draw(&mut cx);
+    assert_eq!(Rc::strong_count(&video), 2, "the test's and the device's");
+    assert_eq!(saves(&rx).len(), 1);
+    cx.simulate_keystrokes("escape");
+    draw(&mut cx);
+    assert!(!app.read_with(&cx, |app, _| app.viewing()));
+}
+
+#[gpui::test]
+fn a_video_opens_in_another_app_without_a_player(cx: &mut TestAppContext) {
+    let (mut cx, app, _chat, rx, _dir, _id) = chat_fixture(cx);
+    app.update_in(&mut cx, |app, window, cx| {
+        app.open_attachment(&clip("v1"), window, cx)
+    });
+    assert!(!app.read_with(&cx, |app, _| app.viewing()));
+    assert_eq!(saves(&rx).len(), 1);
+}
+
+#[gpui::test]
+fn the_viewer_answers_keys_the_wheel_pinches_drags_and_clicks(cx: &mut TestAppContext) {
+    use gpui::{
+        Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, PinchEvent, ScrollDelta, ScrollEvent,
+        TouchPhase, point, px,
+    };
+    let (mut cx, app, pictures, _dir) = viewing_two_pictures(cx);
+    let state = |cx: &mut VisualTestContext| {
+        app.read_with(cx, |app, _| app.viewer_state())
+            .expect("viewing")
+    };
+    let zoom = |cx: &mut VisualTestContext| state(cx).1;
+    let middle = app.update_in(&mut cx, |app, window, cx| app.viewer_middle(window, cx));
+
+    cx.simulate_keystrokes("=");
+    draw(&mut cx);
+    assert!((zoom(&mut cx) - 1.5).abs() < 1e-4, "{:?}", state(&mut cx));
+    cx.simulate_keystrokes("0");
+    draw(&mut cx);
+    assert_eq!(zoom(&mut cx), 1.);
+
+    cx.simulate_event(ScrollEvent {
+        position: middle,
+        delta: ScrollDelta::Lines(point(0., 1.)),
+        ..Default::default()
+    });
+    draw(&mut cx);
+    assert_ne!(zoom(&mut cx), 1., "the wheel zooms");
+    cx.simulate_keystrokes("0");
+    draw(&mut cx);
+
+    for (delta, phase) in [
+        (0., TouchPhase::Started),
+        (0.5, TouchPhase::Moved),
+        (0., TouchPhase::Ended),
+    ] {
+        cx.simulate_event(PinchEvent {
+            position: middle,
+            delta,
+            modifiers: Modifiers::default(),
+            phase,
+        });
+    }
+    draw(&mut cx);
+    assert!((zoom(&mut cx) - 1.5).abs() < 1e-4, "{:?}", state(&mut cx));
+
+    // The test window is 1920 wide at scale 2: zoomed in all the way,
+    // two of its pixels to one of the picture's, it is 2400 wide.
+    cx.simulate_keystrokes("0 = =");
+    draw(&mut cx);
+    assert_eq!(state(&mut cx).2, (0., 0.));
+    let to = middle + point(px(-100.), px(-50.));
+    cx.simulate_mouse_down(middle, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+    draw(&mut cx);
+    assert_eq!(state(&mut cx).2, (-100., -50.));
+
+    // A double click shows the whole picture again.
+    for click_count in [1, 2] {
+        cx.simulate_event(MouseDownEvent {
+            position: middle,
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+            click_count,
+            first_mouse: false,
+        });
+        cx.simulate_event(MouseUpEvent {
+            position: middle,
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+            click_count,
+        });
+    }
+    draw(&mut cx);
+    assert_eq!((zoom(&mut cx), state(&mut cx).2), (1., (0., 0.)));
+
+    cx.simulate_keystrokes("right");
+    draw(&mut cx);
+    assert_eq!(state(&mut cx).0, "p2");
+    cx.simulate_keystrokes("right");
+    draw(&mut cx);
+    assert_eq!(state(&mut cx).0, "p2", "nothing after the last");
+    cx.simulate_keystrokes("left");
+    draw(&mut cx);
+    assert_eq!(state(&mut cx).0, "p1");
+
+    // A click on the picture leaves it; one beside it closes.
+    cx.simulate_click(middle, Modifiers::default());
+    draw(&mut cx);
+    assert!(app.read_with(&cx, |app, _| app.viewing()));
+    cx.simulate_click(middle - point(px(700.), px(0.)), Modifiers::default());
+    draw(&mut cx);
+    assert!(!app.read_with(&cx, |app, _| app.viewing()));
+
+    app.update_in(&mut cx, |app, window, cx| {
+        app.view_media(&pictures[1], window, cx)
+    });
+    draw(&mut cx);
+    cx.simulate_keystrokes("escape");
+    draw(&mut cx);
+    assert!(!app.read_with(&cx, |app, _| app.viewing()));
+}
+
+#[gpui::test]
+fn the_viewer_follows_a_finger(cx: &mut TestAppContext) {
+    use gpui::{Pixels, Point, TouchDragEvent, TouchPhase, point, px};
+    let (mut cx, app, _pictures, _dir) = viewing_two_pictures(cx);
+    let state = |cx: &mut VisualTestContext| app.read_with(cx, |app, _| app.viewer_state());
+    let middle = app.update_in(&mut cx, |app, window, cx| app.viewer_middle(window, cx));
+    // A finger from `from` moved by `by`, in four steps, then lifted.
+    let slide = |cx: &mut VisualTestContext, from: Point<Pixels>, by: Point<Pixels>| {
+        let event = |phase, position| TouchDragEvent {
+            phase,
+            start_position: from,
+            position,
+        };
+        cx.simulate_event(event(TouchPhase::Started, from));
+        for step in 1..=4 {
+            cx.simulate_event(event(TouchPhase::Moved, from + by * (step as f32 / 4.)));
+        }
+        cx.simulate_event(event(TouchPhase::Ended, from + by));
+        draw(cx);
+    };
+
+    // Past a fifth of the width, a swipe steps; at the end, nothing.
+    slide(&mut cx, middle, point(px(-600.), px(0.)));
+    assert_eq!(state(&mut cx).unwrap().0, "p2");
+    slide(&mut cx, middle, point(px(-600.), px(0.)));
+    assert_eq!(state(&mut cx).unwrap().0, "p2");
+    slide(&mut cx, middle, point(px(200.), px(0.)));
+    assert_eq!(state(&mut cx).unwrap().0, "p2", "too short to step");
+    slide(&mut cx, middle, point(px(600.), px(0.)));
+    assert_eq!(state(&mut cx).unwrap(), ("p1".into(), 1., (0., 0.)));
+
+    // A double tap zooms in; then the finger moves the picture.
+    slide(&mut cx, middle, Point::default());
+    slide(&mut cx, middle, Point::default());
+    assert_eq!(state(&mut cx).unwrap().1, 2.);
+    slide(&mut cx, middle, point(px(-100.), px(-50.)));
+    assert_eq!(state(&mut cx).unwrap().2, (-100., -50.));
+    slide(&mut cx, middle, Point::default());
+    slide(&mut cx, middle, Point::default());
+    assert_eq!(state(&mut cx).unwrap().1, 1.);
+
+    // Pulled a little, it stays; pulled further, it goes.
+    slide(&mut cx, middle, point(px(0.), px(60.)));
+    assert!(state(&mut cx).is_some());
+    slide(&mut cx, middle, point(px(0.), px(200.)));
+    assert_eq!(state(&mut cx), None);
+}
+
+#[gpui::test]
+fn failed_history_request_can_be_retried(cx: &mut TestAppContext) {
+    let (mut cx, _app, chat, rx, _dir, id) = chat_fixture(cx);
+    let room = ConversationId("!a:example.org".into());
+    chat.update(&mut cx, |chat, cx| {
+        chat.apply_test_event(
+            id.clone(),
+            BackendEvent::Timeline(TimelineEvent::TimelineReset {
+                conversation: room.clone(),
+                messages: vec![Message::text("42", "@someone:example.org", "Hi", 42)],
+            }),
+            cx,
+        );
+        chat.load_older(cx);
+        assert!(chat.active_timeline().unwrap().loading_older);
+        while rx.try_recv().is_ok() {}
+        chat.apply_test_event(
+            id,
+            BackendEvent::Timeline(TimelineEvent::HistoryPageFinished {
+                conversation: room.clone(),
+                thread: None,
+                error: Some("Loading history failed: timeout".to_string()),
+            }),
+            cx,
+        );
+        chat.load_older(cx);
+    });
+    assert!(
+        matches!(
+            rx.try_recv(),
+            Ok(BackendCommand::Conversation(
+                ConversationCommand::LoadOlder(_)
+            ))
+        ),
+        "cannot retry loading history after error"
+    );
+}
+
+#[gpui::test]
+fn history_completion_only_releases_its_own_timeline(cx: &mut TestAppContext) {
+    let (mut cx, _app, chat, rx, _dir, id) = chat_fixture(cx);
+    let room = ConversationId("!a:example.org".into());
+    chat.update(&mut cx, |chat, cx| {
+        chat.open_thread("$current".into(), cx);
+        while rx.try_recv().is_ok() {}
+        for thread in [
+            None,
+            Some("$previous".to_string()),
+            Some("$current".to_string()),
+        ] {
+            let current = thread.as_deref() == Some("$current");
+            chat.apply_test_event(
+                id.clone(),
+                BackendEvent::Timeline(TimelineEvent::HistoryPageFinished {
+                    conversation: room.clone(),
+                    thread,
+                    error: Some("timeout".into()),
+                }),
+                cx,
+            );
+            assert_eq!(chat.active_timeline().unwrap().loading_older, !current);
+            chat.load_older(cx);
+            if !current {
+                assert!(rx.is_empty());
+            }
+        }
+    });
+    assert!(
+        matches!(rx.try_recv(), Ok(BackendCommand::Thread(ThreadCommand::LoadOlderInThread(c))) if c == room)
+    );
+}
+
+#[gpui::test]
+fn reselecting_active_account_preserves_conversation(cx: &mut TestAppContext) {
+    let (mut cx, app, chat, _rx, _dir, id) = chat_fixture(cx);
+    let room = ConversationId("!a:example.org".into());
+    chat.update(&mut cx, |chat, cx| {
+        chat.apply_test_event(
+            id.clone(),
+            BackendEvent::Timeline(TimelineEvent::TimelineReset {
+                conversation: room.clone(),
+                messages: vec![Message::text("42", "@someone:example.org", "Hi", 42)],
+            }),
+            cx,
+        );
+        cx.notify();
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert!(window.viewport_size().width >= px(WIDE_LAYOUT));
+        let _ = window.draw(cx);
+    });
+    assert_eq!(app.read_with(&cx, |app, _| app.messages.shown.len()), 1);
+    cx.simulate_click(gpui::point(px(32.), px(36.)), gpui::Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    assert_eq!(
+        chat.read_with(&cx, |chat, _| chat.active_timeline().map(|t| t.len())),
+        Some(1)
+    );
+    assert_eq!(
+        app.read_with(&cx, |app, _| app.messages.shown.len()),
+        1,
+        "reselecting active account hides the timeline"
+    );
+}

@@ -366,7 +366,7 @@ impl AnemoApp {
         };
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        self.menu = None;
+        self.open.menu = None;
         self.viewer = Some(Viewer {
             key,
             message: message.clone(),
@@ -407,6 +407,7 @@ impl AnemoApp {
             return (None, None);
         };
         let Some(ix) = self
+            .messages
             .shown
             .iter()
             .position(|m| m.id == viewer.key.message_id)
@@ -417,8 +418,8 @@ impl AnemoApp {
         let plays = self.hooks.video.is_some();
         let viewable = |m: &&Message| viewable(m, chat.preview(&m.id), plays);
         (
-            self.shown[..ix].iter().rev().find(viewable),
-            self.shown[ix + 1..].iter().find(viewable),
+            self.messages.shown[..ix].iter().rev().find(viewable),
+            self.messages.shown[ix + 1..].iter().find(viewable),
         )
     }
 

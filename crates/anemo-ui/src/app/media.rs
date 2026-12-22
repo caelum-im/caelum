@@ -547,7 +547,7 @@ impl AnemoApp {
         self.chat.update(cx, |chat, _| {
             chat.send_voice(recording.path, duration_ms, waveform)
         });
-        self.jump_to_end();
+        self.messages.jump_to_end();
     }
 
     pub(super) fn cancel_recording(&mut self, cx: &mut Context<Self>) {

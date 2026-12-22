@@ -72,9 +72,9 @@ impl AnemoApp {
     /// Shows the search of the open conversation, its field focused.
     pub(super) fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.selected = None;
-        self.emoji = None;
+        self.open.emoji = None;
         self.chat.update(cx, |chat, cx| chat.open_search(cx));
-        self.search_input.update(cx, |input, cx| {
+        self.fields.search.update(cx, |input, cx| {
             input.set_value("", window, cx);
             input.focus(window, cx);
         });
@@ -87,7 +87,7 @@ impl AnemoApp {
     }
 
     pub(super) fn submit_search(&mut self, cx: &mut Context<Self>) {
-        let query = self.search_input.read(cx).value().to_string();
+        let query = self.fields.search.read(cx).value().to_string();
         self.chat.update(cx, |chat, cx| chat.search(query, cx));
     }
 
@@ -105,7 +105,7 @@ impl AnemoApp {
     /// Loads older messages, then searches again, for a server that only
     /// lets the loaded messages be searched.
     fn search_further_back(&mut self, cx: &mut Context<Self>) {
-        self.search_reload = true;
+        self.open.search_reload = true;
         self.chat.update(cx, |chat, cx| chat.load_older(cx));
         cx.notify();
     }
@@ -113,13 +113,13 @@ impl AnemoApp {
     /// Back to the timeline at a message found, if it is loaded.
     fn show_found(&mut self, message: &Message, cx: &mut Context<Self>) {
         self.close_search(cx);
-        let ix = self.shown.iter().position(|m| {
+        let ix = self.messages.shown.iter().position(|m| {
             m.id == message.id || (message.event_id.is_some() && m.event_id == message.event_id)
         });
         match ix {
             Some(ix) => {
-                self.jumped = Some(self.shown[ix].id.clone());
-                self.timeline.scroll_to_reveal_item(ix);
+                self.open.jumped = Some(self.messages.shown[ix].id.clone());
+                self.messages.list.scroll_to_reveal_item(ix);
             }
             None => self.chat.update(cx, |chat, cx| {
                 chat.set_notice(
@@ -160,12 +160,13 @@ impl AnemoApp {
             .active_timeline()
             .is_some_and(|t| t.loading_older);
         let focused = self
-            .search_input
+            .fields
+            .search
             .read(cx)
             .focus_handle(cx)
             .is_focused(window);
         let ring = palette.ring;
-        let has_query = !self.search_input.read(cx).value().trim().is_empty();
+        let has_query = !self.fields.search.read(cx).value().trim().is_empty();
         let account = self.chat.read(cx).active();
         let results = search
             .messages
@@ -266,7 +267,7 @@ impl AnemoApp {
                     n => format!("{n} results"),
                 })
         });
-        let fetching_older = loading_older || self.search_reload;
+        let fetching_older = loading_older || self.open.search_reload;
         let searched = !search.query.is_empty() && !search.loading;
         div()
             .size_full()
@@ -315,7 +316,7 @@ impl AnemoApp {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(Input::new(&self.search_input)),
+                                    .child(Input::new(&self.fields.search)),
                             )
                             .when(has_query, |d| {
                                 d.child(
@@ -327,7 +328,7 @@ impl AnemoApp {
                                         "Clear",
                                         palette,
                                         cx.listener(|this, _, window, cx| {
-                                            this.search_input.update(cx, |input, cx| {
+                                            this.fields.search.update(cx, |input, cx| {
                                                 input.set_value("", window, cx)
                                             });
                                             this.search_debounce = None;
@@ -367,7 +368,7 @@ impl AnemoApp {
                                     d.child(
                                         button(
                                             "search-older",
-                                            if loading_older || self.search_reload {
+                                            if loading_older || self.open.search_reload {
                                                 "Loading older messages…"
                                             } else {
                                                 "Search older messages"
@@ -378,7 +379,7 @@ impl AnemoApp {
                                                 this.search_further_back(cx)
                                             }),
                                         )
-                                        .disabled(loading_older || self.search_reload)
+                                        .disabled(loading_older || self.open.search_reload)
                                         .colors(palette.background, palette.fill_selected)
                                         .h(target_size(32.)),
                                     )

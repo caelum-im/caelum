@@ -486,6 +486,11 @@ Commands and events come in groups (`MessageCommand`, `RoomEvent`, …, in
 per group in `src/commands/`. What the UI may offer for a protocol is in
 `Protocol::capabilities()`: ask that rather than which protocol it is.
 
+In `anemo-ui`, `state.rs` holds the accounts and conversations, and
+`app.rs` with the modules in `app/` draws them. State that belongs to the
+open conversation goes in `OpenConversation` (`app/open.rs`), which is
+forgotten as a whole when another one opens.
+
 ### Vendored crates
 
 `patches/NAME/` is what Cargo builds: the upstream release named in

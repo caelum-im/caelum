@@ -41,9 +41,6 @@ pub(super) enum Confirm {
 
 /// What the details panel and dialogs for rooms keep between renders.
 pub(super) struct RoomUi {
-    /// The member whose actions show under their name.
-    pub member: Option<String>,
-    pub confirm: Option<Confirm>,
     /// Why a member is removed or banned.
     pub reason: Entity<InputState>,
     pub alias: Entity<InputState>,
@@ -53,8 +50,6 @@ pub(super) struct RoomUi {
     pub report_reason: Entity<InputState>,
     pub directory_query: Entity<InputState>,
     pub directory_server: Entity<InputState>,
-    /// The pinned messages list in full.
-    pub all_pinned: bool,
     /// A user directory lookup waiting for the user to stop typing.
     lookup: Option<Task<()>>,
 }
@@ -81,8 +76,6 @@ impl RoomUi {
             hooks.bind_input(input, crate::ime::Field::Address, window, cx);
         }
         Self {
-            member: None,
-            confirm: None,
             reason,
             alias,
             tag,
@@ -90,7 +83,6 @@ impl RoomUi {
             report_reason,
             directory_query,
             directory_server,
-            all_pinned: false,
             lookup: None,
         }
     }
@@ -506,7 +498,7 @@ impl AnemoApp {
             .collect();
         let missing = settings.pinned.len() - messages.len();
         let total = messages.len();
-        if !self.rooms.all_pinned {
+        if !self.open.all_pinned {
             messages.truncate(PINNED_SHOWN);
         }
         let can_pin = settings.can_pin;
@@ -581,7 +573,7 @@ impl AnemoApp {
                 },
             ));
         }
-        if total > PINNED_SHOWN && !self.rooms.all_pinned {
+        if total > PINNED_SHOWN && !self.open.all_pinned {
             list = list.child(
                 div().flex().ml(px(-8.)).pt_1().child(
                     action_chip(
@@ -591,7 +583,7 @@ impl AnemoApp {
                         palette,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.rooms.all_pinned = true;
+                        this.open.all_pinned = true;
                         cx.notify();
                     })),
                 ),
@@ -603,17 +595,18 @@ impl AnemoApp {
     /// Back to the timeline at a pinned message, if it is loaded.
     fn show_pinned(&mut self, message: &Message, window: &mut Window, cx: &mut Context<Self>) {
         let ix = self
+            .messages
             .shown
             .iter()
             .position(|m| m.event_id.is_some() && m.event_id == message.event_id);
-        if self.show_details && window.viewport_size().width < px(super::WIDE_LAYOUT) {
+        if self.open.show_details && window.viewport_size().width < px(super::WIDE_LAYOUT) {
             self.toggle_details(window, cx);
         }
         match ix {
             Some(ix) => {
-                let id = self.shown[ix].id.clone();
-                self.timeline.scroll_to_reveal_item(ix);
-                self.jumped = Some(id);
+                let id = self.messages.shown[ix].id.clone();
+                self.messages.list.scroll_to_reveal_item(ix);
+                self.open.jumped = Some(id);
             }
             None => self.chat.update(cx, |chat, cx| {
                 chat.set_notice(
@@ -679,7 +672,7 @@ impl AnemoApp {
         let name = member.name.clone();
         // The labels under the member's name, not the chips' edges.
         let mut actions = div().flex().flex_wrap().gap_2().ml(px(-8.));
-        let confirming = self.rooms.confirm.clone().filter(|c| match c {
+        let confirming = self.open.confirm.clone().filter(|c| match c {
             Confirm::Kick { user, .. } | Confirm::Ban { user, .. } => user == &member.id,
             _ => false,
         });
@@ -729,7 +722,7 @@ impl AnemoApp {
                                 ButtonKind::Outline,
                                 palette,
                                 cx.listener(|this, _, _, cx| {
-                                    this.rooms.confirm = None;
+                                    this.open.confirm = None;
                                     cx.notify();
                                 }),
                             )
@@ -765,8 +758,8 @@ impl AnemoApp {
                                             )
                                         }
                                     });
-                                    this.rooms.confirm = None;
-                                    this.rooms.member = None;
+                                    this.open.confirm = None;
+                                    this.open.member = None;
                                     this.rooms
                                         .reason
                                         .update(cx, |input, cx| input.set_value("", window, cx));
@@ -800,7 +793,7 @@ impl AnemoApp {
                             conversation,
                             address,
                         });
-                        this.rooms.member = None;
+                        this.open.member = None;
                     })),
                 );
             }
@@ -821,7 +814,7 @@ impl AnemoApp {
                             user,
                             reason: None,
                         });
-                        this.rooms.member = None;
+                        this.open.member = None;
                     })),
                 );
             }
@@ -852,7 +845,7 @@ impl AnemoApp {
                             conversation,
                             user,
                         });
-                        this.rooms.member = None;
+                        this.open.member = None;
                     })),
                 );
             }
@@ -876,8 +869,8 @@ impl AnemoApp {
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let id = id.clone();
-                        this.show_details = false;
-                        this.rooms.member = None;
+                        this.open.show_details = false;
+                        this.open.member = None;
                         this.leave_timeline(window, cx);
                         this.chat.update(cx, |chat, _| chat.add_contact(id));
                         cx.notify();
@@ -967,7 +960,7 @@ impl AnemoApp {
                     )
                     .text_color(palette.destructive)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.rooms.confirm = Some(Confirm::Kick {
+                        this.open.confirm = Some(Confirm::Kick {
                             user: user.clone(),
                             name: name.clone(),
                         });
@@ -986,7 +979,7 @@ impl AnemoApp {
                     )
                     .text_color(palette.destructive)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.rooms.confirm = Some(Confirm::Ban {
+                        this.open.confirm = Some(Confirm::Ban {
                             user: user.clone(),
                             name: name.clone(),
                         });
@@ -1246,7 +1239,7 @@ impl AnemoApp {
 
         // Turning on encryption, which is for good.
         if settings.can_encrypt {
-            let confirming = self.rooms.confirm == Some(Confirm::Encrypt);
+            let confirming = self.open.confirm == Some(Confirm::Encrypt);
             let mut encryption = section("Encryption", palette).child(
                 div()
                     .flex()
@@ -1268,7 +1261,7 @@ impl AnemoApp {
                             ButtonKind::Outline,
                             palette,
                             cx.listener(|this, _, _, cx| {
-                                this.rooms.confirm = Some(Confirm::Encrypt);
+                                this.open.confirm = Some(Confirm::Encrypt);
                                 cx.notify();
                             }),
                         ))
@@ -1284,7 +1277,7 @@ impl AnemoApp {
                     palette,
                     cx,
                     |this, cx| {
-                        this.rooms.confirm = None;
+                        this.open.confirm = None;
                         this.command(cx, |conversation| {
                             anemo_core::EncryptionCommand::SetEncryption {
                                 conversation,
@@ -1319,7 +1312,7 @@ impl AnemoApp {
                     .when(
                         settings.can_upgrade
                             && settings.successor.is_none()
-                            && self.rooms.confirm != Some(Confirm::Upgrade),
+                            && self.open.confirm != Some(Confirm::Upgrade),
                         |d| {
                             d.child(button(
                                 "info-upgrade",
@@ -1327,14 +1320,14 @@ impl AnemoApp {
                                 ButtonKind::Outline,
                                 palette,
                                 cx.listener(|this, _, _, cx| {
-                                    this.rooms.confirm = Some(Confirm::Upgrade);
+                                    this.open.confirm = Some(Confirm::Upgrade);
                                     cx.notify();
                                 }),
                             ))
                         },
                     ),
             );
-            if self.rooms.confirm == Some(Confirm::Upgrade) {
+            if self.open.confirm == Some(Confirm::Upgrade) {
                 version = version.child(confirm_box(
                     "Upgrade the room to your server's preferred version? Anemo makes a new \
                      room with the same name and settings, and this one tells its members to \
@@ -1344,7 +1337,7 @@ impl AnemoApp {
                     palette,
                     cx,
                     |this, cx| {
-                        this.rooms.confirm = None;
+                        this.open.confirm = None;
                         this.command(cx, anemo_core::RoomCommand::UpgradeRoom)
                     },
                 ));
@@ -1372,7 +1365,7 @@ impl AnemoApp {
                                     ButtonKind::Outline,
                                     palette,
                                     cx.listener(move |this, _, window, cx| {
-                                        this.show_details = false;
+                                        this.open.show_details = false;
                                         this.leave_timeline(window, cx);
                                         this.open_conversation(predecessor.clone(), cx);
                                     }),
@@ -1679,7 +1672,7 @@ fn confirm_box(
                         ButtonKind::Outline,
                         palette,
                         cx.listener(|this, _, _, cx| {
-                            this.rooms.confirm = None;
+                            this.open.confirm = None;
                             cx.notify();
                         }),
                     )

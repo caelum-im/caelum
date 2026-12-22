@@ -4,8 +4,8 @@
 
 use crate::zoom::px;
 use anemo_core::{
-    Conversation, ConversationDetails, ConversationKind, IdentityTrust, Membership, NotifyLevel,
-    Protocol, ReportTarget,
+    Conversation, ConversationDetails, ConversationKind, IdentityTrust, NotifyLevel, Protocol,
+    ReportTarget, RoomSettings,
 };
 use gpui::{
     AnyElement, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
@@ -14,19 +14,137 @@ use gpui::{
 };
 use gpui_base::input::InputState;
 
-use super::{AnemoApp, Detail, action_chip};
+use super::{AnemoApp, Detail, Panel, action_chip};
 use crate::icons::{Icon, icon};
 use crate::motion::HoverFadeExt as _;
 use crate::theme::{Palette, Type as _};
 use crate::widgets::{
     ButtonKind, avatar_or_image, button, button_inset, icon_button, radio_list, radio_row,
-    selectable, tag, text_field,
+    selectable, text_field,
 };
+
+mod people;
 
 /// Width of the panel beside the timeline.
 pub(super) const INFO_WIDTH: f32 = 340.;
-/// Members listed before "Show all".
-const MEMBERS_SHOWN: usize = 30;
+/// The conversation whose details show, and how.
+#[derive(Clone, Copy)]
+pub(super) struct Info<'a> {
+    pub conversation: &'a Conversation,
+    pub details: Option<&'a ConversationDetails>,
+    pub protocol: Protocol,
+    pub palette: &'a Palette,
+}
+
+impl<'a> Info<'a> {
+    fn group(&self) -> bool {
+        self.conversation.kind == ConversationKind::Group
+    }
+
+    fn room(&self) -> Option<&'a RoomSettings> {
+        self.details.and_then(|d| d.room.as_ref())
+    }
+
+    fn section(&self, title: SharedString) -> gpui::Div {
+        super::rooms::section(title, self.palette)
+    }
+
+    /// The other person in a direct chat: on XMPP, the chat's own address.
+    fn other_person(&self) -> Option<String> {
+        match self.protocol {
+            Protocol::Matrix => self.conversation.peer.as_ref().map(|p| p.user_id.clone()),
+            Protocol::Xmpp => (!self.group()).then(|| self.conversation.id.0.clone()),
+        }
+    }
+
+    fn reportable(&self) -> bool {
+        match self.protocol {
+            Protocol::Matrix => self.group() || self.conversation.peer.is_some(),
+            Protocol::Xmpp => !self.group() && self.conversation.invite.is_none(),
+        }
+    }
+
+    /// What a report from here is about, where the server takes one.
+    fn report_target(&self) -> Option<ReportTarget> {
+        if self.group() {
+            let id = self.conversation.id.clone();
+            let can = self.protocol.capabilities();
+            can.room_reports.then_some(ReportTarget::Room(id))
+        } else {
+            self.other_person().map(ReportTarget::User)
+        }
+    }
+}
+
+/// How safe a conversation is, in a sentence.
+#[derive(Debug, PartialEq)]
+struct Protection {
+    title: &'static str,
+    glyph: Icon,
+    tone: ProtectionTone,
+    text: String,
+}
+
+#[derive(Debug, PartialEq)]
+enum ProtectionTone {
+    Good,
+    Neutral,
+    Bad,
+}
+
+/// How messages in `conversation` are protected: by the other person's
+/// identity where there is one, else by OMEMO being on or off, where it is
+/// used.
+fn protection(conversation: &Conversation, omemo: Option<bool>) -> Option<Protection> {
+    let name = &conversation.name;
+    let (title, glyph, tone, text) = match (conversation.peer.as_ref(), omemo) {
+        (Some(peer), _) => {
+            let (glyph, tone, text) = match peer.trust {
+                IdentityTrust::Verified => (
+                    Icon::ShieldCheck,
+                    ProtectionTone::Good,
+                    format!("You verified {name}."),
+                ),
+                IdentityTrust::Unverified => (
+                    Icon::Shield,
+                    ProtectionTone::Neutral,
+                    format!("{name} is not verified yet."),
+                ),
+                IdentityTrust::Changed => (
+                    Icon::ShieldAlert,
+                    ProtectionTone::Bad,
+                    format!("{name}'s identity changed since you verified them."),
+                ),
+            };
+            ("Verification", glyph, tone, text)
+        }
+        (None, Some(true)) => (
+            "Encryption",
+            Icon::Lock,
+            ProtectionTone::Good,
+            "Messages are end-to-end encrypted with OMEMO.".to_owned(),
+        ),
+        (None, Some(false)) => (
+            "Encryption",
+            Icon::LockOpen,
+            ProtectionTone::Bad,
+            "Messages are not end-to-end encrypted.".to_owned(),
+        ),
+        (None, None) if conversation.encrypted => (
+            "Encryption",
+            Icon::Lock,
+            ProtectionTone::Good,
+            "Messages are end-to-end encrypted.".to_owned(),
+        ),
+        (None, None) => return None,
+    };
+    Some(Protection {
+        title,
+        glyph,
+        tone,
+        text,
+    })
+}
 
 impl AnemoApp {
     /// The notification levels as a list to pick one from, each saying
@@ -75,23 +193,145 @@ impl AnemoApp {
         choices
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// The details of a conversation.
     pub(super) fn render_info(
         &self,
-        conversation: &Conversation,
-        details: Option<&ConversationDetails>,
-        protocol: Protocol,
+        info: &Info,
         narrow: bool,
-        palette: &Palette,
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let group = conversation.kind == ConversationKind::Group;
+        let palette = info.palette;
+        let conversation = info.conversation;
+        let room = info.room();
+        let can = info.protocol.capabilities();
+        let notifications = info
+            .section("Notifications".into())
+            .child(self.notify_choices(conversation, info.protocol, palette, cx));
+        let organize = (can.organize && !conversation.pending()).then(|| {
+            info.section("Organize".into()).child(self.render_organize(
+                conversation,
+                palette,
+                window,
+                cx,
+            ))
+        });
+        let pinned = room
+            .and_then(|r| self.render_pinned(r, palette, cx))
+            .map(|list| info.section("Pinned messages".into()).child(list));
+        let room_settings = room
+            .filter(|_| can.room_settings)
+            .map(|r| {
+                let own_id = self.own_id(cx);
+                let own_server = own_id.split_once(':').map(|(_, s)| s).unwrap_or_default();
+                self.render_room_settings(conversation, r, own_server, palette, window, cx)
+            })
+            .unwrap_or_default();
+
+        // Above the on-screen keyboard, with the field being typed in kept
+        // in view.
+        let keyboard = self.hooks.keyboard_height();
+        div()
+            .flex()
+            .flex_col()
+            .h_full()
+            .pb(px(keyboard))
+            .when(narrow, |d| d.w_full())
+            .when(!narrow, |d| {
+                d.w(px(INFO_WIDTH))
+                    .flex_none()
+                    .border_l_1()
+                    .border_color(palette.border)
+            })
+            .bg(palette.sidebar)
+            .child(self.render_info_header(info, narrow, cx))
+            .child(
+                div()
+                    .id("info-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.info_keep.handle)
+                    .child(self.info_keep.start())
+                    .child(self.render_info_identity(info, cx))
+                    .child(self.render_quick_actions(info, cx))
+                    .children(self.render_info_encryption(info, cx))
+                    .children(self.render_common_rooms(info, cx))
+                    .children(organize)
+                    .child(notifications)
+                    .children(pinned)
+                    .children(info.group().then(|| self.render_people(info, window, cx)))
+                    .children(self.render_details_settings(info, window, cx))
+                    .children(room_settings)
+                    .children(self.render_danger(info, cx))
+                    .child(div().h(px(24.)))
+                    .child(self.info_keep.apply(keyboard)),
+            )
+            .into_any_element()
+    }
+
+    fn render_info_header(&self, info: &Info, narrow: bool, cx: &Context<Self>) -> gpui::Div {
+        let palette = info.palette;
+        let group = info.group();
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .h(px(super::sidebar::HEADER_HEIGHT))
+            .pr(button_inset(8.))
+            .map(|d| {
+                if narrow {
+                    d.pl(button_inset(8.))
+                } else {
+                    d.pl_4()
+                }
+            })
+            .flex_none()
+            .border_b_1()
+            .border_color(palette.border)
+            .when(narrow, |d| {
+                d.child(icon_button(
+                    "info-back",
+                    Icon::ArrowLeft,
+                    "Back to the conversation",
+                    palette,
+                    cx.listener(|this, _, window, cx| this.toggle_details(window, cx)),
+                ))
+            })
+            .child(
+                div()
+                    .flex_1()
+                    // On phones, where the chat's title was.
+                    .map(|d| {
+                        if narrow {
+                            d.px_2().t_title()
+                        } else {
+                            d.t_name()
+                        }
+                    })
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette.foreground)
+                    .child(if group { "Room info" } else { "Contact info" }),
+            )
+            .when(!narrow, |d| {
+                d.child(icon_button(
+                    "info-close",
+                    Icon::X,
+                    "Close",
+                    palette,
+                    cx.listener(|this, _, window, cx| this.toggle_details(window, cx)),
+                ))
+            })
+    }
+
+    /// Who or what this is.
+    fn render_info_identity(&self, info: &Info, cx: &Context<Self>) -> gpui::Div {
+        let conversation = info.conversation;
+        let palette = info.palette;
+        let muted = palette.muted_foreground;
         let chat = self.chat.read(cx);
         let account = chat.active();
         let image = account.and_then(|a| a.avatar_image(conversation.avatar.as_deref()));
-        let members = chat.open_members().map(<[_]>::to_vec);
-        let security = chat.open_security().cloned();
         // A Matrix room's own ID ("!abc:server") means nothing to people;
         // a person's or an XMPP room's address does.
         let address = conversation
@@ -99,45 +339,7 @@ impl AnemoApp {
             .as_ref()
             .map(|p| p.user_id.clone())
             .or_else(|| (!conversation.id.0.starts_with('!')).then(|| conversation.id.0.clone()));
-        let topic = details.and_then(|d| d.topic.clone());
-        let muted = palette.muted_foreground;
-        let room = details.and_then(|d| d.room.as_ref());
-        let can = protocol.capabilities();
-        let own_id = account.map(|a| a.user_id.clone()).unwrap_or_default();
-        let ignored = account.map(|a| a.ignored.clone()).unwrap_or_default();
-
-        let section = |title: SharedString| super::rooms::section(title, palette);
-        let row = |id: &'static str,
-                   label: &'static str,
-                   input: &Entity<InputState>,
-                   action: &'static str,
-                   detail: Detail| {
-            div()
-                .flex()
-                .items_end()
-                .gap_2()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(text_field(id, label, input, palette, window, cx)),
-                )
-                .child(
-                    button(
-                        format!("{id}-submit"),
-                        action,
-                        ButtonKind::Secondary,
-                        palette,
-                        cx.listener(move |this, _, window, cx| {
-                            this.submit_detail(detail, window, cx)
-                        }),
-                    )
-                    .min_w(px(crate::widgets::FIELD_ACTION_WIDTH)),
-                )
-        };
-
-        // Who or what this is.
-        let identity = div()
+        div()
             .flex()
             .flex_col()
             .items_center()
@@ -166,7 +368,7 @@ impl AnemoApp {
                         .text_color(muted),
                 )
             })
-            .when_some(topic.clone(), |d, topic| {
+            .when_some(info.details.and_then(|d| d.topic.clone()), |d, topic| {
                 d.child(
                     selectable("info-topic", topic)
                         .pt_1()
@@ -174,10 +376,14 @@ impl AnemoApp {
                         .text_center()
                         .text_color(palette.foreground),
                 )
-            });
+            })
+    }
 
-        // What can be done from here at once.
-        let quick = div()
+    /// What can be done from here at once.
+    fn render_quick_actions(&self, info: &Info, cx: &Context<Self>) -> gpui::Div {
+        let protocol = info.protocol;
+        let palette = info.palette;
+        div()
             .flex()
             .justify_center()
             .gap_2()
@@ -189,7 +395,7 @@ impl AnemoApp {
                 "Search",
                 palette,
                 cx.listener(|this, _, window, cx| {
-                    this.show_details = false;
+                    this.open.show_details = false;
                     this.open_search(window, cx);
                 }),
             ))
@@ -200,73 +406,34 @@ impl AnemoApp {
                     "Threads",
                     palette,
                     cx.listener(|this, _, window, cx| {
-                        this.show_details = false;
+                        this.open.show_details = false;
                         this.leave_timeline(window, cx);
-                        this.clear_conversation_ui();
+                        this.open = Default::default();
                         this.chat
                             .update(cx, |chat, cx| chat.list_threads(false, cx));
                     }),
                 ))
-            });
+            })
+    }
 
-        let notifications = section("Notifications".into()).child(self.notify_choices(
-            conversation,
-            protocol,
-            palette,
-            cx,
-        ));
-
-        // How messages are protected, with the full panel a tap away.
-        let encryption = if let Some(peer) = &conversation.peer {
-            let (glyph, color, text) = match peer.trust {
-                IdentityTrust::Verified => (
-                    Icon::ShieldCheck,
-                    palette.brand,
-                    format!("You verified {}.", conversation.name),
-                ),
-                IdentityTrust::Unverified => (
-                    Icon::Shield,
-                    muted,
-                    format!("{} is not verified yet.", conversation.name),
-                ),
-                IdentityTrust::Changed => (
-                    Icon::ShieldAlert,
-                    palette.destructive,
-                    format!(
-                        "{}'s identity changed since you verified them.",
-                        conversation.name
-                    ),
-                ),
-            };
-            Some((glyph, color, text, "Verification"))
-        } else if let Some(security) = &security {
-            let (glyph, color, text) = if security.enabled {
-                (
-                    Icon::Lock,
-                    palette.brand,
-                    "Messages are end-to-end encrypted with OMEMO.".to_owned(),
-                )
-            } else {
-                (
-                    Icon::LockOpen,
-                    palette.destructive,
-                    "Messages are not end-to-end encrypted.".to_owned(),
-                )
-            };
-            Some((glyph, color, text, "Encryption"))
-        } else if conversation.encrypted {
-            Some((
-                Icon::Lock,
-                palette.brand,
-                "Messages are end-to-end encrypted.".to_owned(),
-                "Encryption",
-            ))
-        } else {
-            None
+    /// How messages are protected, with the full panel a tap away.
+    fn render_info_encryption(&self, info: &Info, cx: &Context<Self>) -> Option<gpui::Div> {
+        let palette = info.palette;
+        let omemo = self.chat.read(cx).open_security().map(|s| s.enabled);
+        let manage = info.conversation.peer.is_some() || omemo.is_some();
+        let Protection {
+            title,
+            glyph,
+            tone,
+            text,
+        } = protection(info.conversation, omemo)?;
+        let color = match tone {
+            ProtectionTone::Good => palette.brand,
+            ProtectionTone::Neutral => palette.muted_foreground,
+            ProtectionTone::Bad => palette.destructive,
         };
-        let manage = conversation.peer.is_some() || security.is_some();
-        let encryption = encryption.map(|(glyph, color, text, title)| {
-            section(title.into()).child(
+        Some(
+            info.section(title.into()).child(
                 div()
                     .flex()
                     .items_center()
@@ -287,19 +454,26 @@ impl AnemoApp {
                             ButtonKind::Outline,
                             palette,
                             cx.listener(|this, _, _, cx| {
-                                this.show_details = false;
-                                this.show_security = true;
-                                this.show_notify = false;
+                                this.open.show_details = false;
+                                this.open.panel = Some(Panel::Security);
                                 cx.notify();
                             }),
                         ))
                     }),
-            )
-        });
+            ),
+        )
+    }
 
-        // The rooms shared with the person in a direct chat, where the
-        // server tells.
-        let common = conversation
+    /// The rooms shared with the person in a direct chat, where the
+    /// server tells.
+    fn render_common_rooms(&self, info: &Info, cx: &Context<Self>) -> Option<gpui::Div> {
+        let conversation = info.conversation;
+        let palette = info.palette;
+        let muted = palette.muted_foreground;
+        let can = info.protocol.capabilities();
+        let chat = self.chat.read(cx);
+        let account = chat.active();
+        conversation
             .peer
             .as_ref()
             .filter(|_| can.mutual_rooms)
@@ -331,7 +505,7 @@ impl AnemoApp {
                                 .cursor_pointer()
                                 .hover_fade(gpui::transparent_black(), palette.accent)
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.show_details = false;
+                                    this.open.show_details = false;
                                     this.open_conversation(id.clone(), cx);
                                     cx.notify();
                                 }))
@@ -354,587 +528,355 @@ impl AnemoApp {
                         ),
                     );
                 }
-                section("Rooms in common".into()).child(list)
-            });
+                info.section("Rooms in common".into()).child(list)
+            })
+    }
 
-        // Who is in it.
-        let people = group.then(|| {
-            // Those asking to join are not members yet.
-            let count = members.as_ref().map(|list| {
-                list.iter()
-                    .filter(|m| m.membership != Membership::Knocking)
-                    .count()
-            });
-            let title = match count {
-                Some(1) => "1 member".to_owned(),
-                Some(n) => format!("{n} members"),
-                None => "Members".to_owned(),
-            };
-            let mut list = div().flex().flex_col().gap_1();
-            match &members {
-                None => {
-                    list = list.child(div().t_small().text_color(muted).child("Loading…"));
-                }
-                Some(all) => {
-                    let shown = if self.all_members {
-                        all.len()
-                    } else {
-                        MEMBERS_SHOWN
-                    };
-                    // Requests to join come first, then the members, then
-                    // those banned, each under its own heading but the
-                    // members when nothing comes before them.
-                    let mut heading = None;
-                    for (ix, member) in all.iter().take(shown).enumerate() {
-                        let group = match member.membership {
-                            Membership::Knocking => "Requests to join",
-                            Membership::Banned => "Banned",
-                            _ => "Members",
-                        };
-                        if heading != Some(group) {
-                            if heading.is_some() || group != "Members" {
-                                list = list.child(
-                                    div()
-                                        .when(heading.is_some(), |d| d.pt_2())
-                                        .t_meta()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(muted)
-                                        .child(group),
-                                );
-                            }
-                            heading = Some(group);
-                        }
-                        // An XMPP occupant's address is just the room and nickname.
-                        let address = (!member.id.ends_with(&format!("/{}", member.name)))
-                            .then(|| member.id.clone());
-                        let state = match member.membership {
-                            Membership::Invited => Some("Invited"),
-                            Membership::Knocking => Some("Asks to join"),
-                            _ => None,
-                        };
-                        let detail = [address.as_deref(), state]
-                            .into_iter()
-                            .flatten()
-                            .collect::<Vec<_>>()
-                            .join(" · ");
-                        let detail = (!detail.is_empty()).then_some(detail);
-                        let role = member.role();
-                        let open = self.rooms.member.as_ref() == Some(&member.id);
-                        let id = member.id.clone();
-                        list = list.child(
-                            div()
-                                .id(("info-member", ix))
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .py_1()
-                                // The pictures on the section's edge, and
-                                // the hover fill past it.
-                                .mx(px(-8.))
-                                .px_2()
-                                .rounded(px(8.))
-                                // XMPP rooms have actions once joined.
-                                .when(can.members_before_joining || room.is_some(), |d| {
-                                    d.cursor_pointer().hover(|s| s.bg(palette.accent)).on_click(
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.rooms.member =
-                                                if this.rooms.member.as_ref() == Some(&id) {
-                                                    None
-                                                } else {
-                                                    Some(id.clone())
-                                                };
-                                            this.rooms.confirm = None;
-                                            cx.notify();
-                                        }),
-                                    )
-                                })
-                                .child(avatar_or_image(
-                                    account.and_then(|a| a.avatar_image(member.avatar.as_deref())),
-                                    &member.id,
-                                    &member.name,
-                                    32.,
-                                    palette,
-                                ))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .t_name()
-                                                .text_color(palette.foreground)
-                                                .child(member.name.clone()),
-                                        )
-                                        .children(detail.map(|detail| {
-                                            div()
-                                                .truncate()
-                                                .t_meta()
-                                                .text_color(muted)
-                                                .child(detail)
-                                        })),
-                                )
-                                .children(role.map(|role| {
-                                    tag(role, palette.muted, palette.muted_foreground)
-                                })),
-                        );
-                        if open {
-                            list = list.child(div().pl(px(40.)).pb_2().child(
-                                self.render_member_actions(
-                                    member,
-                                    &own_id,
-                                    room,
-                                    ignored.contains(&member.id),
-                                    palette,
-                                    window,
-                                    cx,
-                                ),
-                            ));
-                        }
-                    }
-                    if all.len() > MEMBERS_SHOWN && !self.all_members {
-                        list = list.child(
-                            div().flex().ml(px(-8.)).pt_1().child(
-                                action_chip(
-                                    "info-all-members".into(),
-                                    "Show everyone",
-                                    Some(icon(Icon::ChevronDown, 14., palette.foreground)),
-                                    palette,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.all_members = true;
-                                        cx.notify();
-                                    },
-                                )),
-                            ),
-                        );
-                    }
-                }
-            }
-            let mut people = section(title.into()).child(list);
-            if details.is_some_and(|d| d.can_invite) {
-                let label = match protocol {
-                    Protocol::Matrix => "Invite by user ID",
-                    Protocol::Xmpp => "Invite by address",
-                };
-                people = people.child(row(
-                    "invite",
-                    label,
-                    &self.invite_input,
-                    "Invite",
-                    Detail::Invite,
-                ));
-                if can.user_directory {
-                    people = people.children(self.render_user_matches(
-                        &self.invite_input,
-                        "invite-match",
-                        palette,
-                        cx,
-                        |this, member, window, cx| {
-                            let input = this.invite_input.clone();
-                            super::rooms::complete_address(&input, &member.id, window, cx);
-                        },
-                    ));
-                }
-            }
-            people
-        });
-
-        // What the user may change.
-        let settings = details.and_then(|details| {
-            // Anyone in an XMPP room goes by a nickname of their choosing.
-            let nickname = details.nickname.as_ref().map(|_| {
-                row(
-                    "nickname",
-                    "Your nickname",
-                    &self.nick_input,
-                    "Change",
-                    Detail::Nickname,
-                )
-            });
-            if !details.can_rename && !details.can_set_topic && !details.can_set_avatar {
-                return group.then(|| {
-                    section("Settings".into()).children(nickname).child(
-                        div()
-                            .t_meta()
-                            .text_color(muted)
-                            .child("Only the room's owners and moderators can change its name, topic and picture."),
-                    )
-                });
-            }
-            let mut settings = section("Settings".into()).children(nickname);
-            if details.can_rename {
-                settings = settings.child(row(
-                    "rename",
-                    if group {
-                        "Name"
-                    } else {
-                        "Name in your contacts"
-                    },
-                    &self.rename_input,
-                    "Rename",
-                    Detail::Name,
-                ));
-            }
-            if details.can_set_topic {
-                settings = settings.child(row(
-                    "topic",
-                    "Topic",
-                    &self.topic_input,
-                    "Set",
-                    Detail::Topic,
-                ));
-            }
-            if details.can_set_avatar && group {
-                let has = conversation.avatar.is_some();
-                settings = settings.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .ml(px(-8.))
-                        .child(
-                            action_chip(
-                                "info-picture".into(),
-                                if has {
-                                    "Change picture"
-                                } else {
-                                    "Add a picture"
-                                },
-                                Some(icon(Icon::Image, 14., palette.foreground)),
-                                palette,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| this.pick_room_picture(cx))),
-                        )
-                        .when(has, |d| {
-                            d.child(
-                                action_chip(
-                                    "info-picture-remove".into(),
-                                    "Remove picture",
-                                    Some(icon(Icon::X, 14., palette.foreground)),
-                                    palette,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.chat.update(cx, |chat, _| {
-                                            chat.send_open(|conversation| {
-                                                anemo_core::RoomCommand::SetRoomAvatar {
-                                                    conversation,
-                                                    path: None,
-                                                }
-                                            })
-                                        });
-                                    },
-                                )),
-                            )
-                        }),
-                );
-            }
-            Some(settings)
-        });
-
-        // How the user files it.
-        let organize = (can.organize && !conversation.pending()).then(|| {
-            section("Organize".into()).child(self.render_organize(
-                conversation,
-                palette,
+    /// What the user may change.
+    fn render_details_settings(
+        &self,
+        info: &Info,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<gpui::Div> {
+        let conversation = info.conversation;
+        let palette = info.palette;
+        let muted = palette.muted_foreground;
+        let group = info.group();
+        let details = info.details?;
+        // Anyone in an XMPP room goes by a nickname of their choosing.
+        let nickname = details.nickname.as_ref().map(|_| {
+            self.render_detail_field(
+                info,
+                "nickname",
+                "Your nickname",
+                &self.fields.nick,
+                "Change",
+                Detail::Nickname,
                 window,
                 cx,
-            ))
+            )
         });
-        let pinned = room
-            .and_then(|r| self.render_pinned(r, palette, cx))
-            .map(|list| section("Pinned messages".into()).child(list));
-        let own_server = own_id.split_once(':').map(|(_, s)| s).unwrap_or_default();
-        let room_settings = room
-            .filter(|_| can.room_settings)
-            .map(|r| self.render_room_settings(conversation, r, own_server, palette, window, cx))
-            .unwrap_or_default();
-
-        // Leaving, or dropping the contact, asks first.
-        let can_remove = details.is_some_and(|d| d.can_remove);
-        let reportable = match protocol {
-            Protocol::Matrix => group || conversation.peer.is_some(),
-            Protocol::Xmpp => !group && conversation.invite.is_none(),
-        };
-        let danger = (group || can_remove || reportable).then(|| {
-            let confirming = if group {
-                self.confirm_leave
-            } else {
-                self.confirm_remove
-            };
-            let mut zone = div()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .px_4()
-                .py_4()
-                .border_t_1()
-                .border_color(palette.border);
-            if confirming {
-                let question = if group {
-                    format!(
-                        "Leave {}? You will stop getting its messages.{}",
-                        conversation.name,
-                        if can.leaves_everywhere {
-                            " Your other devices leave it too."
-                        } else {
-                            ""
-                        }
-                    )
+        if !details.can_rename && !details.can_set_topic && !details.can_set_avatar {
+            return group.then(|| {
+                info.section("Settings".into())
+                    .children(nickname)
+                    .child(div().t_meta().text_color(muted).child(
+                    "Only the room's owners and moderators can change its name, topic and picture.",
+                ))
+            });
+        }
+        let mut settings = info.section("Settings".into()).children(nickname);
+        if details.can_rename {
+            settings = settings.child(self.render_detail_field(
+                info,
+                "rename",
+                if group {
+                    "Name"
                 } else {
-                    format!(
-                        "Remove {} from your contacts? You will stop seeing each other's status. \
-                         The chat history stays.",
-                        conversation.name
-                    )
-                };
-                zone = zone.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .p_3()
-                        .rounded(px(10.))
-                        .bg(palette.destructive.opacity(0.1))
-                        .child(
-                            div()
-                                .t_small()
-                                .text_color(palette.foreground)
-                                .child(question),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .gap_2()
-                                .child(
-                                    button(
-                                        "info-danger-cancel",
-                                        "Cancel",
-                                        ButtonKind::Outline,
-                                        palette,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.confirm_leave = false;
-                                            this.confirm_remove = false;
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .flex_1(),
-                                )
-                                .child(
-                                    button(
-                                        "info-danger-confirm",
-                                        if group { "Leave" } else { "Remove" },
-                                        ButtonKind::Danger,
-                                        palette,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.confirm_leave = false;
-                                            this.confirm_remove = false;
-                                            this.show_details = false;
-                                            this.chat.update(cx, |chat, _| {
-                                                if group {
-                                                    chat.leave_conversation()
-                                                } else {
-                                                    chat.remove_contact()
-                                                }
-                                            });
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .flex_1(),
-                                ),
-                        ),
-                );
-            } else {
-                // Telling the server's administrators about the room or the
-                // person, and not hearing from the person any more.
-                // The other person: on XMPP, the chat's own address.
-                let peer = match protocol {
-                    Protocol::Matrix => conversation.peer.as_ref().map(|p| p.user_id.clone()),
-                    Protocol::Xmpp => (!group).then(|| conversation.id.0.clone()),
-                };
-                let target = match (group, &peer) {
-                    (true, _) => Some(ReportTarget::Room(conversation.id.clone())),
-                    (false, Some(peer)) => Some(ReportTarget::User(peer.clone())),
-                    (false, None) => None,
-                };
-                if let Some(target) = target.filter(|_| can.room_reports || !group) {
-                    let name = conversation.name.clone();
-                    let mut chips = div().flex().flex_wrap().gap_2().ml(px(-8.)).child(
+                    "Name in your contacts"
+                },
+                &self.fields.rename,
+                "Rename",
+                Detail::Name,
+                window,
+                cx,
+            ));
+        }
+        if details.can_set_topic {
+            settings = settings.child(self.render_detail_field(
+                info,
+                "topic",
+                "Topic",
+                &self.fields.topic,
+                "Set",
+                Detail::Topic,
+                window,
+                cx,
+            ));
+        }
+        if details.can_set_avatar && group {
+            let has = conversation.avatar.is_some();
+            settings = settings.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .ml(px(-8.))
+                    .child(
                         action_chip(
-                            "info-report".into(),
-                            if group { "Report room" } else { "Report" },
-                            Some(icon(Icon::Flag, 14., palette.destructive)),
+                            "info-picture".into(),
+                            if has {
+                                "Change picture"
+                            } else {
+                                "Add a picture"
+                            },
+                            Some(icon(Icon::Image, 14., palette.foreground)),
                             palette,
                         )
-                        .text_color(palette.destructive)
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                this.start_report(target.clone(), name.clone(), window, cx)
-                            },
-                        )),
-                    );
-                    if let Some(peer) = peer.filter(|_| !group) {
-                        let is_ignored = ignored.contains(&peer);
-                        chips = chips.child(
-                            action_chip(
-                                "info-ignore".into(),
-                                super::rooms::ignore_label(can.blocks_on_server, is_ignored),
-                                Some(icon(
-                                    if is_ignored { Icon::Eye } else { Icon::EyeOff },
-                                    14.,
-                                    palette.destructive,
-                                )),
-                                palette,
-                            )
-                            .text_color(palette.destructive)
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    let user = peer.clone();
-                                    this.chat.update(cx, |chat, _| {
-                                        chat.send_active(anemo_core::AccountCommand::SetIgnored {
-                                            user,
-                                            ignored: !is_ignored,
-                                        })
-                                    });
-                                },
-                            )),
-                        );
-                    }
-                    zone = zone.child(chips);
-                }
-                zone = zone.when(group || can_remove, |zone| {
-                    zone.child(
-                        div().flex().ml(px(-8.)).child(
-                            action_chip(
-                                "info-danger".into(),
-                                if group {
-                                    "Leave this room"
-                                } else {
-                                    "Remove contact"
-                                },
-                                Some(icon(
-                                    if group {
-                                        Icon::DoorOpen
-                                    } else {
-                                        Icon::UserMinus
-                                    },
-                                    14.,
-                                    palette.destructive,
-                                )),
-                                palette,
-                            )
-                            .text_color(palette.destructive)
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    if group {
-                                        this.confirm_leave = true;
-                                    } else {
-                                        this.confirm_remove = true;
-                                    }
-                                    cx.notify();
-                                },
-                            )),
-                        ),
+                        .on_click(cx.listener(|this, _, _, cx| this.pick_room_picture(cx))),
                     )
-                });
-            }
-            zone
-        });
+                    .when(has, |d| {
+                        d.child(
+                            action_chip(
+                                "info-picture-remove".into(),
+                                "Remove picture",
+                                Some(icon(Icon::X, 14., palette.foreground)),
+                                palette,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.chat.update(cx, |chat, _| {
+                                    chat.send_open(|conversation| {
+                                        anemo_core::RoomCommand::SetRoomAvatar {
+                                            conversation,
+                                            path: None,
+                                        }
+                                    })
+                                });
+                            })),
+                        )
+                    }),
+            );
+        }
+        Some(settings)
+    }
 
-        // Above the on-screen keyboard, with the field being typed in kept
-        // in view.
-        let keyboard = self.hooks.keyboard_height();
+    /// Leaving, or dropping the contact, which ask first; and telling the
+    /// server's administrators about the room or the person, or not hearing
+    /// from the person any more.
+    fn render_danger(&self, info: &Info, cx: &Context<Self>) -> Option<gpui::Div> {
+        let group = info.group();
+        let can_leave = group || info.details.is_some_and(|d| d.can_remove);
+        if !can_leave && !info.reportable() {
+            return None;
+        }
+        let confirming = if group {
+            self.open.confirm_leave
+        } else {
+            self.open.confirm_remove
+        };
+        let zone = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .px_4()
+            .py_4()
+            .border_t_1()
+            .border_color(info.palette.border);
+        Some(if confirming {
+            zone.child(self.render_leave_question(info, cx))
+        } else {
+            zone.children(self.render_report_actions(info, cx))
+                .when(can_leave, |zone| zone.child(self.render_leave(info, cx)))
+        })
+    }
+
+    /// Asks before leaving, or dropping the contact.
+    fn render_leave_question(&self, info: &Info, cx: &Context<Self>) -> gpui::Div {
+        let conversation = info.conversation;
+        let palette = info.palette;
+        let group = info.group();
+        let can = info.protocol.capabilities();
+        let question = if group {
+            format!(
+                "Leave {}? You will stop getting its messages.{}",
+                conversation.name,
+                if can.leaves_everywhere {
+                    " Your other devices leave it too."
+                } else {
+                    ""
+                }
+            )
+        } else {
+            format!(
+                "Remove {} from your contacts? You will stop seeing each other's status. \
+                 The chat history stays.",
+                conversation.name
+            )
+        };
         div()
             .flex()
             .flex_col()
-            .h_full()
-            .pb(px(keyboard))
-            .when(narrow, |d| d.w_full())
-            .when(!narrow, |d| {
-                d.w(px(INFO_WIDTH))
-                    .flex_none()
-                    .border_l_1()
-                    .border_color(palette.border)
-            })
-            .bg(palette.sidebar)
+            .gap_3()
+            .p_3()
+            .rounded(px(10.))
+            .bg(palette.destructive.opacity(0.1))
+            .child(
+                div()
+                    .t_small()
+                    .text_color(palette.foreground)
+                    .child(question),
+            )
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .gap_1()
-                    .h(px(super::sidebar::HEADER_HEIGHT))
-                    .pr(button_inset(8.))
-                    .map(|d| {
-                        if narrow {
-                            d.pl(button_inset(8.))
-                        } else {
-                            d.pl_4()
-                        }
-                    })
-                    .flex_none()
-                    .border_b_1()
-                    .border_color(palette.border)
-                    .when(narrow, |d| {
-                        d.child(icon_button(
-                            "info-back",
-                            Icon::ArrowLeft,
-                            "Back to the conversation",
-                            palette,
-                            cx.listener(|this, _, window, cx| this.toggle_details(window, cx)),
-                        ))
-                    })
+                    .gap_2()
                     .child(
-                        div()
-                            .flex_1()
-                            // On phones, where the chat's title was.
-                            .map(|d| {
-                                if narrow {
-                                    d.px_2().t_title()
-                                } else {
-                                    d.t_name()
-                                }
-                            })
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette.foreground)
-                            .child(if group { "Room info" } else { "Contact info" }),
-                    )
-                    .when(!narrow, |d| {
-                        d.child(icon_button(
-                            "info-close",
-                            Icon::X,
-                            "Close",
+                        button(
+                            "info-danger-cancel",
+                            "Cancel",
+                            ButtonKind::Outline,
                             palette,
-                            cx.listener(|this, _, window, cx| this.toggle_details(window, cx)),
-                        ))
-                    }),
+                            cx.listener(|this, _, _, cx| {
+                                this.open.confirm_leave = false;
+                                this.open.confirm_remove = false;
+                                cx.notify();
+                            }),
+                        )
+                        .flex_1(),
+                    )
+                    .child(
+                        button(
+                            "info-danger-confirm",
+                            if group { "Leave" } else { "Remove" },
+                            ButtonKind::Danger,
+                            palette,
+                            cx.listener(move |this, _, _, cx| {
+                                this.open.confirm_leave = false;
+                                this.open.confirm_remove = false;
+                                this.open.show_details = false;
+                                this.chat.update(cx, |chat, _| {
+                                    if group {
+                                        chat.leave_conversation()
+                                    } else {
+                                        chat.remove_contact()
+                                    }
+                                });
+                                cx.notify();
+                            }),
+                        )
+                        .flex_1(),
+                    ),
             )
+    }
+
+    fn render_report_actions(&self, info: &Info, cx: &Context<Self>) -> Option<gpui::Div> {
+        let conversation = info.conversation;
+        let palette = info.palette;
+        let group = info.group();
+        let can = info.protocol.capabilities();
+        let peer = info.other_person();
+        let target = info.report_target()?;
+        let ignored = self
+            .chat
+            .read(cx)
+            .active()
+            .map(|a| a.ignored.clone())
+            .unwrap_or_default();
+        let name = conversation.name.clone();
+        let mut chips = div().flex().flex_wrap().gap_2().ml(px(-8.)).child(
+            action_chip(
+                "info-report".into(),
+                if group { "Report room" } else { "Report" },
+                Some(icon(Icon::Flag, 14., palette.destructive)),
+                palette,
+            )
+            .text_color(palette.destructive)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.start_report(target.clone(), name.clone(), window, cx)
+            })),
+        );
+        if let Some(peer) = peer.filter(|_| !group) {
+            let is_ignored = ignored.contains(&peer);
+            chips = chips.child(
+                action_chip(
+                    "info-ignore".into(),
+                    super::rooms::ignore_label(can.blocks_on_server, is_ignored),
+                    Some(icon(
+                        if is_ignored { Icon::Eye } else { Icon::EyeOff },
+                        14.,
+                        palette.destructive,
+                    )),
+                    palette,
+                )
+                .text_color(palette.destructive)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let user = peer.clone();
+                    this.chat.update(cx, |chat, _| {
+                        chat.send_active(anemo_core::AccountCommand::SetIgnored {
+                            user,
+                            ignored: !is_ignored,
+                        })
+                    });
+                })),
+            );
+        }
+        Some(chips)
+    }
+
+    fn render_leave(&self, info: &Info, cx: &Context<Self>) -> gpui::Div {
+        let palette = info.palette;
+        let group = info.group();
+        div().flex().ml(px(-8.)).child(
+            action_chip(
+                "info-danger".into(),
+                if group {
+                    "Leave this room"
+                } else {
+                    "Remove contact"
+                },
+                Some(icon(
+                    if group {
+                        Icon::DoorOpen
+                    } else {
+                        Icon::UserMinus
+                    },
+                    14.,
+                    palette.destructive,
+                )),
+                palette,
+            )
+            .text_color(palette.destructive)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if group {
+                    this.open.confirm_leave = true;
+                } else {
+                    this.open.confirm_remove = true;
+                }
+                cx.notify();
+            })),
+        )
+    }
+
+    /// A field for one of the details, with the button that applies it.
+    #[allow(clippy::too_many_arguments)]
+    fn render_detail_field(
+        &self,
+        info: &Info,
+        id: &'static str,
+        label: &'static str,
+        input: &Entity<InputState>,
+        action: &'static str,
+        detail: Detail,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let palette = info.palette;
+        div()
+            .flex()
+            .items_end()
+            .gap_2()
             .child(
                 div()
-                    .id("info-scroll")
                     .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.info_keep.handle)
-                    .child(self.info_keep.start())
-                    .child(identity)
-                    .child(quick)
-                    .children(encryption)
-                    .children(common)
-                    .children(organize)
-                    .child(notifications)
-                    .children(pinned)
-                    .children(people)
-                    .children(settings)
-                    .children(room_settings)
-                    .children(danger)
-                    .child(div().h(px(24.)))
-                    .child(self.info_keep.apply(keyboard)),
+                    .min_w_0()
+                    .child(text_field(id, label, input, palette, window, cx)),
             )
-            .into_any_element()
+            .child(
+                button(
+                    format!("{id}-submit"),
+                    action,
+                    ButtonKind::Secondary,
+                    palette,
+                    cx.listener(move |this, _, window, cx| this.submit_detail(detail, window, cx)),
+                )
+                .min_w(px(crate::widgets::FIELD_ACTION_WIDTH)),
+            )
+    }
+
+    fn own_id(&self, cx: &gpui::App) -> String {
+        let account = self.chat.read(cx).active();
+        account.map(|a| a.user_id.clone()).unwrap_or_default()
     }
 }
 
@@ -960,4 +902,42 @@ fn quick_action(
         .on_click(on_click)
         .child(icon(glyph, 18., palette.foreground))
         .child(div().t_meta().text_color(palette.foreground).child(label))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protection_follows_identity_then_omemo_then_the_room() {
+        let mut chat = Conversation::new("ana@example.org", "Ana", ConversationKind::Direct);
+        assert_eq!(protection(&chat, None), None);
+        let tone = |chat: &Conversation, omemo| protection(chat, omemo).unwrap().tone;
+        assert_eq!(tone(&chat, Some(true)), ProtectionTone::Good);
+        assert_eq!(tone(&chat, Some(false)), ProtectionTone::Bad);
+        chat.encrypted = true;
+        assert_eq!(tone(&chat, None), ProtectionTone::Good);
+        chat.peer = Some(anemo_core::PeerIdentity {
+            user_id: "@ana:example.org".into(),
+            trust: IdentityTrust::Changed,
+        });
+        let changed = protection(&chat, Some(true)).unwrap();
+        assert_eq!(changed.title, "Verification");
+        assert_eq!(changed.tone, ProtectionTone::Bad);
+    }
+
+    #[gpui::test]
+    fn rooms_are_reported_only_where_the_server_takes_it(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_base::init);
+        let palette = cx.update(|cx| Palette::get(cx));
+        let room = Conversation::new("room@muc.example.org", "Garden", ConversationKind::Group);
+        let info = |protocol| Info {
+            conversation: &room,
+            details: None,
+            protocol,
+            palette: &palette,
+        };
+        assert!(info(Protocol::Matrix).report_target().is_some());
+        assert!(info(Protocol::Xmpp).report_target().is_none());
+    }
 }

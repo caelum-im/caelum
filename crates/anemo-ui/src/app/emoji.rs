@@ -8,14 +8,17 @@ use crate::zoom::px;
 use anemo_core::{ImagePack, PackImage};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    ScrollStrategy, SharedString, Styled as _, Window, div, size,
+    AnyElement, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, ScrollStrategy, SharedString, Styled as _, Subscription, Window, div, size,
 };
-use gpui_base::input::{Input, InputBase};
-use gpui_base::v_virtual_list;
+use gpui_base::input::{Input, InputBase, InputEvent, InputState};
+use gpui_base::{VirtualListScrollHandle, v_virtual_list};
 
 use super::AnemoApp;
+use super::setup::new_field;
+use crate::PlatformHooks;
 use crate::icons::{Icon, icon};
+use crate::ime::Field;
 use crate::motion::HoverFadeExt as _;
 use crate::theme::{Palette, Type as _};
 use crate::widgets::{icon_button_in, with_tooltip};
@@ -231,6 +234,41 @@ fn matches(image: &PackImage, words: &[String]) -> bool {
         .all(|word| shortcode.contains(word.as_str()) || body.contains(word.as_str()))
 }
 
+/// The picker's search field and what it lists.
+pub(super) struct EmojiPicker {
+    pub input: Entity<InputState>,
+    pub rows: Rc<Vec<EmojiRow>>,
+    /// The conversation's custom emoji and stickers, as the rows were laid
+    /// out from them.
+    pub packs: Rc<Vec<ImagePack>>,
+    /// It shows stickers rather than emoji.
+    pub stickers: bool,
+    pub columns: usize,
+    /// The list, to jump to a group.
+    pub scroll: VirtualListScrollHandle,
+}
+
+impl EmojiPicker {
+    pub fn new(hooks: &PlatformHooks, window: &mut Window, cx: &mut Context<AnemoApp>) -> Self {
+        Self {
+            input: new_field("Search emoji", Field::Prose, hooks, window, cx),
+            rows: Default::default(),
+            packs: Default::default(),
+            stickers: false,
+            columns: MAX_COLUMNS,
+            scroll: VirtualListScrollHandle::new(),
+        }
+    }
+
+    pub fn subscription(&self, cx: &mut Context<AnemoApp>) -> Subscription {
+        cx.subscribe(&self.input, |this, _, event: &InputEvent, cx| {
+            if let InputEvent::Change = event {
+                this.emoji_query_changed(cx);
+            }
+        })
+    }
+}
+
 impl AnemoApp {
     /// Shows the picker for `target`, or hides it if it shows for that.
     pub(super) fn toggle_emoji(
@@ -239,13 +277,13 @@ impl AnemoApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.emoji.as_ref() == Some(&target) {
-            self.emoji = None;
+        if self.open.emoji.as_ref() == Some(&target) {
+            self.open.emoji = None;
         } else {
-            self.emoji = Some(target);
-            self.stickers = false;
+            self.open.emoji = Some(target);
+            self.picker.stickers = false;
             self.chat.update(cx, |chat, _| chat.list_image_packs());
-            self.emoji_input.update(cx, |input, cx| {
+            self.picker.input.update(cx, |input, cx| {
                 input.set_value("", window, cx);
                 input.set_placeholder("Search emoji", window, cx);
                 // On a phone the keyboard would cover the emojis.
@@ -254,38 +292,40 @@ impl AnemoApp {
                 }
             });
             self.refresh_emoji(cx);
-            self.emoji_scroll.scroll_to_item(0, ScrollStrategy::Top);
+            self.picker.scroll.scroll_to_item(0, ScrollStrategy::Top);
         }
         cx.notify();
     }
 
     pub(super) fn fit_emoji(&mut self, pane: f32, cx: &mut Context<Self>) {
         let columns = columns_for(pane);
-        if columns != self.emoji_columns {
-            self.emoji_columns = columns;
+        if columns != self.picker.columns {
+            self.picker.columns = columns;
             self.refresh_emoji(cx);
         }
     }
 
     /// Lays the picker's rows out again for what is typed and chosen.
     fn refresh_emoji(&mut self, cx: &mut Context<Self>) {
-        let query = self.emoji_input.read(cx).value().to_string();
+        let query = self.picker.input.read(cx).value().to_string();
         let chat = self.chat.read(cx);
-        self.emoji_packs = Rc::new(chat.image_packs().to_vec());
-        self.emoji_rows = Rc::new(emoji_rows(
+        self.picker.packs = Rc::new(chat.image_packs().to_vec());
+        self.picker.rows = Rc::new(emoji_rows(
             &query,
             chat.recent_emoji(),
             chat.skin_tone(),
-            self.emoji_columns,
-            &self.emoji_packs,
-            self.stickers,
+            self.picker.columns,
+            &self.picker.packs,
+            self.picker.stickers,
         ));
     }
 
     /// Takes in the conversation's packs, when they arrive or change while
     /// the picker shows.
     pub(super) fn follow_image_packs(&mut self, cx: &mut Context<Self>) {
-        if self.emoji.is_some() && self.chat.read(cx).image_packs() != self.emoji_packs.as_slice() {
+        if self.open.emoji.is_some()
+            && self.chat.read(cx).image_packs() != self.picker.packs.as_slice()
+        {
             self.refresh_emoji(cx);
         }
     }
@@ -293,33 +333,34 @@ impl AnemoApp {
     /// Whether the picker can switch to stickers: it writes in the composer,
     /// and a pack of the conversation has some.
     fn offers_stickers(&self) -> bool {
-        self.emoji == Some(EmojiTarget::Composer)
+        self.open.emoji == Some(EmojiTarget::Composer)
             && self
-                .emoji_packs
+                .picker
+                .packs
                 .iter()
                 .any(|pack| pack.images.iter().any(|image| image.sticker))
     }
 
     /// Switches between emoji and stickers.
     fn toggle_stickers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.stickers = !self.stickers;
-        let placeholder = if self.stickers {
+        self.picker.stickers = !self.picker.stickers;
+        let placeholder = if self.picker.stickers {
             "Search stickers"
         } else {
             "Search emoji"
         };
-        self.emoji_input.update(cx, |input, cx| {
+        self.picker.input.update(cx, |input, cx| {
             input.set_placeholder(placeholder, window, cx)
         });
         self.refresh_emoji(cx);
-        self.emoji_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.picker.scroll.scroll_to_item(0, ScrollStrategy::Top);
         cx.notify();
     }
 
     /// The user typed in the picker's search field.
     pub(super) fn emoji_query_changed(&mut self, cx: &mut Context<Self>) {
         self.refresh_emoji(cx);
-        self.emoji_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.picker.scroll.scroll_to_item(0, ScrollStrategy::Top);
         cx.notify();
     }
 
@@ -339,7 +380,7 @@ impl AnemoApp {
 
     fn pick_emoji(&mut self, emoji: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         self.chat.update(cx, |chat, _| chat.used_emoji(emoji));
-        match self.emoji.take() {
+        match self.open.emoji.take() {
             Some(EmojiTarget::Reaction(id)) => self.react(id, emoji.to_owned(), cx),
             Some(EmojiTarget::Composer) => {
                 self.composer.update(cx, |composer, cx| {
@@ -355,15 +396,15 @@ impl AnemoApp {
     /// Writes a custom emoji in the composer as its `:shortcode:`, reacts
     /// with it, or sends a sticker.
     fn pick_custom(&mut self, custom: Custom, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(pack) = self.emoji_packs.get(custom.pack) else {
+        let Some(pack) = self.picker.packs.get(custom.pack) else {
             return;
         };
         let Some(image) = pack.images.get(custom.image) else {
             return;
         };
         let (pack, image) = (pack.id.clone(), image.clone());
-        let target = self.emoji.take();
-        if self.stickers {
+        let target = self.open.emoji.take();
+        if self.picker.stickers {
             self.chat
                 .update(cx, |chat, _| chat.send_sticker(pack, image.shortcode));
         } else {
@@ -392,9 +433,10 @@ impl AnemoApp {
         cx: &Context<Self>,
     ) -> AnyElement {
         use gpui::Focusable as _;
-        let grid_width = self.emoji_columns as f32 * CELL;
+        let grid_width = self.picker.columns as f32 * CELL;
         let sizes = Rc::new(
-            self.emoji_rows
+            self.picker
+                .rows
                 .iter()
                 .map(|row| match row {
                     EmojiRow::Heading(_) => size(px(grid_width), px(HEADING)),
@@ -403,14 +445,15 @@ impl AnemoApp {
                 })
                 .collect::<Vec<_>>(),
         );
-        let empty = self.emoji_rows.is_empty();
-        let label = match self.emoji {
-            _ if self.stickers => "Search stickers",
+        let empty = self.picker.rows.is_empty();
+        let label = match self.open.emoji {
+            _ if self.picker.stickers => "Search stickers",
             Some(EmojiTarget::Reaction(_)) => "Search emoji to react with",
             _ => "Search emoji",
         };
         let focused = self
-            .emoji_input
+            .picker
+            .input
             .read(cx)
             .focus_handle(cx)
             .is_focused(window);
@@ -419,7 +462,8 @@ impl AnemoApp {
         let tone = self.chat.read(cx).skin_tone().unwrap_or(0) as usize;
         // Where each section starts, for the tabs.
         let sections: Vec<(Section, usize)> = self
-            .emoji_rows
+            .picker
+            .rows
             .iter()
             .enumerate()
             .filter_map(|(ix, row)| match row {
@@ -446,7 +490,7 @@ impl AnemoApp {
                 .border_b_1()
                 .border_color(palette.border)
                 .children(sections.into_iter().map(|(section, ix)| {
-                    let name = section_name(section, &self.emoji_packs);
+                    let name = section_name(section, &self.picker.packs);
                     let tab = crate::widgets::Button::new(gpui::ElementId::Name(
                         format!("emoji-tab-{ix}").into(),
                     ))
@@ -460,7 +504,7 @@ impl AnemoApp {
                     .cursor_pointer()
                     .hover_fade(gpui::transparent_black(), hover)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.emoji_scroll.scroll_to_item(ix, ScrollStrategy::Top);
+                        this.picker.scroll.scroll_to_item(ix, ScrollStrategy::Top);
                         cx.notify();
                     }))
                     .child(match section {
@@ -473,7 +517,8 @@ impl AnemoApp {
                             .into_any_element(),
                         // The pack's picture, or its first image's.
                         Section::Pack(pack) => self
-                            .emoji_packs
+                            .picker
+                            .packs
                             .get(pack)
                             .and_then(|pack| {
                                 pack.avatar
@@ -532,11 +577,11 @@ impl AnemoApp {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(Input::new(&self.emoji_input)),
+                                    .child(Input::new(&self.picker.input)),
                             ),
                     )
                     .when(self.offers_stickers(), |d| {
-                        let (glyph, tip) = if self.stickers {
+                        let (glyph, tip) = if self.picker.stickers {
                             (Icon::FaceSlightlySmiling, "Emoji")
                         } else {
                             (Icon::Sticker, "Stickers")
@@ -555,7 +600,7 @@ impl AnemoApp {
                             .rounded(px(10.)),
                         )
                     })
-                    .when(!self.stickers, |d| {
+                    .when(!self.picker.stickers, |d| {
                         d.child(with_tooltip(
                             crate::widgets::Button::new("skin-tone")
                                 .accessibility_label("Skin tone")
@@ -581,7 +626,7 @@ impl AnemoApp {
                             "Close",
                             palette,
                             cx.listener(|this, _, _, cx| {
-                                this.emoji = None;
+                                this.open.emoji = None;
                                 cx.notify();
                             }),
                         )
@@ -601,7 +646,7 @@ impl AnemoApp {
                     .p_4()
                     .child(icon(Icon::SearchX, 22., palette.muted_foreground))
                     .child(div().t_small().text_color(palette.muted_foreground).child(
-                        if self.stickers {
+                        if self.picker.stickers {
                             "No sticker has that name."
                         } else {
                             "No emoji has that name."
@@ -620,7 +665,7 @@ impl AnemoApp {
                             .collect::<Vec<_>>()
                     },
                 )
-                .track_scroll(&self.emoji_scroll)
+                .track_scroll(&self.picker.scroll)
                 .flex_1()
                 .px_2()
                 .into_any_element()
@@ -644,14 +689,14 @@ impl AnemoApp {
                     .top(px(12. * (1. - shown)))
                     .opacity(shown)
                     .child(picker)
-                    .children(crate::motion::inert(self.emoji.is_none())),
+                    .children(crate::motion::inert(self.open.emoji.is_none())),
             )
             .into_any_element()
     }
 
     fn render_emoji_row(&self, ix: usize, palette: &Palette, cx: &Context<Self>) -> AnyElement {
         let hover = palette.accent;
-        match self.emoji_rows.get(ix) {
+        match self.picker.rows.get(ix) {
             Some(EmojiRow::Heading(section)) => div()
                 .h(px(HEADING))
                 .flex()
@@ -662,7 +707,7 @@ impl AnemoApp {
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette.muted_foreground)
                 .truncate()
-                .child(section_name(*section, &self.emoji_packs))
+                .child(section_name(*section, &self.picker.packs))
                 .into_any_element(),
             Some(EmojiRow::Emojis(emojis)) => div()
                 .h(px(CELL))
@@ -714,7 +759,8 @@ impl AnemoApp {
             .flex()
             .children(cells.iter().filter_map(|&custom| {
                 let image = self
-                    .emoji_packs
+                    .picker
+                    .packs
                     .get(custom.pack)?
                     .images
                     .get(custom.image)?;

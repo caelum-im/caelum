@@ -5,14 +5,17 @@ use crate::widgets::Button;
 use crate::zoom::px;
 use anemo_core::{AccountId, ConversationId, ConversationKind, Protocol};
 use gpui::{
-    AnyElement, Context, Focusable as _, FontWeight, InteractiveElement as _, IntoElement,
-    KeyDownEvent, ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div,
-    prelude::FluentBuilder as _,
+    AnyElement, Context, Entity, Focusable as _, FontWeight, InteractiveElement as _, IntoElement,
+    KeyDownEvent, ParentElement as _, StatefulInteractiveElement as _, Styled as _, Subscription,
+    Window, div, prelude::FluentBuilder as _,
 };
-use gpui_base::input::Input;
+use gpui_base::input::{Input, InputEvent, InputState};
 
-use super::{AddBox, AnemoApp, MenuKind};
+use super::setup::new_field;
+use super::{AddBox, AnemoApp, MenuKind, Panel};
+use crate::PlatformHooks;
 use crate::icons::{Icon, icon};
+use crate::ime::Field;
 use crate::motion::HoverFadeExt as _;
 use crate::theme::{Palette, Type as _};
 use crate::widgets::{MenuItem, avatar_or_image, menu};
@@ -41,6 +44,43 @@ struct Match {
     unread: u64,
 }
 
+/// The quick switcher.
+pub(super) struct Switcher {
+    pub shown: bool,
+    pub input: Entity<InputState>,
+    /// Which of its matches is chosen.
+    pub chosen: usize,
+    /// It picks where to forward this message to, instead of a conversation
+    /// to open.
+    pub forwarding: Option<Forwarding>,
+}
+
+impl Switcher {
+    pub fn new(hooks: &PlatformHooks, window: &mut Window, cx: &mut Context<AnemoApp>) -> Self {
+        Self {
+            shown: false,
+            input: new_field("Go to a conversation", Field::Prose, hooks, window, cx),
+            chosen: 0,
+            forwarding: None,
+        }
+    }
+
+    pub fn subscription(&self, window: &mut Window, cx: &mut Context<AnemoApp>) -> Subscription {
+        cx.subscribe_in(
+            &self.input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => this.switcher_open_chosen(window, cx),
+                InputEvent::Change => {
+                    this.switcher.chosen = 0;
+                    cx.notify();
+                }
+                _ => {}
+            },
+        )
+    }
+}
+
 impl AnemoApp {
     /// Closes the menu, for a choice made in it.
     pub(super) fn menu_action(
@@ -51,7 +91,7 @@ impl AnemoApp {
         let entity = cx.entity();
         move |window, cx| {
             entity.update(cx, |this, cx| {
-                this.menu = None;
+                this.open.menu = None;
                 act(this, window, cx);
                 cx.notify();
             })
@@ -92,15 +132,14 @@ impl AnemoApp {
                     .on_click(move |_, _, cx| {
                         let id = id.clone();
                         entity.update(cx, |this, cx| {
-                            this.menu = None;
+                            this.open.menu = None;
                             if this.chat.read(cx).active_account.as_ref() == Some(&id) {
                                 cx.notify();
                                 return;
                             }
-                            this.clear_conversation_ui();
+                            this.open = Default::default();
                             this.chat.update(cx, |chat, cx| chat.select_account(id, cx));
-                            this.shown.clear();
-                            this.timeline.reset(0);
+                            this.messages.clear();
                             cx.notify();
                         });
                     })
@@ -310,7 +349,7 @@ impl AnemoApp {
             Icon::Info,
             if group { "Room info" } else { "Contact info" },
             self.menu_action(cx, |this, window, cx| {
-                if !this.show_details {
+                if !this.open.show_details {
                     this.toggle_details(window, cx);
                 }
             }),
@@ -322,7 +361,7 @@ impl AnemoApp {
                 "Threads",
                 self.menu_action(cx, |this, window, cx| {
                     this.leave_timeline(window, cx);
-                    this.clear_conversation_ui();
+                    this.open = Default::default();
                     this.chat
                         .update(cx, |chat, cx| chat.list_threads(false, cx));
                 }),
@@ -333,8 +372,7 @@ impl AnemoApp {
             Icon::Bell,
             "Notifications",
             self.menu_action(cx, |this, _, _| {
-                this.show_notify = true;
-                this.show_security = false;
+                this.open.panel = Some(Panel::Notify);
             }),
         ));
         if account.protocol.capabilities().organize && conversation.invite.is_none() {
@@ -391,8 +429,7 @@ impl AnemoApp {
                     "Encryption"
                 },
                 self.menu_action(cx, |this, _, _| {
-                    this.show_security = true;
-                    this.show_notify = false;
+                    this.open.panel = Some(Panel::Security);
                 }),
             ));
         }
@@ -421,8 +458,8 @@ impl AnemoApp {
         window: &Window,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
-        let closing = self.menu.is_none();
-        let (kind, at) = self.menu.or(self.menu_last)?;
+        let closing = self.open.menu.is_none();
+        let (kind, at) = self.open.menu.or(self.menu_last)?;
         let items = match kind {
             MenuKind::Account => self.account_menu(narrow, cx),
             MenuKind::NewChat => {
@@ -489,8 +526,8 @@ impl AnemoApp {
                     d.occlude().on_mouse_down(
                         gpui::MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
-                            this.menu = None;
-                            this.confirm_delete = false;
+                            this.open.menu = None;
+                            this.open.confirm_delete = false;
                             cx.notify();
                         }),
                     )
@@ -503,12 +540,12 @@ impl AnemoApp {
     // ── quick switcher ────────────────────────────────────────────────────
 
     pub(super) fn open_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.menu = None;
-        self.emoji = None;
-        self.forwarding = None;
-        self.switcher = true;
-        self.switcher_ix = 0;
-        self.switcher_input.update(cx, |input, cx| {
+        self.open.menu = None;
+        self.open.emoji = None;
+        self.switcher.forwarding = None;
+        self.switcher.shown = true;
+        self.switcher.chosen = 0;
+        self.switcher.input.update(cx, |input, cx| {
             input.set_value("", window, cx);
             input.set_placeholder("Go to a conversation", window, cx);
             input.focus(window, cx);
@@ -532,10 +569,10 @@ impl AnemoApp {
             return;
         };
         self.open_switcher(window, cx);
-        self.switcher_input.update(cx, |input, cx| {
+        self.switcher.input.update(cx, |input, cx| {
             input.set_placeholder("Choose a conversation", window, cx);
         });
-        self.forwarding = Some(Forwarding {
+        self.switcher.forwarding = Some(Forwarding {
             account,
             conversation,
             message_id,
@@ -543,8 +580,8 @@ impl AnemoApp {
     }
 
     pub(super) fn close_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.switcher = false;
-        self.forwarding = None;
+        self.switcher.shown = false;
+        self.switcher.forwarding = None;
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -552,10 +589,10 @@ impl AnemoApp {
     /// Conversations of every account whose name or address contains what
     /// was typed; with nothing typed, the most recent ones, unread first.
     fn switcher_matches(&self, cx: &gpui::App) -> Vec<Match> {
-        let query = self.switcher_input.read(cx).value().trim().to_lowercase();
+        let query = self.switcher.input.read(cx).value().trim().to_lowercase();
         let chat = self.chat.read(cx);
         let mut found: Vec<(u8, i64, Match)> = Vec::new();
-        let forwarding = self.forwarding.as_ref();
+        let forwarding = self.switcher.forwarding.as_ref();
         for account in chat.signed_in() {
             if forwarding.is_some_and(|f| f.account != account.id) {
                 continue;
@@ -602,8 +639,8 @@ impl AnemoApp {
     }
 
     fn switcher_open(&mut self, m: &Match, window: &mut Window, cx: &mut Context<Self>) {
-        self.switcher = false;
-        if let Some(forwarding) = self.forwarding.take()
+        self.switcher.shown = false;
+        if let Some(forwarding) = self.switcher.forwarding.take()
             && let Some(account) = self.chat.read(cx).account(&forwarding.account)
         {
             account.send(anemo_core::MessageCommand::Forward {
@@ -613,7 +650,7 @@ impl AnemoApp {
             });
         }
         if self.chat.read(cx).active_account.as_ref() != Some(&m.account) {
-            self.clear_conversation_ui();
+            self.open = Default::default();
             let account = m.account.clone();
             self.chat
                 .update(cx, |chat, cx| chat.select_account(account, cx));
@@ -626,7 +663,7 @@ impl AnemoApp {
 
     pub(super) fn switcher_open_chosen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let matches = self.switcher_matches(cx);
-        if let Some(m) = matches.get(self.switcher_ix.min(matches.len().saturating_sub(1))) {
+        if let Some(m) = matches.get(self.switcher.chosen.min(matches.len().saturating_sub(1))) {
             self.switcher_open(m, window, cx);
         }
     }
@@ -634,8 +671,8 @@ impl AnemoApp {
     fn switcher_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let count = self.switcher_matches(cx).len();
         match event.keystroke.key.as_str() {
-            "down" if count > 0 => self.switcher_ix = (self.switcher_ix + 1) % count,
-            "up" if count > 0 => self.switcher_ix = (self.switcher_ix + count - 1) % count,
+            "down" if count > 0 => self.switcher.chosen = (self.switcher.chosen + 1) % count,
+            "up" if count > 0 => self.switcher.chosen = (self.switcher.chosen + count - 1) % count,
             "escape" => self.close_switcher(window, cx),
             _ => return,
         }
@@ -651,13 +688,14 @@ impl AnemoApp {
         window: &Window,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
-        let closing = !self.switcher;
-        let forwarding = self.forwarding.is_some();
+        let closing = !self.switcher.shown;
+        let forwarding = self.switcher.forwarding.is_some();
         let matches = self.switcher_matches(cx);
-        let chosen = self.switcher_ix.min(matches.len().saturating_sub(1));
+        let chosen = self.switcher.chosen.min(matches.len().saturating_sub(1));
         let several_accounts = !forwarding && self.chat.read(cx).signed_in().nth(1).is_some();
         let focused = self
-            .switcher_input
+            .switcher
+            .input
             .read(cx)
             .focus_handle(cx)
             .is_focused(window);
@@ -787,7 +825,7 @@ impl AnemoApp {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(Input::new(&self.switcher_input)),
+                            .child(Input::new(&self.switcher.input)),
                     ),
             )
             .child(div().flex().flex_col().children(rows))
@@ -875,11 +913,11 @@ impl AnemoApp {
     /// Escape: closes what is on top, but on wide windows leaves the
     /// conversation itself open.
     pub(super) fn dismiss(&mut self, narrow: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.switcher {
+        if self.switcher.shown {
             self.close_switcher(window, cx);
             return;
         }
-        if self.menu.take().is_some() {
+        if self.open.menu.take().is_some() {
             cx.notify();
             return;
         }
@@ -893,15 +931,14 @@ impl AnemoApp {
                 && chat.thread.is_none()
                 && chat.thread_list.is_none()
                 && chat.search.is_none()
-                && self.emoji.is_none()
-                && self.jumped.is_none()
-                && !self.confirm_leave
-                && !self.show_security
-                && !self.show_notify
-                && !self.show_details
+                && self.open.emoji.is_none()
+                && self.open.jumped.is_none()
+                && !self.open.confirm_leave
+                && self.open.panel.is_none()
+                && !self.open.show_details
                 && !self.media.recording()
-                && self.editing.is_none()
-                && self.replying_to.is_none()
+                && self.open.editing.is_none()
+                && self.open.replying_to.is_none()
         };
         if narrow || !bare_chat {
             self.system_back(window, cx);
