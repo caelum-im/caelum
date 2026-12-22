@@ -481,6 +481,11 @@ network. In the browser, where there are no threads, the backends run as
 tasks on the page's event loop; `anemo_core::rt` and `anemo_core::fs`
 give both builds the same tasks, timers and files.
 
+Commands and events come in groups (`MessageCommand`, `RoomEvent`, …, in
+`anemo-core/src/command.rs` and `event.rs`), and each backend has a module
+per group in `src/commands/`. What the UI may offer for a protocol is in
+`Protocol::capabilities()`: ask that rather than which protocol it is.
+
 ### Vendored crates
 
 `patches/NAME/` is what Cargo builds: the upstream release named in

@@ -16,8 +16,8 @@ use std::time::Duration;
 use web_time::Instant;
 
 use anemo_core::{
-    BackendContext, BackendEvent, ConversationId, ConversationSecurity, DeviceKey, KeyTrust,
-    MessageState, secret_keys,
+    BackendContext, ConversationId, ConversationSecurity, DeviceKey, EncryptionEvent, KeyTrust,
+    MessageState, RoomEvent, secret_keys,
 };
 use anemo_omemo::{Omemo, Trust, Version, cache_key, xml as oxml};
 use anyhow::{Result, anyhow};
@@ -1207,7 +1207,7 @@ impl Session {
             let conversation = conversation.clone();
             self.ctx
                 .events
-                .send(BackendEvent::ConversationUpserted(conversation));
+                .send(RoomEvent::ConversationUpserted(conversation));
         }
     }
 
@@ -1254,7 +1254,7 @@ impl Session {
             return;
         }
         if let Some(security) = self.security(jid) {
-            self.ctx.events.send(BackendEvent::Security(security));
+            self.ctx.events.send(EncryptionEvent::Security(security));
         }
     }
 

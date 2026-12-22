@@ -207,7 +207,7 @@ impl Session {
                 }
             );
             self.push.told_key = Some(key.clone());
-            self.ctx.events.send(anemo_core::BackendEvent::PushKey(key));
+            self.ctx.events.send(anemo_core::AccountEvent::PushKey(key));
         }
     }
 

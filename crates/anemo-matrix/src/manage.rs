@@ -5,8 +5,9 @@
 
 use crate::error::SdkResult as _;
 use anemo_core::{
-    BackendEvent, ConversationDetails, ConversationId, ConversationTag, HistoryVisibility,
-    JoinRule, MessageLifetime, OWNER_POWER, ReportTarget, RoomSettings,
+    AccountEvent, BackendEvent, ConversationDetails, ConversationId, ConversationTag,
+    HistoryVisibility, JoinRule, MessageLifetime, OWNER_POWER, ReportTarget, RoomEvent,
+    RoomSettings,
 };
 use anyhow::{Context as _, Result, anyhow, bail};
 use matrix_sdk::Room;
@@ -77,7 +78,7 @@ impl Session {
             .with_context(|| format!("creating {name}"))?;
         self.ctx
             .events
-            .send(BackendEvent::ConversationReady(ConversationId(
+            .send(RoomEvent::ConversationReady(ConversationId(
                 room.room_id().to_string(),
             )));
         Ok(())
@@ -133,7 +134,7 @@ impl Session {
         let lifetime = self.retention.borrow().lifetime(room);
         self.ctx
             .events
-            .send(BackendEvent::Details(ConversationDetails {
+            .send(RoomEvent::Details(ConversationDetails {
                 conversation: ConversationId(room.room_id().to_string()),
                 topic: room.topic().filter(|t| !t.trim().is_empty()),
                 can_rename: group && levels.user_can_send_state(own, StateEventType::RoomName),
@@ -469,7 +470,7 @@ impl Session {
         }
         self.ctx
             .events
-            .send(BackendEvent::ConversationReady(ConversationId(
+            .send(RoomEvent::ConversationReady(ConversationId(
                 response.replacement_room.to_string(),
             )));
         Ok(())
@@ -511,7 +512,7 @@ impl Session {
         }
         self.ctx
             .events
-            .send(BackendEvent::ConversationReady(ConversationId(
+            .send(RoomEvent::ConversationReady(ConversationId(
                 successor.to_string(),
             )));
         Ok(())
@@ -676,7 +677,7 @@ impl Session {
             }
             Err(e) => Some(format!("{e}")),
         };
-        self.ctx.events.send(BackendEvent::PublicRooms {
+        self.ctx.events.send(RoomEvent::PublicRooms {
             server: directory.server.clone(),
             query: directory.query.clone(),
             rooms: directory.rooms.clone(),
@@ -716,7 +717,7 @@ impl Session {
                     Err(e) => (Vec::new(), Some(e.to_string())),
                 }
             };
-            events.send(BackendEvent::UserMatches {
+            events.send(AccountEvent::UserMatches {
                 query,
                 users,
                 error,

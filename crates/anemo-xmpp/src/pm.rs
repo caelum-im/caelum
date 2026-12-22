@@ -80,9 +80,7 @@ impl Session {
                 entry.name = name;
                 self.ctx
                     .events
-                    .send(anemo_core::BackendEvent::ConversationUpserted(
-                        entry.clone(),
-                    ));
+                    .send(anemo_core::RoomEvent::ConversationUpserted(entry.clone()));
             }
         }
     }
@@ -103,10 +101,10 @@ impl Session {
         let conversation = self.roster.entry(jid.clone()).or_insert(fresh).clone();
         self.ctx
             .events
-            .send(anemo_core::BackendEvent::ConversationUpserted(conversation));
+            .send(anemo_core::RoomEvent::ConversationUpserted(conversation));
         self.ctx
             .events
-            .send(anemo_core::BackendEvent::ConversationReady(ConversationId(
+            .send(anemo_core::RoomEvent::ConversationReady(ConversationId(
                 jid.to_string(),
             )));
         Ok(())

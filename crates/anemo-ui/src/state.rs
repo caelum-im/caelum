@@ -6,12 +6,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anemo_core::{
-    AccountHandle, AccountId, AttachmentKind, BackendCommand, BackendEvent, BackendTask,
-    Conversation, ConversationDetails, ConversationId, ConversationList, ConversationSecurity,
-    Device, EncryptionStatus, IdentityChange, ImagePack, KeyTrust, LinkPreviewResult, LoginRequest,
-    Member, Message, MessageKind, MessageState, Notification, NotifyLevel, OwnPresence, Protocol,
-    PushEndpoint, ResetAuth, Runtime, SignInCode, Space, SpaceChild, StartMode, Storage, Timeline,
-    Timelines, VerificationPeer, VerificationStage, account_channels,
+    AccountCommand, AccountEvent, AccountHandle, AccountId, AttachmentKind, BackendCommand,
+    BackendEvent, BackendTask, Capabilities, Conversation, ConversationCommand,
+    ConversationDetails, ConversationId, ConversationList, ConversationSecurity, Device,
+    EncryptionCommand, EncryptionEvent, EncryptionStatus, IdentityChange, ImagePack, KeyTrust,
+    LinkPreviewResult, LoginRequest, MediaCommand, MediaEvent, Member, Message, MessageCommand,
+    MessageKind, MessageState, Notification, NotifyLevel, OwnPresence, Protocol, PushEndpoint,
+    ResetAuth, RoomCommand, RoomEvent, Runtime, SignInCode, Space, SpaceChild, StartMode, Storage,
+    ThreadCommand, Timeline, TimelineEvent, Timelines, VerificationPeer, VerificationStage,
+    account_channels,
 };
 use async_channel::Sender;
 use gpui::{Context, EventEmitter, Task};
@@ -60,7 +63,8 @@ pub struct Account {
     pub can_grant_login: bool,
     pub conversations: ConversationList,
     pub timelines: Timelines,
-    /// `None` until the backend reports it; XMPP never does yet.
+    /// `None` until the backend reports it, which only Matrix does: OMEMO's
+    /// is per conversation, in `security`.
     pub encryption: Option<EncryptionStatus>,
     /// The device verification being shown, if any.
     pub verification: Option<VerificationStage>,
@@ -136,7 +140,7 @@ impl Account {
         }
     }
 
-    pub fn send(&self, command: BackendCommand) {
+    pub fn send(&self, command: impl Into<BackendCommand>) {
         self.handle.send(command);
     }
 
@@ -153,7 +157,7 @@ impl Account {
         for key in keys {
             if !self.avatars.contains_key(key) {
                 self.avatars.insert(key.clone(), Avatar::Loading);
-                self.handle.send(BackendCommand::FetchAvatar(key.clone()));
+                self.handle.send(MediaCommand::FetchAvatar(key.clone()));
             }
         }
     }
@@ -164,7 +168,7 @@ impl Account {
         for key in keys {
             if !self.avatars.contains_key(key) {
                 self.avatars.insert(key.clone(), Avatar::Loading);
-                self.handle.send(BackendCommand::FetchImage(key.clone()));
+                self.handle.send(MediaCommand::FetchImage(key.clone()));
             }
         }
     }
@@ -685,6 +689,12 @@ impl ChatState {
         self.active_account.as_ref().and_then(|id| self.account(id))
     }
 
+    /// What the active account can do, or nothing without one.
+    pub fn capabilities(&self) -> Capabilities {
+        self.active()
+            .map_or(Capabilities::NONE, |a| a.protocol.capabilities())
+    }
+
     /// Accounts that finished signing in, for the account switcher.
     pub fn signed_in(&self) -> impl Iterator<Item = &Account> {
         self.accounts.iter().filter(|a| !a.signing_in)
@@ -709,7 +719,7 @@ impl ChatState {
         {
             return;
         }
-        self.send_to_open(|conversation| BackendCommand::ListThreads { conversation, more });
+        self.send_to_open(|conversation| ThreadCommand::ListThreads { conversation, more });
         let list = self.thread_list.get_or_insert_default();
         list.loading = true;
         list.error = None;
@@ -732,12 +742,12 @@ impl ChatState {
         let Some(account) = self.account(&account_id) else {
             return;
         };
-        account.send(BackendCommand::OpenThread {
+        account.send(ThreadCommand::OpenThread {
             conversation: conversation.clone(),
             root: root.clone(),
         });
         // A thread's timeline starts out with what was cached.
-        account.send(BackendCommand::LoadOlderInThread(conversation.clone()));
+        account.send(ThreadCommand::LoadOlderInThread(conversation.clone()));
         let mut timeline = Timeline::default();
         timeline.loading_older = true;
         if self.window_active {
@@ -769,10 +779,10 @@ impl ChatState {
             return;
         };
         if list_open {
-            self.send_to_open(BackendCommand::CloseThreadList);
+            self.send_to_open(ThreadCommand::CloseThreadList);
         }
         if thread_open {
-            self.send_to_open(BackendCommand::CloseThread);
+            self.send_to_open(ThreadCommand::CloseThread);
             self.marked_read = None;
             self.previews.clear();
             self.downloads.clear();
@@ -877,7 +887,7 @@ impl ChatState {
     /// Lists the rooms of `space`, joined or not.
     pub fn browse_space(&mut self, space: ConversationId, cx: &mut Context<Self>) {
         if let Some(account) = self.active() {
-            account.send(BackendCommand::ListSpaceRooms {
+            account.send(RoomCommand::ListSpaceRooms {
                 space: space.clone(),
                 more: false,
             });
@@ -900,7 +910,7 @@ impl ChatState {
         listing.loading = true;
         let space = listing.space.clone();
         if let Some(account) = self.active() {
-            account.send(BackendCommand::ListSpaceRooms { space, more: true });
+            account.send(RoomCommand::ListSpaceRooms { space, more: true });
         }
         cx.notify();
     }
@@ -933,7 +943,7 @@ impl ChatState {
         search.loading = !query.is_empty();
         search.query = query.clone();
         if !query.is_empty() {
-            self.send_to_open(|conversation| BackendCommand::Search {
+            self.send_to_open(|conversation| ConversationCommand::Search {
                 conversation,
                 query,
             });
@@ -943,7 +953,7 @@ impl ChatState {
 
     /// Votes in a poll of the open conversation, replacing the user's vote.
     pub fn vote(&mut self, message_id: String, answers: Vec<String>) {
-        self.send_to_open(|conversation| BackendCommand::VotePoll {
+        self.send_to_open(|conversation| MessageCommand::VotePoll {
             conversation,
             message_id,
             answers,
@@ -952,7 +962,7 @@ impl ChatState {
 
     /// Ends a poll the user started.
     pub fn end_poll(&mut self, message_id: String) {
-        self.send_to_open(|conversation| BackendCommand::EndPoll {
+        self.send_to_open(|conversation| MessageCommand::EndPoll {
             conversation,
             message_id,
         });
@@ -980,7 +990,7 @@ impl ChatState {
             (account, conversation.clone(), url.clone()),
             LinkPreview::Loading,
         );
-        self.send_to_open(|conversation| BackendCommand::FetchLinkPreview {
+        self.send_to_open(|conversation| MediaCommand::FetchLinkPreview {
             conversation,
             url,
             asked: true,
@@ -1004,27 +1014,27 @@ impl ChatState {
         let Some(account) = self.account_mut(&account_id) else {
             return;
         };
-        account.send(BackendCommand::OpenConversation(conversation.clone()));
+        account.send(ConversationCommand::OpenConversation(conversation.clone()));
         if window_active {
-            account.send(BackendCommand::MarkRead(conversation.clone()));
+            account.send(ConversationCommand::MarkRead(conversation.clone()));
         }
         let shown = window_active.then(|| (account_id.clone(), conversation.clone()));
         let timeline = account.timelines.entry(conversation.clone());
-        if account.protocol == Protocol::Matrix {
+        if account.protocol.capabilities().fresh_timelines {
             // Closing a Matrix room destroys its SDK timeline. Its replacement
             // starts with a fresh window, even after we reached the start.
             timeline.at_start = false;
             // The live timeline starts with only what sync delivered; fetch a
             // page of history so the view is not nearly empty.
             timeline.loading_older = true;
-            account.send(BackendCommand::LoadOlder(conversation.clone()));
+            account.send(ConversationCommand::LoadOlder(conversation.clone()));
         }
         if window_active && let Some(mut c) = account.conversations.get(&conversation).cloned() {
             c.unread = c.thread_unread.values().sum();
             // Reading it answers the mark the user put on it.
             if c.marked_unread {
                 c.marked_unread = false;
-                account.send(BackendCommand::SetMarkedUnread {
+                account.send(ConversationCommand::SetMarkedUnread {
                     conversation: conversation.clone(),
                     unread: false,
                 });
@@ -1085,7 +1095,7 @@ impl ChatState {
         let Some(handle) = self.account(&account) else {
             return;
         };
-        handle.send(BackendCommand::MarkNotificationRead {
+        handle.send(ConversationCommand::MarkNotificationRead {
             conversation: conversation.clone(),
             thread: thread.clone(),
         });
@@ -1108,7 +1118,7 @@ impl ChatState {
         let Some(handle) = self.account(&account) else {
             return;
         };
-        handle.send(BackendCommand::ReplyToNotification {
+        handle.send(ConversationCommand::ReplyToNotification {
             conversation: conversation.clone(),
             thread: thread.clone(),
             body: body.to_owned(),
@@ -1118,7 +1128,7 @@ impl ChatState {
 
     /// Chooses what in the open conversation notifies the user.
     pub fn set_notify(&mut self, level: NotifyLevel) {
-        self.send_to_open(|conversation| BackendCommand::SetNotify {
+        self.send_to_open(|conversation| ConversationCommand::SetNotify {
             conversation,
             level,
         });
@@ -1176,7 +1186,7 @@ impl ChatState {
         if let (Some(conversation), Some(account)) =
             (self.active_conversation.take(), self.active())
         {
-            account.send(BackendCommand::CloseConversation(conversation));
+            account.send(ConversationCommand::CloseConversation(conversation));
         }
         self.marked_read = None;
         self.previews.clear();
@@ -1186,7 +1196,7 @@ impl ChatState {
     }
 
     /// Sends a command about the open conversation to its account.
-    fn send_to_open(&self, command: impl FnOnce(ConversationId) -> BackendCommand) {
+    fn send_to_open<C: Into<BackendCommand>>(&self, command: impl FnOnce(ConversationId) -> C) {
         if let (Some(account), Some(conversation)) = (self.active(), &self.active_conversation) {
             account.send(command(conversation.clone()));
         }
@@ -1194,7 +1204,7 @@ impl ChatState {
 
     pub fn send_text(&mut self, body: String, reply_to: Option<String>, mentions: Vec<Member>) {
         let thread = self.thread_root();
-        self.send_to_open(|conversation| BackendCommand::SendText {
+        self.send_to_open(|conversation| MessageCommand::SendText {
             conversation,
             body,
             reply_to,
@@ -1205,7 +1215,7 @@ impl ChatState {
 
     /// Looks up members of the open group conversation to mention.
     pub fn find_members(&mut self, query: String) {
-        self.send_to_open(|conversation| BackendCommand::FindMembers {
+        self.send_to_open(|conversation| RoomCommand::FindMembers {
             conversation,
             query,
         });
@@ -1224,7 +1234,7 @@ impl ChatState {
 
     /// Asks for everyone in the open conversation, for its details.
     pub fn list_members(&mut self) {
-        self.send_to_open(BackendCommand::ListMembers);
+        self.send_to_open(RoomCommand::ListMembers);
     }
 
     /// Everyone in the open conversation, once listed.
@@ -1319,7 +1329,7 @@ impl ChatState {
 
     pub fn send_file(&mut self, path: PathBuf) {
         let thread = self.thread_root();
-        self.send_to_open(|conversation| BackendCommand::SendFile {
+        self.send_to_open(|conversation| MessageCommand::SendFile {
             conversation,
             path,
             thread,
@@ -1328,7 +1338,7 @@ impl ChatState {
 
     pub fn send_voice(&mut self, path: PathBuf, duration_ms: u64, waveform: Vec<u16>) {
         let thread = self.thread_root();
-        self.send_to_open(|conversation| BackendCommand::SendVoice {
+        self.send_to_open(|conversation| MessageCommand::SendVoice {
             conversation,
             path,
             duration_ms,
@@ -1339,7 +1349,7 @@ impl ChatState {
 
     pub fn save_media(&mut self, message_id: String, path: PathBuf) {
         self.saving.insert(path.clone(), message_id.clone());
-        self.send_to_open(|conversation| BackendCommand::SaveMedia {
+        self.send_to_open(|conversation| MediaCommand::SaveMedia {
             conversation,
             message_id,
             path,
@@ -1397,7 +1407,7 @@ impl ChatState {
     /// loaded automatically or failed.
     pub fn load_media(&mut self, message_id: String) {
         self.previews.insert(message_id.clone(), Preview::Loading);
-        self.send_to_open(|conversation| BackendCommand::FetchMedia {
+        self.send_to_open(|conversation| MediaCommand::FetchMedia {
             conversation,
             message_id,
             thumbnail: false,
@@ -1418,7 +1428,7 @@ impl ChatState {
         let Some(timeline) = self.active_timeline() else {
             return;
         };
-        let videos = account.protocol == Protocol::Matrix;
+        let videos = account.protocol.capabilities().video_thumbnails;
         let wanted: Vec<String> = timeline
             .messages()
             .iter()
@@ -1433,7 +1443,7 @@ impl ChatState {
             .map(|m| m.id.clone())
             .collect();
         for message_id in &wanted {
-            account.send(BackendCommand::FetchMedia {
+            account.send(MediaCommand::FetchMedia {
                 conversation: conversation.clone(),
                 message_id: message_id.clone(),
                 thumbnail: true,
@@ -1475,7 +1485,7 @@ impl ChatState {
             return;
         };
         for url in &links {
-            account.send(BackendCommand::FetchLinkPreview {
+            account.send(MediaCommand::FetchLinkPreview {
                 conversation: conversation.clone(),
                 url: url.clone(),
                 asked: false,
@@ -1490,7 +1500,7 @@ impl ChatState {
     }
 
     pub fn toggle_reaction(&mut self, message_id: String, key: String) {
-        self.send_to_open(|conversation| BackendCommand::ToggleReaction {
+        self.send_to_open(|conversation| MessageCommand::ToggleReaction {
             conversation,
             message_id,
             key,
@@ -1498,7 +1508,7 @@ impl ChatState {
     }
 
     pub fn edit_message(&mut self, message_id: String, body: String) {
-        self.send_to_open(|conversation| BackendCommand::EditMessage {
+        self.send_to_open(|conversation| MessageCommand::EditMessage {
             conversation,
             message_id,
             body,
@@ -1516,7 +1526,7 @@ impl ChatState {
     /// ready, and it opens.
     pub fn create_room(&mut self, name: String, private: bool, invite: Vec<String>) {
         if let Some(account) = self.active() {
-            account.send(BackendCommand::CreateRoom {
+            account.send(RoomCommand::CreateRoom {
                 name,
                 private,
                 invite,
@@ -1525,32 +1535,32 @@ impl ChatState {
     }
 
     pub fn invite(&mut self, address: String) {
-        self.send_to_open(|conversation| BackendCommand::Invite {
+        self.send_to_open(|conversation| RoomCommand::Invite {
             conversation,
             address,
         });
     }
 
     pub fn rename(&mut self, name: String) {
-        self.send_to_open(|conversation| BackendCommand::Rename { conversation, name });
+        self.send_to_open(|conversation| RoomCommand::Rename { conversation, name });
     }
 
     pub fn set_nickname(&mut self, nickname: String) {
-        self.send_to_open(|conversation| BackendCommand::SetNickname {
+        self.send_to_open(|conversation| RoomCommand::SetNickname {
             conversation,
             nickname,
         });
     }
 
     pub fn set_topic(&mut self, topic: String) {
-        self.send_to_open(|conversation| BackendCommand::SetTopic {
+        self.send_to_open(|conversation| RoomCommand::SetTopic {
             conversation,
             topic,
         });
     }
 
     pub fn remove_contact(&mut self) {
-        self.send_to_open(BackendCommand::RemoveContact);
+        self.send_to_open(AccountCommand::RemoveContact);
     }
 
     /// The open room's pinned messages, as far as they loaded.
@@ -1562,14 +1572,14 @@ impl ChatState {
     }
 
     /// Sends a command to the active account.
-    pub fn send_active(&self, command: BackendCommand) {
+    pub fn send_active(&self, command: impl Into<BackendCommand>) {
         if let Some(account) = self.active() {
             account.send(command);
         }
     }
 
     /// Sends a command about the open conversation to its account.
-    pub fn send_open(&self, command: impl FnOnce(ConversationId) -> BackendCommand) {
+    pub fn send_open<C: Into<BackendCommand>>(&self, command: impl FnOnce(ConversationId) -> C) {
         self.send_to_open(command);
     }
 
@@ -1578,7 +1588,7 @@ impl ChatState {
         if let Some(account) = self.account_mut(account) {
             account.devices = None;
             account.sign_out_needs = None;
-            account.send(BackendCommand::ListDevices);
+            account.send(AccountCommand::ListDevices);
         }
         cx.notify();
     }
@@ -1605,25 +1615,21 @@ impl ChatState {
         cx.notify();
     }
 
-    /// Looks people up in the active account's user directory.
     /// Asks which rooms the user shares with a person (Matrix user ID),
     /// to show with the direct chat's details.
     pub fn list_mutual_rooms(&mut self, user: String) {
         if let Some(account) = self.active()
-            && account.protocol == Protocol::Matrix
+            && account.protocol.capabilities().mutual_rooms
         {
-            account.send(BackendCommand::ListMutualRooms(user));
+            account.send(AccountCommand::ListMutualRooms(user));
         }
     }
 
     /// Asks for the custom emoji and stickers the open conversation can
     /// use (Matrix).
     pub fn list_image_packs(&mut self) {
-        if self
-            .active()
-            .is_some_and(|a| a.protocol == Protocol::Matrix)
-        {
-            self.send_to_open(BackendCommand::ListImagePacks);
+        if self.capabilities().image_packs {
+            self.send_to_open(MediaCommand::ListImagePacks);
         }
     }
 
@@ -1640,7 +1646,7 @@ impl ChatState {
     /// open thread if there is one.
     pub fn send_sticker(&mut self, pack: String, shortcode: String) {
         let thread = self.thread_root();
-        self.send_to_open(|conversation| BackendCommand::SendSticker {
+        self.send_to_open(|conversation| MessageCommand::SendSticker {
             conversation,
             pack,
             shortcode,
@@ -1671,7 +1677,7 @@ impl ChatState {
         let Some(account) = self.account_mut(&account) else {
             return;
         };
-        if account.protocol != Protocol::Matrix {
+        if !account.protocol.capabilities().user_directory {
             return;
         }
         if query.chars().count() < 2 {
@@ -1685,7 +1691,7 @@ impl ChatState {
         {
             return;
         }
-        account.send(BackendCommand::SearchUsers(query));
+        account.send(AccountCommand::SearchUsers(query));
     }
 
     /// The people the user directory found for `query`.
@@ -1708,7 +1714,7 @@ impl ChatState {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
         let query = query.trim().to_owned();
-        self.send_active(BackendCommand::ListPublicRooms {
+        self.send_active(RoomCommand::ListPublicRooms {
             server: server.clone(),
             query: query.clone(),
             more: false,
@@ -1729,11 +1735,11 @@ impl ChatState {
             return;
         };
         directory.loading = true;
-        let command = BackendCommand::ListPublicRooms {
+        let command = BackendCommand::Room(RoomCommand::ListPublicRooms {
             server: directory.server.clone(),
             query: directory.query.clone(),
             more: true,
-        };
+        });
         self.send_active(command);
         cx.notify();
     }
@@ -1750,14 +1756,14 @@ impl ChatState {
     }
 
     pub fn set_encryption(&mut self, enabled: bool) {
-        self.send_to_open(|conversation| BackendCommand::SetEncryption {
+        self.send_to_open(|conversation| EncryptionCommand::SetEncryption {
             conversation,
             enabled,
         });
     }
 
     pub fn set_key_trust(&mut self, owner: String, device: String, trust: KeyTrust) {
-        self.send_to_open(|conversation| BackendCommand::SetKeyTrust {
+        self.send_to_open(|conversation| EncryptionCommand::SetKeyTrust {
             conversation,
             owner,
             device,
@@ -1766,7 +1772,7 @@ impl ChatState {
     }
 
     pub fn delete_message(&mut self, message_id: String) {
-        self.send_to_open(|conversation| BackendCommand::DeleteMessage {
+        self.send_to_open(|conversation| MessageCommand::DeleteMessage {
             conversation,
             message_id,
         });
@@ -1775,7 +1781,7 @@ impl ChatState {
     /// Tells the open conversation whether the user is typing. Backends
     /// drop repeats.
     pub fn set_typing(&mut self, typing: bool) {
-        self.send_to_open(|conversation| BackendCommand::SetTyping {
+        self.send_to_open(|conversation| ConversationCommand::SetTyping {
             conversation,
             typing,
         });
@@ -1822,7 +1828,7 @@ impl ChatState {
             return;
         }
         let id = last.id.clone();
-        account.send(BackendCommand::MarkRead(conversation.clone()));
+        account.send(ConversationCommand::MarkRead(conversation.clone()));
         self.marked_read = Some(id);
     }
 
@@ -1839,7 +1845,7 @@ impl ChatState {
             }
             thread.timeline.loading_older = true;
             if let Some(account) = self.account(&account_id) {
-                account.send(BackendCommand::LoadOlderInThread(conversation));
+                account.send(ThreadCommand::LoadOlderInThread(conversation));
             }
             cx.notify();
             return;
@@ -1852,13 +1858,13 @@ impl ChatState {
             return;
         }
         timeline.loading_older = true;
-        account.send(BackendCommand::LoadOlder(conversation));
+        account.send(ConversationCommand::LoadOlder(conversation));
         cx.notify();
     }
 
     pub fn join(&mut self, target: String) {
         if let Some(account) = self.active() {
-            account.send(BackendCommand::Join(target));
+            account.send(RoomCommand::Join(target));
         }
     }
 
@@ -1866,7 +1872,7 @@ impl ChatState {
     /// active account. The backend reports the conversation ready.
     pub fn add_contact(&mut self, address: String) {
         if let Some(account) = self.active() {
-            account.send(BackendCommand::AddContact(address));
+            account.send(AccountCommand::AddContact(address));
         }
     }
 
@@ -1876,7 +1882,7 @@ impl ChatState {
             return;
         };
         if let Some(account) = self.active() {
-            account.send(BackendCommand::AnswerInvite {
+            account.send(ConversationCommand::AnswerInvite {
                 conversation,
                 accept,
             });
@@ -1889,7 +1895,7 @@ impl ChatState {
             return;
         };
         if let Some(account) = self.active() {
-            account.send(BackendCommand::LeaveConversation(conversation));
+            account.send(ConversationCommand::LeaveConversation(conversation));
         }
     }
 
@@ -1937,9 +1943,9 @@ impl ChatState {
             }
             let timeline = account.timelines.entry(id.clone());
             timeline.at_start = false;
-            if active.as_ref() == Some(&id) && account.protocol == Protocol::Matrix {
+            if active.as_ref() == Some(&id) && account.protocol.capabilities().fresh_timelines {
                 timeline.loading_older = true;
-                account.send(BackendCommand::LoadOlder(id));
+                account.send(ConversationCommand::LoadOlder(id));
             }
         }
     }
@@ -1950,7 +1956,7 @@ impl ChatState {
             return;
         };
         if let Some(account) = self.active() {
-            account.send(BackendCommand::AnswerContactRequest {
+            account.send(AccountCommand::AnswerContactRequest {
                 conversation,
                 accept,
             });
@@ -1985,7 +1991,7 @@ impl ChatState {
     pub fn recover(&mut self, account: &AccountId, key: String, cx: &mut Context<Self>) {
         self.command(
             account,
-            Some(BackendCommand::Recover(key)),
+            Some(BackendCommand::Encryption(EncryptionCommand::Recover(key))),
             |a| a.recovery = RecoveryTask::Unlocking,
             cx,
         );
@@ -1994,7 +2000,9 @@ impl ChatState {
     pub fn enable_recovery(&mut self, account: &AccountId, cx: &mut Context<Self>) {
         self.command(
             account,
-            Some(BackendCommand::EnableRecovery),
+            Some(BackendCommand::Encryption(
+                EncryptionCommand::EnableRecovery,
+            )),
             |a| a.recovery = RecoveryTask::Enabling,
             cx,
         );
@@ -2010,7 +2018,9 @@ impl ChatState {
     ) {
         self.command(
             account,
-            Some(BackendCommand::ResetRecovery { password }),
+            Some(BackendCommand::Encryption(
+                EncryptionCommand::ResetRecovery { password },
+            )),
             |a| a.recovery = RecoveryTask::Resetting,
             cx,
         );
@@ -2024,7 +2034,9 @@ impl ChatState {
     ) {
         self.command(
             account,
-            Some(BackendCommand::GrantLogin(action)),
+            Some(BackendCommand::Encryption(EncryptionCommand::GrantLogin(
+                action,
+            ))),
             |a| a.recovery = RecoveryTask::Grant(anemo_core::LoginGrant::Waiting),
             cx,
         );
@@ -2034,14 +2046,18 @@ impl ChatState {
         let cancel = self
             .account(account)
             .is_some_and(|a| matches!(a.recovery, RecoveryTask::Grant(_)))
-            .then_some(BackendCommand::GrantLogin(anemo_core::GrantAction::Cancel));
+            .then_some(BackendCommand::Encryption(EncryptionCommand::GrantLogin(
+                anemo_core::GrantAction::Cancel,
+            )));
         self.command(account, cancel, |a| a.recovery = RecoveryTask::Idle, cx);
     }
 
     pub fn start_verification(&mut self, account: &AccountId, cx: &mut Context<Self>) {
         self.command(
             account,
-            Some(BackendCommand::StartVerification),
+            Some(BackendCommand::Encryption(
+                EncryptionCommand::StartVerification,
+            )),
             |a| {
                 a.verification = Some(VerificationStage::Waiting);
                 a.verification_with = VerificationPeer::OwnDevice;
@@ -2058,7 +2074,9 @@ impl ChatState {
         };
         self.command(
             &account,
-            Some(BackendCommand::VerifyUser(user_id)),
+            Some(BackendCommand::Encryption(EncryptionCommand::VerifyUser(
+                user_id,
+            ))),
             |a| {
                 a.verification = Some(VerificationStage::Waiting);
                 a.verification_with = VerificationPeer::User(name);
@@ -2070,7 +2088,7 @@ impl ChatState {
     /// Treats a person whose verified identity changed as unverified.
     pub fn withdraw_verification(&mut self, user_id: String) {
         if let Some(account) = self.active() {
-            account.send(BackendCommand::WithdrawVerification(user_id));
+            account.send(EncryptionCommand::WithdrawVerification(user_id));
         }
     }
 
@@ -2078,7 +2096,7 @@ impl ChatState {
     /// identity.
     pub fn accept_identity(&mut self, user_id: String) {
         if let Some(account) = self.active() {
-            account.send(BackendCommand::AcceptIdentity(user_id));
+            account.send(EncryptionCommand::AcceptIdentity(user_id));
         }
     }
 
@@ -2095,13 +2113,22 @@ impl ChatState {
     /// Hands over the QR code the camera read from the other side of the
     /// verification.
     pub fn scanned_qr(&mut self, account: &AccountId, code: Vec<u8>, cx: &mut Context<Self>) {
-        self.command(account, Some(BackendCommand::ScannedQr(code)), |_| {}, cx);
+        self.command(
+            account,
+            Some(BackendCommand::Encryption(EncryptionCommand::ScannedQr(
+                code,
+            ))),
+            |_| {},
+            cx,
+        );
     }
 
     pub fn verify_with_emojis(&mut self, account: &AccountId, cx: &mut Context<Self>) {
         self.command(
             account,
-            Some(BackendCommand::VerifyWithEmojis),
+            Some(BackendCommand::Encryption(
+                EncryptionCommand::VerifyWithEmojis,
+            )),
             |a| a.verification = Some(VerificationStage::Starting),
             cx,
         );
@@ -2110,7 +2137,9 @@ impl ChatState {
     pub fn accept_verification(&mut self, account: &AccountId, cx: &mut Context<Self>) {
         self.command(
             account,
-            Some(BackendCommand::AcceptVerification),
+            Some(BackendCommand::Encryption(
+                EncryptionCommand::AcceptVerification,
+            )),
             |a| a.verification = Some(VerificationStage::Starting),
             cx,
         );
@@ -2124,7 +2153,9 @@ impl ChatState {
     ) {
         self.command(
             account,
-            Some(BackendCommand::ConfirmVerification(matches)),
+            Some(BackendCommand::Encryption(
+                EncryptionCommand::ConfirmVerification(matches),
+            )),
             |_| {},
             cx,
         );
@@ -2139,7 +2170,9 @@ impl ChatState {
             .is_some_and(|stage| !stage.is_finished());
         self.command(
             account,
-            running.then_some(BackendCommand::CancelVerification),
+            running.then_some(BackendCommand::Encryption(
+                EncryptionCommand::CancelVerification,
+            )),
             |a| a.verification = None,
             cx,
         );
@@ -2293,8 +2326,10 @@ impl ChatState {
             return;
         };
         match event {
-            BackendEvent::CanGrantLogin => account.can_grant_login = true,
-            BackendEvent::LoginGrant(stage) => {
+            BackendEvent::Encryption(EncryptionEvent::CanGrantLogin) => {
+                account.can_grant_login = true
+            }
+            BackendEvent::Encryption(EncryptionEvent::LoginGrant(stage)) => {
                 if matches!(account.recovery, RecoveryTask::Grant(_)) {
                     account.recovery = RecoveryTask::Grant(stage);
                 }
@@ -2336,7 +2371,7 @@ impl ChatState {
                 }
             }
             BackendEvent::Disconnected(reason) => account.connection = Connection::Offline(reason),
-            BackendEvent::ConversationsReset(list) => {
+            BackendEvent::Room(RoomEvent::ConversationsReset(list)) => {
                 account.connection = Connection::Online;
                 let invited = invited(account);
                 let read = read_since(account, &list);
@@ -2348,11 +2383,11 @@ impl ChatState {
                 self.joined_from_invites(&id, invited);
                 self.open_ready_conversation(cx);
             }
-            BackendEvent::ConversationReady(conversation) => {
+            BackendEvent::Room(RoomEvent::ConversationReady(conversation)) => {
                 self.open_when_listed = Some((id.clone(), conversation, None));
                 self.open_ready_conversation(cx);
             }
-            BackendEvent::ConversationUpserted(mut conversation) => {
+            BackendEvent::Room(RoomEvent::ConversationUpserted(mut conversation)) => {
                 if is_active && active_conversation.as_ref() == Some(&conversation.id) {
                     conversation.unread = conversation.thread_unread.values().sum();
                 }
@@ -2366,16 +2401,16 @@ impl ChatState {
                 self.joined_from_invites(&id, invited);
                 self.open_ready_conversation(cx);
             }
-            BackendEvent::ConversationRemoved(conversation) => {
+            BackendEvent::Room(RoomEvent::ConversationRemoved(conversation)) => {
                 account.conversations.remove(&conversation);
                 if is_active && active_conversation.as_ref() == Some(&conversation) {
                     self.active_conversation = None;
                 }
             }
-            BackendEvent::TimelineReset {
+            BackendEvent::Timeline(TimelineEvent::TimelineReset {
                 conversation,
                 messages,
-            } => {
+            }) => {
                 account.request_pictures(&messages);
                 account
                     .timelines
@@ -2385,10 +2420,10 @@ impl ChatState {
                 self.request_previews(&id, &conversation);
                 cx.emit(ChatEvent::TimelineChanged(id, conversation));
             }
-            BackendEvent::MessagesUpserted {
+            BackendEvent::Timeline(TimelineEvent::MessagesUpserted {
                 conversation,
                 messages,
-            } => {
+            }) => {
                 account.request_pictures(&messages);
                 account
                     .timelines
@@ -2398,13 +2433,13 @@ impl ChatState {
                 self.request_previews(&id, &conversation);
                 cx.emit(ChatEvent::TimelineChanged(id, conversation));
             }
-            BackendEvent::Media {
+            BackendEvent::Media(MediaEvent::Media {
                 conversation,
                 message_id,
                 whole,
                 result,
                 ..
-            } => {
+            }) => {
                 let open = is_active && active_conversation.as_ref() == Some(&conversation);
                 if open {
                     self.downloads.remove(&message_id);
@@ -2421,36 +2456,36 @@ impl ChatState {
                     cx.emit(ChatEvent::PreviewChanged(id, conversation, message_id));
                 }
             }
-            BackendEvent::DownloadProgress {
+            BackendEvent::Media(MediaEvent::DownloadProgress {
                 conversation,
                 message_id,
                 received,
                 total,
-            } => {
+            }) => {
                 if is_active && active_conversation.as_ref() == Some(&conversation) {
                     self.downloads.insert(message_id, (received, total));
                 }
             }
-            BackendEvent::Receipt {
+            BackendEvent::Timeline(TimelineEvent::Receipt {
                 conversation,
                 message_id,
                 state,
-            } => {
+            }) => {
                 let timeline = account.timelines.entry(conversation.clone());
                 if timeline.apply_receipt(&message_id, state) {
                     cx.emit(ChatEvent::TimelineChanged(id, conversation));
                 }
             }
-            BackendEvent::Typing {
+            BackendEvent::Timeline(TimelineEvent::Typing {
                 conversation,
                 users,
-            } => account.timelines.entry(conversation).typing = users,
-            BackendEvent::ThreadList {
+            }) => account.timelines.entry(conversation).typing = users,
+            BackendEvent::Timeline(TimelineEvent::ThreadList {
                 conversation,
                 entries,
                 more,
                 error,
-            } => {
+            }) => {
                 if is_active
                     && active_conversation.as_ref() == Some(&conversation)
                     && self.thread_list.is_some()
@@ -2463,11 +2498,11 @@ impl ChatState {
                     });
                 }
             }
-            BackendEvent::ThreadReset {
+            BackendEvent::Timeline(TimelineEvent::ThreadReset {
                 conversation,
                 root,
                 messages,
-            } => {
+            }) => {
                 let open = is_active && active_conversation.as_ref() == Some(&conversation);
                 account.request_pictures(&messages);
                 if let Some(thread) = self.thread.as_mut().filter(|t| open && t.root == root) {
@@ -2477,11 +2512,11 @@ impl ChatState {
                     cx.emit(ChatEvent::TimelineChanged(id, conversation));
                 }
             }
-            BackendEvent::HistoryPageFinished {
+            BackendEvent::Timeline(TimelineEvent::HistoryPageFinished {
                 conversation,
                 thread,
                 error,
-            } => {
+            }) => {
                 let timeline = match thread {
                     Some(root) => self
                         .thread
@@ -2502,7 +2537,7 @@ impl ChatState {
                     cx.emit(ChatEvent::TimelineChanged(id, conversation));
                 }
             }
-            BackendEvent::ThreadExhausted { conversation, root } => {
+            BackendEvent::Timeline(TimelineEvent::ThreadExhausted { conversation, root }) => {
                 let open = is_active && active_conversation.as_ref() == Some(&conversation);
                 if let Some(thread) = self.thread.as_mut().filter(|t| open && t.root == root) {
                     thread.timeline.at_start = true;
@@ -2510,7 +2545,7 @@ impl ChatState {
                     cx.emit(ChatEvent::TimelineChanged(id, conversation));
                 }
             }
-            BackendEvent::HistoryExhausted(conversation) => {
+            BackendEvent::Timeline(TimelineEvent::HistoryExhausted(conversation)) => {
                 let timeline = account.timelines.entry(conversation.clone());
                 timeline.at_start = true;
                 timeline.loading_older = false;
@@ -2523,80 +2558,90 @@ impl ChatState {
                 }
                 self.error = Some(message);
             }
-            BackendEvent::Encryption(status) => account.encryption = Some(status),
-            BackendEvent::Details(details) => {
+            BackendEvent::Encryption(EncryptionEvent::Encryption(status)) => {
+                account.encryption = Some(status)
+            }
+            BackendEvent::Room(RoomEvent::Details(details)) => {
                 account
                     .details
                     .insert(details.conversation.clone(), details);
             }
-            BackendEvent::Security(security) => {
+            BackendEvent::Encryption(EncryptionEvent::Security(security)) => {
                 account
                     .security
                     .insert(security.conversation.clone(), security);
             }
-            BackendEvent::VerificationWith(peer) => account.verification_with = peer,
-            BackendEvent::Verification(stage) => {
+            BackendEvent::Encryption(EncryptionEvent::VerificationWith(peer)) => {
+                account.verification_with = peer
+            }
+            BackendEvent::Encryption(EncryptionEvent::Verification(stage)) => {
                 // The end of a flow the user already closed needs no dialog.
                 if !(stage.is_finished() && account.verification.is_none()) {
                     account.verification = Some(stage);
                 }
             }
-            BackendEvent::RecoveryKey(key) => account.recovery = RecoveryTask::NewKey(key),
-            BackendEvent::RecoveryUnlocked => account.recovery = RecoveryTask::Unlocked,
-            BackendEvent::RecoveryFailed(reason) => account.recovery = RecoveryTask::Failed(reason),
-            BackendEvent::ResetNeeds(ResetAuth::Password { retry }) => {
-                account.recovery = RecoveryTask::ResetPassword { retry }
+            BackendEvent::Encryption(EncryptionEvent::RecoveryKey(key)) => {
+                account.recovery = RecoveryTask::NewKey(key)
             }
-            BackendEvent::ResetNeeds(ResetAuth::Approve(url)) => {
+            BackendEvent::Encryption(EncryptionEvent::RecoveryUnlocked) => {
+                account.recovery = RecoveryTask::Unlocked
+            }
+            BackendEvent::Encryption(EncryptionEvent::RecoveryFailed(reason)) => {
+                account.recovery = RecoveryTask::Failed(reason)
+            }
+            BackendEvent::Encryption(EncryptionEvent::ResetNeeds(ResetAuth::Password {
+                retry,
+            })) => account.recovery = RecoveryTask::ResetPassword { retry },
+            BackendEvent::Encryption(EncryptionEvent::ResetNeeds(ResetAuth::Approve(url))) => {
                 account.recovery = RecoveryTask::ResetApproval(url)
             }
-            BackendEvent::IdentityChanges {
+            BackendEvent::Encryption(EncryptionEvent::IdentityChanges {
                 conversation,
                 changes,
-            } => {
+            }) => {
                 if changes.is_empty() {
                     account.identity_changes.remove(&conversation);
                 } else {
                     account.identity_changes.insert(conversation, changes);
                 }
             }
-            BackendEvent::Saved(path) => {
+            BackendEvent::Media(MediaEvent::Saved(path)) => {
                 self.save_ended(&path);
                 cx.emit(ChatEvent::Saved(path));
             }
-            BackendEvent::SaveFailed { path, error } => {
+            BackendEvent::Media(MediaEvent::SaveFailed { path, error }) => {
                 self.save_ended(&path);
                 self.error = Some(error);
                 cx.emit(ChatEvent::SaveFailed(path));
             }
-            BackendEvent::MemberMatches {
+            BackendEvent::Room(RoomEvent::MemberMatches {
                 conversation,
                 query,
                 members,
-            } => account.member_matches = Some((conversation, query, members)),
-            BackendEvent::Members {
+            }) => account.member_matches = Some((conversation, query, members)),
+            BackendEvent::Room(RoomEvent::Members {
                 conversation,
                 members,
-            } => {
+            }) => {
                 account.request_avatars(members.iter().filter_map(|m| m.avatar.as_ref()));
                 account.members.insert(conversation, members);
             }
             BackendEvent::LoggedOut => self.remove_account(&id, cx),
-            BackendEvent::Avatar { key, result } => {
+            BackendEvent::Media(MediaEvent::Avatar { key, result }) => {
                 let avatar = match result.map(Preview::decode) {
                     Ok(Preview::Ready { image, .. }) => Avatar::Ready(image),
                     _ => Avatar::Failed,
                 };
                 account.avatars.insert(key, avatar);
             }
-            BackendEvent::OwnAvatar(key) => {
+            BackendEvent::Account(AccountEvent::OwnAvatar(key)) => {
                 account.request_avatars(key.as_ref());
                 account.avatar = key;
             }
-            BackendEvent::OwnName(name) => {
+            BackendEvent::Account(AccountEvent::OwnName(name)) => {
                 account.display_name = name.filter(|n| !n.trim().is_empty());
             }
-            BackendEvent::Spaces(spaces) => {
+            BackendEvent::Room(RoomEvent::Spaces(spaces)) => {
                 account.request_avatars(spaces.iter().filter_map(|s| s.avatar.as_ref()));
                 account.spaces = spaces;
                 if is_active
@@ -2608,12 +2653,12 @@ impl ChatState {
                     self.space = None;
                 }
             }
-            BackendEvent::SpaceRooms {
+            BackendEvent::Room(RoomEvent::SpaceRooms {
                 space,
                 rooms,
                 more,
                 error,
-            } => {
+            }) => {
                 account.request_avatars(rooms.iter().filter_map(|r| r.avatar.as_ref()));
                 if let Some(listing) = self
                     .space_rooms
@@ -2626,13 +2671,13 @@ impl ChatState {
                     listing.loading = false;
                 }
             }
-            BackendEvent::SearchResults {
+            BackendEvent::Timeline(TimelineEvent::SearchResults {
                 conversation,
                 query,
                 messages,
                 note,
                 error,
-            } => {
+            }) => {
                 let open = is_active && active_conversation.as_ref() == Some(&conversation);
                 if let Some(search) = self.search.as_mut().filter(|s| open && s.query == query) {
                     search.messages = messages;
@@ -2641,11 +2686,11 @@ impl ChatState {
                     search.loading = false;
                 }
             }
-            BackendEvent::LinkPreview {
+            BackendEvent::Media(MediaEvent::LinkPreview {
                 conversation,
                 url,
                 result,
-            } => {
+            }) => {
                 let preview = match result {
                     LinkPreviewResult::Ready(page) => LinkPreview::Ready {
                         url: page.url,
@@ -2669,20 +2714,22 @@ impl ChatState {
                 cx.emit(ChatEvent::LinkPreviewChanged(id, conversation, url));
             }
             BackendEvent::Notify(notification) => self.notify(id, notification, cx),
-            BackendEvent::PushKey(key) => cx.emit(ChatEvent::PushKey(id, key)),
-            BackendEvent::Pinned {
+            BackendEvent::Account(AccountEvent::PushKey(key)) => {
+                cx.emit(ChatEvent::PushKey(id, key))
+            }
+            BackendEvent::Room(RoomEvent::Pinned {
                 conversation,
                 messages,
-            } => {
+            }) => {
                 account.pinned.insert(conversation, messages);
             }
-            BackendEvent::PublicRooms {
+            BackendEvent::Room(RoomEvent::PublicRooms {
                 server,
                 query,
                 rooms,
                 more,
                 error,
-            } => {
+            }) => {
                 account.request_avatars(rooms.iter().filter_map(|r| r.avatar.as_ref()));
                 if let Some(directory) = self
                     .directory
@@ -2695,27 +2742,29 @@ impl ChatState {
                     directory.loading = false;
                 }
             }
-            BackendEvent::UserMatches {
+            BackendEvent::Account(AccountEvent::UserMatches {
                 query,
                 users,
                 error,
-            } => {
+            }) => {
                 account.request_avatars(users.iter().filter_map(|u| u.avatar.as_ref()));
                 account.user_matches = Some((query, users, error));
             }
-            BackendEvent::Devices(devices) => {
+            BackendEvent::Account(AccountEvent::Devices(devices)) => {
                 account.devices = Some(devices);
                 account.sign_out_needs = None;
             }
-            BackendEvent::SignOutNeeds(auth) => account.sign_out_needs = Some(auth),
-            BackendEvent::IgnoredUsers(users) => account.ignored = users,
-            BackendEvent::MutualRooms { user, rooms } => {
+            BackendEvent::Account(AccountEvent::SignOutNeeds(auth)) => {
+                account.sign_out_needs = Some(auth)
+            }
+            BackendEvent::Account(AccountEvent::IgnoredUsers(users)) => account.ignored = users,
+            BackendEvent::Account(AccountEvent::MutualRooms { user, rooms }) => {
                 account.mutual_rooms.insert(user, rooms);
             }
-            BackendEvent::ImagePacks {
+            BackendEvent::Media(MediaEvent::ImagePacks {
                 conversation,
                 packs,
-            } => {
+            }) => {
                 account.request_images(packs.iter().flat_map(|pack| {
                     pack.avatar
                         .iter()
@@ -2723,13 +2772,23 @@ impl ChatState {
                 }));
                 account.image_packs.insert(conversation, packs);
             }
-            BackendEvent::OwnPresence(presence) => account.presence = Some(presence),
-            BackendEvent::PrivateReceipts(private) => account.private_receipts = private,
+            BackendEvent::Account(AccountEvent::OwnPresence(presence)) => {
+                account.presence = Some(presence)
+            }
+            BackendEvent::Account(AccountEvent::PrivateReceipts(private)) => {
+                account.private_receipts = private
+            }
             BackendEvent::Done(text) => self.set_notice(text, cx),
-            BackendEvent::AccountPage(page) => account.account_page = Some(page),
-            BackendEvent::OpenPage(url) => account.open_page = Some(url),
-            BackendEvent::PasswordChanged(result) => account.password_changed = Some(result),
-            BackendEvent::DeleteFailed(reason) => account.delete_failed = Some(reason),
+            BackendEvent::Account(AccountEvent::AccountPage(page)) => {
+                account.account_page = Some(page)
+            }
+            BackendEvent::Account(AccountEvent::OpenPage(url)) => account.open_page = Some(url),
+            BackendEvent::Account(AccountEvent::PasswordChanged(result)) => {
+                account.password_changed = Some(result)
+            }
+            BackendEvent::Account(AccountEvent::DeleteFailed(reason)) => {
+                account.delete_failed = Some(reason)
+            }
         }
     }
 }
@@ -2835,13 +2894,21 @@ mod tests {
                 device: DeviceTrust::Unverified,
                 recovery: RecoveryStatus::Incomplete,
             };
-            chat.apply(id.clone(), BackendEvent::Encryption(status), cx);
+            chat.apply(
+                id.clone(),
+                BackendEvent::Encryption(EncryptionEvent::Encryption(status)),
+                cx,
+            );
             assert_eq!(chat.account(&id).unwrap().encryption, Some(status));
 
             let incoming = VerificationStage::Incoming {
                 device: "Phone".into(),
             };
-            chat.apply(id.clone(), BackendEvent::Verification(incoming.clone()), cx);
+            chat.apply(
+                id.clone(),
+                BackendEvent::Encryption(EncryptionEvent::Verification(incoming.clone())),
+                cx,
+            );
             assert_eq!(stage(chat, &id), Some(incoming.clone()));
 
             // Declining closes the dialog, and the cancellation the backend
@@ -2851,7 +2918,7 @@ mod tests {
             let cancelled = VerificationStage::Cancelled("Verification cancelled.".into());
             chat.apply(
                 id.clone(),
-                BackendEvent::Verification(cancelled.clone()),
+                BackendEvent::Encryption(EncryptionEvent::Verification(cancelled.clone())),
                 cx,
             );
             assert_eq!(stage(chat, &id), None);
@@ -2861,7 +2928,7 @@ mod tests {
             assert_eq!(stage(chat, &id), Some(VerificationStage::Waiting));
             chat.apply(
                 id.clone(),
-                BackendEvent::Verification(cancelled.clone()),
+                BackendEvent::Encryption(EncryptionEvent::Verification(cancelled.clone())),
                 cx,
             );
             assert_eq!(stage(chat, &id), Some(cancelled));
@@ -2893,10 +2960,16 @@ mod tests {
             // A person's request says who they are before it shows.
             chat.apply(
                 id.clone(),
-                BackendEvent::VerificationWith(VerificationPeer::User("Carol".into())),
+                BackendEvent::Encryption(EncryptionEvent::VerificationWith(
+                    VerificationPeer::User("Carol".into()),
+                )),
                 cx,
             );
-            chat.apply(id.clone(), BackendEvent::Verification(incoming.clone()), cx);
+            chat.apply(
+                id.clone(),
+                BackendEvent::Encryption(EncryptionEvent::Verification(incoming.clone())),
+                cx,
+            );
             let account = chat.account(&id).unwrap();
             assert_eq!(account.verification, Some(incoming));
             assert_eq!(
@@ -2921,12 +2994,17 @@ mod tests {
             let (id, commands) = chat.add_offline_account(
                 Protocol::Xmpp,
                 "me@example.net",
-                vec![BackendEvent::ConversationsReset(list)],
+                vec![BackendEvent::Room(RoomEvent::ConversationsReset(list))],
                 cx,
             );
             let marks = || {
                 std::iter::from_fn(|| commands.try_recv().ok())
-                    .filter(|c| matches!(c, BackendCommand::MarkRead(_)))
+                    .filter(|c| {
+                        matches!(
+                            c,
+                            BackendCommand::Conversation(ConversationCommand::MarkRead(_))
+                        )
+                    })
                     .count()
             };
             let message = |chat: &mut ChatState, n: u32, own: bool, cx: &mut Context<ChatState>| {
@@ -2939,10 +3017,10 @@ mod tests {
                 m.own = own;
                 chat.apply(
                     id.clone(),
-                    BackendEvent::MessagesUpserted {
+                    BackendEvent::Timeline(TimelineEvent::MessagesUpserted {
                         conversation: juliet.clone(),
                         messages: vec![m],
-                    },
+                    }),
                     cx,
                 );
             };
@@ -3012,7 +3090,11 @@ mod tests {
             );
             c.unread = count;
             chat.update(cx, |chat, cx| {
-                chat.apply(id.clone(), BackendEvent::ConversationUpserted(c), cx)
+                chat.apply(
+                    id.clone(),
+                    BackendEvent::Room(RoomEvent::ConversationUpserted(c)),
+                    cx,
+                )
             });
         };
 
@@ -3061,10 +3143,8 @@ mod tests {
         chat.update(cx, |chat, _| assert!(chat.take_notified().is_empty()));
     }
     fn listed(jid: &str) -> BackendEvent {
-        BackendEvent::ConversationUpserted(anemo_core::Conversation::new(
-            jid,
-            jid,
-            anemo_core::ConversationKind::Direct,
+        BackendEvent::Room(RoomEvent::ConversationUpserted(
+            anemo_core::Conversation::new(jid, jid, anemo_core::ConversationKind::Direct),
         ))
     }
 
@@ -3086,8 +3166,8 @@ mod tests {
             chat.apply(id.clone(), listed(&room.0), cx);
             assert_eq!(chat.thread_root(), Some(root.clone()));
             assert!(std::iter::from_fn(|| commands.try_recv().ok()).any(|cmd| {
-                assert!(!matches!(cmd, BackendCommand::MarkRead(_)));
-                matches!(cmd, BackendCommand::OpenThread { root: r, .. } if r == root)
+                assert!(!matches!(cmd, BackendCommand::Conversation(ConversationCommand::MarkRead(_))));
+                matches!(cmd, BackendCommand::Thread(ThreadCommand::OpenThread { root: r, .. }) if r == root)
             }));
             let mut reply = Notification::new(room.clone(), "Room", None, "reply", false);
             reply.thread = Some(root.clone());
@@ -3122,7 +3202,7 @@ mod tests {
             assert!(chat.active_conversation.is_none());
             assert!(matches!(
                 commands.try_recv(),
-                Ok(BackendCommand::MarkNotificationRead { conversation, thread })
+                Ok(BackendCommand::Conversation(ConversationCommand::MarkNotificationRead { conversation, thread }))
                     if conversation == room && thread.as_ref() == Some(&root)
             ));
 
@@ -3142,7 +3222,7 @@ mod tests {
             assert!(chat.active_conversation.is_none());
             assert!(matches!(
                 commands.try_recv(),
-                Ok(BackendCommand::ReplyToNotification { conversation, thread, body })
+                Ok(BackendCommand::Conversation(ConversationCommand::ReplyToNotification { conversation, thread, body }))
                     if conversation == room && thread == Some(root) && body == "On my way"
             ));
         });
@@ -3159,14 +3239,14 @@ mod tests {
             chat.add_contact("Romeo@Example.net".into());
             assert!(matches!(
                 commands.try_recv(),
-                Ok(BackendCommand::AddContact(address)) if address == "Romeo@Example.net"
+                Ok(BackendCommand::Account(AccountCommand::AddContact(address))) if address == "Romeo@Example.net"
             ));
             // Reported ready before it is listed: it opens once listed, and
             // another conversation changing opens nothing.
             let romeo = ConversationId("romeo@example.net".into());
             chat.apply(
                 id.clone(),
-                BackendEvent::ConversationReady(romeo.clone()),
+                BackendEvent::Room(RoomEvent::ConversationReady(romeo.clone())),
                 cx,
             );
             assert_eq!(chat.active_conversation, None);
@@ -3182,7 +3262,7 @@ mod tests {
             let juliet = ConversationId("juliet@example.net".into());
             chat.apply(
                 id.clone(),
-                BackendEvent::ConversationReady(juliet.clone()),
+                BackendEvent::Room(RoomEvent::ConversationReady(juliet.clone())),
                 cx,
             );
             assert_eq!(chat.active_conversation, Some(juliet.clone()));
@@ -3191,13 +3271,13 @@ mod tests {
             chat.answer_contact_request(true);
             assert!(matches!(
                 commands.try_recv(),
-                Ok(BackendCommand::AnswerContactRequest { conversation, accept: true })
+                Ok(BackendCommand::Account(AccountCommand::AnswerContactRequest { conversation, accept: true }))
                     if conversation == juliet
             ));
             chat.answer_invite(false);
             assert!(matches!(
                 commands.try_recv(),
-                Ok(BackendCommand::AnswerInvite { conversation, accept: false })
+                Ok(BackendCommand::Conversation(ConversationCommand::AnswerInvite { conversation, accept: false }))
                     if conversation == juliet
             ));
         });
@@ -3222,26 +3302,32 @@ mod tests {
             let (id, commands) = chat.add_offline_account(
                 Protocol::Matrix,
                 "@me:example.org",
-                vec![BackendEvent::ConversationsReset(vec![invited.clone()])],
+                vec![BackendEvent::Room(RoomEvent::ConversationsReset(vec![
+                    invited.clone(),
+                ]))],
                 cx,
             );
             chat.open_conversation(room.clone(), cx);
             // What the backend answers for an invitation.
-            chat.apply(id.clone(), BackendEvent::HistoryExhausted(room.clone()), cx);
+            chat.apply(
+                id.clone(),
+                BackendEvent::Timeline(TimelineEvent::HistoryExhausted(room.clone())),
+                cx,
+            );
             while commands.try_recv().is_ok() {}
 
             let mut joined = invited;
             joined.invite = None;
             chat.apply(
                 id.clone(),
-                BackendEvent::ConversationsReset(vec![joined]),
+                BackendEvent::Room(RoomEvent::ConversationsReset(vec![joined])),
                 cx,
             );
             let timeline = chat.account(&id).unwrap().timelines.get(&room).unwrap();
             assert!(!timeline.at_start && timeline.loading_older);
             assert!(matches!(
                 commands.try_recv(),
-                Ok(BackendCommand::LoadOlder(c)) if c == room
+                Ok(BackendCommand::Conversation(ConversationCommand::LoadOlder(c))) if c == room
             ));
         });
     }
@@ -3256,19 +3342,31 @@ mod tests {
             let recovery = |chat: &ChatState| chat.account(&id).unwrap().recovery.clone();
             chat.recover(&id, "key".into(), cx);
             assert_eq!(recovery(chat), RecoveryTask::Unlocking);
-            chat.apply(id.clone(), BackendEvent::RecoveryFailed("wrong".into()), cx);
+            chat.apply(
+                id.clone(),
+                BackendEvent::Encryption(EncryptionEvent::RecoveryFailed("wrong".into())),
+                cx,
+            );
             assert_eq!(recovery(chat), RecoveryTask::Failed("wrong".into()));
             chat.recover(&id, "key".into(), cx);
-            chat.apply(id.clone(), BackendEvent::RecoveryUnlocked, cx);
+            chat.apply(
+                id.clone(),
+                BackendEvent::Encryption(EncryptionEvent::RecoveryUnlocked),
+                cx,
+            );
             assert_eq!(recovery(chat), RecoveryTask::Unlocked);
             chat.enable_recovery(&id, cx);
             assert_eq!(recovery(chat), RecoveryTask::Enabling);
-            chat.apply(id.clone(), BackendEvent::RecoveryKey("EsT".into()), cx);
+            chat.apply(
+                id.clone(),
+                BackendEvent::Encryption(EncryptionEvent::RecoveryKey("EsT".into())),
+                cx,
+            );
             assert_eq!(recovery(chat), RecoveryTask::NewKey("EsT".into()));
             // Resetting a lost key, with the password, then in the browser.
             chat.reset_recovery(&id, None, cx);
             assert_eq!(recovery(chat), RecoveryTask::Resetting);
-            let needs = |auth| BackendEvent::ResetNeeds(auth);
+            let needs = |auth| BackendEvent::Encryption(EncryptionEvent::ResetNeeds(auth));
             chat.apply(id.clone(), needs(ResetAuth::Password { retry: false }), cx);
             assert_eq!(recovery(chat), RecoveryTask::ResetPassword { retry: false });
             chat.reset_recovery(&id, Some("pw".into()), cx);
@@ -3276,7 +3374,11 @@ mod tests {
             let url = "https://auth.example.org/approve";
             chat.apply(id.clone(), needs(ResetAuth::Approve(url.into())), cx);
             assert_eq!(recovery(chat), RecoveryTask::ResetApproval(url.into()));
-            chat.apply(id.clone(), BackendEvent::RecoveryKey("EsU".into()), cx);
+            chat.apply(
+                id.clone(),
+                BackendEvent::Encryption(EncryptionEvent::RecoveryKey("EsU".into())),
+                cx,
+            );
             assert_eq!(recovery(chat), RecoveryTask::NewKey("EsU".into()));
             chat.clear_recovery(&id, cx);
             assert_eq!(recovery(chat), RecoveryTask::Idle);
@@ -3299,7 +3401,7 @@ mod tests {
             chat.create_room("Garden".into(), true, vec!["romeo@example.net".into()]);
             assert!(matches!(
                 commands.try_recv(),
-                Ok(BackendCommand::CreateRoom { name, private: true, invite })
+                Ok(BackendCommand::Room(RoomCommand::CreateRoom { name, private: true, invite }))
                     if name == "Garden" && invite == ["romeo@example.net"]
             ));
             let details = ConversationDetails {
@@ -3313,7 +3415,11 @@ mod tests {
                 nickname: None,
                 room: None,
             };
-            chat.apply(id.clone(), BackendEvent::Details(details.clone()), cx);
+            chat.apply(
+                id.clone(),
+                BackendEvent::Room(RoomEvent::Details(details.clone())),
+                cx,
+            );
             assert_eq!(chat.open_details(), None);
             chat.open_conversation(room.clone(), cx);
             assert_eq!(chat.open_details(), Some(&details));
@@ -3326,9 +3432,9 @@ mod tests {
             assert!(matches!(
                 &sent[..],
                 [
-                    BackendCommand::Rename { conversation: a, name },
-                    BackendCommand::SetTopic { conversation: b, topic },
-                    BackendCommand::Invite { conversation: c, address },
+                    BackendCommand::Room(RoomCommand::Rename { conversation: a, name }),
+                    BackendCommand::Room(RoomCommand::SetTopic { conversation: b, topic }),
+                    BackendCommand::Room(RoomCommand::Invite { conversation: c, address }),
                 ] if [a, b, c].iter().all(|c| **c == room)
                     && name == "Allotment"
                     && topic == "Tomatoes"
@@ -3356,17 +3462,17 @@ mod tests {
                 name: "Ann".into(),
                 verified_before: false,
             };
-            let report = |changes| BackendEvent::IdentityChanges {
+            let report = |changes| BackendEvent::Encryption(EncryptionEvent::IdentityChanges {
                 conversation: room.clone(),
                 changes,
-            };
+            });
             chat.apply(id.clone(), report(vec![change.clone()]), cx);
             assert_eq!(chat.open_identity_changes(), std::slice::from_ref(&change));
             while commands.try_recv().is_ok() {}
             chat.accept_identity(change.user_id.clone());
             assert!(matches!(
                 commands.try_recv(),
-                Ok(BackendCommand::AcceptIdentity(user)) if user == change.user_id
+                Ok(BackendCommand::Encryption(EncryptionCommand::AcceptIdentity(user))) if user == change.user_id
             ));
             chat.apply(id.clone(), report(Vec::new()), cx);
             assert!(chat.open_identity_changes().is_empty());
@@ -3391,14 +3497,16 @@ mod tests {
             chat.find_members("an".into());
             assert!(matches!(
                 commands.try_recv(),
-                Ok(BackendCommand::FindMembers { conversation, query })
+                Ok(BackendCommand::Room(RoomCommand::FindMembers { conversation, query }))
                     if conversation == room && query == "an"
             ));
             let ann = Member::new("@ann:example.org", "Ann");
-            let found = |conversation: &str, query: &str| BackendEvent::MemberMatches {
-                conversation: ConversationId(conversation.into()),
-                query: query.into(),
-                members: vec![ann.clone()],
+            let found = |conversation: &str, query: &str| {
+                BackendEvent::Room(RoomEvent::MemberMatches {
+                    conversation: ConversationId(conversation.into()),
+                    query: query.into(),
+                    members: vec![ann.clone()],
+                })
             };
             chat.apply(id.clone(), found("!other:example.org", "an"), cx);
             assert!(chat.member_matches("an").is_empty());
@@ -3421,7 +3529,7 @@ mod tests {
     fn fetched(commands: &async_channel::Receiver<BackendCommand>) -> Vec<String> {
         std::iter::from_fn(|| commands.try_recv().ok())
             .filter_map(|c| match c {
-                BackendCommand::FetchAvatar(key) => Some(key),
+                BackendCommand::Media(MediaCommand::FetchAvatar(key)) => Some(key),
                 _ => None,
             })
             .collect()
@@ -3444,13 +3552,17 @@ mod tests {
             room.avatar = Some("mxc://example.org/room".into());
             chat.apply(
                 id.clone(),
-                BackendEvent::ConversationUpserted(room.clone()),
+                BackendEvent::Room(RoomEvent::ConversationUpserted(room.clone())),
                 cx,
             );
-            chat.apply(id.clone(), BackendEvent::ConversationUpserted(room), cx);
             chat.apply(
                 id.clone(),
-                BackendEvent::OwnAvatar(Some("mxc://example.org/me".into())),
+                BackendEvent::Room(RoomEvent::ConversationUpserted(room)),
+                cx,
+            );
+            chat.apply(
+                id.clone(),
+                BackendEvent::Account(AccountEvent::OwnAvatar(Some("mxc://example.org/me".into()))),
                 cx,
             );
             assert_eq!(
@@ -3465,18 +3577,18 @@ mod tests {
             );
             chat.apply(
                 id.clone(),
-                BackendEvent::Avatar {
+                BackendEvent::Media(MediaEvent::Avatar {
                     key: "mxc://example.org/room".into(),
                     result: Ok(Arc::new(PIXEL.to_vec())),
-                },
+                }),
                 cx,
             );
             chat.apply(
                 id.clone(),
-                BackendEvent::Avatar {
+                BackendEvent::Media(MediaEvent::Avatar {
                     key: "mxc://example.org/me".into(),
                     result: Err("gone".into()),
-                },
+                }),
                 cx,
             );
             let account = chat.account(&id).unwrap();
@@ -3489,7 +3601,7 @@ mod tests {
             assert!(account.avatar_image(account.avatar.as_deref()).is_none());
             chat.apply(
                 id.clone(),
-                BackendEvent::OwnAvatar(Some("mxc://example.org/me".into())),
+                BackendEvent::Account(AccountEvent::OwnAvatar(Some("mxc://example.org/me".into()))),
                 cx,
             );
             assert!(fetched(&commands).is_empty());
@@ -3500,7 +3612,7 @@ mod tests {
     fn fetched_images(commands: &async_channel::Receiver<BackendCommand>) -> Vec<String> {
         std::iter::from_fn(|| commands.try_recv().ok())
             .filter_map(|c| match c {
-                BackendCommand::FetchImage(key) => Some(key),
+                BackendCommand::Media(MediaCommand::FetchImage(key)) => Some(key),
                 _ => None,
             })
             .collect()
@@ -3518,11 +3630,11 @@ mod tests {
             let room = ConversationId("!room:example.org".into());
             chat.apply(
                 id.clone(),
-                BackendEvent::ConversationUpserted(Conversation::new(
+                BackendEvent::Room(RoomEvent::ConversationUpserted(Conversation::new(
                     &room.0,
                     "Room",
                     anemo_core::ConversationKind::Group,
-                )),
+                ))),
                 cx,
             );
             chat.open_conversation(room.clone(), cx);
@@ -3531,7 +3643,7 @@ mod tests {
             chat.list_image_packs();
             assert!(matches!(
                 commands.try_recv(),
-                Ok(BackendCommand::ListImagePacks(c)) if c == room
+                Ok(BackendCommand::Media(MediaCommand::ListImagePacks(c))) if c == room
             ));
             let pack = ImagePack {
                 id: "!room:example.org/".into(),
@@ -3547,10 +3659,10 @@ mod tests {
             };
             chat.apply(
                 id.clone(),
-                BackendEvent::ImagePacks {
+                BackendEvent::Media(MediaEvent::ImagePacks {
                     conversation: room.clone(),
                     packs: vec![pack.clone()],
-                },
+                }),
                 cx,
             );
             assert_eq!(chat.image_packs(), std::slice::from_ref(&pack));
@@ -3584,10 +3696,10 @@ mod tests {
             ];
             chat.apply(
                 id.clone(),
-                BackendEvent::TimelineReset {
+                BackendEvent::Timeline(TimelineEvent::TimelineReset {
                     conversation: room.clone(),
                     messages: vec![message],
-                },
+                }),
                 cx,
             );
             // The blob was asked for already.
@@ -3599,7 +3711,7 @@ mod tests {
             chat.send_sticker(pack.id.clone(), "blob".into());
             assert!(matches!(
                 commands.try_recv(),
-                Ok(BackendCommand::SendSticker { conversation, pack, shortcode, thread: None })
+                Ok(BackendCommand::Message(MessageCommand::SendSticker { conversation, pack, shortcode, thread: None }))
                     if conversation == room && pack == "!room:example.org/" && shortcode == "blob"
             ));
         });
@@ -3618,13 +3730,13 @@ mod tests {
                 cx,
             );
             let space = ConversationId("!space:example.org".into());
-            let spaces = BackendEvent::Spaces(vec![Space {
+            let spaces = BackendEvent::Room(RoomEvent::Spaces(vec![Space {
                 id: space.clone(),
                 name: "Space".into(),
                 avatar: None,
                 level: 0,
                 rooms: vec![ConversationId("!b:example.org".into())],
-            }]);
+            }]));
             chat.apply(id.clone(), spaces, cx);
             assert_eq!(chat.listed().count(), 2);
             chat.select_space(Some(space.clone()), cx);
@@ -3635,7 +3747,7 @@ mod tests {
             chat.browse_space(space.clone(), cx);
             assert!(matches!(
                 commands.try_recv(),
-                Ok(BackendCommand::ListSpaceRooms { space: s, more: false }) if s == space
+                Ok(BackendCommand::Room(RoomCommand::ListSpaceRooms { space: s, more: false })) if s == space
             ));
             let child = SpaceChild {
                 id: ConversationId("!c:example.org".into()),
@@ -3649,12 +3761,12 @@ mod tests {
             };
             chat.apply(
                 id.clone(),
-                BackendEvent::SpaceRooms {
+                BackendEvent::Room(RoomEvent::SpaceRooms {
                     space: space.clone(),
                     rooms: vec![child.clone()],
                     more: true,
                     error: None,
-                },
+                }),
                 cx,
             );
             let listing = chat.space_rooms.as_ref().unwrap();
@@ -3662,7 +3774,7 @@ mod tests {
             assert!(listing.more && !listing.loading);
 
             // Leaving the space shows every conversation again.
-            chat.apply(id.clone(), BackendEvent::Spaces(Vec::new()), cx);
+            chat.apply(id.clone(), BackendEvent::Room(RoomEvent::Spaces(Vec::new())), cx);
             assert_eq!(chat.space, None);
             assert_eq!(chat.listed().count(), 2);
         });
@@ -3687,17 +3799,17 @@ mod tests {
             chat.search(" lunch ".into(), cx);
             assert!(matches!(
                 commands.try_recv(),
-                Ok(BackendCommand::Search { conversation, query })
+                Ok(BackendCommand::Conversation(ConversationCommand::Search { conversation, query }))
                     if conversation == room && query == "lunch"
             ));
             assert!(chat.search.as_ref().unwrap().loading);
-            let results = |query: &str| BackendEvent::SearchResults {
+            let results = |query: &str| BackendEvent::Timeline(TimelineEvent::SearchResults {
                 conversation: room.clone(),
                 query: query.into(),
                 messages: vec![Message::text("1", "@ann:example.org", "lunch?", 1)],
                 note: Some("Only loaded messages.".into()),
                 error: None,
-            };
+            });
             chat.apply(id.clone(), results("dinner"), cx);
             assert!(chat.search.as_ref().unwrap().messages.is_empty());
             chat.apply(id.clone(), results("lunch"), cx);
@@ -3730,17 +3842,17 @@ mod tests {
             chat.list_mutual_rooms(ann.into());
             assert!(matches!(
                 commands.try_recv(),
-                Ok(BackendCommand::ListMutualRooms(user)) if user == ann
+                Ok(BackendCommand::Account(AccountCommand::ListMutualRooms(user))) if user == ann
             ));
             assert!(chat.mutual_rooms(ann).is_none());
             // A room not in the list, such as one the user left, is not shown.
             let gone = ConversationId("!gone:example.org".into());
             chat.apply(
                 id.clone(),
-                BackendEvent::MutualRooms {
+                BackendEvent::Account(AccountEvent::MutualRooms {
                     user: ann.into(),
                     rooms: Some(vec![direct.clone(), garden.clone(), gone]),
-                },
+                }),
                 cx,
             );
             let shown: Vec<ConversationId> = chat
@@ -3753,10 +3865,10 @@ mod tests {
             // Where the server can't tell, nothing shows.
             chat.apply(
                 id,
-                BackendEvent::MutualRooms {
+                BackendEvent::Account(AccountEvent::MutualRooms {
                     user: ann.into(),
                     rooms: None,
-                },
+                }),
                 cx,
             );
             assert!(chat.mutual_rooms(ann).is_none());
@@ -3780,19 +3892,20 @@ mod tests {
             chat.open_conversation(room.clone(), cx);
             let path = dir.path().join("report.pdf.part");
             chat.save_media("1".into(), path.clone());
-            let progress =
-                |conversation: &ConversationId, received| BackendEvent::DownloadProgress {
+            let progress = |conversation: &ConversationId, received| {
+                BackendEvent::Media(MediaEvent::DownloadProgress {
                     conversation: conversation.clone(),
                     message_id: "1".into(),
                     received,
                     total: Some(1000),
-                };
+                })
+            };
             chat.apply(id.clone(), progress(&room, 250), cx);
             assert_eq!(chat.download("1"), Some((250, Some(1000))));
             // Another conversation's download is not this one's.
             chat.apply(id.clone(), progress(&other, 900), cx);
             assert_eq!(chat.download("1"), Some((250, Some(1000))));
-            chat.apply(id.clone(), BackendEvent::Saved(path), cx);
+            chat.apply(id.clone(), BackendEvent::Media(MediaEvent::Saved(path)), cx);
             assert_eq!(chat.download("1"), None);
         });
     }
@@ -3815,18 +3928,18 @@ mod tests {
             let url = "https://example.org/page";
             chat.apply(
                 id.clone(),
-                BackendEvent::TimelineReset {
+                BackendEvent::Timeline(TimelineEvent::TimelineReset {
                     conversation: room.clone(),
                     messages: vec![
                         Message::text("1", "@ann:example.org", format!("see {url}."), 1),
                         Message::text("2", "@ann:example.org", format!("again {url}"), 2),
                     ],
-                },
+                }),
                 cx,
             );
             let asked: Vec<(String, bool)> = std::iter::from_fn(|| commands.try_recv().ok())
                 .filter_map(|c| match c {
-                    BackendCommand::FetchLinkPreview { url, asked, .. } => Some((url, asked)),
+                    BackendCommand::Media(MediaCommand::FetchLinkPreview { url, asked, .. }) => Some((url, asked)),
                     _ => None,
                 })
                 .collect();
@@ -3834,11 +3947,11 @@ mod tests {
             assert!(matches!(chat.link_preview(url), Some(LinkPreview::Loading)));
             chat.apply(
                 id.clone(),
-                BackendEvent::LinkPreview {
+                BackendEvent::Media(MediaEvent::LinkPreview {
                     conversation: room.clone(),
                     url: url.into(),
                     result: LinkPreviewResult::AskFirst,
-                },
+                }),
                 cx,
             );
             assert!(matches!(
@@ -3848,7 +3961,7 @@ mod tests {
             chat.show_link_preview(url.into());
             assert!(matches!(
                 commands.try_recv(),
-                Ok(BackendCommand::FetchLinkPreview { url: u, asked: true, .. }) if u == url
+                Ok(BackendCommand::Media(MediaCommand::FetchLinkPreview { url: u, asked: true, .. })) if u == url
             ));
             assert!(matches!(chat.link_preview(url), Some(LinkPreview::Loading)));
         });
@@ -3857,7 +3970,7 @@ mod tests {
     fn room(id: &str, change: impl FnOnce(&mut Conversation)) -> BackendEvent {
         let mut conversation = Conversation::new(id, id, anemo_core::ConversationKind::Group);
         change(&mut conversation);
-        BackendEvent::ConversationUpserted(conversation)
+        BackendEvent::Room(RoomEvent::ConversationUpserted(conversation))
     }
 
     #[gpui::test]
@@ -3916,7 +4029,7 @@ mod tests {
             let sent: Vec<BackendCommand> = std::iter::from_fn(|| commands.try_recv().ok()).collect();
             assert!(sent.iter().any(|c| matches!(
                 c,
-                BackendCommand::SetMarkedUnread { conversation, unread: false } if *conversation == id
+                BackendCommand::Conversation(ConversationCommand::SetMarkedUnread { conversation, unread: false }) if *conversation == id
             )));
             let listed = chat.account(&account).unwrap().conversations.get(&id).unwrap();
             assert!(!listed.marked_unread);
@@ -3941,10 +4054,10 @@ mod tests {
             pinned.event_id = Some("$p".into());
             chat.apply(
                 account.clone(),
-                BackendEvent::Pinned {
+                BackendEvent::Room(RoomEvent::Pinned {
                     conversation: id.clone(),
                     messages: vec![pinned],
-                },
+                }),
                 cx,
             );
             assert_eq!(chat.open_pinned().len(), 1);
@@ -3953,7 +4066,7 @@ mod tests {
             chat.browse_directory(Some(" ".into()), "garden ".into(), cx);
             assert!(matches!(
                 commands.try_recv(),
-                Ok(BackendCommand::ListPublicRooms { server: None, query, more: false })
+                Ok(BackendCommand::Room(RoomCommand::ListPublicRooms { server: None, query, more: false }))
                     if query == "garden"
             ));
             let found = SpaceChild {
@@ -3965,13 +4078,13 @@ mod tests {
             };
             chat.apply(
                 account.clone(),
-                BackendEvent::PublicRooms {
+                BackendEvent::Room(RoomEvent::PublicRooms {
                     server: None,
                     query: "garden".into(),
                     rooms: vec![found.clone()],
                     more: true,
                     error: None,
-                },
+                }),
                 cx,
             );
             let directory = chat.directory.as_ref().unwrap();
@@ -3980,13 +4093,13 @@ mod tests {
             // An answer to another search is not this one's.
             chat.apply(
                 account.clone(),
-                BackendEvent::PublicRooms {
+                BackendEvent::Room(RoomEvent::PublicRooms {
                     server: None,
                     query: "other".into(),
                     rooms: Vec::new(),
                     more: false,
                     error: None,
-                },
+                }),
                 cx,
             );
             assert_eq!(chat.directory.as_ref().unwrap().rooms.len(), 1);
@@ -3995,15 +4108,15 @@ mod tests {
             assert!(commands.try_recv().is_err(), "one letter is too little");
             chat.search_users("ali".into());
             assert!(
-                matches!(commands.try_recv(), Ok(BackendCommand::SearchUsers(q)) if q == "ali")
+                matches!(commands.try_recv(), Ok(BackendCommand::Account(AccountCommand::SearchUsers(q))) if q == "ali")
             );
             chat.apply(
                 account.clone(),
-                BackendEvent::UserMatches {
+                BackendEvent::Account(AccountEvent::UserMatches {
                     query: "ali".into(),
                     users: vec![Member::new("@alice:x", "Alice")],
                     error: None,
-                },
+                }),
                 cx,
             );
             assert_eq!(chat.user_matches("ali").len(), 1);

@@ -2,8 +2,8 @@
 //! show one at a time, and the rooms a space lists, joined or not.
 use std::sync::Arc;
 
-use anemo_core::rt::JoinHandle;
-use anemo_core::{BackendEvent, ConversationId, EventSink, Space, SpaceChild};
+use anemo_core::{ConversationId, EventSink, Space, SpaceChild};
+use anemo_core::{RoomEvent, rt::JoinHandle};
 use futures_util::StreamExt as _;
 use matrix_sdk::RoomState;
 use matrix_sdk::ruma::room::RoomType;
@@ -99,7 +99,7 @@ impl Listing {
                             .map(|room| (room.room_id.clone(), room.via.clone())),
                     );
                 }
-                if !events.send(BackendEvent::SpaceRooms {
+                if !events.send(RoomEvent::SpaceRooms {
                     space: id.clone(),
                     rooms: rooms.iter().map(child).collect(),
                     more,

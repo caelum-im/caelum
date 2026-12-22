@@ -11,6 +11,7 @@ mod account;
 mod avatar;
 mod blocking;
 mod bosh;
+mod commands;
 mod connection;
 mod connector;
 mod directory;
@@ -40,7 +41,7 @@ use std::time::Duration;
 
 use web_time::Instant;
 
-use anemo_core::media::PREVIEW_LIMIT;
+use anemo_core::{AccountEvent, MediaEvent, RoomEvent, TimelineEvent, media::PREVIEW_LIMIT};
 use anemo_core::{
     Attachment, BackendCommand, BackendContext, BackendEvent, ContactStatus, Conversation,
     ConversationId, ConversationKind, LocalFile, Message, MessageKind, MessageState, NotifyLevel,
@@ -428,7 +429,7 @@ impl Session {
                         }
                         BackendCommand::Shutdown => break,
                         other => {
-                            if let Err(e) = self.handle_command(other).await {
+                            if let Err(e) = self.handle(other).await {
                                 self.ctx.events.error(format!("{e:#}"));
                             }
                         }
@@ -576,7 +577,7 @@ impl Session {
             user_id: self.own.to_string(),
         });
         // Anemo changes the password and closes the account itself.
-        self.ctx.events.send(BackendEvent::AccountPage(None));
+        self.ctx.events.send(AccountEvent::AccountPage(None));
         Ok(())
     }
 
@@ -814,7 +815,7 @@ impl Session {
             }
         }
         if !messages.is_empty() {
-            self.ctx.events.send(BackendEvent::MessagesUpserted {
+            self.ctx.events.send(TimelineEvent::MessagesUpserted {
                 conversation: ConversationId(conversation.to_string()),
                 messages,
             });
@@ -1063,14 +1064,14 @@ impl Session {
                 }
                 let conversation = ConversationId(peer.to_string());
                 if let Some(id) = signals.received {
-                    self.ctx.events.send(BackendEvent::Receipt {
+                    self.ctx.events.send(TimelineEvent::Receipt {
                         conversation: conversation.clone(),
                         message_id: id,
                         state: MessageState::Delivered,
                     });
                 }
                 if let Some(id) = signals.displayed {
-                    self.ctx.events.send(BackendEvent::Receipt {
+                    self.ctx.events.send(TimelineEvent::Receipt {
                         conversation,
                         message_id: id,
                         state: MessageState::Read,
@@ -1120,7 +1121,7 @@ impl Session {
             .get(conversation)
             .map(|list| list.iter().map(|(name, _)| name.clone()).collect())
             .unwrap_or_default();
-        self.ctx.events.send(BackendEvent::Typing {
+        self.ctx.events.send(TimelineEvent::Typing {
             conversation: ConversationId(conversation.to_string()),
             users,
         });
@@ -1221,7 +1222,7 @@ impl Session {
             entry.contact_request = request;
             self.ctx
                 .events
-                .send(BackendEvent::ConversationUpserted(entry.clone()));
+                .send(RoomEvent::ConversationUpserted(entry.clone()));
         }
     }
 
@@ -1235,7 +1236,7 @@ impl Session {
                 self.timelines
                     .set_state(&conversation, &id, MessageState::Failed, &own_sender)
             {
-                self.ctx.events.send(BackendEvent::MessagesUpserted {
+                self.ctx.events.send(TimelineEvent::MessagesUpserted {
                     conversation: ConversationId(conversation.to_string()),
                     messages: vec![failed],
                 });
@@ -1282,7 +1283,7 @@ impl Session {
         conversation.last_activity_ms = Some(message.timestamp_ms);
         self.ctx
             .events
-            .send(BackendEvent::ConversationUpserted(conversation));
+            .send(RoomEvent::ConversationUpserted(conversation));
     }
 
     async fn on_iq(&mut self, iq: Iq) -> Result<()> {
@@ -1384,7 +1385,7 @@ impl Session {
                         history.in_flight = false;
                         self.ctx
                             .events
-                            .send(BackendEvent::HistoryExhausted(ConversationId(
+                            .send(TimelineEvent::HistoryExhausted(ConversationId(
                                 query.conversation.to_string(),
                             )));
                     }
@@ -1610,7 +1611,7 @@ impl Session {
             .timelines
             .set_state(conversation, id, state, &own_sender)
         {
-            self.ctx.events.send(BackendEvent::MessagesUpserted {
+            self.ctx.events.send(TimelineEvent::MessagesUpserted {
                 conversation: ConversationId(conversation.to_string()),
                 messages: vec![message],
             });
@@ -1735,7 +1736,7 @@ impl Session {
             let trusted = self.rooms.contains_key(&jid)
                 || self.roster.contains_key(&jid) && self.subscriptions.contains_key(&jid);
             if !trusted {
-                self.ctx.events.send(BackendEvent::Media {
+                self.ctx.events.send(MediaEvent::Media {
                     conversation,
                     message_id,
                     thumbnail,
@@ -1761,7 +1762,7 @@ impl Session {
                 }
             };
             // XMPP files have no thumbnails: a preview is the whole file.
-            events.send(BackendEvent::Media {
+            events.send(MediaEvent::Media {
                 conversation,
                 message_id,
                 thumbnail,
@@ -1798,8 +1799,8 @@ impl Session {
                 anyhow::Ok(())
             };
             match saved.await {
-                Ok(()) => events.send(BackendEvent::Saved(path)),
-                Err(e) => events.send(BackendEvent::SaveFailed {
+                Ok(()) => events.send(MediaEvent::Saved(path)),
+                Err(e) => events.send(MediaEvent::SaveFailed {
                     path,
                     error: format!("Could not save the file: {e:#}"),
                 }),
@@ -1897,7 +1898,7 @@ impl Session {
                 self.asking.remove(&item.jid);
                 self.ctx
                     .events
-                    .send(BackendEvent::ConversationRemoved(ConversationId(
+                    .send(RoomEvent::ConversationRemoved(ConversationId(
                         item.jid.to_string(),
                     )));
                 continue;
@@ -1923,7 +1924,7 @@ impl Session {
             if !full {
                 self.ctx
                     .events
-                    .send(BackendEvent::ConversationUpserted(entry.clone()));
+                    .send(RoomEvent::ConversationUpserted(entry.clone()));
             }
             self.send_details(&item.jid);
         }
@@ -1935,7 +1936,7 @@ impl Session {
     fn publish_conversations(&self) {
         let mut list: Vec<Conversation> = self.roster.values().cloned().collect();
         list.extend(self.room_conversations());
-        self.ctx.events.send(BackendEvent::ConversationsReset(list));
+        self.ctx.events.send(RoomEvent::ConversationsReset(list));
     }
 
     async fn on_presence(&mut self, presence: Presence) -> Result<()> {
@@ -2012,7 +2013,7 @@ impl Session {
             self.roster.insert(jid.clone(), conversation.clone());
             self.ctx
                 .events
-                .send(BackendEvent::ConversationUpserted(conversation));
+                .send(RoomEvent::ConversationUpserted(conversation));
         }
         if new {
             self.notify_contact_request(&jid);
@@ -2069,7 +2070,7 @@ impl Session {
         self.update_contact(&jid);
         self.ctx
             .events
-            .send(BackendEvent::ConversationReady(ConversationId(
+            .send(RoomEvent::ConversationReady(ConversationId(
                 jid.to_string(),
             )));
         Ok(())
@@ -2093,374 +2094,6 @@ impl Session {
         Ok(())
     }
 
-    async fn handle_command(&mut self, command: BackendCommand) -> Result<()> {
-        match command {
-            // An invitation has nothing to show until it is accepted.
-            BackendCommand::OpenConversation(id) if self.is_invitation(&BareJid::new(&id.0)?) => {
-                self.ctx.events.send(BackendEvent::TimelineReset {
-                    conversation: id.clone(),
-                    messages: Vec::new(),
-                });
-                self.ctx.events.send(BackendEvent::HistoryExhausted(id));
-            }
-            BackendCommand::LoadOlder(id)
-            | BackendCommand::MarkRead(id)
-            | BackendCommand::MarkNotificationRead {
-                conversation: id, ..
-            } if self.is_invitation(&BareJid::new(&id.0)?) => {}
-            BackendCommand::OpenConversation(id) => {
-                let jid = BareJid::new(&id.0)?;
-                self.open.insert(jid.clone());
-                if let Some(room) = self.rooms.get_mut(&jid) {
-                    room.unread = 0;
-                    room.mentions = 0;
-                }
-                if let Some(c) = self.roster.get_mut(&jid) {
-                    c.unread = 0;
-                }
-                let history = self.history.entry(jid.clone()).or_default();
-                if history.oldest.is_none() && !history.complete && !history.in_flight {
-                    self.query_archive(jid.clone()).await?;
-                }
-                self.conversation_opened(&jid).await?;
-                self.send_details(&jid);
-            }
-            BackendCommand::CloseConversation(id) => {
-                if let Ok(jid) = BareJid::new(&id.0) {
-                    self.open.remove(&jid);
-                }
-            }
-            BackendCommand::LoadOlder(id) => {
-                let jid = BareJid::new(&id.0)?;
-                let history = self.history.entry(jid.clone()).or_default();
-                if history.complete {
-                    self.ctx.events.send(BackendEvent::HistoryExhausted(id));
-                } else if !history.in_flight {
-                    self.query_archive(jid).await?;
-                }
-            }
-            // Rooms see mentions by the nickname in the text.
-            BackendCommand::SendText {
-                conversation,
-                body,
-                reply_to,
-                mentions: _,
-                thread: _,
-            } => {
-                self.send_text(BareJid::new(&conversation.0)?, body, reply_to)
-                    .await?;
-            }
-            BackendCommand::ToggleReaction {
-                conversation,
-                message_id,
-                key,
-            } => {
-                self.toggle_reaction(BareJid::new(&conversation.0)?, message_id, key)
-                    .await?
-            }
-            BackendCommand::SendFile {
-                conversation, path, ..
-            } => {
-                self.send_file(BareJid::new(&conversation.0)?, path, None)
-                    .await?
-            }
-            // XMPP has no voice messages of its own: Conversations and the
-            // like send a recording as an audio file, and show it with a
-            // player.
-            BackendCommand::SendVoice {
-                conversation,
-                path,
-                duration_ms,
-                waveform,
-                ..
-            } => {
-                self.send_file(
-                    BareJid::new(&conversation.0)?,
-                    path,
-                    Some((duration_ms, waveform)),
-                )
-                .await?
-            }
-            BackendCommand::FetchMedia {
-                conversation,
-                message_id,
-                thumbnail,
-            } => self.fetch_media(conversation, message_id, thumbnail)?,
-            BackendCommand::SaveMedia {
-                conversation,
-                message_id,
-                path,
-            } => self.save_media(conversation, message_id, path),
-            BackendCommand::EditMessage {
-                conversation,
-                message_id,
-                body,
-            } => {
-                self.edit_message(BareJid::new(&conversation.0)?, message_id, body)
-                    .await?
-            }
-            BackendCommand::DeleteMessage {
-                conversation,
-                message_id,
-            } => {
-                self.delete_message(BareJid::new(&conversation.0)?, message_id)
-                    .await?
-            }
-            BackendCommand::Forward {
-                conversation,
-                message_id,
-                to,
-            } => {
-                self.forward(conversation, message_id, BareJid::new(&to.0)?)
-                    .await?
-            }
-            BackendCommand::SetTyping {
-                conversation,
-                typing,
-            } => {
-                self.set_own_typing(BareJid::new(&conversation.0)?, typing)
-                    .await?
-            }
-            BackendCommand::MarkRead(id) => {
-                let jid = BareJid::new(&id.0)?;
-                if !self.answers.roster_ready && self.unmarked.contains_key(&jid) {
-                    self.answer_notification(jid, None).await?;
-                } else {
-                    self.mark_read(jid).await?;
-                }
-            }
-            BackendCommand::MarkNotificationRead { conversation, .. } => {
-                self.answer_notification(BareJid::new(&conversation.0)?, None)
-                    .await?;
-            }
-            // XMPP has no threads: the reply goes to the conversation.
-            BackendCommand::ReplyToNotification {
-                conversation,
-                thread: _,
-                body,
-            } => {
-                let jid = BareJid::new(&conversation.0)?;
-                self.answer_notification(jid, Some(body)).await?;
-            }
-            BackendCommand::AddContact(address) => self.add_contact(&address).await?,
-            BackendCommand::CreateRoom {
-                name,
-                private,
-                invite,
-            } => self.create_room(&name, private, &invite).await?,
-            BackendCommand::Invite {
-                conversation,
-                address,
-            } => {
-                let room = BareJid::new(&conversation.0)?;
-                self.invite_to_room(&room, &address).await?
-            }
-            BackendCommand::Rename { conversation, name } => {
-                self.rename(&BareJid::new(&conversation.0)?, &name).await?
-            }
-            BackendCommand::SetNickname {
-                conversation,
-                nickname,
-            } => {
-                self.set_nickname(BareJid::new(&conversation.0)?, nickname)
-                    .await?
-            }
-            BackendCommand::SetTopic {
-                conversation,
-                topic,
-            } => {
-                self.set_subject(&BareJid::new(&conversation.0)?, &topic)
-                    .await?
-            }
-            BackendCommand::RemoveContact(conversation) => {
-                self.remove_contact(&BareJid::new(&conversation.0)?).await?
-            }
-            BackendCommand::FindMembers {
-                conversation,
-                query,
-            } => {
-                self.find_members(conversation, query);
-            }
-            BackendCommand::ListMembers(conversation) => {
-                self.list_members(conversation.clone());
-                self.fetch_banned(&BareJid::new(&conversation.0)?).await?;
-            }
-            BackendCommand::AnswerContactRequest {
-                conversation,
-                accept,
-            } => {
-                self.answer_contact_request(BareJid::new(&conversation.0)?, accept)
-                    .await?
-            }
-            BackendCommand::Join(target) => {
-                let room = BareJid::new(target.trim())
-                    .map_err(|_| anyhow!("not a room address: {target}"))?;
-                if room.node().is_none() {
-                    anyhow::bail!("not a room address: {target}");
-                }
-                self.join_room(room, None, true).await?;
-            }
-            BackendCommand::LeaveConversation(id) => {
-                let room = BareJid::new(&id.0)?;
-                if self.is_invitation(&room) {
-                    return self.answer_invitation(room, false).await;
-                }
-                self.require_room(&room)?;
-                self.leave_room(room).await?;
-            }
-            BackendCommand::SetNotify {
-                conversation,
-                level,
-            } => self.set_notify(&conversation, level)?,
-            BackendCommand::SetEncryption {
-                conversation,
-                enabled,
-            } => {
-                self.set_encryption(BareJid::new(&conversation.0)?, enabled)
-                    .await?
-            }
-            BackendCommand::SetKeyTrust {
-                conversation,
-                owner,
-                device,
-                trust,
-            } => self.set_key_trust(BareJid::new(&conversation.0)?, &owner, &device, trust)?,
-            // Matrix verification and recovery; OMEMO trust is per device.
-            BackendCommand::Recover(_)
-            | BackendCommand::EnableRecovery
-            | BackendCommand::ResetRecovery { .. }
-            | BackendCommand::StartVerification
-            | BackendCommand::VerifyWithEmojis
-            | BackendCommand::GrantLogin(_)
-            | BackendCommand::ScannedQr(_)
-            | BackendCommand::AcceptVerification
-            | BackendCommand::ConfirmVerification(_)
-            | BackendCommand::CancelVerification
-            | BackendCommand::VerifyUser(_)
-            | BackendCommand::WithdrawVerification(_)
-            | BackendCommand::AcceptIdentity(_) => {}
-            // No threads here (see `Features`).
-            BackendCommand::CloseThreadList(_)
-            | BackendCommand::ListThreads { .. }
-            | BackendCommand::OpenThread { .. }
-            | BackendCommand::CloseThread(_)
-            | BackendCommand::LoadOlderInThread(_) => {}
-            BackendCommand::AnswerInvite {
-                conversation,
-                accept,
-            } => {
-                self.answer_invitation(BareJid::new(&conversation.0)?, accept)
-                    .await?
-            }
-            BackendCommand::SetPush(endpoint) => self.set_push(endpoint).await,
-            BackendCommand::FetchAvatar(key) => self.fetch_avatar(key).await?,
-            BackendCommand::Search {
-                conversation,
-                query,
-            } => self.search(BareJid::new(&conversation.0)?, query).await?,
-            BackendCommand::FetchLinkPreview {
-                conversation,
-                url,
-                asked,
-            } => {
-                // This device loads the page, which tells the site the
-                // user's address: only when the user asks.
-                if !asked {
-                    self.ctx.events.send(BackendEvent::LinkPreview {
-                        conversation,
-                        url,
-                        result: anemo_core::LinkPreviewResult::AskFirst,
-                    });
-                    return Ok(());
-                }
-                let http = self.http.clone();
-                let events = self.ctx.events.clone();
-                anemo_core::rt::spawn(async move {
-                    let result = preview::fetch(&http, &url).await;
-                    events.send(BackendEvent::LinkPreview {
-                        conversation,
-                        url,
-                        result,
-                    });
-                });
-            }
-            BackendCommand::SetIgnored { user, ignored } => {
-                self.set_blocked(&user, ignored).await?
-            }
-            BackendCommand::Report { target, reason } => self.report(target, &reason).await?,
-            BackendCommand::ChangePassword { current, new } => {
-                self.change_password(&current, &new).await?
-            }
-            BackendCommand::DeleteAccount { password } => self.delete_account(&password).await?,
-            BackendCommand::SetOwnAvatar(path) => self.set_own_avatar(path).await?,
-            BackendCommand::SetRoomAvatar { conversation, path } => {
-                self.publish_room_avatar(&conversation, path).await?
-            }
-            // Matrix polls and spaces.
-            BackendCommand::VotePoll { .. }
-            | BackendCommand::EndPoll { .. }
-            | BackendCommand::ListSpaceRooms { .. } => {}
-            // Matrix account and room management, which the UI offers only
-            // for Matrix accounts.
-            BackendCommand::SetPresence(own) => self.set_presence(own).await?,
-            BackendCommand::SetDisplayName(_)
-            | BackendCommand::ListDevices
-            | BackendCommand::RenameDevice { .. }
-            | BackendCommand::SignOutDevices { .. }
-            | BackendCommand::SetPrivateReceipts(_)
-            | BackendCommand::SetMarkedUnread { .. }
-            | BackendCommand::SetTag { .. }
-            | BackendCommand::SetPinned { .. }
-            | BackendCommand::SearchUsers(_)
-            | BackendCommand::ListMutualRooms(_)
-            | BackendCommand::ListImagePacks(_)
-            | BackendCommand::FetchImage(_)
-            | BackendCommand::SendSticker { .. }
-            | BackendCommand::SetJoinRule { .. }
-            | BackendCommand::SetHistoryVisibility { .. }
-            | BackendCommand::SetPublished { .. }
-            | BackendCommand::AddAlias { .. }
-            | BackendCommand::RemoveAlias { .. }
-            | BackendCommand::SetMainAlias { .. }
-            | BackendCommand::UpgradeRoom(_)
-            | BackendCommand::OpenSuccessor(_) => {}
-            BackendCommand::ListPublicRooms {
-                server,
-                query,
-                more,
-            } => self.list_public_rooms(server, query, more).await?,
-            BackendCommand::Kick {
-                conversation,
-                user,
-                reason,
-            } => self.kick(conversation, user, reason).await?,
-            BackendCommand::Ban {
-                conversation,
-                user,
-                reason,
-            } => self.ban(conversation, user, reason).await?,
-            BackendCommand::Unban { conversation, user } => self.unban(conversation, user).await?,
-            BackendCommand::SetPowerLevel {
-                conversation,
-                user,
-                level,
-            } => self.set_rank(conversation, user, level).await?,
-            BackendCommand::SetInForeground(foreground) => {
-                self.in_background = !foreground;
-                // The tokio-xmpp stream tells the server again on every new
-                // stream, where the server supports it.
-                self.client.set_inactive(!foreground);
-            }
-            BackendCommand::Pushed(_) => {
-                self.push.woken = true;
-                // Run for a push: what is not urgent may wait.
-                self.client.set_inactive(true);
-            }
-            BackendCommand::Logout | BackendCommand::Shutdown => unreachable!(),
-        }
-        Ok(())
-    }
-
     /// Marks the conversation read, here and, through a displayed marker,
     /// for the contact's clients.
     async fn mark_read(&mut self, jid: BareJid) -> Result<()> {
@@ -2473,7 +2106,7 @@ impl Session {
             c.unread = 0;
             self.ctx
                 .events
-                .send(BackendEvent::ConversationUpserted(c.clone()));
+                .send(RoomEvent::ConversationUpserted(c.clone()));
         }
         if let Some(id) = self.unmarked.get(&jid).cloned()
             && self.shares_presence(&jid)
@@ -2598,7 +2231,7 @@ impl Session {
             Ok(Err(_)) | Err(_) => MessageState::Failed,
         };
         if let Some(echo) = self.timelines.set_state(&to, &id, state, &own_sender) {
-            self.ctx.events.send(BackendEvent::MessagesUpserted {
+            self.ctx.events.send(TimelineEvent::MessagesUpserted {
                 conversation: ConversationId(to.to_string()),
                 messages: vec![echo],
             });
@@ -2713,7 +2346,7 @@ impl Session {
         if history.complete {
             self.ctx
                 .events
-                .send(BackendEvent::HistoryExhausted(ConversationId(
+                .send(TimelineEvent::HistoryExhausted(ConversationId(
                     query.conversation.to_string(),
                 )));
         }
@@ -2951,6 +2584,8 @@ mod tests {
 
     use anemo_core::{AccountId, LoginRequest, Protocol, StartMode, Storage, account_channels};
 
+    use anemo_core::ConversationCommand;
+
     use super::*;
 
     /// tokio-xmpp retries failed connections forever; a first sign-in must
@@ -3043,8 +2678,8 @@ mod tests {
                 .unwrap()
                 .1
             {
-                BackendEvent::Saved(_) => break,
-                BackendEvent::SaveFailed { error, .. } => panic!("{error}"),
+                BackendEvent::Media(MediaEvent::Saved(_)) => break,
+                BackendEvent::Media(MediaEvent::SaveFailed { error, .. }) => panic!("{error}"),
                 _ => {}
             }
         }
@@ -3066,7 +2701,7 @@ mod tests {
         );
         let mut unread = None;
         while let Ok((_, event)) = rx.try_recv() {
-            if let BackendEvent::ConversationUpserted(c) = event {
+            if let BackendEvent::Room(RoomEvent::ConversationUpserted(c)) = event {
                 assert!(c.last_message.is_some());
                 unread = Some(c.unread);
             }
@@ -3083,18 +2718,19 @@ mod tests {
         s.load_rooms();
         s.load_avatars();
         let peer = BareJid::new("bo@example.org").unwrap();
-        let cmd = BackendCommand::ReplyToNotification {
+        let cmd = BackendCommand::Conversation(ConversationCommand::ReplyToNotification {
             conversation: ConversationId(peer.to_string()),
             thread: None,
             body: "Hi".into(),
-        };
-        tokio::time::timeout(Duration::from_secs(1), s.handle_command(cmd))
+        });
+        tokio::time::timeout(Duration::from_secs(1), s.handle(cmd))
             .await
             .unwrap()
             .unwrap();
         let mut states = vec![];
         while let Ok((_, event)) = rx.try_recv() {
-            if let BackendEvent::MessagesUpserted { messages, .. } = event {
+            if let BackendEvent::Timeline(TimelineEvent::MessagesUpserted { messages, .. }) = event
+            {
                 for m in messages {
                     if m.body == "Hi" {
                         states.push(m.encrypted);
@@ -3123,8 +2759,10 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("OMEMO"));
         assert!(
-            !std::iter::from_fn(|| rx.try_recv().ok())
-                .any(|(_, event)| matches!(event, BackendEvent::MessagesUpserted { .. }))
+            !std::iter::from_fn(|| rx.try_recv().ok()).any(|(_, event)| matches!(
+                event,
+                BackendEvent::Timeline(TimelineEvent::MessagesUpserted { .. })
+            ))
         );
     }
 

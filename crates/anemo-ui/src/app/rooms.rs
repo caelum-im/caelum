@@ -266,7 +266,7 @@ impl AnemoApp {
             return;
         }
         self.chat.update(cx, |chat, _| {
-            chat.send_open(|conversation| anemo_core::BackendCommand::SetTag {
+            chat.send_open(|conversation| anemo_core::ConversationCommand::SetTag {
                 conversation,
                 tag: ConversationTag::User(name),
                 on: true,
@@ -284,7 +284,7 @@ impl AnemoApp {
             return;
         }
         self.chat.update(cx, |chat, _| {
-            chat.send_open(|conversation| anemo_core::BackendCommand::AddAlias {
+            chat.send_open(|conversation| anemo_core::RoomCommand::AddAlias {
                 conversation,
                 alias,
             })
@@ -317,7 +317,7 @@ impl AnemoApp {
         };
         let reason = self.rooms.report_reason.read(cx).value().trim().to_owned();
         self.chat.update(cx, |chat, _| {
-            chat.send_active(anemo_core::BackendCommand::Report { target, reason })
+            chat.send_active(anemo_core::AccountCommand::Report { target, reason })
         });
         self.rooms
             .report_reason
@@ -335,10 +335,10 @@ impl AnemoApp {
     }
 
     /// Sends a command about the open conversation.
-    fn command(
+    fn command<C: Into<anemo_core::BackendCommand>>(
         &self,
         cx: &mut Context<Self>,
-        command: impl FnOnce(anemo_core::ConversationId) -> anemo_core::BackendCommand,
+        command: impl FnOnce(anemo_core::ConversationId) -> C,
     ) {
         self.chat.update(cx, |chat, _| chat.send_open(command));
     }
@@ -382,7 +382,7 @@ impl AnemoApp {
             .child(
                 toggle("info-favourite", Icon::Star, "Favourite", favourite).on_click(cx.listener(
                     move |this, _, _, cx| {
-                        this.command(cx, |conversation| anemo_core::BackendCommand::SetTag {
+                        this.command(cx, |conversation| anemo_core::ConversationCommand::SetTag {
                             conversation,
                             tag: ConversationTag::Favourite,
                             on: !favourite,
@@ -393,7 +393,7 @@ impl AnemoApp {
             .child(
                 toggle("info-low", Icon::ChevronsDown, "Low priority", low).on_click(cx.listener(
                     move |this, _, _, cx| {
-                        this.command(cx, |conversation| anemo_core::BackendCommand::SetTag {
+                        this.command(cx, |conversation| anemo_core::ConversationCommand::SetTag {
                             conversation,
                             tag: ConversationTag::LowPriority,
                             on: !low,
@@ -405,7 +405,7 @@ impl AnemoApp {
                 toggle("info-unread", Icon::CircleDot, "Marked unread", marked).on_click(
                     cx.listener(move |this, _, _, cx| {
                         this.command(cx, |conversation| {
-                            anemo_core::BackendCommand::SetMarkedUnread {
+                            anemo_core::ConversationCommand::SetMarkedUnread {
                                 conversation,
                                 unread: !marked,
                             }
@@ -440,7 +440,7 @@ impl AnemoApp {
                 .accessibility_label(format!("Take it out of {tag}"))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let tag = ConversationTag::User(name.clone());
-                    this.command(cx, |conversation| anemo_core::BackendCommand::SetTag {
+                    this.command(cx, |conversation| anemo_core::ConversationCommand::SetTag {
                         conversation,
                         tag,
                         on: false,
@@ -461,7 +461,7 @@ impl AnemoApp {
                 .accessibility_label(format!("Put it in {tag}"))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let tag = ConversationTag::User(name.clone());
-                    this.command(cx, |conversation| anemo_core::BackendCommand::SetTag {
+                    this.command(cx, |conversation| anemo_core::ConversationCommand::SetTag {
                         conversation,
                         tag,
                         on: true,
@@ -562,7 +562,7 @@ impl AnemoApp {
                             cx.listener(move |this, _, _, cx| {
                                 let event_id = event_id.clone();
                                 this.command(cx, |conversation| {
-                                    anemo_core::BackendCommand::SetPinned {
+                                    anemo_core::RoomCommand::SetPinned {
                                         conversation,
                                         event_id,
                                         pinned: false,
@@ -649,7 +649,7 @@ impl AnemoApp {
             };
             let _ = this.update(cx, |this, cx| {
                 this.chat.update(cx, |chat, _| {
-                    chat.send_active(anemo_core::BackendCommand::SetRoomAvatar {
+                    chat.send_active(anemo_core::RoomCommand::SetRoomAvatar {
                         conversation: target,
                         path: Some(path),
                     })
@@ -674,11 +674,7 @@ impl AnemoApp {
         cx: &Context<Self>,
     ) -> gpui::Div {
         let own = member.id == own_id;
-        let xmpp = self
-            .chat
-            .read(cx)
-            .active()
-            .is_some_and(|a| a.protocol == anemo_core::Protocol::Xmpp);
+        let can = self.chat.read(cx).capabilities();
         let user = member.id.clone();
         let name = member.name.clone();
         // The labels under the member's name, not the chips' edges.
@@ -752,17 +748,21 @@ impl AnemoApp {
                                     let user = user.clone();
                                     this.command(cx, |conversation| {
                                         if ban {
-                                            anemo_core::BackendCommand::Ban {
-                                                conversation,
-                                                user,
-                                                reason,
-                                            }
+                                            anemo_core::BackendCommand::Room(
+                                                anemo_core::RoomCommand::Ban {
+                                                    conversation,
+                                                    user,
+                                                    reason,
+                                                },
+                                            )
                                         } else {
-                                            anemo_core::BackendCommand::Kick {
-                                                conversation,
-                                                user,
-                                                reason,
-                                            }
+                                            anemo_core::BackendCommand::Room(
+                                                anemo_core::RoomCommand::Kick {
+                                                    conversation,
+                                                    user,
+                                                    reason,
+                                                },
+                                            )
                                         }
                                     });
                                     this.rooms.confirm = None;
@@ -796,7 +796,7 @@ impl AnemoApp {
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let address = user.clone();
-                        this.command(cx, |conversation| anemo_core::BackendCommand::Invite {
+                        this.command(cx, |conversation| anemo_core::RoomCommand::Invite {
                             conversation,
                             address,
                         });
@@ -816,7 +816,7 @@ impl AnemoApp {
                     .text_color(palette.destructive)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let user = user.clone();
-                        this.command(cx, |conversation| anemo_core::BackendCommand::Kick {
+                        this.command(cx, |conversation| anemo_core::RoomCommand::Kick {
                             conversation,
                             user,
                             reason: None,
@@ -848,7 +848,7 @@ impl AnemoApp {
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let user = user.clone();
-                        this.command(cx, |conversation| anemo_core::BackendCommand::Unban {
+                        this.command(cx, |conversation| anemo_core::RoomCommand::Unban {
                             conversation,
                             user,
                         });
@@ -866,7 +866,11 @@ impl AnemoApp {
                 actions = actions.child(
                     action_chip(
                         format!("member-message-{id}"),
-                        if xmpp { "Private message" } else { "Message" },
+                        if can.messages_through_room {
+                            "Private message"
+                        } else {
+                            "Message"
+                        },
                         Some(icon(Icon::MessageCircle, 14., palette.foreground)),
                         palette,
                     )
@@ -884,7 +888,7 @@ impl AnemoApp {
             actions = actions.child(
                 action_chip(
                     format!("member-ignore-{id}"),
-                    ignore_label(xmpp, ignored),
+                    ignore_label(can.blocks_on_server, ignored),
                     Some(icon(
                         if ignored { Icon::Eye } else { Icon::EyeOff },
                         14.,
@@ -895,7 +899,7 @@ impl AnemoApp {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let user = id.clone();
                     this.chat.update(cx, |chat, _| {
-                        chat.send_active(anemo_core::BackendCommand::SetIgnored {
+                        chat.send_active(anemo_core::AccountCommand::SetIgnored {
                             user,
                             ignored: !ignored,
                         })
@@ -927,7 +931,7 @@ impl AnemoApp {
                     // Only an XMPP room's owners make admins.
                     if member.power == level
                         || level > settings.own_power
-                        || (xmpp && level == settings.own_power)
+                        || (!can.gives_own_rank && level == settings.own_power)
                     {
                         continue;
                     }
@@ -942,7 +946,7 @@ impl AnemoApp {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let user = user.clone();
                             this.command(cx, |conversation| {
-                                anemo_core::BackendCommand::SetPowerLevel {
+                                anemo_core::RoomCommand::SetPowerLevel {
                                     conversation,
                                     user,
                                     level,
@@ -1061,7 +1065,7 @@ impl AnemoApp {
                                     move |this, _, _, cx| {
                                         let alias = make_main.clone();
                                         this.command(cx, |conversation| {
-                                            anemo_core::BackendCommand::SetMainAlias {
+                                            anemo_core::RoomCommand::SetMainAlias {
                                                 conversation,
                                                 alias,
                                             }
@@ -1081,7 +1085,7 @@ impl AnemoApp {
                                 cx.listener(move |this, _, _, cx| {
                                     let alias = remove.clone();
                                     this.command(cx, |conversation| {
-                                        anemo_core::BackendCommand::RemoveAlias {
+                                        anemo_core::RoomCommand::RemoveAlias {
                                             conversation,
                                             alias,
                                         }
@@ -1131,7 +1135,7 @@ impl AnemoApp {
                                 palette,
                                 cx.listener(move |this, _, _, cx| {
                                     this.command(cx, |conversation| {
-                                        anemo_core::BackendCommand::SetPublished {
+                                        anemo_core::RoomCommand::SetPublished {
                                             conversation,
                                             published: !published,
                                         }
@@ -1164,7 +1168,7 @@ impl AnemoApp {
                         if matches!(rule, JoinRule::Restricted | JoinRule::Other) {
                             return;
                         }
-                        this.command(cx, |conversation| anemo_core::BackendCommand::SetJoinRule {
+                        this.command(cx, |conversation| anemo_core::RoomCommand::SetJoinRule {
                             conversation,
                             rule,
                         })
@@ -1200,7 +1204,7 @@ impl AnemoApp {
                 cx,
                 |this, visibility, cx| {
                     this.command(cx, |conversation| {
-                        anemo_core::BackendCommand::SetHistoryVisibility {
+                        anemo_core::RoomCommand::SetHistoryVisibility {
                             conversation,
                             visibility,
                         }
@@ -1282,7 +1286,7 @@ impl AnemoApp {
                     |this, cx| {
                         this.rooms.confirm = None;
                         this.command(cx, |conversation| {
-                            anemo_core::BackendCommand::SetEncryption {
+                            anemo_core::EncryptionCommand::SetEncryption {
                                 conversation,
                                 enabled: true,
                             }
@@ -1341,7 +1345,7 @@ impl AnemoApp {
                     cx,
                     |this, cx| {
                         this.rooms.confirm = None;
-                        this.command(cx, anemo_core::BackendCommand::UpgradeRoom)
+                        this.command(cx, anemo_core::RoomCommand::UpgradeRoom)
                     },
                 ));
             }
@@ -1410,7 +1414,7 @@ impl AnemoApp {
                             ButtonKind::Primary,
                             palette,
                             cx.listener(|this, _, _, cx| {
-                                this.command(cx, anemo_core::BackendCommand::OpenSuccessor)
+                                this.command(cx, anemo_core::RoomCommand::OpenSuccessor)
                             }),
                         )
                         .into_any_element(),
@@ -1487,11 +1491,7 @@ impl AnemoApp {
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
         let (target, what) = self.rooms.report.as_ref()?;
-        let xmpp = self
-            .chat
-            .read(cx)
-            .active()
-            .is_some_and(|a| a.protocol == anemo_core::Protocol::Xmpp);
+        let blocks = self.chat.read(cx).capabilities().blocks_on_server;
         let title = match target {
             ReportTarget::Message { .. } => "Report message".to_owned(),
             ReportTarget::Room(_) => format!("Report {what}"),
@@ -1499,11 +1499,11 @@ impl AnemoApp {
         };
         // XMPP servers take a report as part of blocking the sender.
         let text = match target {
-            ReportTarget::Message { .. } if xmpp => format!(
+            ReportTarget::Message { .. } if blocks => format!(
                 "Tell your server about this message from {what}, and block them. Your \
                  server sees your reason."
             ),
-            ReportTarget::User(_) if xmpp => format!(
+            ReportTarget::User(_) if blocks => format!(
                 "Tell your server about {what}, and block them. Your server sees your reason."
             ),
             _ => match target {
@@ -1768,9 +1768,7 @@ impl AnemoApp {
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
         use crate::state::ListFilter;
-        if account.protocol != anemo_core::Protocol::Matrix
-            || account.conversations.items().is_empty()
-        {
+        if !account.protocol.capabilities().organize || account.conversations.items().is_empty() {
             return None;
         }
         let any_low = account.conversations.items().iter().any(|c| c.low_priority);
@@ -1872,8 +1870,8 @@ fn with_last_replaced(typed: &str, address: &str) -> String {
 
 /// What stops someone's messages is called ignoring on Matrix and blocking
 /// on XMPP, where the server drops them.
-pub(super) fn ignore_label(xmpp: bool, ignored: bool) -> &'static str {
-    match (xmpp, ignored) {
+pub(super) fn ignore_label(blocks: bool, ignored: bool) -> &'static str {
+    match (blocks, ignored) {
         (false, false) => "Ignore",
         (false, true) => "Stop ignoring",
         (true, false) => "Block",

@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use anemo_core::{BackendEvent, ConversationId, ReportTarget};
+use anemo_core::{AccountEvent, BackendEvent, ConversationId, ReportTarget};
 use anyhow::{Result, anyhow, bail};
 use tokio_xmpp::jid::{BareJid, Jid};
 use tokio_xmpp::minidom::Element;
@@ -131,7 +131,7 @@ impl Session {
     }
 
     fn publish_blocked(&self) {
-        self.ctx.events.send(BackendEvent::IgnoredUsers(
+        self.ctx.events.send(AccountEvent::IgnoredUsers(
             self.blocking.blocked.iter().cloned().collect(),
         ));
     }

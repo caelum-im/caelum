@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use anemo_core::{BackendEvent, ConversationId, Message};
+use anemo_core::{ConversationId, Message, TimelineEvent};
 use anyhow::Result;
 use tokio_xmpp::jid::{BareJid, Jid};
 use tokio_xmpp::minidom::Element;
@@ -268,7 +268,7 @@ impl Session {
             }
         }
         messages.sort_by_key(|m| std::cmp::Reverse(m.timestamp_ms));
-        self.ctx.events.send(BackendEvent::SearchResults {
+        self.ctx.events.send(TimelineEvent::SearchResults {
             conversation: ConversationId(search.conversation.to_string()),
             query: search.query,
             messages,

@@ -312,7 +312,7 @@ impl LoginView {
             return;
         }
         if self.register
-            && self.protocol == Protocol::Matrix
+            && self.protocol.capabilities().bare_user_names
             && !browser
             && server.is_empty()
             && !user.contains(':')
@@ -331,8 +331,10 @@ impl LoginView {
             browser: way == Way::Browser,
             code: way == Way::Code,
             register: self.register,
-            token: (self.register && self.protocol == Protocol::Matrix && !token.is_empty())
-                .then_some(token),
+            token: (self.register
+                && self.protocol.capabilities().registration_tokens
+                && !token.is_empty())
+            .then_some(token),
         };
         self.pending = true;
         self.error = None;
@@ -426,8 +428,9 @@ impl Render for LoginView {
         let server_text = self.server.read(cx).value().trim().to_owned();
         // A Matrix user name without its server needs the homeserver; with a
         // full ID, and on XMPP, the server is found from the address.
-        let bare_name =
-            protocol == Protocol::Matrix && !user_text.is_empty() && !user_text.contains(':');
+        let bare_name = protocol.capabilities().bare_user_names
+            && !user_text.is_empty()
+            && !user_text.contains(':');
         let show_server = bare_name || self.show_server || !server_text.is_empty();
         let (server_label, server_hint) = match protocol {
             Protocol::Matrix => (
@@ -481,7 +484,7 @@ impl Render for LoginView {
                 .hover_fade(gpui::transparent_black(), hover)
                 .child(label)
         };
-        let other_ways = protocol == Protocol::Matrix;
+        let other_ways = protocol.capabilities().browser_sign_in;
         let divider = |palette: &Palette| {
             div()
                 .flex()
@@ -603,16 +606,19 @@ impl Render for LoginView {
                                 window,
                                 cx,
                             ))
-                            .when(register && protocol == Protocol::Matrix, |d| {
-                                d.child(text_field(
-                                    "login-token",
-                                    "Registration token",
-                                    &self.token,
-                                    &palette,
-                                    window,
-                                    cx,
-                                ))
-                            })
+                            .when(
+                                register && protocol.capabilities().registration_tokens,
+                                |d| {
+                                    d.child(text_field(
+                                        "login-token",
+                                        "Registration token",
+                                        &self.token,
+                                        &palette,
+                                        window,
+                                        cx,
+                                    ))
+                                },
+                            )
                             .when(!show_server, |d| {
                                 d.child(
                                     link(

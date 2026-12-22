@@ -31,6 +31,137 @@ impl Protocol {
             },
         }
     }
+
+    /// What accounts of this protocol can do beyond their messages'
+    /// [`features`](Self::features), and how they behave where the protocols
+    /// differ. The UI asks this rather than which protocol it is, so that
+    /// each difference has a name and one place.
+    pub const fn capabilities(self) -> Capabilities {
+        match self {
+            Protocol::Matrix => Capabilities {
+                user_directory: true,
+                mutual_rooms: true,
+                image_packs: true,
+                organize: true,
+                room_settings: true,
+                room_reports: true,
+                display_name: true,
+                invisible: true,
+                busy: false,
+                blocks_on_server: false,
+                leaves_everywhere: false,
+                names_readers: true,
+                styled_bodies: false,
+                video_thumbnails: true,
+                fresh_timelines: true,
+                members_before_joining: true,
+                messages_through_room: false,
+                gives_own_rank: true,
+                browser_sign_in: true,
+                registration_tokens: true,
+                bare_user_names: true,
+            },
+            Protocol::Xmpp => Capabilities {
+                user_directory: false,
+                mutual_rooms: false,
+                image_packs: false,
+                organize: false,
+                room_settings: false,
+                room_reports: false,
+                display_name: false,
+                invisible: false,
+                busy: true,
+                blocks_on_server: true,
+                leaves_everywhere: true,
+                names_readers: false,
+                styled_bodies: true,
+                video_thumbnails: false,
+                fresh_timelines: false,
+                members_before_joining: false,
+                messages_through_room: true,
+                gives_own_rank: false,
+                browser_sign_in: false,
+                registration_tokens: false,
+                bare_user_names: false,
+            },
+        }
+    }
+}
+
+/// How the protocols differ: see [`Protocol::capabilities`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Capabilities {
+    /// People can be looked up by name (`SearchUsers`).
+    pub user_directory: bool,
+    /// The server can tell which rooms the user shares with a person.
+    pub mutual_rooms: bool,
+    /// Rooms have custom emoji and stickers.
+    pub image_packs: bool,
+    /// Conversations can be favourites, low priority or marked unread.
+    pub organize: bool,
+    /// Rooms have access, history, address and version settings.
+    pub room_settings: bool,
+    /// Rooms can be reported, not only people.
+    pub room_reports: bool,
+    /// The account has a name others see, apart from its address.
+    pub display_name: bool,
+    /// The user can appear offline and still get messages.
+    pub invisible: bool,
+    /// The user can be busy.
+    pub busy: bool,
+    /// Ignoring someone blocks them on the server, which drops what they
+    /// send, rather than hiding it here.
+    pub blocks_on_server: bool,
+    /// Leaving a room makes the user's other devices leave it.
+    pub leaves_everywhere: bool,
+    /// Read receipts say who read a message, not just that it was read.
+    pub names_readers: bool,
+    /// A plain body may hold markup to show (XEP-0393).
+    pub styled_bodies: bool,
+    /// Videos come with a picture to show before they play.
+    pub video_thumbnails: bool,
+    /// Opening a conversation starts from its newest messages again, so
+    /// older ones are asked for each time.
+    pub fresh_timelines: bool,
+    /// A room's members can be acted on before the room was joined.
+    pub members_before_joining: bool,
+    /// Writing to a room's member goes through the room.
+    pub messages_through_room: bool,
+    /// Someone can raise another member of a room to their own rank.
+    pub gives_own_rank: bool,
+    /// Signing in can go through the browser, or a code on another device.
+    pub browser_sign_in: bool,
+    /// Servers may ask for a token to create an account.
+    pub registration_tokens: bool,
+    /// A user name without its server can sign in, given the server.
+    pub bare_user_names: bool,
+}
+
+impl Capabilities {
+    /// For when there is no account to ask.
+    pub const NONE: Capabilities = Capabilities {
+        user_directory: false,
+        mutual_rooms: false,
+        image_packs: false,
+        organize: false,
+        room_settings: false,
+        room_reports: false,
+        display_name: false,
+        invisible: false,
+        busy: false,
+        blocks_on_server: false,
+        leaves_everywhere: false,
+        names_readers: false,
+        styled_bodies: false,
+        video_thumbnails: false,
+        fresh_timelines: false,
+        members_before_joining: false,
+        messages_through_room: false,
+        gives_own_rank: false,
+        browser_sign_in: false,
+        registration_tokens: false,
+        bare_user_names: false,
+    };
 }
 
 /// Message actions a backend implements.

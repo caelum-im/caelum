@@ -6,7 +6,9 @@
 use std::time::Duration;
 
 use crate::zoom::px;
-use anemo_core::{AccountId, BackendCommand, Device, OwnPresence, Presence, Protocol, ResetAuth};
+use anemo_core::{
+    AccountCommand, AccountId, BackendCommand, Device, OwnPresence, Presence, Protocol, ResetAuth,
+};
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
@@ -223,7 +225,7 @@ impl SettingsPanel {
         cx.notify();
     }
 
-    fn send(&self, command: BackendCommand, cx: &mut Context<Self>) {
+    fn send(&self, command: impl Into<BackendCommand>, cx: &mut Context<Self>) {
         if let Some(account) = self
             .open
             .as_ref()
@@ -236,7 +238,10 @@ impl SettingsPanel {
     fn save_name(&mut self, cx: &mut Context<Self>) {
         let name = self.name.read(cx).value().trim().to_owned();
         if !name.is_empty() {
-            self.send(BackendCommand::SetDisplayName(name), cx);
+            self.send(
+                BackendCommand::Account(AccountCommand::SetDisplayName(name)),
+                cx,
+            );
         }
     }
 
@@ -249,7 +254,7 @@ impl SettingsPanel {
         let presence = self.presence.or(current).unwrap_or(Presence::Online);
         let status = self.status.read(cx).value().trim().to_owned();
         self.send(
-            BackendCommand::SetPresence(OwnPresence {
+            AccountCommand::SetPresence(OwnPresence {
                 presence,
                 status: (!status.is_empty()).then_some(status),
             }),
@@ -264,14 +269,17 @@ impl SettingsPanel {
         };
         let name = self.device_name.read(cx).value().trim().to_owned();
         if !name.is_empty() {
-            self.send(BackendCommand::RenameDevice { device, name }, cx);
+            self.send(
+                BackendCommand::Account(AccountCommand::RenameDevice { device, name }),
+                cx,
+            );
         }
         cx.notify();
     }
 
     fn sign_out(&mut self, device: String, password: Option<String>, cx: &mut Context<Self>) {
         self.send(
-            BackendCommand::SignOutDevices {
+            AccountCommand::SignOutDevices {
                 devices: vec![device],
                 password,
             },
@@ -306,7 +314,10 @@ impl SettingsPanel {
                 self.chat
                     .update(cx, |chat, _| chat.clear_account_results(&id));
             }
-            self.send(BackendCommand::ChangePassword { current, new }, cx);
+            self.send(
+                BackendCommand::Account(AccountCommand::ChangePassword { current, new }),
+                cx,
+            );
         }
         cx.notify();
     }
@@ -320,7 +331,10 @@ impl SettingsPanel {
             self.chat
                 .update(cx, |chat, _| chat.clear_account_results(&id));
         }
-        self.send(BackendCommand::DeleteAccount { password }, cx);
+        self.send(
+            BackendCommand::Account(AccountCommand::DeleteAccount { password }),
+            cx,
+        );
         cx.notify();
     }
 
@@ -342,7 +356,10 @@ impl SettingsPanel {
                 }
             };
             let _ = this.update(cx, |this, cx| {
-                this.send(BackendCommand::SetOwnAvatar(Some(path)), cx)
+                this.send(
+                    BackendCommand::Account(AccountCommand::SetOwnAvatar(Some(path))),
+                    cx,
+                )
             });
         })
         .detach();
@@ -394,7 +411,10 @@ impl SettingsPanel {
                             ButtonKind::Outline,
                             palette,
                             cx.listener(|this, _, _, cx| {
-                                this.send(BackendCommand::SetOwnAvatar(None), cx)
+                                this.send(
+                                    BackendCommand::Account(AccountCommand::SetOwnAvatar(None)),
+                                    cx,
+                                )
                             }),
                         ))
                     }),
@@ -495,7 +515,7 @@ impl SettingsPanel {
                         if server_page.is_some() {
                             // The backend opens the page for it.
                             this.send(
-                                BackendCommand::DeleteAccount {
+                                AccountCommand::DeleteAccount {
                                     password: String::new(),
                                 },
                                 cx,
@@ -574,23 +594,16 @@ impl SettingsPanel {
         let current = account.presence.as_ref().map(|p| p.presence);
         let chosen = self.presence.or(current);
         let mut presences = div().flex().flex_wrap().gap_2();
-        let matrix = account.protocol == Protocol::Matrix;
+        let can = account.protocol.capabilities();
         // XMPP has busy but no invisibility: unavailable presence would stop
         // the server delivering messages. Matrix has it the other way round.
-        let choices: &[(Presence, &str)] = if matrix {
-            &[
-                (Presence::Online, "Online"),
-                (Presence::Away, "Away"),
-                (Presence::Offline, "Invisible"),
-            ]
-        } else {
-            &[
-                (Presence::Online, "Online"),
-                (Presence::Away, "Away"),
-                (Presence::Busy, "Busy"),
-            ]
-        };
-        for &(presence, label) in choices {
+        let choices = [
+            Some((Presence::Online, "Online")),
+            Some((Presence::Away, "Away")),
+            can.invisible.then_some((Presence::Offline, "Invisible")),
+            can.busy.then_some((Presence::Busy, "Busy")),
+        ];
+        for (presence, label) in choices.into_iter().flatten() {
             let on = chosen == Some(presence);
             presences = presences.child(
                 crate::widgets::Button::new(gpui::ElementId::Name(
@@ -637,7 +650,7 @@ impl SettingsPanel {
             .flex_col()
             .gap_3()
             .child(self.render_picture(account, palette, cx))
-            .when(matrix, |d| {
+            .when(can.display_name, |d| {
                 d.child(field_with_button(
                     "settings-name",
                     "Name others see",
@@ -652,7 +665,7 @@ impl SettingsPanel {
             .child(
                 div()
                     // Close under the field it explains.
-                    .when(matrix, |d| d.mt(px(-8.)))
+                    .when(can.display_name, |d| d.mt(px(-8.)))
                     .t_meta()
                     .text_color(palette.muted_foreground)
                     .child(format!("Your address is {}.", account.user_id)),
@@ -687,11 +700,12 @@ impl SettingsPanel {
                     .mt(px(-8.))
                     .t_meta()
                     .text_color(palette.muted_foreground)
-                    .child(if matrix {
-                        "Not every server keeps the availability Anemo sets; where it does, the \
-                 people you chat with see it."
-                    } else {
-                        "Your contacts and the group chats you are in see it."
+                    .child(match account.protocol {
+                        Protocol::Matrix => {
+                            "Not every server keeps the availability Anemo sets; where it does, \
+                             the people you chat with see it."
+                        }
+                        Protocol::Xmpp => "Your contacts and the group chats you are in see it.",
                     }),
             )
     }
@@ -727,7 +741,10 @@ impl SettingsPanel {
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if !on {
-                        this.send(BackendCommand::SetPrivateReceipts(value), cx);
+                        this.send(
+                            BackendCommand::Account(AccountCommand::SetPrivateReceipts(value)),
+                            cx,
+                        );
                     }
                 })),
             );
@@ -1032,10 +1049,10 @@ impl SettingsPanel {
         cx: &Context<Self>,
     ) -> gpui::Div {
         let mut list = div().flex().flex_col().gap_1();
-        let xmpp = account.protocol == Protocol::Xmpp;
+        let blocks = account.protocol.capabilities().blocks_on_server;
         if account.ignored.is_empty() {
             return list.child(div().t_small().text_color(palette.muted_foreground).child(
-                if xmpp {
+                if blocks {
                     "Nobody. Block someone from a chat's details or a room's member list; \
                          your server then drops what they send."
                 } else {
@@ -1065,12 +1082,12 @@ impl SettingsPanel {
                     )
                     .child(button(
                         gpui::ElementId::Name(format!("unignore-{user}").into()),
-                        if xmpp { "Unblock" } else { "Stop ignoring" },
+                        if blocks { "Unblock" } else { "Stop ignoring" },
                         ButtonKind::Outline,
                         palette,
                         cx.listener(move |this, _, _, cx| {
                             this.send(
-                                BackendCommand::SetIgnored {
+                                AccountCommand::SetIgnored {
                                     user: id.clone(),
                                     ignored: false,
                                 },

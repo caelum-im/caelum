@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::SdkResult as _;
 use anemo_core::{
-    BackendEvent, ConversationId, Device, EventSink, OwnPresence, Presence, ResetAuth,
+    AccountEvent, ConversationId, Device, EventSink, OwnPresence, Presence, ResetAuth,
 };
 use anyhow::{Context as _, Result, anyhow, bail};
 use matrix_sdk::Client;
@@ -126,7 +126,7 @@ impl Session {
             .context("changing your name")?;
         self.ctx
             .events
-            .send(BackendEvent::OwnName(Some(name.to_owned())));
+            .send(AccountEvent::OwnName(Some(name.to_owned())));
         Ok(())
     }
 
@@ -137,7 +137,7 @@ impl Session {
             .await
             .into_anyhow()
             .context("setting your availability")?;
-        self.ctx.events.send(BackendEvent::OwnPresence(OwnPresence {
+        self.ctx.events.send(AccountEvent::OwnPresence(OwnPresence {
             presence: own.presence,
             status,
         }));
@@ -153,7 +153,7 @@ impl Session {
                 return;
             };
             if let Some((presence, status)) = fetch_presence(&client, &own).await {
-                events.send(BackendEvent::OwnPresence(OwnPresence { presence, status }));
+                events.send(AccountEvent::OwnPresence(OwnPresence { presence, status }));
             }
         });
     }
@@ -184,12 +184,12 @@ impl Session {
                     }
                     Err(e) => {
                         log::info!("rooms shared with {id}: {e}");
-                        events.send(BackendEvent::MutualRooms { user, rooms: None });
+                        events.send(AccountEvent::MutualRooms { user, rooms: None });
                         return;
                     }
                 }
             }
-            events.send(BackendEvent::MutualRooms {
+            events.send(AccountEvent::MutualRooms {
                 user,
                 rooms: Some(rooms),
             });
@@ -201,7 +201,7 @@ impl Session {
         self.settings.private_receipts = private;
         let dir = self.ctx.storage.account_dir(&self.ctx.account)?;
         self.settings.save(&dir)?;
-        self.ctx.events.send(BackendEvent::PrivateReceipts(private));
+        self.ctx.events.send(AccountEvent::PrivateReceipts(private));
         Ok(())
     }
 
@@ -241,7 +241,7 @@ impl Session {
         let events = self.ctx.events.clone();
         anemo_core::rt::spawn(async move {
             let devices = devices(&client).await.map_err(|e| format!("{e:#}"));
-            events.send(BackendEvent::Devices(devices));
+            events.send(AccountEvent::Devices(devices));
         });
     }
 
@@ -282,7 +282,7 @@ impl Session {
             let url = account_page(&self.client, &devices[0]).await?;
             self.ctx
                 .events
-                .send(BackendEvent::SignOutNeeds(ResetAuth::Approve(url)));
+                .send(AccountEvent::SignOutNeeds(ResetAuth::Approve(url)));
             return Ok(());
         }
         let auth = password.map(|password| {
@@ -311,7 +311,7 @@ impl Session {
                     if password {
                         self.ctx
                             .events
-                            .send(BackendEvent::SignOutNeeds(ResetAuth::Password { retry }));
+                            .send(AccountEvent::SignOutNeeds(ResetAuth::Password { retry }));
                         return Ok(());
                     }
                     bail!(
@@ -372,7 +372,7 @@ impl Session {
                 log::debug!("account page: {e:#}");
                 None
             });
-        self.ctx.events.send(BackendEvent::AccountPage(page));
+        self.ctx.events.send(AccountEvent::AccountPage(page));
     }
 
     /// Sets the account's picture from an image file, or removes it.
@@ -397,7 +397,7 @@ impl Session {
                 None
             }
         };
-        self.ctx.events.send(BackendEvent::OwnAvatar(url));
+        self.ctx.events.send(AccountEvent::OwnAvatar(url));
         Ok(())
     }
 
@@ -433,7 +433,7 @@ impl Session {
             .managed_page(AccountManagementActionData::Profile)
             .await?
         {
-            self.ctx.events.send(BackendEvent::OpenPage(url));
+            self.ctx.events.send(AccountEvent::OpenPage(url));
             return Ok(());
         }
         let result = match self
@@ -445,7 +445,7 @@ impl Session {
             Ok(_) => Ok(()),
             Err(e) => Err(account_error(&e, "change the password")),
         };
-        self.ctx.events.send(BackendEvent::PasswordChanged(result));
+        self.ctx.events.send(AccountEvent::PasswordChanged(result));
         Ok(())
     }
 
@@ -458,14 +458,14 @@ impl Session {
             .await
         {
             Ok(Some(url)) => {
-                self.ctx.events.send(BackendEvent::OpenPage(url));
+                self.ctx.events.send(AccountEvent::OpenPage(url));
                 return false;
             }
             Ok(None) => {}
             Err(e) => {
                 self.ctx
                     .events
-                    .send(BackendEvent::DeleteFailed(format!("{e:#}")));
+                    .send(AccountEvent::DeleteFailed(format!("{e:#}")));
                 return false;
             }
         }
@@ -478,7 +478,7 @@ impl Session {
             Ok(_) => true,
             Err(e) => {
                 let reason = account_error(&e, "close the account");
-                self.ctx.events.send(BackendEvent::DeleteFailed(reason));
+                self.ctx.events.send(AccountEvent::DeleteFailed(reason));
                 false
             }
         }
@@ -584,7 +584,7 @@ async fn devices(client: &Client) -> Result<Vec<Device>> {
 pub(crate) fn follow_ignored(client: &Client, events: EventSink) {
     let mut ignored = client.subscribe_to_ignore_user_list_changes();
     let send = move |users: Vec<OwnedUserId>| {
-        events.send(BackendEvent::IgnoredUsers(
+        events.send(AccountEvent::IgnoredUsers(
             users.iter().map(ToString::to_string).collect(),
         ))
     };

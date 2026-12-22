@@ -23,6 +23,7 @@ pub mod xml;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
+use anemo_core::now_ms;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -901,13 +902,6 @@ pub fn cache_key(encrypted: &Encrypted) -> Option<String> {
         .chain_update(payload)
         .finalize();
     Some(digest[..16].iter().map(|b| format!("{b:02x}")).collect())
-}
-
-fn now_ms() -> i64 {
-    web_time::SystemTime::now()
-        .duration_since(web_time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or_default()
 }
 
 fn read_sealed(files: &Files, name: &str) -> Result<Option<Vec<u8>>, Error> {

@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use anemo_core::BackendEvent;
+use anemo_core::RoomEvent;
 use anyhow::Result;
 use tokio_xmpp::jid::BareJid;
 use tokio_xmpp::minidom::Element;
@@ -239,7 +239,7 @@ impl Session {
             contact.unread = unread;
             self.ctx
                 .events
-                .send(BackendEvent::ConversationUpserted(contact.clone()));
+                .send(RoomEvent::ConversationUpserted(contact.clone()));
         } else {
             return;
         }

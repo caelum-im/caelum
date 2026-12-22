@@ -2,7 +2,7 @@
 //! (XEP-0045 §10), inviting people to them, their subjects, and renaming
 //! and removing contacts (RFC 6121 §2).
 
-use anemo_core::{BackendEvent, ConversationDetails, ConversationId};
+use anemo_core::{ConversationDetails, ConversationId, RoomEvent};
 use anyhow::{Result, anyhow, bail};
 use tokio_xmpp::jid::{BareJid, Jid};
 use tokio_xmpp::minidom::Element;
@@ -263,7 +263,7 @@ impl Session {
         };
         self.ctx
             .events
-            .send(BackendEvent::ConversationReady(ConversationId(
+            .send(RoomEvent::ConversationReady(ConversationId(
                 room.to_string(),
             )));
         if creation.private
@@ -488,7 +488,7 @@ impl Session {
                 room: None,
             }
         };
-        self.ctx.events.send(BackendEvent::Details(details));
+        self.ctx.events.send(RoomEvent::Details(details));
     }
 }
 

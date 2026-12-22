@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use anemo_core::{BackendEvent, EventSink, ResetAuth};
+use anemo_core::{EncryptionEvent, EventSink, ResetAuth};
 use matrix_sdk::Client;
 use matrix_sdk::encryption::CrossSigningResetAuthType;
 use matrix_sdk::encryption::recovery::RecoveryError;
@@ -27,10 +27,10 @@ impl Session {
         if keeps_identity {
             anemo_core::rt::spawn(async move {
                 match client.encryption().recovery().reset_key().await {
-                    Ok(key) => events.send(BackendEvent::RecoveryKey(key)),
+                    Ok(key) => events.send(EncryptionEvent::RecoveryKey(key)),
                     Err(e) => {
                         log::warn!("resetting the recovery key failed: {e:#}");
-                        events.send(BackendEvent::RecoveryFailed(recovery_error(&e)))
+                        events.send(EncryptionEvent::RecoveryFailed(recovery_error(&e)))
                     }
                 };
             });
@@ -47,7 +47,7 @@ impl Session {
                 }
                 Err(e) => {
                     log::warn!("resetting the encryption identity failed: {e:#}");
-                    events.send(BackendEvent::RecoveryFailed(e.to_string()));
+                    events.send(EncryptionEvent::RecoveryFailed(e.to_string()));
                     return;
                 }
             },
@@ -56,7 +56,7 @@ impl Session {
             CrossSigningResetAuthType::Uiaa(uiaa) => {
                 let (Some(password), Some(user)) = (password, client.user_id()) else {
                     self.reset = Some(handle);
-                    events.send(BackendEvent::ResetNeeds(ResetAuth::Password {
+                    events.send(EncryptionEvent::ResetNeeds(ResetAuth::Password {
                         retry: false,
                     }));
                     return;
@@ -70,18 +70,18 @@ impl Session {
                     // with another.
                     Err(RecoveryError::Sdk(e)) if e.as_uiaa_response().is_some() => {
                         self.reset = Some(handle);
-                        events.send(BackendEvent::ResetNeeds(ResetAuth::Password {
+                        events.send(EncryptionEvent::ResetNeeds(ResetAuth::Password {
                             retry: true,
                         }));
                     }
                     Err(e) => {
                         log::warn!("authorizing the encryption reset failed: {e:#}");
-                        events.send(BackendEvent::RecoveryFailed(e.to_string()));
+                        events.send(EncryptionEvent::RecoveryFailed(e.to_string()));
                     }
                 }
             }
             CrossSigningResetAuthType::OAuth(oauth) => {
-                events.send(BackendEvent::ResetNeeds(ResetAuth::Approve(
+                events.send(EncryptionEvent::ResetNeeds(ResetAuth::Approve(
                     oauth.approval_url.to_string(),
                 )));
                 // Waits for the approval, for up to two minutes.
@@ -90,7 +90,7 @@ impl Session {
                         Ok(()) => set_up_again(client, events).await,
                         Err(e) => {
                             log::warn!("approving the encryption reset failed: {e:#}");
-                            events.send(BackendEvent::RecoveryFailed(
+                            events.send(EncryptionEvent::RecoveryFailed(
                                 "The reset was not approved in time. Try again.".into(),
                             ));
                         }
@@ -105,10 +105,10 @@ impl Session {
 /// the user to save.
 async fn set_up_again(client: Client, events: EventSink) {
     match client.encryption().recovery().enable().await {
-        Ok(key) => events.send(BackendEvent::RecoveryKey(key)),
+        Ok(key) => events.send(EncryptionEvent::RecoveryKey(key)),
         Err(e) => {
             log::warn!("setting up recovery after the reset failed: {e:#}");
-            events.send(BackendEvent::RecoveryFailed(recovery_error(&e)))
+            events.send(EncryptionEvent::RecoveryFailed(recovery_error(&e)))
         }
     };
 }

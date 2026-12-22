@@ -11,16 +11,20 @@
 // matrix-sdk's nested futures exceed the default limit.
 #![recursion_limit = "256"]
 
+mod common;
+
 use std::collections::HashMap;
 use std::time::Duration;
 
 use anemo_core::{
-    AccountId, AttachmentKind, BackendCommand, BackendEvent, ConversationId, DeviceTrust,
-    IdentityChange, IdentityTrust, LoginRequest, Message, MessageKind, MessageState, Notification,
-    NotifyLevel, Protocol, PushEndpoint, Reaction, RecoveryStatus, ResetAuth, StartMode, Storage,
-    VerificationPeer, VerificationStage, account_channels,
+    AccountCommand, AccountEvent, AccountId, AttachmentKind, BackendCommand, BackendEvent,
+    ConversationCommand, ConversationId, DeviceTrust, EncryptionCommand, EncryptionEvent,
+    IdentityChange, IdentityTrust, LoginRequest, MediaCommand, MediaEvent, Message, MessageCommand,
+    MessageKind, MessageState, Notification, NotifyLevel, Protocol, PushEndpoint, Reaction,
+    RecoveryStatus, ResetAuth, RoomCommand, RoomEvent, StartMode, ThreadCommand, TimelineEvent,
+    VerificationPeer, VerificationStage,
 };
-use async_channel::Receiver;
+use common::{STEP, login};
 use futures_util::StreamExt as _;
 use matrix_sdk::Client;
 use matrix_sdk::config::SyncSettings;
@@ -46,7 +50,6 @@ use matrix_sdk::ruma::events::{
 };
 use tokio::sync::mpsc;
 
-const STEP: Duration = Duration::from_secs(60);
 const PASSWORD: &str = "anemo-test-password";
 
 fn homeserver() -> String {
@@ -191,76 +194,60 @@ async fn other_side_sas(
     }
 }
 
-/// A Anemo Matrix backend running one account in a temporary data dir.
+/// A backend running one account in a temporary data dir.
 struct Anemo {
-    events: Receiver<(AccountId, BackendEvent)>,
-    handle: anemo_core::AccountHandle,
-    task: tokio::task::JoinHandle<()>,
-    _dir: tempfile::TempDir,
+    backend: common::Anemo,
+    dir: tempfile::TempDir,
+}
+
+impl std::ops::Deref for Anemo {
+    type Target = common::Anemo;
+
+    fn deref(&self) -> &common::Anemo {
+        &self.backend
+    }
 }
 
 impl Anemo {
     fn sign_in(hs: &str, user: &str) -> Self {
-        Self::sign_in_on(hs, user, false)
+        Self::sign_in_as(login(hs, user), false)
     }
 
     /// Signs in on a device with a camera, which can scan QR codes.
     fn sign_in_with_camera(hs: &str, user: &str) -> Self {
-        Self::sign_in_on(hs, user, true)
+        Self::sign_in_as(login(hs, user), true)
     }
 
-    fn sign_in_on(hs: &str, user: &str, can_scan_qr: bool) -> Self {
+    /// Creates `user`'s account on `hs` from Anemo's sign-in form.
+    fn register_new(hs: &str, user: &str) -> Self {
+        let register = true;
+        Self::sign_in_as(
+            LoginRequest {
+                register,
+                ..login(hs, user)
+            },
+            false,
+        )
+    }
+
+    fn sign_in_as(request: LoginRequest, can_scan_qr: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let storage = Storage::new(dir.path(), false).unwrap();
-        let (tx, events) = async_channel::unbounded();
         let mode = StartMode::Login(LoginRequest {
-            protocol: Protocol::Matrix,
-            user: user.into(),
-            server: hs.into(),
             password: PASSWORD.into(),
-            browser: false,
-            code: false,
-            register: false,
-            token: None,
+            ..request
         });
-        let (handle, mut ctx) =
-            account_channels(AccountId::generate(Protocol::Matrix), mode, tx, storage);
-        ctx.can_scan_qr = can_scan_qr;
-        let task = tokio::spawn(anemo_matrix::run(ctx));
-        Self {
-            events,
-            handle,
-            task,
-            _dir: dir,
-        }
-    }
-
-    /// Waits for the first event `want` accepts and returns its value.
-    async fn expect<T>(&self, what: &str, mut want: impl FnMut(&BackendEvent) -> Option<T>) -> T {
-        let mut seen = Vec::new();
-        let found = tokio::time::timeout(STEP, async {
-            loop {
-                let (_, event) = self.events.recv().await.expect("backend ended");
-                // An expected error is wanted before it counts as a failure.
-                if let Some(value) = want(&event) {
-                    return value;
-                }
-                if let BackendEvent::LoginFailed(reason) | BackendEvent::Error(reason) = &event {
-                    panic!("{what}: backend reported {reason:?}");
-                }
-                seen.push(format!("{event:?}").chars().take(600).collect::<String>());
-            }
-        })
-        .await;
-        match found {
-            Ok(value) => value,
-            Err(_) => panic!("timed out waiting for {what}; saw {seen:#?}"),
-        }
+        let account = AccountId::generate(Protocol::Matrix);
+        let backend = common::Anemo::start(dir.path(), account, mode, can_scan_qr);
+        Self { backend, dir }
     }
 
     async fn expect_trust(&self, device: DeviceTrust, recovery: RecoveryStatus) {
         self.expect(&format!("{device:?} / {recovery:?}"), |e| match e {
-            BackendEvent::Encryption(s) if s.device == device && s.recovery == recovery => Some(()),
+            BackendEvent::Encryption(EncryptionEvent::Encryption(s))
+                if s.device == device && s.recovery == recovery =>
+            {
+                Some(())
+            }
             _ => None,
         })
         .await
@@ -272,8 +259,12 @@ impl Anemo {
         want: impl Fn(&VerificationStage) -> bool,
     ) -> VerificationStage {
         self.expect(what, |e| match e {
-            BackendEvent::Verification(stage) if want(stage) => Some(stage.clone()),
-            BackendEvent::Verification(VerificationStage::Cancelled(reason)) => {
+            BackendEvent::Encryption(EncryptionEvent::Verification(stage)) if want(stage) => {
+                Some(stage.clone())
+            }
+            BackendEvent::Encryption(EncryptionEvent::Verification(
+                VerificationStage::Cancelled(reason),
+            )) => {
                 panic!("{what}: verification cancelled: {reason}")
             }
             _ => None,
@@ -282,38 +273,22 @@ impl Anemo {
     }
 
     async fn stop(self) {
-        self.handle.send(BackendCommand::Shutdown);
-        tokio::time::timeout(STEP, self.task)
-            .await
-            .expect("backend did not stop")
-            .unwrap();
+        self.backend.stop().await;
     }
 
     /// Stops the backend but keeps its data, to start it again with
     /// [`Anemo::restore`].
     async fn stop_keeping_data(self) -> (tempfile::TempDir, AccountId) {
         let account = self.handle.account.clone();
-        self.handle.send(BackendCommand::Shutdown);
-        tokio::time::timeout(STEP, self.task)
-            .await
-            .expect("backend did not stop")
-            .unwrap();
-        (self._dir, account)
+        self.backend.stop().await;
+        (self.dir, account)
     }
 
     /// Starts an account stopped with [`Anemo::stop_keeping_data`] again,
     /// as the app does after a restart.
     fn restore(dir: tempfile::TempDir, account: AccountId) -> Self {
-        let storage = Storage::new(dir.path(), false).unwrap();
-        let (tx, events) = async_channel::unbounded();
-        let (handle, ctx) = account_channels(account, StartMode::Restore, tx, storage);
-        let task = tokio::spawn(anemo_matrix::run(ctx));
-        Self {
-            events,
-            handle,
-            task,
-            _dir: dir,
-        }
+        let backend = common::Anemo::start(dir.path(), account, StartMode::Restore, false);
+        Self { backend, dir }
     }
 }
 
@@ -342,20 +317,28 @@ async fn recovery_key_verifies_a_new_device() {
 
     anemo
         .handle
-        .send(BackendCommand::Recover("not the key".into()));
+        .send(EncryptionCommand::Recover("not the key".into()));
     let failure = anemo
         .expect("wrong key rejected", |e| match e {
-            BackendEvent::RecoveryFailed(reason) => Some(reason.clone()),
-            BackendEvent::RecoveryUnlocked => panic!("a wrong key unlocked recovery"),
+            BackendEvent::Encryption(EncryptionEvent::RecoveryFailed(reason)) => {
+                Some(reason.clone())
+            }
+            BackendEvent::Encryption(EncryptionEvent::RecoveryUnlocked) => {
+                panic!("a wrong key unlocked recovery")
+            }
             _ => None,
         })
         .await;
     assert!(failure.contains("not correct"), "{failure}");
 
-    anemo.handle.send(BackendCommand::Recover(key));
+    anemo.handle.send(EncryptionCommand::Recover(key));
     anemo
         .expect("recovery unlocked", |e| {
-            matches!(e, BackendEvent::RecoveryUnlocked).then_some(())
+            matches!(
+                e,
+                BackendEvent::Encryption(EncryptionEvent::RecoveryUnlocked)
+            )
+            .then_some(())
         })
         .await;
     anemo
@@ -387,7 +370,7 @@ async fn outgoing_verification(other_starts: bool) {
     anemo
         .expect_trust(DeviceTrust::Unverified, RecoveryStatus::Disabled)
         .await;
-    anemo.handle.send(BackendCommand::StartVerification);
+    anemo.handle.send(EncryptionCommand::StartVerification);
     anemo
         .stage("waiting", |s| *s == VerificationStage::Waiting)
         .await;
@@ -401,7 +384,9 @@ async fn outgoing_verification(other_starts: bool) {
     let compare = anemo
         .stage("emojis", |s| matches!(s, VerificationStage::Compare { .. }))
         .await;
-    anemo.handle.send(BackendCommand::ConfirmVerification(true));
+    anemo
+        .handle
+        .send(EncryptionCommand::ConfirmVerification(true));
     anemo.stage("done", |s| *s == VerificationStage::Done).await;
     let theirs = tokio::time::timeout(STEP, other_side)
         .await
@@ -462,11 +447,13 @@ async fn incoming_verification(other_starts: bool) {
             device: "Other device".into()
         }
     );
-    anemo.handle.send(BackendCommand::AcceptVerification);
+    anemo.handle.send(EncryptionCommand::AcceptVerification);
     let compare = anemo
         .stage("emojis", |s| matches!(s, VerificationStage::Compare { .. }))
         .await;
-    anemo.handle.send(BackendCommand::ConfirmVerification(true));
+    anemo
+        .handle
+        .send(EncryptionCommand::ConfirmVerification(true));
     anemo.stage("done", |s| *s == VerificationStage::Done).await;
     let theirs = tokio::time::timeout(STEP, other_side)
         .await
@@ -492,11 +479,13 @@ async fn recovery_set_up_here_unlocks_a_second_device() {
     first
         .expect_trust(DeviceTrust::Verified, RecoveryStatus::Disabled)
         .await;
-    first.handle.send(BackendCommand::EnableRecovery);
+    first.handle.send(EncryptionCommand::EnableRecovery);
     let key = first
         .expect("new recovery key", |e| match e {
-            BackendEvent::RecoveryKey(key) => Some(key.clone()),
-            BackendEvent::RecoveryFailed(reason) => panic!("enabling recovery: {reason}"),
+            BackendEvent::Encryption(EncryptionEvent::RecoveryKey(key)) => Some(key.clone()),
+            BackendEvent::Encryption(EncryptionEvent::RecoveryFailed(reason)) => {
+                panic!("enabling recovery: {reason}")
+            }
             _ => None,
         })
         .await;
@@ -509,7 +498,7 @@ async fn recovery_set_up_here_unlocks_a_second_device() {
     second
         .expect_trust(DeviceTrust::Unverified, RecoveryStatus::Incomplete)
         .await;
-    second.handle.send(BackendCommand::Recover(key));
+    second.handle.send(EncryptionCommand::Recover(key));
     second
         .expect_trust(DeviceTrust::Verified, RecoveryStatus::Enabled)
         .await;
@@ -528,7 +517,7 @@ async fn mismatched_emojis_cancel_the_verification() {
     anemo
         .expect_trust(DeviceTrust::Unverified, RecoveryStatus::Disabled)
         .await;
-    anemo.handle.send(BackendCommand::StartVerification);
+    anemo.handle.send(EncryptionCommand::StartVerification);
     let request = tokio::time::timeout(STEP, other.requests.recv())
         .await
         .expect("no request reached the other device")
@@ -541,13 +530,13 @@ async fn mismatched_emojis_cancel_the_verification() {
         .await;
     anemo
         .handle
-        .send(BackendCommand::ConfirmVerification(false));
+        .send(EncryptionCommand::ConfirmVerification(false));
     let reason = anemo
         .expect("cancellation", |e| match e {
-            BackendEvent::Verification(VerificationStage::Cancelled(reason)) => {
-                Some(reason.clone())
-            }
-            BackendEvent::Verification(VerificationStage::Done) => {
+            BackendEvent::Encryption(EncryptionEvent::Verification(
+                VerificationStage::Cancelled(reason),
+            )) => Some(reason.clone()),
+            BackendEvent::Encryption(EncryptionEvent::Verification(VerificationStage::Done)) => {
                 panic!("mismatched emojis verified the device")
             }
             _ => None,
@@ -573,7 +562,7 @@ async fn an_account_without_rooms_finishes_syncing() {
     anemo
         .expect("the end of syncing", |e| match e {
             BackendEvent::Status(s) if s.is_empty() => Some(()),
-            BackendEvent::ConversationsReset(list) => {
+            BackendEvent::Room(RoomEvent::ConversationsReset(list)) => {
                 assert!(list.is_empty(), "a new account has no rooms");
                 None
             }
@@ -596,7 +585,9 @@ async fn room_list_includes_rooms_beyond_the_first_two_hundred() {
     let anemo = Anemo::sign_in(&hs, &user);
     anemo
         .expect("all 201 rooms", |event| match event {
-            BackendEvent::ConversationsReset(list) if list.len() == 201 => Some(()),
+            BackendEvent::Room(RoomEvent::ConversationsReset(list)) if list.len() == 201 => {
+                Some(())
+            }
             _ => None,
         })
         .await;
@@ -622,22 +613,28 @@ async fn a_room_without_messages_reaches_the_start_of_history() {
     let anemo = Anemo::sign_in(&hs, &user);
     anemo
         .expect("the room", |e| match e {
-            BackendEvent::ConversationsReset(list) if list.iter().any(|c| c.id == id) => Some(()),
-            BackendEvent::ConversationUpserted(c) if c.id == id => Some(()),
+            BackendEvent::Room(RoomEvent::ConversationsReset(list))
+                if list.iter().any(|c| c.id == id) =>
+            {
+                Some(())
+            }
+            BackendEvent::Room(RoomEvent::ConversationUpserted(c)) if c.id == id => Some(()),
             _ => None,
         })
         .await;
     anemo
         .handle
-        .send(BackendCommand::OpenConversation(id.clone()));
-    anemo.handle.send(BackendCommand::LoadOlder(id.clone()));
+        .send(ConversationCommand::OpenConversation(id.clone()));
+    anemo
+        .handle
+        .send(ConversationCommand::LoadOlder(id.clone()));
     anemo
         .expect("start of history", |e| match e {
-            BackendEvent::HistoryExhausted(c) if *c == id => Some(()),
-            BackendEvent::TimelineReset {
+            BackendEvent::Timeline(TimelineEvent::HistoryExhausted(c)) if *c == id => Some(()),
+            BackendEvent::Timeline(TimelineEvent::TimelineReset {
                 conversation,
                 messages,
-            } if *conversation == id => {
+            }) if *conversation == id => {
                 assert!(messages.is_empty(), "the room has no messages");
                 None
             }
@@ -656,10 +653,10 @@ async fn expect_timeline<T>(
 ) -> T {
     anemo
         .expect(what, |e| match e {
-            BackendEvent::TimelineReset {
+            BackendEvent::Timeline(TimelineEvent::TimelineReset {
                 conversation,
                 messages,
-            } if conversation == room => want(messages),
+            }) if conversation == room => want(messages),
             _ => None,
         })
         .await
@@ -681,10 +678,14 @@ async fn reactions_replies_typing_and_read_receipts() {
     let id = ConversationId(room.room_id().to_string());
 
     let anemo = Anemo::sign_in(&hs, &me);
-    anemo.handle.send(BackendCommand::Join(id.0.clone()));
+    anemo.handle.send(RoomCommand::Join(id.0.clone()));
     anemo
         .expect("the joined room", |e| match e {
-            BackendEvent::ConversationsReset(list) if list.iter().any(|c| c.id == id) => Some(()),
+            BackendEvent::Room(RoomEvent::ConversationsReset(list))
+                if list.iter().any(|c| c.id == id) =>
+            {
+                Some(())
+            }
             _ => None,
         })
         .await;
@@ -693,7 +694,7 @@ async fn reactions_replies_typing_and_read_receipts() {
         .unwrap();
     anemo
         .handle
-        .send(BackendCommand::OpenConversation(id.clone()));
+        .send(ConversationCommand::OpenConversation(id.clone()));
     let hello = expect_timeline(&anemo, "hello", &id, |messages| {
         messages
             .iter()
@@ -702,7 +703,7 @@ async fn reactions_replies_typing_and_read_receipts() {
     })
     .await;
 
-    anemo.handle.send(BackendCommand::ToggleReaction {
+    anemo.handle.send(MessageCommand::ToggleReaction {
         conversation: id.clone(),
         message_id: hello.clone(),
         key: "👍".into(),
@@ -719,7 +720,7 @@ async fn reactions_replies_typing_and_read_receipts() {
     })
     .await;
 
-    anemo.handle.send(BackendCommand::SendText {
+    anemo.handle.send(MessageCommand::SendText {
         conversation: id.clone(),
         body: "hi back".into(),
         reply_to: Some(hello.clone()),
@@ -764,10 +765,10 @@ async fn reactions_replies_typing_and_read_receipts() {
     room.typing_notice(true).await.unwrap();
     anemo
         .expect("friend typing", |e| match e {
-            BackendEvent::Typing {
+            BackendEvent::Timeline(TimelineEvent::Typing {
                 conversation,
                 users,
-            } if *conversation == id => {
+            }) if *conversation == id => {
                 (users.len() == 1 && users[0].contains(&friend)).then_some(())
             }
             _ => None,
@@ -794,11 +795,11 @@ async fn expect_thread<T>(
 ) -> T {
     anemo
         .expect(what, |e| match e {
-            BackendEvent::ThreadReset {
+            BackendEvent::Timeline(TimelineEvent::ThreadReset {
                 conversation,
                 messages,
                 ..
-            } if conversation == room => want(messages),
+            }) if conversation == room => want(messages),
             _ => None,
         })
         .await
@@ -820,10 +821,14 @@ async fn threads_keep_their_replies_apart() {
     let id = ConversationId(room.room_id().to_string());
 
     let anemo = Anemo::sign_in(&hs, &me);
-    anemo.handle.send(BackendCommand::Join(id.0.clone()));
+    anemo.handle.send(RoomCommand::Join(id.0.clone()));
     anemo
         .expect("the joined room", |e| match e {
-            BackendEvent::ConversationsReset(list) if list.iter().any(|c| c.id == id) => Some(()),
+            BackendEvent::Room(RoomEvent::ConversationsReset(list))
+                if list.iter().any(|c| c.id == id) =>
+            {
+                Some(())
+            }
             _ => None,
         })
         .await;
@@ -851,7 +856,7 @@ async fn threads_keep_their_replies_apart() {
                     assert_eq!(n.thread.as_deref(), Some(root_event.as_str()));
                     notified = true;
                 }
-                BackendEvent::ConversationsReset(list) => {
+                BackendEvent::Room(RoomEvent::ConversationsReset(list)) => {
                     counted |= list.iter().any(|c| {
                         c.id == id
                             && c.unread >= 1
@@ -868,7 +873,7 @@ async fn threads_keep_their_replies_apart() {
     let anemo = Anemo::restore(dir, account);
     anemo
         .expect("unread thread after restart", |event| match event {
-            BackendEvent::ConversationsReset(list)
+            BackendEvent::Room(RoomEvent::ConversationsReset(list))
                 if list.iter().any(|c| {
                     c.id == id && c.thread_unread.get(root_event.as_str()) == Some(&1)
                 }) =>
@@ -878,13 +883,13 @@ async fn threads_keep_their_replies_apart() {
             _ => None,
         })
         .await;
-    anemo.handle.send(BackendCommand::ListThreads {
+    anemo.handle.send(ThreadCommand::ListThreads {
         conversation: id.clone(),
         more: false,
     });
     anemo
         .expect("a list including the topic", |e| match e {
-            BackendEvent::ThreadList { entries, error, .. } => {
+            BackendEvent::Timeline(TimelineEvent::ThreadList { entries, error, .. }) => {
                 assert!(error.is_none(), "{error:?}");
                 assert_eq!(entries[0].root, root_event.as_str());
                 assert_eq!(entries[0].body, "a topic");
@@ -896,7 +901,7 @@ async fn threads_keep_their_replies_apart() {
         .await;
     anemo
         .handle
-        .send(BackendCommand::OpenConversation(id.clone()));
+        .send(ConversationCommand::OpenConversation(id.clone()));
 
     // The room's timeline shows the thread on its first message, not the
     // reply.
@@ -913,12 +918,12 @@ async fn threads_keep_their_replies_apart() {
     })
     .await;
 
-    anemo.handle.send(BackendCommand::MarkRead(id.clone()));
+    anemo.handle.send(ConversationCommand::MarkRead(id.clone()));
     anemo
         .expect(
             "reading the room leaves replies unread",
             |event| match event {
-                BackendEvent::ConversationsReset(list)
+                BackendEvent::Room(RoomEvent::ConversationsReset(list))
                     if list.iter().any(|c| {
                         c.id == id
                             && c.unread == 1
@@ -931,13 +936,13 @@ async fn threads_keep_their_replies_apart() {
             },
         )
         .await;
-    anemo.handle.send(BackendCommand::OpenThread {
+    anemo.handle.send(ThreadCommand::OpenThread {
         conversation: id.clone(),
         root: root.clone(),
     });
     anemo
         .handle
-        .send(BackendCommand::LoadOlderInThread(id.clone()));
+        .send(ThreadCommand::LoadOlderInThread(id.clone()));
     let first_reply = expect_thread(&anemo, "the thread", &id, |messages| {
         let bodies: Vec<&str> = messages.iter().map(|m| m.body.as_str()).collect();
         (bodies == ["a topic", "first reply"]).then(|| messages[1].id.clone())
@@ -954,10 +959,10 @@ async fn threads_keep_their_replies_apart() {
             .then_some(())
     })
     .await;
-    anemo.handle.send(BackendCommand::MarkRead(id.clone()));
+    anemo.handle.send(ConversationCommand::MarkRead(id.clone()));
     anemo
         .expect("reading the thread leaves the room unread", |e| match e {
-            BackendEvent::ConversationsReset(list)
+            BackendEvent::Room(RoomEvent::ConversationsReset(list))
                 if list
                     .iter()
                     .any(|c| c.id == id && c.unread == 1 && c.thread_unread.is_empty()) =>
@@ -969,14 +974,14 @@ async fn threads_keep_their_replies_apart() {
         .await;
 
     // Sending in the thread, and reacting to a message there.
-    anemo.handle.send(BackendCommand::SendText {
+    anemo.handle.send(MessageCommand::SendText {
         conversation: id.clone(),
         body: "my reply".into(),
         reply_to: None,
         mentions: Vec::new(),
         thread: Some(root.clone()),
     });
-    anemo.handle.send(BackendCommand::ToggleReaction {
+    anemo.handle.send(MessageCommand::ToggleReaction {
         conversation: id.clone(),
         message_id: first_reply.clone(),
         key: "👀".into(),
@@ -1024,7 +1029,7 @@ async fn threads_keep_their_replies_apart() {
     .await
     .expect("the friend never got the reply in the thread");
 
-    anemo.handle.send(BackendCommand::CloseThread(id.clone()));
+    anemo.handle.send(ThreadCommand::CloseThread(id.clone()));
     anemo.stop().await;
 }
 
@@ -1044,17 +1049,21 @@ async fn edit_and_delete_own_messages() {
     let id = ConversationId(room.room_id().to_string());
 
     let anemo = Anemo::sign_in(&hs, &me);
-    anemo.handle.send(BackendCommand::Join(id.0.clone()));
+    anemo.handle.send(RoomCommand::Join(id.0.clone()));
     anemo
         .expect("the joined room", |e| match e {
-            BackendEvent::ConversationsReset(list) if list.iter().any(|c| c.id == id) => Some(()),
+            BackendEvent::Room(RoomEvent::ConversationsReset(list))
+                if list.iter().any(|c| c.id == id) =>
+            {
+                Some(())
+            }
             _ => None,
         })
         .await;
     anemo
         .handle
-        .send(BackendCommand::OpenConversation(id.clone()));
-    anemo.handle.send(BackendCommand::SendText {
+        .send(ConversationCommand::OpenConversation(id.clone()));
+    anemo.handle.send(MessageCommand::SendText {
         conversation: id.clone(),
         body: "teh typo".into(),
         reply_to: None,
@@ -1067,7 +1076,7 @@ async fn edit_and_delete_own_messages() {
     })
     .await;
 
-    anemo.handle.send(BackendCommand::EditMessage {
+    anemo.handle.send(MessageCommand::EditMessage {
         conversation: id.clone(),
         message_id: typo.clone(),
         body: "the typo, fixed".into(),
@@ -1084,7 +1093,7 @@ async fn edit_and_delete_own_messages() {
     })
     .await;
 
-    anemo.handle.send(BackendCommand::DeleteMessage {
+    anemo.handle.send(MessageCommand::DeleteMessage {
         conversation: id.clone(),
         message_id: typo.clone(),
     });
@@ -1128,7 +1137,7 @@ async fn expect_preview(anemo: &Anemo, id: &ConversationId, who: &str, ending: &
         .expect(
             &format!("a preview naming {who}, ending {ending:?}"),
             |e| match e {
-                BackendEvent::ConversationsReset(list) => list
+                BackendEvent::Room(RoomEvent::ConversationsReset(list)) => list
                     .iter()
                     .find(|c| &c.id == id)
                     .filter(|c| c.last_activity_ms.is_some())
@@ -1157,7 +1166,7 @@ async fn the_room_list_shows_each_rooms_latest_message() {
     let id = ConversationId(room.room_id().to_string());
 
     let anemo = Anemo::sign_in(&hs, &me);
-    anemo.handle.send(BackendCommand::Join(id.0.clone()));
+    anemo.handle.send(RoomCommand::Join(id.0.clone()));
     expect_preview(&anemo, &id, &me, " joined").await;
 
     // A group room names who wrote it.
@@ -1168,8 +1177,8 @@ async fn the_room_list_shows_each_rooms_latest_message() {
 
     anemo
         .handle
-        .send(BackendCommand::OpenConversation(id.clone()));
-    anemo.handle.send(BackendCommand::SendText {
+        .send(ConversationCommand::OpenConversation(id.clone()));
+    anemo.handle.send(MessageCommand::SendText {
         conversation: id.clone(),
         body: "hi back".into(),
         reply_to: None,
@@ -1183,7 +1192,7 @@ async fn the_room_list_shows_each_rooms_latest_message() {
     .await;
     expect_preview(&anemo, &id, &me, ": hi back").await;
 
-    anemo.handle.send(BackendCommand::EditMessage {
+    anemo.handle.send(MessageCommand::EditMessage {
         conversation: id.clone(),
         message_id: mine,
         body: "hi back, edited".into(),
@@ -1242,10 +1251,14 @@ async fn rooms_shared_with_someone_are_listed() {
     // Nothing shared yet.
     anemo
         .handle
-        .send(BackendCommand::ListMutualRooms(friend_id.clone()));
+        .send(AccountCommand::ListMutualRooms(friend_id.clone()));
     let rooms = anemo
         .expect("no rooms in common", |e| match e {
-            BackendEvent::MutualRooms { user, rooms } if *user == friend_id => Some(rooms.clone()),
+            BackendEvent::Account(AccountEvent::MutualRooms { user, rooms })
+                if *user == friend_id =>
+            {
+                Some(rooms.clone())
+            }
             _ => None,
         })
         .await;
@@ -1256,15 +1269,19 @@ async fn rooms_shared_with_someone_are_listed() {
     create.invite = vec![my_id.as_str().try_into().unwrap()];
     let room = other.client.create_room(create).await.unwrap();
     let room_id = ConversationId(room.room_id().to_string());
-    anemo.handle.send(BackendCommand::Join(room_id.0.clone()));
+    anemo.handle.send(RoomCommand::Join(room_id.0.clone()));
     assert_eq!(anemo.ready("joined the garden").await, room_id);
 
     anemo
         .handle
-        .send(BackendCommand::ListMutualRooms(friend_id.clone()));
+        .send(AccountCommand::ListMutualRooms(friend_id.clone()));
     let rooms = anemo
         .expect("the garden in common", |e| match e {
-            BackendEvent::MutualRooms { user, rooms } if *user == friend_id => Some(rooms.clone()),
+            BackendEvent::Account(AccountEvent::MutualRooms { user, rooms })
+                if *user == friend_id =>
+            {
+                Some(rooms.clone())
+            }
             _ => None,
         })
         .await;
@@ -1342,24 +1359,22 @@ async fn custom_emoji_and_stickers_from_the_rooms_pack() {
     .unwrap();
     let id = ConversationId(room.room_id().to_string());
     let anemo = Anemo::sign_in(&hs, &me);
-    anemo.handle.send(BackendCommand::Join(id.0.clone()));
+    anemo.handle.send(RoomCommand::Join(id.0.clone()));
     assert_eq!(anemo.ready("joined the room").await, id);
     anemo
         .handle
-        .send(BackendCommand::OpenConversation(id.clone()));
+        .send(ConversationCommand::OpenConversation(id.clone()));
 
     // The pack arrives with the room's state.
     let mut packs = Vec::new();
     for _ in 0..40 {
-        anemo
-            .handle
-            .send(BackendCommand::ListImagePacks(id.clone()));
+        anemo.handle.send(MediaCommand::ListImagePacks(id.clone()));
         packs = anemo
             .expect("the room's packs", |e| match e {
-                BackendEvent::ImagePacks {
+                BackendEvent::Media(MediaEvent::ImagePacks {
                     conversation,
                     packs,
-                } if *conversation == id => Some(packs.clone()),
+                }) if *conversation == id => Some(packs.clone()),
                 _ => None,
             })
             .await;
@@ -1382,10 +1397,10 @@ async fn custom_emoji_and_stickers_from_the_rooms_pack() {
             sticker: true,
         }]
     );
-    anemo.handle.send(BackendCommand::FetchImage(blob.clone()));
+    anemo.handle.send(MediaCommand::FetchImage(blob.clone()));
     anemo
         .expect("the blob's picture", |e| match e {
-            BackendEvent::Avatar { key, result } if *key == blob => {
+            BackendEvent::Media(MediaEvent::Avatar { key, result }) if *key == blob => {
                 assert!(
                     result.as_ref().is_ok_and(|bytes| !bytes.is_empty()),
                     "{result:?}"
@@ -1397,7 +1412,7 @@ async fn custom_emoji_and_stickers_from_the_rooms_pack() {
         .await;
 
     // Written as its shortcode, the emoji goes as its picture.
-    anemo.handle.send(BackendCommand::SendText {
+    anemo.handle.send(MessageCommand::SendText {
         conversation: id.clone(),
         body: "nice :blob: at 10:30".into(),
         reply_to: None,
@@ -1445,7 +1460,7 @@ async fn custom_emoji_and_stickers_from_the_rooms_pack() {
     assert_eq!(alone.1, [(blob.clone(), ":blob:".to_owned())]);
 
     // Reacting with it.
-    anemo.handle.send(BackendCommand::ToggleReaction {
+    anemo.handle.send(MessageCommand::ToggleReaction {
         conversation: id.clone(),
         message_id: alone.0.clone(),
         key: blob.clone(),
@@ -1460,7 +1475,7 @@ async fn custom_emoji_and_stickers_from_the_rooms_pack() {
     assert_eq!(reacted, blob);
 
     // And sending it as a sticker.
-    anemo.handle.send(BackendCommand::SendSticker {
+    anemo.handle.send(MessageCommand::SendSticker {
         conversation: id.clone(),
         pack: pack.id.clone(),
         shortcode: "blob".into(),
@@ -1506,10 +1521,12 @@ async fn send_and_fetch_files() {
     let room = other.client.create_room(create).await.unwrap();
     let room_id = ConversationId(room.room_id().to_string());
     let anemo = Anemo::sign_in(&hs, &me);
-    anemo.handle.send(BackendCommand::Join(room_id.0.clone()));
+    anemo.handle.send(RoomCommand::Join(room_id.0.clone()));
     anemo
         .expect("the joined room", |e| match e {
-            BackendEvent::ConversationsReset(list) if list.iter().any(|c| c.id == room_id) => {
+            BackendEvent::Room(RoomEvent::ConversationsReset(list))
+                if list.iter().any(|c| c.id == room_id) =>
+            {
                 Some(())
             }
             _ => None,
@@ -1517,7 +1534,7 @@ async fn send_and_fetch_files() {
         .await;
     anemo
         .handle
-        .send(BackendCommand::OpenConversation(room_id.clone()));
+        .send(ConversationCommand::OpenConversation(room_id.clone()));
 
     // A 1×1 PNG and a text file.
     let dir = tempfile::tempdir().unwrap();
@@ -1526,7 +1543,7 @@ async fn send_and_fetch_files() {
     let notes = dir.path().join("notes.txt");
     std::fs::write(&notes, "hello file").unwrap();
     for path in [&png, &notes] {
-        anemo.handle.send(BackendCommand::SendFile {
+        anemo.handle.send(MessageCommand::SendFile {
             conversation: room_id.clone(),
             path: path.clone(),
             thread: None,
@@ -1548,7 +1565,7 @@ async fn send_and_fetch_files() {
     assert_eq!(file.attachment.as_ref().unwrap().kind, AttachmentKind::File);
 
     for (message, thumbnail) in [(&image, true), (&file, false)] {
-        anemo.handle.send(BackendCommand::FetchMedia {
+        anemo.handle.send(MediaCommand::FetchMedia {
             conversation: room_id.clone(),
             message_id: message.id.clone(),
             thumbnail,
@@ -1557,9 +1574,9 @@ async fn send_and_fetch_files() {
     let mut results = HashMap::new();
     anemo
         .expect("both downloads", |e| {
-            if let BackendEvent::Media {
+            if let BackendEvent::Media(MediaEvent::Media {
                 message_id, result, ..
-            } = e
+            }) = e
             {
                 results.insert(message_id.clone(), result.clone());
             }
@@ -1574,7 +1591,7 @@ async fn send_and_fetch_files() {
     assert_eq!(text.as_slice(), b"hello file");
 
     let saved = dir.path().join("saved.txt");
-    anemo.handle.send(BackendCommand::SaveMedia {
+    anemo.handle.send(MediaCommand::SaveMedia {
         conversation: room_id.clone(),
         message_id: file.id.clone(),
         path: saved.clone(),
@@ -1605,19 +1622,19 @@ async fn send_and_fetch_files() {
     })
     .await;
     let saved = dir.path().join("data.bin");
-    anemo.handle.send(BackendCommand::SaveMedia {
+    anemo.handle.send(MediaCommand::SaveMedia {
         conversation: room_id.clone(),
         message_id: received.id.clone(),
         path: saved.clone(),
     });
     anemo
         .expect("download progress", |e| match e {
-            BackendEvent::DownloadProgress {
+            BackendEvent::Media(MediaEvent::DownloadProgress {
                 message_id,
                 received: bytes,
                 total,
                 ..
-            } if *message_id == received.id => {
+            }) if *message_id == received.id => {
                 assert!(*bytes <= data.len() as u64);
                 assert!(total.is_none_or(|t| t == data.len() as u64), "{total:?}");
                 Some(())
@@ -1627,7 +1644,7 @@ async fn send_and_fetch_files() {
         .await;
     anemo
         .expect("the friend's file saved", |e| match e {
-            BackendEvent::Saved(path) if *path == saved => Some(()),
+            BackendEvent::Media(MediaEvent::Saved(path)) if *path == saved => Some(()),
             _ => None,
         })
         .await;
@@ -1639,7 +1656,7 @@ async fn send_and_fetch_files() {
     image::RgbImage::from_pixel(1200, 900, image::Rgb([30, 140, 60]))
         .save(&big)
         .unwrap();
-    anemo.handle.send(BackendCommand::SendFile {
+    anemo.handle.send(MessageCommand::SendFile {
         conversation: room_id.clone(),
         path: big,
         thread: None,
@@ -1689,7 +1706,7 @@ async fn forwarding_messages() {
     let anemo = Anemo::sign_in(&hs, &me);
     let mut rooms = Vec::new();
     for name in ["From here", "To there"] {
-        anemo.handle.send(BackendCommand::CreateRoom {
+        anemo.handle.send(RoomCommand::CreateRoom {
             name: name.into(),
             private: true,
             invite: vec![],
@@ -1697,7 +1714,7 @@ async fn forwarding_messages() {
         rooms.push(
             anemo
                 .expect("a new room", |e| match e {
-                    BackendEvent::ConversationReady(id) => Some(id.clone()),
+                    BackendEvent::Room(RoomEvent::ConversationReady(id)) => Some(id.clone()),
                     _ => None,
                 })
                 .await,
@@ -1706,8 +1723,8 @@ async fn forwarding_messages() {
     let (from, to) = (rooms[0].clone(), rooms[1].clone());
     anemo
         .handle
-        .send(BackendCommand::OpenConversation(from.clone()));
-    anemo.handle.send(BackendCommand::SendText {
+        .send(ConversationCommand::OpenConversation(from.clone()));
+    anemo.handle.send(MessageCommand::SendText {
         conversation: from.clone(),
         body: "**Seeds** are in".into(),
         reply_to: None,
@@ -1717,7 +1734,7 @@ async fn forwarding_messages() {
     let dir = tempfile::tempdir().unwrap();
     let notes = dir.path().join("notes.txt");
     std::fs::write(&notes, "hello file").unwrap();
-    anemo.handle.send(BackendCommand::SendFile {
+    anemo.handle.send(MessageCommand::SendFile {
         conversation: from.clone(),
         path: notes.clone(),
         thread: None,
@@ -1739,7 +1756,7 @@ async fn forwarding_messages() {
     })
     .await;
     for message in [&text, &file] {
-        anemo.handle.send(BackendCommand::Forward {
+        anemo.handle.send(MessageCommand::Forward {
             conversation: from.clone(),
             message_id: message.id.clone(),
             to: to.clone(),
@@ -1747,7 +1764,7 @@ async fn forwarding_messages() {
     }
     anemo
         .handle
-        .send(BackendCommand::OpenConversation(to.clone()));
+        .send(ConversationCommand::OpenConversation(to.clone()));
     let copy = expect_timeline(&anemo, "both forwarded", &to, |messages| {
         let sent = |m: &&Message| m.own && m.state == MessageState::Sent && m.encrypted;
         messages
@@ -1763,16 +1780,16 @@ async fn forwarding_messages() {
         )
     })
     .await;
-    anemo.handle.send(BackendCommand::FetchMedia {
+    anemo.handle.send(MediaCommand::FetchMedia {
         conversation: to.clone(),
         message_id: copy.id.clone(),
         thumbnail: false,
     });
     let bytes = anemo
         .expect("the forwarded file", |e| match e {
-            BackendEvent::Media {
+            BackendEvent::Media(MediaEvent::Media {
                 message_id, result, ..
-            } if *message_id == copy.id => Some(result.clone()),
+            }) if *message_id == copy.id => Some(result.clone()),
             _ => None,
         })
         .await
@@ -1799,7 +1816,7 @@ async fn expect_listed(
 ) {
     anemo
         .expect(what, |e| {
-            let BackendEvent::ConversationsReset(list) = e else {
+            let BackendEvent::Room(RoomEvent::ConversationsReset(list)) = e else {
                 return None;
             };
             let found = list.iter().find(|c| c.id == *room);
@@ -1831,7 +1848,7 @@ async fn invitations_and_direct_chats() {
     // A user ID that is not one is refused before anything is sent.
     alice_anemo
         .handle
-        .send(BackendCommand::AddContact("bob".into()));
+        .send(AccountCommand::AddContact("bob".into()));
     alice_anemo
         .expect("the refusal", |e| match e {
             BackendEvent::Error(message) => Some(message.clone()),
@@ -1842,10 +1859,10 @@ async fn invitations_and_direct_chats() {
     // Alice starts a direct chat; it is ready once created.
     alice_anemo
         .handle
-        .send(BackendCommand::AddContact(format!(" {bob_id} ")));
+        .send(AccountCommand::AddContact(format!(" {bob_id} ")));
     let room = alice_anemo
         .expect("the new chat", |e| match e {
-            BackendEvent::ConversationReady(id) => Some(id.clone()),
+            BackendEvent::Room(RoomEvent::ConversationReady(id)) => Some(id.clone()),
             _ => None,
         })
         .await;
@@ -1870,14 +1887,14 @@ async fn invitations_and_direct_chats() {
     .await;
     bob_anemo
         .handle
-        .send(BackendCommand::OpenConversation(room.clone()));
+        .send(ConversationCommand::OpenConversation(room.clone()));
     bob_anemo
         .expect("an empty timeline", |e| match e {
-            BackendEvent::HistoryExhausted(c) if *c == room => Some(()),
-            BackendEvent::TimelineReset {
+            BackendEvent::Timeline(TimelineEvent::HistoryExhausted(c)) if *c == room => Some(()),
+            BackendEvent::Timeline(TimelineEvent::TimelineReset {
                 conversation,
                 messages,
-            } if *conversation == room => {
+            }) if *conversation == room => {
                 assert!(messages.is_empty());
                 None
             }
@@ -1886,16 +1903,16 @@ async fn invitations_and_direct_chats() {
         .await;
     bob_anemo
         .handle
-        .send(BackendCommand::MarkRead(room.clone()));
+        .send(ConversationCommand::MarkRead(room.clone()));
 
     // He accepts: the chat is ready and no longer an invitation.
-    bob_anemo.handle.send(BackendCommand::AnswerInvite {
+    bob_anemo.handle.send(ConversationCommand::AnswerInvite {
         conversation: room.clone(),
         accept: true,
     });
     bob_anemo
         .expect("joined", |e| match e {
-            BackendEvent::ConversationReady(id) if *id == room => Some(()),
+            BackendEvent::Room(RoomEvent::ConversationReady(id)) if *id == room => Some(()),
             _ => None,
         })
         .await;
@@ -1910,8 +1927,8 @@ async fn invitations_and_direct_chats() {
     // Messages go both ways in the room he joined from the open invitation.
     alice_anemo
         .handle
-        .send(BackendCommand::OpenConversation(room.clone()));
-    alice_anemo.handle.send(BackendCommand::SendText {
+        .send(ConversationCommand::OpenConversation(room.clone()));
+    alice_anemo.handle.send(MessageCommand::SendText {
         conversation: room.clone(),
         body: "hello bob".into(),
         reply_to: None,
@@ -1922,7 +1939,7 @@ async fn invitations_and_direct_chats() {
         messages.iter().any(|m| m.body == "hello bob").then_some(())
     })
     .await;
-    bob_anemo.handle.send(BackendCommand::SendText {
+    bob_anemo.handle.send(MessageCommand::SendText {
         conversation: room.clone(),
         body: "hi alice".into(),
         reply_to: None,
@@ -1940,10 +1957,10 @@ async fn invitations_and_direct_chats() {
     // Starting a chat with Bob again opens the same one.
     alice_anemo
         .handle
-        .send(BackendCommand::AddContact(bob_id.clone()));
+        .send(AccountCommand::AddContact(bob_id.clone()));
     let again = alice_anemo
         .expect("the same chat", |e| match e {
-            BackendEvent::ConversationReady(id) => Some(id.clone()),
+            BackendEvent::Room(RoomEvent::ConversationReady(id)) => Some(id.clone()),
             _ => None,
         })
         .await;
@@ -1968,7 +1985,7 @@ async fn invitations_and_direct_chats() {
         }),
     )
     .await;
-    bob_anemo.handle.send(BackendCommand::AnswerInvite {
+    bob_anemo.handle.send(ConversationCommand::AnswerInvite {
         conversation: group.clone(),
         accept: false,
     });
@@ -1977,7 +1994,7 @@ async fn invitations_and_direct_chats() {
     // Bob leaves the direct chat; it is gone from his list.
     bob_anemo
         .handle
-        .send(BackendCommand::LeaveConversation(room.clone()));
+        .send(ConversationCommand::LeaveConversation(room.clone()));
     expect_listed(&bob_anemo, "the left chat gone", &room, None).await;
 
     alice_anemo.stop().await;
@@ -2004,7 +2021,7 @@ async fn expect_notification(
 }
 
 fn set_notify(anemo: &Anemo, room: &ConversationId, level: NotifyLevel) {
-    anemo.handle.send(BackendCommand::SetNotify {
+    anemo.handle.send(ConversationCommand::SetNotify {
         conversation: room.clone(),
         level,
     });
@@ -2045,7 +2062,7 @@ async fn members_are_found_and_mentioned() {
             Some(&|c| c.invite.is_some()),
         )
         .await;
-        anemo.handle.send(BackendCommand::AnswerInvite {
+        anemo.handle.send(ConversationCommand::AnswerInvite {
             conversation: plans_id.clone(),
             accept: true,
         });
@@ -2063,19 +2080,19 @@ async fn members_are_found_and_mentioned() {
     // Bob types "@" and the start of Alice's name.
     bob_anemo
         .handle
-        .send(BackendCommand::OpenConversation(plans_id.clone()));
+        .send(ConversationCommand::OpenConversation(plans_id.clone()));
     let query = alice[..3].to_owned();
-    bob_anemo.handle.send(BackendCommand::FindMembers {
+    bob_anemo.handle.send(RoomCommand::FindMembers {
         conversation: plans_id.clone(),
         query: query.clone(),
     });
     let found = bob_anemo
         .expect("members found", |e| match e {
-            BackendEvent::MemberMatches {
+            BackendEvent::Room(RoomEvent::MemberMatches {
                 conversation,
                 query: q,
                 members,
-            } if *conversation == plans_id && *q == query => Some(members.clone()),
+            }) if *conversation == plans_id && *q == query => Some(members.clone()),
             _ => None,
         })
         .await;
@@ -2087,7 +2104,7 @@ async fn members_are_found_and_mentioned() {
     assert!(found.iter().all(|m| m.id != bob_id), "{found:?}");
 
     let says = |body: String, mentions: Vec<anemo_core::Member>| {
-        bob_anemo.handle.send(BackendCommand::SendText {
+        bob_anemo.handle.send(MessageCommand::SendText {
             conversation: plans_id.clone(),
             body,
             reply_to: None,
@@ -2133,7 +2150,7 @@ async fn notifications_follow_push_rules() {
     let n = expect_notification(&alice_anemo, "the invitation", &plans_id, None).await;
     assert!(!n.actionable);
     assert!(n.text.contains("invited you"), "{n:?}");
-    alice_anemo.handle.send(BackendCommand::AnswerInvite {
+    alice_anemo.handle.send(ConversationCommand::AnswerInvite {
         conversation: plans_id.clone(),
         accept: true,
     });
@@ -2179,29 +2196,29 @@ async fn notifications_follow_push_rules() {
     // Bob's encrypted direct messages notify her with his name alone.
     bob_anemo
         .handle
-        .send(BackendCommand::AddContact(alice_id.clone()));
+        .send(AccountCommand::AddContact(alice_id.clone()));
     let dm = bob_anemo
         .expect("the new chat", |e| match e {
-            BackendEvent::ConversationReady(id) => Some(id.clone()),
+            BackendEvent::Room(RoomEvent::ConversationReady(id)) => Some(id.clone()),
             _ => None,
         })
         .await;
     expect_notification(&alice_anemo, "the chat invitation", &dm, None).await;
-    alice_anemo.handle.send(BackendCommand::AnswerInvite {
+    alice_anemo.handle.send(ConversationCommand::AnswerInvite {
         conversation: dm.clone(),
         accept: true,
     });
     alice_anemo
         .expect("joined", |e| match e {
-            BackendEvent::ConversationReady(id) if *id == dm => Some(()),
+            BackendEvent::Room(RoomEvent::ConversationReady(id)) if *id == dm => Some(()),
             _ => None,
         })
         .await;
     alice_anemo
         .handle
-        .send(BackendCommand::OpenConversation(dm.clone()));
+        .send(ConversationCommand::OpenConversation(dm.clone()));
     let bob_says = |body: &str| {
-        bob_anemo.handle.send(BackendCommand::SendText {
+        bob_anemo.handle.send(MessageCommand::SendText {
             conversation: dm.clone(),
             body: body.into(),
             reply_to: None,
@@ -2227,10 +2244,10 @@ async fn notifications_follow_push_rules() {
     alice_anemo
         .expect("the silenced message", |e| match e {
             BackendEvent::Notify(n) => panic!("notified of {n:?}"),
-            BackendEvent::TimelineReset {
+            BackendEvent::Timeline(TimelineEvent::TimelineReset {
                 conversation,
                 messages,
-            } if *conversation == dm => messages.iter().any(|m| m.body == "Pizza?").then_some(()),
+            }) if *conversation == dm => messages.iter().any(|m| m.body == "Pizza?").then_some(()),
             _ => None,
         })
         .await;
@@ -2274,9 +2291,9 @@ async fn expect_peer(
 async fn expect_with(anemo: &Anemo, name: &str) {
     anemo
         .expect("who the verification is with", |e| match e {
-            BackendEvent::VerificationWith(VerificationPeer::User(n)) if n.contains(name) => {
-                Some(())
-            }
+            BackendEvent::Encryption(EncryptionEvent::VerificationWith(
+                VerificationPeer::User(n),
+            )) if n.contains(name) => Some(()),
             _ => None,
         })
         .await
@@ -2296,7 +2313,11 @@ async fn people_verify_each_other_and_see_identity_changes() {
     for anemo in [&alice_anemo, &bob_anemo] {
         anemo
             .expect("a verified device", |e| match e {
-                BackendEvent::Encryption(s) if s.device == DeviceTrust::Verified => Some(()),
+                BackendEvent::Encryption(EncryptionEvent::Encryption(s))
+                    if s.device == DeviceTrust::Verified =>
+                {
+                    Some(())
+                }
                 _ => None,
             })
             .await;
@@ -2306,10 +2327,10 @@ async fn people_verify_each_other_and_see_identity_changes() {
     // A direct chat, joined by both, with a message so keys are exchanged.
     alice_anemo
         .handle
-        .send(BackendCommand::AddContact(bob_id.clone()));
+        .send(AccountCommand::AddContact(bob_id.clone()));
     let room = alice_anemo
         .expect("the chat", |e| match e {
-            BackendEvent::ConversationReady(id) => Some(id.clone()),
+            BackendEvent::Room(RoomEvent::ConversationReady(id)) => Some(id.clone()),
             _ => None,
         })
         .await;
@@ -2320,11 +2341,11 @@ async fn people_verify_each_other_and_see_identity_changes() {
         Some(&|c| c.invite.is_some()),
     )
     .await;
-    bob_anemo.handle.send(BackendCommand::AnswerInvite {
+    bob_anemo.handle.send(ConversationCommand::AnswerInvite {
         conversation: room.clone(),
         accept: true,
     });
-    alice_anemo.handle.send(BackendCommand::SendText {
+    alice_anemo.handle.send(MessageCommand::SendText {
         conversation: room.clone(),
         body: "shall we verify?".into(),
         reply_to: None,
@@ -2343,7 +2364,7 @@ async fn people_verify_each_other_and_see_identity_changes() {
     // Alice asks; Bob accepts; both compare and confirm.
     alice_anemo
         .handle
-        .send(BackendCommand::VerifyUser(bob_id.clone()));
+        .send(EncryptionCommand::VerifyUser(bob_id.clone()));
     expect_with(&alice_anemo, &bob).await;
     expect_with(&bob_anemo, &alice).await;
     bob_anemo
@@ -2351,17 +2372,17 @@ async fn people_verify_each_other_and_see_identity_changes() {
             matches!(s, VerificationStage::Incoming { .. })
         })
         .await;
-    bob_anemo.handle.send(BackendCommand::AcceptVerification);
+    bob_anemo.handle.send(EncryptionCommand::AcceptVerification);
     let compare = |s: &VerificationStage| matches!(s, VerificationStage::Compare { .. });
     let alice_sees = alice_anemo.stage("emojis for Alice", compare).await;
     let bob_sees = bob_anemo.stage("emojis for Bob", compare).await;
     assert_eq!(emoji_symbols(&alice_sees), emoji_symbols(&bob_sees));
     alice_anemo
         .handle
-        .send(BackendCommand::ConfirmVerification(true));
+        .send(EncryptionCommand::ConfirmVerification(true));
     bob_anemo
         .handle
-        .send(BackendCommand::ConfirmVerification(true));
+        .send(EncryptionCommand::ConfirmVerification(true));
     let done = |s: &VerificationStage| *s == VerificationStage::Done;
     alice_anemo.stage("verified for Alice", done).await;
     bob_anemo.stage("verified for Bob", done).await;
@@ -2404,7 +2425,7 @@ async fn people_verify_each_other_and_see_identity_changes() {
     // Alice withdraws the verification and keeps chatting unverified.
     alice_anemo
         .handle
-        .send(BackendCommand::WithdrawVerification(bob_id.clone()));
+        .send(EncryptionCommand::WithdrawVerification(bob_id.clone()));
     expect_peer(
         &alice_anemo,
         "Bob unverified again",
@@ -2440,7 +2461,9 @@ async fn expect_details(
 ) {
     anemo
         .expect(what, |e| match e {
-            BackendEvent::Details(d) if d.conversation == *room && want(d) => Some(()),
+            BackendEvent::Room(RoomEvent::Details(d)) if d.conversation == *room && want(d) => {
+                Some(())
+            }
             _ => None,
         })
         .await
@@ -2464,14 +2487,14 @@ async fn creating_and_managing_group_rooms() {
     let carol_anemo = Anemo::sign_in(&hs, &carol);
 
     // Alice creates a private room for Bob: encrypted, and hers to change.
-    alice_anemo.handle.send(BackendCommand::CreateRoom {
+    alice_anemo.handle.send(RoomCommand::CreateRoom {
         name: "Garden club".into(),
         private: true,
         invite: vec![bob_id.clone()],
     });
     let room = alice_anemo
         .expect("the new room", |e| match e {
-            BackendEvent::ConversationReady(id) => Some(id.clone()),
+            BackendEvent::Room(RoomEvent::ConversationReady(id)) => Some(id.clone()),
             _ => None,
         })
         .await;
@@ -2486,7 +2509,7 @@ async fn creating_and_managing_group_rooms() {
     .await;
     alice_anemo
         .handle
-        .send(BackendCommand::OpenConversation(room.clone()));
+        .send(ConversationCommand::OpenConversation(room.clone()));
     expect_details(&alice_anemo, "Alice's rights", &room, |d| {
         d.can_rename && d.can_set_topic && d.can_invite && !d.can_remove
     })
@@ -2501,26 +2524,26 @@ async fn creating_and_managing_group_rooms() {
         Some(&|c| c.invite.is_some()),
     )
     .await;
-    bob_anemo.handle.send(BackendCommand::AnswerInvite {
+    bob_anemo.handle.send(ConversationCommand::AnswerInvite {
         conversation: room.clone(),
         accept: true,
     });
     bob_anemo
         .expect("joined", |e| match e {
-            BackendEvent::ConversationReady(id) if *id == room => Some(()),
+            BackendEvent::Room(RoomEvent::ConversationReady(id)) if *id == room => Some(()),
             _ => None,
         })
         .await;
     bob_anemo
         .handle
-        .send(BackendCommand::OpenConversation(room.clone()));
+        .send(ConversationCommand::OpenConversation(room.clone()));
     expect_details(&bob_anemo, "Bob's rights", &room, |d| {
         !d.can_rename && !d.can_set_topic && d.can_invite
     })
     .await;
 
     // Alice gives it a topic and a new name, which Bob sees.
-    alice_anemo.handle.send(BackendCommand::SetTopic {
+    alice_anemo.handle.send(RoomCommand::SetTopic {
         conversation: room.clone(),
         topic: "Tomatoes and beans".into(),
     });
@@ -2528,7 +2551,7 @@ async fn creating_and_managing_group_rooms() {
         d.topic.as_deref() == Some("Tomatoes and beans")
     })
     .await;
-    alice_anemo.handle.send(BackendCommand::Rename {
+    alice_anemo.handle.send(RoomCommand::Rename {
         conversation: room.clone(),
         name: "Allotment".into(),
     });
@@ -2541,7 +2564,7 @@ async fn creating_and_managing_group_rooms() {
     .await;
 
     // Alice invites Carol.
-    alice_anemo.handle.send(BackendCommand::Invite {
+    alice_anemo.handle.send(RoomCommand::Invite {
         conversation: room.clone(),
         address: carol_id.clone(),
     });
@@ -2554,14 +2577,14 @@ async fn creating_and_managing_group_rooms() {
     .await;
 
     // A public room is not encrypted, and Carol joins it by its ID.
-    alice_anemo.handle.send(BackendCommand::CreateRoom {
+    alice_anemo.handle.send(RoomCommand::CreateRoom {
         name: "Open garden".into(),
         private: false,
         invite: vec![],
     });
     let open = alice_anemo
         .expect("the public room", |e| match e {
-            BackendEvent::ConversationReady(id) => Some(id.clone()),
+            BackendEvent::Room(RoomEvent::ConversationReady(id)) => Some(id.clone()),
             _ => None,
         })
         .await;
@@ -2572,12 +2595,10 @@ async fn creating_and_managing_group_rooms() {
         Some(&|c| c.name == "Open garden" && !c.encrypted),
     )
     .await;
-    carol_anemo
-        .handle
-        .send(BackendCommand::Join(open.0.clone()));
+    carol_anemo.handle.send(RoomCommand::Join(open.0.clone()));
     carol_anemo
         .expect("joined the public room", |e| match e {
-            BackendEvent::ConversationReady(id) if *id == open => Some(()),
+            BackendEvent::Room(RoomEvent::ConversationReady(id)) if *id == open => Some(()),
             _ => None,
         })
         .await;
@@ -2597,10 +2618,10 @@ async fn expect_member(
 ) {
     anemo
         .expect(what, |e| match e {
-            BackendEvent::Members {
+            BackendEvent::Room(RoomEvent::Members {
                 conversation,
                 members,
-            } if conversation == room && want(members.iter().find(|m| m.id == user)) => Some(()),
+            }) if conversation == room && want(members.iter().find(|m| m.id == user)) => Some(()),
             _ => None,
         })
         .await
@@ -2626,21 +2647,21 @@ async fn asking_to_join_a_room() {
 
     // Alice's room takes invitations only: joining it fails, and asks
     // nothing of her.
-    alice_anemo.handle.send(BackendCommand::CreateRoom {
+    alice_anemo.handle.send(RoomCommand::CreateRoom {
         name: "Workshop".into(),
         private: true,
         invite: vec![],
     });
     let room = alice_anemo
         .expect("the new room", |e| match e {
-            BackendEvent::ConversationReady(id) => Some(id.clone()),
+            BackendEvent::Room(RoomEvent::ConversationReady(id)) => Some(id.clone()),
             _ => None,
         })
         .await;
     alice_anemo
         .handle
-        .send(BackendCommand::OpenConversation(room.clone()));
-    bob_anemo.handle.send(BackendCommand::Join(room.0.clone()));
+        .send(ConversationCommand::OpenConversation(room.clone()));
+    bob_anemo.handle.send(RoomCommand::Join(room.0.clone()));
     bob_anemo
         .expect("the join refused", |e| match e {
             BackendEvent::Error(_) => Some(()),
@@ -2651,7 +2672,7 @@ async fn asking_to_join_a_room() {
 
     // Once it takes requests, joining asks to join; the room is listed,
     // waiting, and Alice sees the request.
-    alice_anemo.handle.send(BackendCommand::SetJoinRule {
+    alice_anemo.handle.send(RoomCommand::SetJoinRule {
         conversation: room.clone(),
         rule: JoinRule::Knock,
     });
@@ -2661,7 +2682,7 @@ async fn asking_to_join_a_room() {
             .is_some_and(|r| r.join_rule == JoinRule::Knock)
     })
     .await;
-    bob_anemo.handle.send(BackendCommand::Join(room.0.clone()));
+    bob_anemo.handle.send(RoomCommand::Join(room.0.clone()));
     bob_anemo
         .expect("asked to join", |e| match e {
             BackendEvent::Done(done) if done.starts_with("Asked to join") => Some(()),
@@ -2678,14 +2699,14 @@ async fn asking_to_join_a_room() {
     .await;
     alice_anemo
         .handle
-        .send(BackendCommand::ListMembers(room.clone()));
+        .send(RoomCommand::ListMembers(room.clone()));
     expect_member(&alice_anemo, "Bob asking", &room, &bob_id, |m| {
         m.is_some_and(|m| m.membership == Membership::Knocking)
     })
     .await;
 
     // Alice lets him in: he is invited, and joins.
-    alice_anemo.handle.send(BackendCommand::Invite {
+    alice_anemo.handle.send(RoomCommand::Invite {
         conversation: room.clone(),
         address: bob_id.clone(),
     });
@@ -2700,30 +2721,28 @@ async fn asking_to_join_a_room() {
         Some(&|c| !c.knocked && c.invite.is_some()),
     )
     .await;
-    bob_anemo.handle.send(BackendCommand::AnswerInvite {
+    bob_anemo.handle.send(ConversationCommand::AnswerInvite {
         conversation: room.clone(),
         accept: true,
     });
     bob_anemo
         .expect("Bob joined", |e| match e {
-            BackendEvent::ConversationReady(id) if *id == room => Some(()),
+            BackendEvent::Room(RoomEvent::ConversationReady(id)) if *id == room => Some(()),
             _ => None,
         })
         .await;
 
     // Carol asks too, and Alice declines: the room leaves her list.
-    carol_anemo
-        .handle
-        .send(BackendCommand::Join(room.0.clone()));
+    carol_anemo.handle.send(RoomCommand::Join(room.0.clone()));
     expect_listed(&carol_anemo, "Carol waiting", &room, Some(&|c| c.knocked)).await;
     alice_anemo
         .handle
-        .send(BackendCommand::ListMembers(room.clone()));
+        .send(RoomCommand::ListMembers(room.clone()));
     expect_member(&alice_anemo, "Carol asking", &room, &carol_id, |m| {
         m.is_some_and(|m| m.membership == Membership::Knocking)
     })
     .await;
-    alice_anemo.handle.send(BackendCommand::Kick {
+    alice_anemo.handle.send(RoomCommand::Kick {
         conversation: room.clone(),
         user: carol_id.clone(),
         reason: None,
@@ -2735,9 +2754,7 @@ async fn asking_to_join_a_room() {
     expect_listed(&carol_anemo, "Carol's request gone", &room, None).await;
 
     // Asking again, and taking the request back, leaves no room either.
-    carol_anemo
-        .handle
-        .send(BackendCommand::Join(room.0.clone()));
+    carol_anemo.handle.send(RoomCommand::Join(room.0.clone()));
     expect_listed(
         &carol_anemo,
         "Carol waiting again",
@@ -2747,7 +2764,7 @@ async fn asking_to_join_a_room() {
     .await;
     carol_anemo
         .handle
-        .send(BackendCommand::LeaveConversation(room.clone()));
+        .send(ConversationCommand::LeaveConversation(room.clone()));
     expect_listed(&carol_anemo, "Carol's request taken back", &room, None).await;
 
     for anemo in [alice_anemo, bob_anemo, carol_anemo] {
@@ -2771,10 +2788,10 @@ async fn identity_resets_of_unverified_people_are_reported() {
 
     alice_anemo
         .handle
-        .send(BackendCommand::AddContact(bob_id.clone()));
+        .send(AccountCommand::AddContact(bob_id.clone()));
     let room = alice_anemo
         .expect("the chat", |e| match e {
-            BackendEvent::ConversationReady(id) => Some(id.clone()),
+            BackendEvent::Room(RoomEvent::ConversationReady(id)) => Some(id.clone()),
             _ => None,
         })
         .await;
@@ -2785,14 +2802,14 @@ async fn identity_resets_of_unverified_people_are_reported() {
         Some(&|c| c.invite.is_some()),
     )
     .await;
-    bob_anemo.handle.send(BackendCommand::AnswerInvite {
+    bob_anemo.handle.send(ConversationCommand::AnswerInvite {
         conversation: room.clone(),
         accept: true,
     });
     alice_anemo
         .handle
-        .send(BackendCommand::OpenConversation(room.clone()));
-    alice_anemo.handle.send(BackendCommand::SendText {
+        .send(ConversationCommand::OpenConversation(room.clone()));
+    alice_anemo.handle.send(MessageCommand::SendText {
         conversation: room.clone(),
         body: "hello".into(),
         reply_to: None,
@@ -2835,7 +2852,7 @@ async fn identity_resets_of_unverified_people_are_reported() {
     // Alice acknowledges it, and the warning goes.
     alice_anemo
         .handle
-        .send(BackendCommand::AcceptIdentity(bob_id.clone()));
+        .send(EncryptionCommand::AcceptIdentity(bob_id.clone()));
     expect_identity_changes(&alice_anemo, "the warning gone", &room, |c| c.is_empty()).await;
 
     alice_anemo.stop().await;
@@ -2850,10 +2867,10 @@ async fn expect_identity_changes(
 ) -> Vec<IdentityChange> {
     anemo
         .expect(what, |e| match e {
-            BackendEvent::IdentityChanges {
+            BackendEvent::Encryption(EncryptionEvent::IdentityChanges {
                 conversation,
                 changes,
-            } if conversation == room && want(changes) => Some(changes.clone()),
+            }) if conversation == room && want(changes) => Some(changes.clone()),
             _ => None,
         })
         .await
@@ -2877,19 +2894,19 @@ async fn a_lost_recovery_key_is_reset_on_a_new_device() {
         .await;
     anemo
         .handle
-        .send(BackendCommand::ResetRecovery { password: None });
+        .send(EncryptionCommand::ResetRecovery { password: None });
     assert_eq!(
         reset_needs(&anemo, "the password asked for").await,
         ResetAuth::Password { retry: false }
     );
-    anemo.handle.send(BackendCommand::ResetRecovery {
+    anemo.handle.send(EncryptionCommand::ResetRecovery {
         password: Some("not the password".into()),
     });
     assert_eq!(
         reset_needs(&anemo, "a wrong password refused").await,
         ResetAuth::Password { retry: true }
     );
-    anemo.handle.send(BackendCommand::ResetRecovery {
+    anemo.handle.send(EncryptionCommand::ResetRecovery {
         password: Some(PASSWORD.into()),
     });
     let new_key = expect_recovery_key(&anemo).await;
@@ -2913,16 +2930,20 @@ async fn a_verified_device_makes_a_new_recovery_key() {
     first
         .expect_trust(DeviceTrust::Verified, RecoveryStatus::Disabled)
         .await;
-    first.handle.send(BackendCommand::EnableRecovery);
+    first.handle.send(EncryptionCommand::EnableRecovery);
     let old_key = expect_recovery_key(&first).await;
     first
         .handle
-        .send(BackendCommand::ResetRecovery { password: None });
+        .send(EncryptionCommand::ResetRecovery { password: None });
     let new_key = first
         .expect("a new key", |e| match e {
-            BackendEvent::RecoveryKey(key) => Some(key.clone()),
-            BackendEvent::ResetNeeds(auth) => panic!("a verified device was asked for {auth:?}"),
-            BackendEvent::RecoveryFailed(reason) => panic!("resetting the key: {reason}"),
+            BackendEvent::Encryption(EncryptionEvent::RecoveryKey(key)) => Some(key.clone()),
+            BackendEvent::Encryption(EncryptionEvent::ResetNeeds(auth)) => {
+                panic!("a verified device was asked for {auth:?}")
+            }
+            BackendEvent::Encryption(EncryptionEvent::RecoveryFailed(reason)) => {
+                panic!("resetting the key: {reason}")
+            }
             _ => None,
         })
         .await;
@@ -2935,8 +2956,10 @@ async fn a_verified_device_makes_a_new_recovery_key() {
 async fn reset_needs(anemo: &Anemo, what: &str) -> ResetAuth {
     anemo
         .expect(what, |e| match e {
-            BackendEvent::ResetNeeds(auth) => Some(auth.clone()),
-            BackendEvent::RecoveryFailed(reason) => panic!("{what}: {reason}"),
+            BackendEvent::Encryption(EncryptionEvent::ResetNeeds(auth)) => Some(auth.clone()),
+            BackendEvent::Encryption(EncryptionEvent::RecoveryFailed(reason)) => {
+                panic!("{what}: {reason}")
+            }
             _ => None,
         })
         .await
@@ -2945,8 +2968,10 @@ async fn reset_needs(anemo: &Anemo, what: &str) -> ResetAuth {
 async fn expect_recovery_key(anemo: &Anemo) -> String {
     anemo
         .expect("a recovery key", |e| match e {
-            BackendEvent::RecoveryKey(key) => Some(key.clone()),
-            BackendEvent::RecoveryFailed(reason) => panic!("recovery: {reason}"),
+            BackendEvent::Encryption(EncryptionEvent::RecoveryKey(key)) => Some(key.clone()),
+            BackendEvent::Encryption(EncryptionEvent::RecoveryFailed(reason)) => {
+                panic!("recovery: {reason}")
+            }
             _ => None,
         })
         .await
@@ -2958,14 +2983,16 @@ async fn expect_keys_on_a_new_device(hs: &str, user: &str, old_key: &str, new_ke
     let next = Anemo::sign_in(hs, user);
     next.expect_trust(DeviceTrust::Unverified, RecoveryStatus::Incomplete)
         .await;
-    next.handle.send(BackendCommand::Recover(old_key.into()));
+    next.handle.send(EncryptionCommand::Recover(old_key.into()));
     next.expect("the old key refused", |e| match e {
-        BackendEvent::RecoveryFailed(_) => Some(()),
-        BackendEvent::RecoveryUnlocked => panic!("the old key still works"),
+        BackendEvent::Encryption(EncryptionEvent::RecoveryFailed(_)) => Some(()),
+        BackendEvent::Encryption(EncryptionEvent::RecoveryUnlocked) => {
+            panic!("the old key still works")
+        }
         _ => None,
     })
     .await;
-    next.handle.send(BackendCommand::Recover(new_key.into()));
+    next.handle.send(EncryptionCommand::Recover(new_key.into()));
     next.expect_trust(DeviceTrust::Verified, RecoveryStatus::Enabled)
         .await;
     next.stop().await;
@@ -2995,7 +3022,7 @@ async fn qr_verification(scan: bool) {
     anemo
         .expect_trust(DeviceTrust::Unverified, RecoveryStatus::Disabled)
         .await;
-    anemo.handle.send(BackendCommand::StartVerification);
+    anemo.handle.send(EncryptionCommand::StartVerification);
     let request = tokio::time::timeout(STEP, other.requests.recv())
         .await
         .expect("no request reached the other device")
@@ -3028,7 +3055,9 @@ async fn qr_verification(scan: bool) {
         anemo
             .stage("the scan", |s| *s == VerificationStage::QrScanned)
             .await;
-        anemo.handle.send(BackendCommand::ConfirmVerification(true));
+        anemo
+            .handle
+            .send(EncryptionCommand::ConfirmVerification(true));
         anemo
             .stage("the confirmation", |s| *s == VerificationStage::QrConfirmed)
             .await;
@@ -3046,11 +3075,13 @@ async fn qr_verification(scan: bool) {
         }
     } else {
         let other_side = tokio::spawn(other_side(request, false));
-        anemo.handle.send(BackendCommand::VerifyWithEmojis);
+        anemo.handle.send(EncryptionCommand::VerifyWithEmojis);
         let compare = anemo
             .stage("emojis", |s| matches!(s, VerificationStage::Compare { .. }))
             .await;
-        anemo.handle.send(BackendCommand::ConfirmVerification(true));
+        anemo
+            .handle
+            .send(EncryptionCommand::ConfirmVerification(true));
         anemo.stage("done", |s| *s == VerificationStage::Done).await;
         let theirs = tokio::time::timeout(STEP, other_side)
             .await
@@ -3093,7 +3124,7 @@ async fn a_code_with_other_keys_cancels() {
     anemo
         .expect_trust(DeviceTrust::Unverified, RecoveryStatus::Disabled)
         .await;
-    anemo.handle.send(BackendCommand::StartVerification);
+    anemo.handle.send(EncryptionCommand::StartVerification);
     let request = tokio::time::timeout(STEP, other.requests.recv())
         .await
         .expect("no request reached the other device")
@@ -3115,12 +3146,12 @@ async fn a_code_with_other_keys_cancels() {
     let keys = 10 + usize::from(u16::from_be_bytes([code[8], code[9]]));
     let (first, rest) = code[keys..].split_at_mut(32);
     first.swap_with_slice(&mut rest[..32]);
-    anemo.handle.send(BackendCommand::ScannedQr(code));
+    anemo.handle.send(EncryptionCommand::ScannedQr(code));
     let cancelled = anemo
         .expect("the verification cancelled", |e| match e {
-            BackendEvent::Verification(VerificationStage::Cancelled(reason)) => {
-                Some(reason.clone())
-            }
+            BackendEvent::Encryption(EncryptionEvent::Verification(
+                VerificationStage::Cancelled(reason),
+            )) => Some(reason.clone()),
             _ => None,
         })
         .await;
@@ -3144,7 +3175,7 @@ async fn anemo_scans(other_scans: bool) {
     anemo
         .expect_trust(DeviceTrust::Unverified, RecoveryStatus::Disabled)
         .await;
-    anemo.handle.send(BackendCommand::StartVerification);
+    anemo.handle.send(EncryptionCommand::StartVerification);
     let request = tokio::time::timeout(STEP, other.requests.recv())
         .await
         .expect("no request reached the other device")
@@ -3183,7 +3214,7 @@ async fn anemo_scans(other_scans: bool) {
         (b"https://example.org".to_vec(), "not a verification code"),
         (stale, "from another verification"),
     ] {
-        anemo.handle.send(BackendCommand::ScannedQr(code));
+        anemo.handle.send(EncryptionCommand::ScannedQr(code));
         let reason = anemo
             .expect("the wrong code refused", |e| match e {
                 BackendEvent::Error(reason) => Some(reason.clone()),
@@ -3195,7 +3226,7 @@ async fn anemo_scans(other_scans: bool) {
 
     anemo
         .handle
-        .send(BackendCommand::ScannedQr(theirs.to_bytes().unwrap()));
+        .send(EncryptionCommand::ScannedQr(theirs.to_bytes().unwrap()));
     anemo
         .stage("the scan", |s| *s == VerificationStage::ScannedTheirs)
         .await;
@@ -3363,14 +3394,14 @@ async fn pushes_name_what_notified_while_away() {
     assert_eq!(pusher["data"]["format"], "event_id_only", "{pusher}");
 
     // Bob makes a private, encrypted room for Alice, and she joins.
-    bob_anemo.handle.send(BackendCommand::CreateRoom {
+    bob_anemo.handle.send(RoomCommand::CreateRoom {
         name: "Night owls".into(),
         private: true,
         invite: vec![alice_id],
     });
     let room = bob_anemo
         .expect("the new room", |e| match e {
-            BackendEvent::ConversationReady(id) => Some(id.clone()),
+            BackendEvent::Room(RoomEvent::ConversationReady(id)) => Some(id.clone()),
             _ => None,
         })
         .await;
@@ -3381,7 +3412,7 @@ async fn pushes_name_what_notified_while_away() {
         Some(&|c| c.invite.is_some()),
     )
     .await;
-    alice_anemo.handle.send(BackendCommand::AnswerInvite {
+    alice_anemo.handle.send(ConversationCommand::AnswerInvite {
         conversation: room.clone(),
         accept: true,
     });
@@ -3391,7 +3422,7 @@ async fn pushes_name_what_notified_while_away() {
     let (alice_dir, alice_account) = alice_anemo.stop_keeping_data().await;
     tokio::time::sleep(Duration::from_secs(2)).await;
     while pushes.try_recv().is_ok() {}
-    bob_anemo.handle.send(BackendCommand::SendText {
+    bob_anemo.handle.send(MessageCommand::SendText {
         conversation: room.clone(),
         body: "Are you awake?".into(),
         reply_to: None,
@@ -3437,35 +3468,9 @@ async fn pushes_name_what_notified_while_away() {
 }
 
 impl Anemo {
-    /// Creates `user`'s account on `hs` from Anemo's sign-in form.
-    fn register_new(hs: &str, user: &str) -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let storage = Storage::new(dir.path(), false).unwrap();
-        let (tx, events) = async_channel::unbounded();
-        let mode = StartMode::Login(LoginRequest {
-            protocol: Protocol::Matrix,
-            user: user.into(),
-            server: hs.into(),
-            password: PASSWORD.into(),
-            browser: false,
-            code: false,
-            register: true,
-            token: None,
-        });
-        let (handle, ctx) =
-            account_channels(AccountId::generate(Protocol::Matrix), mode, tx, storage);
-        let task = tokio::spawn(anemo_matrix::run(ctx));
-        Self {
-            events,
-            handle,
-            task,
-            _dir: dir,
-        }
-    }
-
     async fn ready(&self, what: &str) -> ConversationId {
         self.expect(what, |e| match e {
-            BackendEvent::ConversationReady(id) => Some(id.clone()),
+            BackendEvent::Room(RoomEvent::ConversationReady(id)) => Some(id.clone()),
             _ => None,
         })
         .await
@@ -3478,10 +3483,10 @@ impl Anemo {
         want: impl Fn(&[anemo_core::Member]) -> bool,
     ) {
         self.expect(what, |e| match e {
-            BackendEvent::Members {
+            BackendEvent::Room(RoomEvent::Members {
                 conversation,
                 members,
-            } if conversation == room && want(members) => Some(()),
+            }) if conversation == room && want(members) => Some(()),
             _ => None,
         })
         .await
@@ -3543,7 +3548,7 @@ async fn rooms_are_filed_marked_unread_and_pinned() {
     let alice = unique("alice");
     register(&hs, &alice).await;
     let anemo = Anemo::sign_in(&hs, &alice);
-    anemo.handle.send(BackendCommand::CreateRoom {
+    anemo.handle.send(RoomCommand::CreateRoom {
         name: "Notes".into(),
         private: false,
         invite: Vec::new(),
@@ -3551,10 +3556,12 @@ async fn rooms_are_filed_marked_unread_and_pinned() {
     let room = anemo.ready("the new room").await;
     expect_listed(&anemo, "the room", &room, Some(&|c| !c.favourite)).await;
 
-    let tag = |tag, on| BackendCommand::SetTag {
-        conversation: room.clone(),
-        tag,
-        on,
+    let tag = |tag, on| {
+        BackendCommand::Conversation(ConversationCommand::SetTag {
+            conversation: room.clone(),
+            tag,
+            on,
+        })
     };
     anemo.handle.send(tag(ConversationTag::Favourite, true));
     expect_listed(&anemo, "a favourite", &room, Some(&|c| c.favourite)).await;
@@ -3582,7 +3589,7 @@ async fn rooms_are_filed_marked_unread_and_pinned() {
         .send(tag(ConversationTag::User("Work".into()), false));
     expect_listed(&anemo, "out of Work", &room, Some(&|c| c.tags.is_empty())).await;
 
-    anemo.handle.send(BackendCommand::SetMarkedUnread {
+    anemo.handle.send(ConversationCommand::SetMarkedUnread {
         conversation: room.clone(),
         unread: true,
     });
@@ -3590,11 +3597,13 @@ async fn rooms_are_filed_marked_unread_and_pinned() {
     // Reading it clears the mark.
     anemo
         .handle
-        .send(BackendCommand::OpenConversation(room.clone()));
-    anemo.handle.send(BackendCommand::MarkRead(room.clone()));
+        .send(ConversationCommand::OpenConversation(room.clone()));
+    anemo
+        .handle
+        .send(ConversationCommand::MarkRead(room.clone()));
     expect_listed(&anemo, "read again", &room, Some(&|c| !c.marked_unread)).await;
 
-    anemo.handle.send(BackendCommand::SendText {
+    anemo.handle.send(MessageCommand::SendText {
         conversation: room.clone(),
         body: "pin me".into(),
         reply_to: None,
@@ -3615,7 +3624,7 @@ async fn rooms_are_filed_marked_unread_and_pinned() {
         room_settings(|r| r.can_pin && r.pinned.is_empty()),
     )
     .await;
-    anemo.handle.send(BackendCommand::SetPinned {
+    anemo.handle.send(RoomCommand::SetPinned {
         conversation: room.clone(),
         event_id: event_id.clone(),
         pinned: true,
@@ -3629,14 +3638,14 @@ async fn rooms_are_filed_marked_unread_and_pinned() {
     .await;
     anemo
         .expect("the pinned message", |e| match e {
-            BackendEvent::Pinned {
+            BackendEvent::Room(RoomEvent::Pinned {
                 conversation,
                 messages,
-            } if *conversation == room && messages.iter().any(|m| m.body == "pin me") => Some(()),
+            }) if *conversation == room && messages.iter().any(|m| m.body == "pin me") => Some(()),
             _ => None,
         })
         .await;
-    anemo.handle.send(BackendCommand::SetPinned {
+    anemo.handle.send(RoomCommand::SetPinned {
         conversation: room.clone(),
         event_id,
         pinned: false,
@@ -3667,7 +3676,7 @@ async fn moderators_manage_members_addresses_and_access() {
     let alice_anemo = Anemo::sign_in(&hs, &alice);
     let bob_anemo = Anemo::sign_in(&hs, &bob);
 
-    alice_anemo.handle.send(BackendCommand::CreateRoom {
+    alice_anemo.handle.send(RoomCommand::CreateRoom {
         name: "Town square".into(),
         private: false,
         invite: Vec::new(),
@@ -3675,7 +3684,7 @@ async fn moderators_manage_members_addresses_and_access() {
     let room = alice_anemo.ready("the new room").await;
     alice_anemo
         .handle
-        .send(BackendCommand::OpenConversation(room.clone()));
+        .send(ConversationCommand::OpenConversation(room.clone()));
     expect_details(
         &alice_anemo,
         "the owner's settings",
@@ -3696,7 +3705,7 @@ async fn moderators_manage_members_addresses_and_access() {
     // Addresses: the first is the main one.
     let name = unique("town");
     let main = format!("#{name}:{server}");
-    alice_anemo.handle.send(BackendCommand::AddAlias {
+    alice_anemo.handle.send(RoomCommand::AddAlias {
         conversation: room.clone(),
         alias: name.clone(),
     });
@@ -3708,7 +3717,7 @@ async fn moderators_manage_members_addresses_and_access() {
     )
     .await;
     let second = format!("#{name}-2:{server}");
-    alice_anemo.handle.send(BackendCommand::AddAlias {
+    alice_anemo.handle.send(RoomCommand::AddAlias {
         conversation: room.clone(),
         alias: second.clone(),
     });
@@ -3719,7 +3728,7 @@ async fn moderators_manage_members_addresses_and_access() {
         room_settings(|r| r.alt_aliases == [second.clone()]),
     )
     .await;
-    alice_anemo.handle.send(BackendCommand::SetMainAlias {
+    alice_anemo.handle.send(RoomCommand::SetMainAlias {
         conversation: room.clone(),
         alias: second.clone(),
     });
@@ -3732,7 +3741,7 @@ async fn moderators_manage_members_addresses_and_access() {
         }),
     )
     .await;
-    alice_anemo.handle.send(BackendCommand::RemoveAlias {
+    alice_anemo.handle.send(RoomCommand::RemoveAlias {
         conversation: room.clone(),
         alias: main.clone(),
     });
@@ -3745,7 +3754,7 @@ async fn moderators_manage_members_addresses_and_access() {
     .await;
 
     // Listed in the directory, Bob finds it there and joins.
-    alice_anemo.handle.send(BackendCommand::SetPublished {
+    alice_anemo.handle.send(RoomCommand::SetPublished {
         conversation: room.clone(),
         published: true,
     });
@@ -3756,17 +3765,19 @@ async fn moderators_manage_members_addresses_and_access() {
         room_settings(|r| r.published == Some(true)),
     )
     .await;
-    bob_anemo.handle.send(BackendCommand::ListPublicRooms {
+    bob_anemo.handle.send(RoomCommand::ListPublicRooms {
         server: None,
         query: name.clone(),
         more: false,
     });
     let found = bob_anemo
         .expect("the room in the directory", |e| match e {
-            BackendEvent::PublicRooms {
+            BackendEvent::Room(RoomEvent::PublicRooms {
                 rooms, error: None, ..
-            } => rooms.iter().find(|r| r.id == room).cloned(),
-            BackendEvent::PublicRooms { error: Some(e), .. } => panic!("directory: {e}"),
+            }) => rooms.iter().find(|r| r.id == room).cloned(),
+            BackendEvent::Room(RoomEvent::PublicRooms { error: Some(e), .. }) => {
+                panic!("directory: {e}")
+            }
             _ => None,
         })
         .await;
@@ -3774,16 +3785,18 @@ async fn moderators_manage_members_addresses_and_access() {
     assert_eq!(found.alias.as_deref(), Some(second.as_str()));
     bob_anemo
         .handle
-        .send(BackendCommand::Join(found.alias.clone().unwrap()));
+        .send(RoomCommand::Join(found.alias.clone().unwrap()));
     assert_eq!(bob_anemo.ready("joined").await, room);
 
     // Bob is found in the user directory, now that they share a room.
     alice_anemo
         .handle
-        .send(BackendCommand::SearchUsers(bob.clone()));
+        .send(AccountCommand::SearchUsers(bob.clone()));
     alice_anemo
         .expect("Bob in the user directory", |e| match e {
-            BackendEvent::UserMatches { users, .. } if users.iter().any(|u| u.id == bob_id) => {
+            BackendEvent::Account(AccountEvent::UserMatches { users, .. })
+                if users.iter().any(|u| u.id == bob_id) =>
+            {
                 Some(())
             }
             _ => None,
@@ -3793,13 +3806,13 @@ async fn moderators_manage_members_addresses_and_access() {
     // Roles, set from the member list, which then follows every change.
     alice_anemo
         .handle
-        .send(BackendCommand::ListMembers(room.clone()));
+        .send(RoomCommand::ListMembers(room.clone()));
     alice_anemo
         .members("the member list", &room, |m| {
             m.iter().any(|m| m.id == bob_id)
         })
         .await;
-    alice_anemo.handle.send(BackendCommand::SetPowerLevel {
+    alice_anemo.handle.send(RoomCommand::SetPowerLevel {
         conversation: room.clone(),
         user: bob_id.clone(),
         level: 50,
@@ -3810,7 +3823,7 @@ async fn moderators_manage_members_addresses_and_access() {
                 .any(|m| m.id == bob_id && m.power == 50 && m.role() == Some("Moderator"))
         })
         .await;
-    alice_anemo.handle.send(BackendCommand::SetPowerLevel {
+    alice_anemo.handle.send(RoomCommand::SetPowerLevel {
         conversation: room.clone(),
         user: bob_id.clone(),
         level: 0,
@@ -3824,7 +3837,7 @@ async fn moderators_manage_members_addresses_and_access() {
     // A new name shows in the open member list without asking again.
     bob_anemo
         .handle
-        .send(BackendCommand::SetDisplayName("Robert".into()));
+        .send(AccountCommand::SetDisplayName("Robert".into()));
     alice_anemo
         .members("Bob renamed", &room, |m| {
             m.iter().any(|m| m.id == bob_id && m.name == "Robert")
@@ -3832,7 +3845,7 @@ async fn moderators_manage_members_addresses_and_access() {
         .await;
 
     // Removing, banning and unbanning.
-    alice_anemo.handle.send(BackendCommand::Kick {
+    alice_anemo.handle.send(RoomCommand::Kick {
         conversation: room.clone(),
         user: bob_id.clone(),
         reason: Some("Testing".into()),
@@ -3840,9 +3853,9 @@ async fn moderators_manage_members_addresses_and_access() {
     alice_anemo
         .members("Bob removed", &room, |m| !m.iter().any(|m| m.id == bob_id))
         .await;
-    bob_anemo.handle.send(BackendCommand::Join(room.0.clone()));
+    bob_anemo.handle.send(RoomCommand::Join(room.0.clone()));
     bob_anemo.ready("joined again").await;
-    alice_anemo.handle.send(BackendCommand::Ban {
+    alice_anemo.handle.send(RoomCommand::Ban {
         conversation: room.clone(),
         user: bob_id.clone(),
         reason: None,
@@ -3853,18 +3866,18 @@ async fn moderators_manage_members_addresses_and_access() {
                 .any(|m| m.id == bob_id && m.membership == Membership::Banned)
         })
         .await;
-    alice_anemo.handle.send(BackendCommand::Unban {
+    alice_anemo.handle.send(RoomCommand::Unban {
         conversation: room.clone(),
         user: bob_id.clone(),
     });
     alice_anemo
         .members("Bob unbanned", &room, |m| !m.iter().any(|m| m.id == bob_id))
         .await;
-    bob_anemo.handle.send(BackendCommand::Join(room.0.clone()));
+    bob_anemo.handle.send(RoomCommand::Join(room.0.clone()));
     bob_anemo.ready("joined after the ban").await;
 
     // Who may join and read.
-    alice_anemo.handle.send(BackendCommand::SetJoinRule {
+    alice_anemo.handle.send(RoomCommand::SetJoinRule {
         conversation: room.clone(),
         rule: JoinRule::Knock,
     });
@@ -3875,12 +3888,10 @@ async fn moderators_manage_members_addresses_and_access() {
         room_settings(|r| r.join_rule == JoinRule::Knock),
     )
     .await;
-    alice_anemo
-        .handle
-        .send(BackendCommand::SetHistoryVisibility {
-            conversation: room.clone(),
-            visibility: HistoryVisibility::Joined,
-        });
+    alice_anemo.handle.send(RoomCommand::SetHistoryVisibility {
+        conversation: room.clone(),
+        visibility: HistoryVisibility::Joined,
+    });
     expect_details(
         &alice_anemo,
         "history for members since they joined",
@@ -3888,7 +3899,7 @@ async fn moderators_manage_members_addresses_and_access() {
         room_settings(|r| r.history == HistoryVisibility::Joined),
     )
     .await;
-    alice_anemo.handle.send(BackendCommand::SetEncryption {
+    alice_anemo.handle.send(EncryptionCommand::SetEncryption {
         conversation: room.clone(),
         enabled: true,
     });
@@ -3899,7 +3910,7 @@ async fn moderators_manage_members_addresses_and_access() {
         room_settings(|r| r.encrypted && !r.can_encrypt),
     )
     .await;
-    alice_anemo.handle.send(BackendCommand::SetPublished {
+    alice_anemo.handle.send(RoomCommand::SetPublished {
         conversation: room.clone(),
         published: false,
     });
@@ -3914,7 +3925,7 @@ async fn moderators_manage_members_addresses_and_access() {
     // Bob, a member without rights, may change none of it.
     bob_anemo
         .handle
-        .send(BackendCommand::OpenConversation(room.clone()));
+        .send(ConversationCommand::OpenConversation(room.clone()));
     expect_details(
         &bob_anemo,
         "a member's settings",
@@ -3930,17 +3941,17 @@ async fn moderators_manage_members_addresses_and_access() {
     .await;
 
     // Reports.
-    bob_anemo.handle.send(BackendCommand::Report {
+    bob_anemo.handle.send(AccountCommand::Report {
         target: ReportTarget::Room(room.clone()),
         reason: "Testing room reports".into(),
     });
     bob_anemo.done("the room reported").await;
-    bob_anemo.handle.send(BackendCommand::Report {
+    bob_anemo.handle.send(AccountCommand::Report {
         target: ReportTarget::User(alice_id.clone()),
         reason: "Testing user reports".into(),
     });
     bob_anemo.done("the user reported").await;
-    alice_anemo.handle.send(BackendCommand::SendText {
+    alice_anemo.handle.send(MessageCommand::SendText {
         conversation: room.clone(),
         body: "report me".into(),
         reply_to: None,
@@ -3954,7 +3965,7 @@ async fn moderators_manage_members_addresses_and_access() {
             .and_then(|m| m.event_id.clone())
     })
     .await;
-    bob_anemo.handle.send(BackendCommand::Report {
+    bob_anemo.handle.send(AccountCommand::Report {
         target: ReportTarget::Message {
             conversation: room.clone(),
             event_id,
@@ -3964,7 +3975,7 @@ async fn moderators_manage_members_addresses_and_access() {
     bob_anemo.done("the message reported").await;
 
     // Bob says something Alice, a moderator, deletes.
-    bob_anemo.handle.send(BackendCommand::SendText {
+    bob_anemo.handle.send(MessageCommand::SendText {
         conversation: room.clone(),
         body: "delete me".into(),
         reply_to: None,
@@ -3978,7 +3989,7 @@ async fn moderators_manage_members_addresses_and_access() {
             .map(|m| m.id.clone())
     })
     .await;
-    alice_anemo.handle.send(BackendCommand::DeleteMessage {
+    alice_anemo.handle.send(MessageCommand::DeleteMessage {
         conversation: room.clone(),
         message_id: bobs,
     });
@@ -4031,7 +4042,7 @@ async fn upgrading_a_room_points_its_members_to_the_new_one() {
         Some(&|c| c.invite.is_some()),
     )
     .await;
-    bob_anemo.handle.send(BackendCommand::AnswerInvite {
+    bob_anemo.handle.send(ConversationCommand::AnswerInvite {
         conversation: old.clone(),
         accept: true,
     });
@@ -4039,7 +4050,7 @@ async fn upgrading_a_room_points_its_members_to_the_new_one() {
 
     alice_anemo
         .handle
-        .send(BackendCommand::OpenConversation(old.clone()));
+        .send(ConversationCommand::OpenConversation(old.clone()));
     expect_details(
         &alice_anemo,
         "an upgradable room",
@@ -4049,14 +4060,14 @@ async fn upgrading_a_room_points_its_members_to_the_new_one() {
     .await;
     alice_anemo
         .handle
-        .send(BackendCommand::UpgradeRoom(old.clone()));
+        .send(RoomCommand::UpgradeRoom(old.clone()));
     let new = alice_anemo.ready("the new room").await;
     assert_ne!(new, old);
 
     // Bob is told, and follows.
     bob_anemo
         .handle
-        .send(BackendCommand::OpenConversation(old.clone()));
+        .send(ConversationCommand::OpenConversation(old.clone()));
     expect_details(
         &bob_anemo,
         "the successor",
@@ -4066,11 +4077,11 @@ async fn upgrading_a_room_points_its_members_to_the_new_one() {
     .await;
     bob_anemo
         .handle
-        .send(BackendCommand::OpenSuccessor(old.clone()));
+        .send(RoomCommand::OpenSuccessor(old.clone()));
     assert_eq!(bob_anemo.ready("in the new room").await, new);
     bob_anemo
         .handle
-        .send(BackendCommand::OpenConversation(new.clone()));
+        .send(ConversationCommand::OpenConversation(new.clone()));
     expect_details(
         &bob_anemo,
         "the predecessor",
@@ -4105,54 +4116,60 @@ async fn account_settings_sessions_presence_and_ignoring() {
         .await;
 
     // Sessions: listed, renamed, signed out with the password.
-    anemo.handle.send(BackendCommand::ListDevices);
+    anemo.handle.send(AccountCommand::ListDevices);
     anemo
         .expect("both sessions", |e| match e {
-            BackendEvent::Devices(Ok(devices)) => {
+            BackendEvent::Account(AccountEvent::Devices(Ok(devices))) => {
                 assert_eq!(devices.len(), 2, "{devices:?}");
                 assert!(devices[0].current, "this one comes first");
                 assert!(devices.iter().any(|d| d.id == other_device && !d.current));
                 Some(())
             }
-            BackendEvent::Devices(Err(e)) => panic!("{e}"),
+            BackendEvent::Account(AccountEvent::Devices(Err(e))) => panic!("{e}"),
             _ => None,
         })
         .await;
-    anemo.handle.send(BackendCommand::RenameDevice {
+    anemo.handle.send(AccountCommand::RenameDevice {
         device: other_device.clone(),
         name: "Old phone".into(),
     });
     anemo
         .expect("renamed", |e| match e {
-            BackendEvent::Devices(Ok(devices)) => devices
+            BackendEvent::Account(AccountEvent::Devices(Ok(devices))) => devices
                 .iter()
                 .any(|d| d.id == other_device && d.name.as_deref() == Some("Old phone"))
                 .then_some(()),
             _ => None,
         })
         .await;
-    let sign_out = |password: Option<&str>| BackendCommand::SignOutDevices {
-        devices: vec![other_device.clone()],
-        password: password.map(str::to_owned),
+    let sign_out = |password: Option<&str>| {
+        BackendCommand::Account(AccountCommand::SignOutDevices {
+            devices: vec![other_device.clone()],
+            password: password.map(str::to_owned),
+        })
     };
     anemo.handle.send(sign_out(None));
     anemo
         .expect("the password asked", |e| match e {
-            BackendEvent::SignOutNeeds(ResetAuth::Password { retry: false }) => Some(()),
+            BackendEvent::Account(AccountEvent::SignOutNeeds(ResetAuth::Password {
+                retry: false,
+            })) => Some(()),
             _ => None,
         })
         .await;
     anemo.handle.send(sign_out(Some("not the password")));
     anemo
         .expect("the password asked again", |e| match e {
-            BackendEvent::SignOutNeeds(ResetAuth::Password { retry: true }) => Some(()),
+            BackendEvent::Account(AccountEvent::SignOutNeeds(ResetAuth::Password {
+                retry: true,
+            })) => Some(()),
             _ => None,
         })
         .await;
     anemo.handle.send(sign_out(Some(PASSWORD)));
     anemo
         .expect("signed out", |e| match e {
-            BackendEvent::Devices(Ok(devices)) => {
+            BackendEvent::Account(AccountEvent::Devices(Ok(devices))) => {
                 (devices.len() == 1 && devices[0].current).then_some(())
             }
             _ => None,
@@ -4162,17 +4179,19 @@ async fn account_settings_sessions_presence_and_ignoring() {
     // Profile and availability.
     anemo
         .handle
-        .send(BackendCommand::SetDisplayName("Alice Tester".into()));
+        .send(AccountCommand::SetDisplayName("Alice Tester".into()));
     anemo
         .expect("the new name", |e| match e {
-            BackendEvent::OwnName(Some(name)) if name == "Alice Tester" => Some(()),
+            BackendEvent::Account(AccountEvent::OwnName(Some(name))) if name == "Alice Tester" => {
+                Some(())
+            }
             _ => None,
         })
         .await;
-    anemo.handle.send(BackendCommand::SetPrivateReceipts(true));
+    anemo.handle.send(AccountCommand::SetPrivateReceipts(true));
     anemo
         .expect("private receipts", |e| match e {
-            BackendEvent::PrivateReceipts(true) => Some(()),
+            BackendEvent::Account(AccountEvent::PrivateReceipts(true)) => Some(()),
             _ => None,
         })
         .await;
@@ -4190,16 +4209,16 @@ async fn account_settings_sessions_presence_and_ignoring() {
     };
     bob_anemo
         .handle
-        .send(BackendCommand::SetPresence(away.clone()));
+        .send(AccountCommand::SetPresence(away.clone()));
     bob_anemo
         .expect("away", |e| match e {
-            BackendEvent::OwnPresence(p) if *p == away => Some(()),
+            BackendEvent::Account(AccountEvent::OwnPresence(p)) if *p == away => Some(()),
             _ => None,
         })
         .await;
     anemo
         .handle
-        .send(BackendCommand::AddContact(bob_id.clone()));
+        .send(AccountCommand::AddContact(bob_id.clone()));
     let chat = anemo.ready("the direct chat").await;
     // Synapse shows someone's presence to those who share a room with
     // them, which an invitation is not.
@@ -4210,7 +4229,7 @@ async fn account_settings_sessions_presence_and_ignoring() {
         Some(&|c| c.invite.is_some()),
     )
     .await;
-    bob_anemo.handle.send(BackendCommand::AnswerInvite {
+    bob_anemo.handle.send(ConversationCommand::AnswerInvite {
         conversation: chat.clone(),
         accept: true,
     });
@@ -4218,7 +4237,7 @@ async fn account_settings_sessions_presence_and_ignoring() {
     // Opening the chat asks again.
     anemo
         .handle
-        .send(BackendCommand::OpenConversation(chat.clone()));
+        .send(ConversationCommand::OpenConversation(chat.clone()));
     expect_listed(
         &anemo,
         "Bob's status",
@@ -4228,23 +4247,29 @@ async fn account_settings_sessions_presence_and_ignoring() {
     .await;
 
     // Ignoring.
-    anemo.handle.send(BackendCommand::SetIgnored {
+    anemo.handle.send(AccountCommand::SetIgnored {
         user: bob_id.clone(),
         ignored: true,
     });
     anemo
         .expect("Bob ignored", |e| match e {
-            BackendEvent::IgnoredUsers(users) if *users == [bob_id.clone()] => Some(()),
+            BackendEvent::Account(AccountEvent::IgnoredUsers(users))
+                if *users == [bob_id.clone()] =>
+            {
+                Some(())
+            }
             _ => None,
         })
         .await;
-    anemo.handle.send(BackendCommand::SetIgnored {
+    anemo.handle.send(AccountCommand::SetIgnored {
         user: bob_id.clone(),
         ignored: false,
     });
     anemo
         .expect("Bob no longer ignored", |e| match e {
-            BackendEvent::IgnoredUsers(users) if users.is_empty() => Some(()),
+            BackendEvent::Account(AccountEvent::IgnoredUsers(users)) if users.is_empty() => {
+                Some(())
+            }
             _ => None,
         })
         .await;
@@ -4278,34 +4303,40 @@ async fn pictures_password_and_closing_the_account() {
     // A server without OAuth has no account page: Anemo asks itself.
     anemo
         .expect("no account page", |e| match e {
-            BackendEvent::AccountPage(None) => Some(()),
-            BackendEvent::AccountPage(Some(url)) => panic!("an account page: {url}"),
+            BackendEvent::Account(AccountEvent::AccountPage(None)) => Some(()),
+            BackendEvent::Account(AccountEvent::AccountPage(Some(url))) => {
+                panic!("an account page: {url}")
+            }
             _ => None,
         })
         .await;
-    let png = anemo._dir.path().join("picture.png");
+    let png = anemo.dir.path().join("picture.png");
     std::fs::write(&png, PIXEL_PNG).unwrap();
 
     // The account's picture.
     anemo
         .handle
-        .send(BackendCommand::SetOwnAvatar(Some(png.clone())));
+        .send(AccountCommand::SetOwnAvatar(Some(png.clone())));
     anemo
         .expect("the picture", |e| match e {
-            BackendEvent::OwnAvatar(Some(url)) if url.starts_with("mxc://") => Some(()),
+            BackendEvent::Account(AccountEvent::OwnAvatar(Some(url)))
+                if url.starts_with("mxc://") =>
+            {
+                Some(())
+            }
             _ => None,
         })
         .await;
-    anemo.handle.send(BackendCommand::SetOwnAvatar(None));
+    anemo.handle.send(AccountCommand::SetOwnAvatar(None));
     anemo
         .expect("no picture", |e| match e {
-            BackendEvent::OwnAvatar(None) => Some(()),
+            BackendEvent::Account(AccountEvent::OwnAvatar(None)) => Some(()),
             _ => None,
         })
         .await;
 
     // A room's picture, set by its creator.
-    anemo.handle.send(BackendCommand::CreateRoom {
+    anemo.handle.send(RoomCommand::CreateRoom {
         name: "Picture club".into(),
         private: true,
         invite: vec![],
@@ -4313,12 +4344,12 @@ async fn pictures_password_and_closing_the_account() {
     let room = anemo.ready("the room").await;
     anemo
         .handle
-        .send(BackendCommand::OpenConversation(room.clone()));
+        .send(ConversationCommand::OpenConversation(room.clone()));
     expect_details(&anemo, "the right to change it", &room, |d| {
         d.can_set_avatar
     })
     .await;
-    anemo.handle.send(BackendCommand::SetRoomAvatar {
+    anemo.handle.send(RoomCommand::SetRoomAvatar {
         conversation: room.clone(),
         path: Some(png.clone()),
     });
@@ -4329,7 +4360,7 @@ async fn pictures_password_and_closing_the_account() {
         Some(&|c| c.avatar.is_some()),
     )
     .await;
-    anemo.handle.send(BackendCommand::SetRoomAvatar {
+    anemo.handle.send(RoomCommand::SetRoomAvatar {
         conversation: room.clone(),
         path: None,
     });
@@ -4343,26 +4374,30 @@ async fn pictures_password_and_closing_the_account() {
 
     // The password, confirmed with the current one.
     let new = "a-new-test-password";
-    anemo.handle.send(BackendCommand::ChangePassword {
+    anemo.handle.send(AccountCommand::ChangePassword {
         current: "not the password".into(),
         new: new.into(),
     });
     let reason = anemo
         .expect("the wrong password refused", |e| match e {
-            BackendEvent::PasswordChanged(Err(reason)) => Some(reason.clone()),
-            BackendEvent::PasswordChanged(Ok(())) => panic!("changed with a wrong password"),
+            BackendEvent::Account(AccountEvent::PasswordChanged(Err(reason))) => {
+                Some(reason.clone())
+            }
+            BackendEvent::Account(AccountEvent::PasswordChanged(Ok(()))) => {
+                panic!("changed with a wrong password")
+            }
             _ => None,
         })
         .await;
     assert!(reason.to_lowercase().contains("password"), "{reason}");
-    anemo.handle.send(BackendCommand::ChangePassword {
+    anemo.handle.send(AccountCommand::ChangePassword {
         current: PASSWORD.into(),
         new: new.into(),
     });
     anemo
         .expect("the password changed", |e| match e {
-            BackendEvent::PasswordChanged(Ok(())) => Some(()),
-            BackendEvent::PasswordChanged(Err(e)) => panic!("{e}"),
+            BackendEvent::Account(AccountEvent::PasswordChanged(Ok(()))) => Some(()),
+            BackendEvent::Account(AccountEvent::PasswordChanged(Err(e))) => panic!("{e}"),
             _ => None,
         })
         .await;
@@ -4370,19 +4405,19 @@ async fn pictures_password_and_closing_the_account() {
     assert!(!password_works(&hs, &alice, PASSWORD).await);
 
     // Closing the account, confirmed with the password.
-    anemo.handle.send(BackendCommand::DeleteAccount {
+    anemo.handle.send(AccountCommand::DeleteAccount {
         password: PASSWORD.into(),
     });
     anemo
         .expect("the old password refused", |e| match e {
-            BackendEvent::DeleteFailed(_) => Some(()),
+            BackendEvent::Account(AccountEvent::DeleteFailed(_)) => Some(()),
             _ => None,
         })
         .await;
-    anemo.handle.send(BackendCommand::DeleteAccount {
+    anemo.handle.send(AccountCommand::DeleteAccount {
         password: new.into(),
     });
-    tokio::time::timeout(STEP, anemo.task)
+    tokio::time::timeout(STEP, anemo.backend.task)
         .await
         .expect("the session did not end")
         .unwrap();
@@ -4528,11 +4563,11 @@ async fn messages_past_the_rooms_lifetime_are_hidden() {
     let room_id = ConversationId(room.room_id().to_string());
 
     let anemo = Anemo::sign_in(&with_retention_policies(&hs).await, &me);
-    anemo.handle.send(BackendCommand::Join(room_id.0.clone()));
+    anemo.handle.send(RoomCommand::Join(room_id.0.clone()));
     assert_eq!(anemo.ready("joined").await, room_id);
     anemo
         .handle
-        .send(BackendCommand::OpenConversation(room_id.clone()));
+        .send(ConversationCommand::OpenConversation(room_id.clone()));
     expect_details(
         &anemo,
         "the room's message lifetime",
@@ -4558,10 +4593,10 @@ async fn messages_past_the_rooms_lifetime_are_hidden() {
     .await;
     anemo
         .handle
-        .send(BackendCommand::CloseConversation(room_id.clone()));
+        .send(ConversationCommand::CloseConversation(room_id.clone()));
     anemo
         .handle
-        .send(BackendCommand::OpenConversation(room_id.clone()));
+        .send(ConversationCommand::OpenConversation(room_id.clone()));
     expect_timeline(&anemo, "the old message hidden", &room_id, |messages| {
         (messages.iter().any(|m| m.body == "fresh")
             && !messages.iter().any(|m| m.body == "old news"))

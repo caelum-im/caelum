@@ -18,6 +18,7 @@ use matrix_sdk_ui::image_packs::{self, ImagePack as RoomPack};
 use matrix_sdk_ui::spaces::SpaceService;
 
 use crate::error::SdkResult as _;
+use crate::html::{escape, unescape};
 
 /// The height custom emoji ask to be shown at, as the spec suggests.
 const EMOTICON_HEIGHT: u32 = 32;
@@ -219,23 +220,6 @@ fn replace_shortcodes(text: &str, emoticons: &Emoticons) -> (String, bool) {
     }
     out.push_str(rest);
     (out, any)
-}
-
-/// Escapes text for HTML.
-fn escape(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
-
-/// The text of escaped HTML.
-fn unescape(text: &str) -> String {
-    text.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&amp;", "&")
 }
 
 #[cfg(test)]

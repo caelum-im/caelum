@@ -5,7 +5,7 @@
 use std::future::IntoFuture as _;
 use std::pin::pin;
 
-use anemo_core::{BackendEvent, ConversationId, EventSink};
+use anemo_core::{ConversationId, EventSink, MediaEvent};
 use matrix_sdk::Client;
 use matrix_sdk::media::{MediaFormat, MediaRequestParameters};
 use web_time::{Duration, Instant};
@@ -56,7 +56,7 @@ pub(crate) async fn content(
                     continue;
                 }
                 reported = Some(Instant::now());
-                download.events.send(BackendEvent::DownloadProgress {
+                download.events.send(MediaEvent::DownloadProgress {
                     conversation: download.conversation.clone(),
                     message_id: download.message_id.clone(),
                     received: now.current as u64,

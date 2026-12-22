@@ -1,8 +1,8 @@
 //! MSC4108 sign-in on the scanning device and approval on the existing device.
 use std::{path::Path, pin::pin};
 
-use anemo_core::rt::JoinHandle;
 use anemo_core::{BackendEvent, EventSink, GrantAction, LoginGrant};
+use anemo_core::{EncryptionEvent, rt::JoinHandle};
 use anyhow::{Result, bail};
 use futures_util::StreamExt as _;
 use matrix_sdk::authentication::oauth::qrcode::{
@@ -38,7 +38,7 @@ pub(crate) fn check_grant_support(client: &Client, events: &EventSink) {
             }
         };
         if offer {
-            events.send(BackendEvent::CanGrantLogin);
+            events.send(EncryptionEvent::CanGrantLogin);
         }
     });
 }
@@ -131,7 +131,7 @@ impl Grant {
                 Ok(()) => LoginGrant::Done,
                 Err(e) => LoginGrant::Failed(e.to_string()),
             };
-            events.send(BackendEvent::LoginGrant(stage));
+            events.send(EncryptionEvent::LoginGrant(stage));
         });
         Self { task, replies }
     }
@@ -175,7 +175,7 @@ async fn grant_login(
                         }
                     }
                     GrantLoginProgress::EstablishingSecureChannel(GeneratedQrProgress::QrScanned(sender)) => {
-                        events.send(BackendEvent::LoginGrant(LoginGrant::EnterCode));
+                        events.send(EncryptionEvent::LoginGrant(LoginGrant::EnterCode));
                         let Some(GrantAction::Check(check)) = responses.recv().await else { bail!("Sign-in cancelled.") };
                         sender.send(check).await?;
                         LoginGrant::Waiting
@@ -187,14 +187,14 @@ async fn grant_login(
                             continuation_sender.cancel().await?;
                             bail!("The approval page doesn’t match your sign-in server.");
                         }
-                        events.send(BackendEvent::LoginGrant(LoginGrant::Approve(verification_uri.to_string())));
+                        events.send(EncryptionEvent::LoginGrant(LoginGrant::Approve(verification_uri.to_string())));
                         let Some(GrantAction::Approved) = responses.recv().await else { bail!("Sign-in cancelled.") };
                         continuation_sender.confirm().await?;
                         LoginGrant::Waiting
                     }
                     GrantLoginProgress::SyncingSecrets => LoginGrant::Transferring,
                 };
-                events.send(BackendEvent::LoginGrant(stage));
+                events.send(EncryptionEvent::LoginGrant(stage));
             }
         }
     }

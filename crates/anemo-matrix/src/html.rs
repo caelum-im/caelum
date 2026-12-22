@@ -8,6 +8,23 @@
 use anemo_core::markup::{Block, BlockKind, Rich, Span, Style};
 use ruma_html::{Html, NodeData, NodeRef};
 
+/// Escapes text for HTML, as the Markdown renderer does.
+pub fn escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// The text of escaped HTML.
+pub fn unescape(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
+}
+
 /// `html` as rich text, or `None` when it has no text at all.
 pub fn rich(html: &str) -> Option<Rich> {
     let html = Html::parse(html);

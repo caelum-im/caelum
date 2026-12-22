@@ -5,7 +5,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::error::SdkResult as _;
-use anemo_core::{BackendEvent, ConversationId, Member, Membership, best_members};
+use crate::html::escape;
+use anemo_core::{ConversationId, Member, Membership, RoomEvent, best_members};
 use anyhow::{Context as _, Result};
 use matrix_sdk::RoomMemberships;
 use matrix_sdk::ruma::events::Mentions;
@@ -36,7 +37,7 @@ impl Session {
             .filter(|m| Some(m.user_id()) != own)
             .map(|m| member(&m))
             .collect();
-        self.ctx.events.send(BackendEvent::MemberMatches {
+        self.ctx.events.send(RoomEvent::MemberMatches {
             conversation,
             members: best_members(members, &query),
             query,
@@ -156,7 +157,7 @@ pub(crate) async fn send_members(
         })
         .collect();
     members.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
-    events.send(BackendEvent::Members {
+    events.send(RoomEvent::Members {
         conversation,
         members: members.into_iter().map(|(_, _, _, m)| m).collect(),
     });
@@ -219,14 +220,6 @@ pub fn message_type(body: String) -> MessageType {
 fn emote_body(body: &str) -> Option<String> {
     let action = body.strip_prefix("/me ")?.trim_start();
     (!action.is_empty()).then(|| action.to_owned())
-}
-
-/// Escapes text for HTML as the Markdown renderer does.
-fn escape(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
 }
 
 /// Wraps the first `name` in `html` in a link to `href`: in text only, not

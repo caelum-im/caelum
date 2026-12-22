@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use anemo_core::{
-    BackendEvent, ConversationId, Message, MessageKind, Notification, NotifyLevel, mentions,
+    BackendEvent, ConversationId, Message, MessageKind, Notification, NotifyLevel, RoomEvent,
+    mentions,
 };
 use anyhow::Result;
 use tokio_xmpp::jid::BareJid;
@@ -191,9 +192,7 @@ impl Session {
         } else if let Some(entry) = self.roster.get_mut(&jid) {
             entry.notify = level;
             let entry = entry.clone();
-            self.ctx
-                .events
-                .send(BackendEvent::ConversationUpserted(entry));
+            self.ctx.events.send(RoomEvent::ConversationUpserted(entry));
         }
         Ok(())
     }

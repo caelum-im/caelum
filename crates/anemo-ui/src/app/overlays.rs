@@ -337,7 +337,7 @@ impl AnemoApp {
                 this.show_security = false;
             }),
         ));
-        if account.protocol == Protocol::Matrix && conversation.invite.is_none() {
+        if account.protocol.capabilities().organize && conversation.invite.is_none() {
             let favourite = conversation.favourite;
             items.push(MenuItem::action(
                 "menu-favourite",
@@ -349,7 +349,7 @@ impl AnemoApp {
                 },
                 self.menu_action(cx, move |this, _, cx| {
                     this.chat.update(cx, |chat, _| {
-                        chat.send_open(|conversation| anemo_core::BackendCommand::SetTag {
+                        chat.send_open(|conversation| anemo_core::ConversationCommand::SetTag {
                             conversation,
                             tag: anemo_core::ConversationTag::Favourite,
                             on: !favourite,
@@ -365,9 +365,11 @@ impl AnemoApp {
                 "Mark as unread",
                 self.menu_action(cx, |this, window, cx| {
                     this.chat.update(cx, |chat, _| {
-                        chat.send_open(|conversation| anemo_core::BackendCommand::SetMarkedUnread {
-                            conversation,
-                            unread: true,
+                        chat.send_open(|conversation| {
+                            anemo_core::ConversationCommand::SetMarkedUnread {
+                                conversation,
+                                unread: true,
+                            }
                         })
                     });
                     this.back(window, cx);
@@ -604,7 +606,7 @@ impl AnemoApp {
         if let Some(forwarding) = self.forwarding.take()
             && let Some(account) = self.chat.read(cx).account(&forwarding.account)
         {
-            account.send(anemo_core::BackendCommand::Forward {
+            account.send(anemo_core::MessageCommand::Forward {
                 conversation: forwarding.conversation,
                 message_id: forwarding.message_id,
                 to: m.conversation.clone(),

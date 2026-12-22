@@ -18,16 +18,17 @@
 // matrix-sdk's nested futures exceed the default limit.
 #![recursion_limit = "256"]
 
+mod common;
+
 use std::path::Path;
 use std::time::Duration;
 
 use anemo_core::{
-    AccountHandle, AccountId, BackendCommand, BackendEvent, DeviceTrust, LoginRequest, Protocol,
-    RecoveryStatus, ResetAuth, StartMode, Storage, account_channels, secret_keys,
+    AccountId, BackendCommand, BackendEvent, DeviceTrust, EncryptionCommand, EncryptionEvent,
+    LoginRequest, Protocol, RecoveryStatus, ResetAuth, RoomEvent, StartMode, Storage, secret_keys,
 };
-use async_channel::Receiver;
 
-const STEP: Duration = Duration::from_secs(60);
+use common::{Anemo, STEP, login};
 
 fn homeserver() -> String {
     let _ = env_logger::builder().is_test(true).try_init();
@@ -42,85 +43,43 @@ fn user() -> (String, String) {
     )
 }
 
-/// A Anemo Matrix backend running one account.
-struct Anemo {
-    events: Receiver<(AccountId, BackendEvent)>,
-    handle: AccountHandle,
-    task: tokio::task::JoinHandle<()>,
+fn start(dir: &Path, account: AccountId, mode: StartMode) -> Anemo {
+    Anemo::start(dir, account, mode, false)
 }
 
-impl Anemo {
-    fn start(dir: &Path, account: AccountId, mode: StartMode) -> Self {
-        let storage = Storage::new(dir, false).unwrap();
-        let (tx, events) = async_channel::unbounded();
-        let (handle, ctx) = account_channels(account, mode, tx, storage);
-        let task = tokio::spawn(anemo_matrix::run(ctx));
-        Self {
-            events,
-            handle,
-            task,
-        }
-    }
+fn sign_in(dir: &Path, request: LoginRequest) -> Anemo {
+    let account = AccountId::generate(Protocol::Matrix);
+    start(dir, account, StartMode::Login(request))
+}
 
-    fn sign_in_with_browser(dir: &Path, server: &str, user: &str) -> Self {
-        Self::sign_in(dir, server, user, true, false)
-    }
-
-    fn sign_in_with_code(dir: &Path, server: &str) -> Self {
-        Self::sign_in(dir, server, "", false, true)
-    }
-
-    fn sign_in(dir: &Path, server: &str, user: &str, browser: bool, code: bool) -> Self {
-        let mode = StartMode::Login(LoginRequest {
-            protocol: Protocol::Matrix,
-            user: user.into(),
-            server: server.into(),
-            password: String::new(),
+fn sign_in_with_browser(dir: &Path, server: &str, user: &str) -> Anemo {
+    let browser = true;
+    sign_in(
+        dir,
+        LoginRequest {
             browser,
+            ..login(server, user)
+        },
+    )
+}
+
+fn sign_in_with_code(dir: &Path, server: &str) -> Anemo {
+    let code = true;
+    sign_in(
+        dir,
+        LoginRequest {
             code,
-            register: false,
-            token: None,
-        });
-        Self::start(dir, AccountId::generate(Protocol::Matrix), mode)
-    }
+            ..login(server, "")
+        },
+    )
+}
 
-    /// Waits for the first event `want` accepts. Sign-in failures and errors
-    /// fail the test unless `want` accepts them.
-    async fn expect<T>(&self, what: &str, mut want: impl FnMut(&BackendEvent) -> Option<T>) -> T {
-        let mut seen = Vec::new();
-        let found = tokio::time::timeout(STEP, async {
-            loop {
-                let (_, event) = self.events.recv().await.expect("backend ended");
-                if let Some(value) = want(&event) {
-                    return value;
-                }
-                if let BackendEvent::LoginFailed(reason) | BackendEvent::Error(reason) = &event {
-                    panic!("{what}: backend reported {reason:?}");
-                }
-                seen.push(format!("{event:?}").chars().take(300).collect::<String>());
-            }
-        })
-        .await;
-        match found {
-            Ok(value) => value,
-            Err(_) => panic!("timed out waiting for {what}; saw {seen:#?}"),
-        }
-    }
-
-    async fn synced(&self) {
-        self.expect("the room list", |e| {
-            matches!(e, BackendEvent::ConversationsReset(_)).then_some(())
+async fn synced(anemo: &Anemo) {
+    anemo
+        .expect("the room list", |e| {
+            matches!(e, BackendEvent::Room(RoomEvent::ConversationsReset(_))).then_some(())
         })
         .await
-    }
-
-    async fn stop(self) {
-        self.handle.send(BackendCommand::Shutdown);
-        tokio::time::timeout(STEP, self.task)
-            .await
-            .expect("backend did not stop")
-            .unwrap();
-    }
 }
 
 #[tokio::test]
@@ -128,7 +87,7 @@ async fn invalid_or_cancelled_qr_sign_in_leaves_no_session() {
     for cancel in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let id = AccountId::generate(Protocol::Matrix);
-        let app = Anemo::start(
+        let app = start(
             dir.path(),
             id.clone(),
             StartMode::QrLogin(b"not a code".to_vec()),
@@ -326,7 +285,7 @@ async fn sign_in_with_the_browser_refresh_restore_and_log_out() {
     let dir = tempfile::tempdir().unwrap();
 
     // Only the homeserver is given; the server's page asks who signs in.
-    let anemo = Anemo::sign_in_with_browser(dir.path(), &hs, "");
+    let anemo = sign_in_with_browser(dir.path(), &hs, "");
     let url = browser_page(&anemo).await;
     assert!(url.contains("client_id="), "{url}");
     sign_in_on_the_web(&url, &user, &password).await;
@@ -337,7 +296,7 @@ async fn sign_in_with_the_browser_refresh_restore_and_log_out() {
         })
         .await;
     assert!(user_id.starts_with(&format!("@{user}:")), "{user_id}");
-    anemo.synced().await;
+    synced(&anemo).await;
     let storage = Storage::new(dir.path(), false).unwrap();
     let account = storage.load_accounts().pop().expect("the saved account");
     assert_eq!(account.user_id, user_id);
@@ -363,14 +322,14 @@ async fn sign_in_with_the_browser_refresh_restore_and_log_out() {
     tokio::time::sleep(Duration::from_secs(ttl + 15)).await;
     assert_ne!(saved(), first, "the refreshed tokens were not saved");
     anemo.stop().await;
-    let restored = Anemo::start(dir.path(), account.id.clone(), StartMode::Restore);
+    let restored = start(dir.path(), account.id.clone(), StartMode::Restore);
     restored
         .expect("restored", |e| match e {
             BackendEvent::LoggedIn { user_id: u } if *u == user_id => Some(()),
             _ => None,
         })
         .await;
-    restored.synced().await;
+    synced(&restored).await;
 
     restored.handle.send(BackendCommand::Logout);
     restored
@@ -391,7 +350,7 @@ async fn sign_in_with_a_code_entered_on_another_device() {
     let (user, password) = user();
     for outcome in ["declined", "cancelled", "allowed"] {
         let dir = tempfile::tempdir().unwrap();
-        let anemo = Anemo::sign_in_with_code(dir.path(), &hs);
+        let anemo = sign_in_with_code(dir.path(), &hs);
         let code = anemo
             .expect("the code", |e| match e {
                 BackendEvent::SignInCode(code) => Some(code.clone()),
@@ -440,8 +399,8 @@ async fn sign_in_with_a_code_entered_on_another_device() {
         let (mut synced, mut can_grant) = (false, false);
         anemo
             .expect("the room list and the offer to sign in others", |e| {
-                synced |= matches!(e, BackendEvent::ConversationsReset(_));
-                can_grant |= matches!(e, BackendEvent::CanGrantLogin);
+                synced |= matches!(e, BackendEvent::Room(RoomEvent::ConversationsReset(_)));
+                can_grant |= matches!(e, BackendEvent::Encryption(EncryptionEvent::CanGrantLogin));
                 (synced && can_grant).then_some(())
             })
             .await;
@@ -459,7 +418,7 @@ async fn sign_in_with_a_code_entered_on_another_device() {
 async fn a_full_user_id_is_passed_as_a_hint_and_cancelling_stops() {
     let hs = homeserver();
     let dir = tempfile::tempdir().unwrap();
-    let anemo = Anemo::sign_in_with_browser(dir.path(), &hs, "@someone:localhost");
+    let anemo = sign_in_with_browser(dir.path(), &hs, "@someone:localhost");
     let url = browser_page(&anemo).await;
     let page = reqwest::Url::parse(&url).unwrap();
     let (_, redirect) = page
@@ -514,32 +473,44 @@ async fn resetting_the_encryption_is_approved_in_the_browser() {
     let anemo = signed_in(dir.path(), &hs, &user, &password).await;
     anemo
         .expect("an unverified device", |e| match e {
-            BackendEvent::Encryption(s) if s.device == DeviceTrust::Unverified => Some(()),
+            BackendEvent::Encryption(EncryptionEvent::Encryption(s))
+                if s.device == DeviceTrust::Unverified =>
+            {
+                Some(())
+            }
             _ => None,
         })
         .await;
     anemo
         .handle
-        .send(BackendCommand::ResetRecovery { password: None });
+        .send(EncryptionCommand::ResetRecovery { password: None });
     let url = anemo
         .expect("the approval page", |e| match e {
-            BackendEvent::ResetNeeds(ResetAuth::Approve(url)) => Some(url.clone()),
-            BackendEvent::ResetNeeds(other) => panic!("asked for {other:?}"),
-            BackendEvent::RecoveryFailed(reason) => panic!("resetting: {reason}"),
+            BackendEvent::Encryption(EncryptionEvent::ResetNeeds(ResetAuth::Approve(url))) => {
+                Some(url.clone())
+            }
+            BackendEvent::Encryption(EncryptionEvent::ResetNeeds(other)) => {
+                panic!("asked for {other:?}")
+            }
+            BackendEvent::Encryption(EncryptionEvent::RecoveryFailed(reason)) => {
+                panic!("resetting: {reason}")
+            }
             _ => None,
         })
         .await;
     approve_on_the_web(&url, &user, &password).await;
     anemo
         .expect("a new recovery key", |e| match e {
-            BackendEvent::RecoveryKey(_) => Some(()),
-            BackendEvent::RecoveryFailed(reason) => panic!("resetting: {reason}"),
+            BackendEvent::Encryption(EncryptionEvent::RecoveryKey(_)) => Some(()),
+            BackendEvent::Encryption(EncryptionEvent::RecoveryFailed(reason)) => {
+                panic!("resetting: {reason}")
+            }
             _ => None,
         })
         .await;
     anemo
         .expect("this device verified", |e| match e {
-            BackendEvent::Encryption(s)
+            BackendEvent::Encryption(EncryptionEvent::Encryption(s))
                 if s.device == DeviceTrust::Verified && s.recovery == RecoveryStatus::Enabled =>
             {
                 Some(())
@@ -552,10 +523,10 @@ async fn resetting_the_encryption_is_approved_in_the_browser() {
 
 /// Signs `user` in with the browser in `dir`, once the room list is synced.
 async fn signed_in(dir: &Path, hs: &str, user: &str, password: &str) -> Anemo {
-    let anemo = Anemo::sign_in_with_browser(dir, hs, "");
+    let anemo = sign_in_with_browser(dir, hs, "");
     let url = browser_page(&anemo).await;
     sign_in_on_the_web(&url, user, password).await;
-    anemo.synced().await;
+    synced(&anemo).await;
     anemo
 }
 
@@ -626,7 +597,12 @@ async fn a_server_without_oauth_says_to_use_a_password() {
         .expect("set ANEMO_TEST_HOMESERVER to a homeserver without MAS");
     for code in [false, true] {
         let dir = tempfile::tempdir().unwrap();
-        let anemo = Anemo::sign_in(dir.path(), &hs, "", !code, code);
+        let request = LoginRequest {
+            browser: !code,
+            code,
+            ..login(&hs, "")
+        };
+        let anemo = sign_in(dir.path(), request);
         let reason = anemo
             .expect("the refusal", |e| match e {
                 BackendEvent::LoginFailed(reason) => Some(reason.clone()),

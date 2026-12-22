@@ -102,7 +102,7 @@ impl AnemoApp {
         let topic = details.and_then(|d| d.topic.clone());
         let muted = palette.muted_foreground;
         let room = details.and_then(|d| d.room.as_ref());
-        let matrix = protocol == Protocol::Matrix;
+        let can = protocol.capabilities();
         let own_id = account.map(|a| a.user_id.clone()).unwrap_or_default();
         let ignored = account.map(|a| a.ignored.clone()).unwrap_or_default();
 
@@ -302,7 +302,7 @@ impl AnemoApp {
         let common = conversation
             .peer
             .as_ref()
-            .filter(|_| matrix)
+            .filter(|_| can.mutual_rooms)
             .and_then(|peer| chat.mutual_rooms(&peer.user_id))
             .map(|rooms| {
                 let mut list = div().flex().flex_col().gap_1();
@@ -434,7 +434,7 @@ impl AnemoApp {
                                 .px_2()
                                 .rounded(px(8.))
                                 // XMPP rooms have actions once joined.
-                                .when(matrix || room.is_some(), |d| {
+                                .when(can.members_before_joining || room.is_some(), |d| {
                                     d.cursor_pointer().hover(|s| s.bg(palette.accent)).on_click(
                                         cx.listener(move |this, _, _, cx| {
                                             this.rooms.member =
@@ -527,7 +527,7 @@ impl AnemoApp {
                     "Invite",
                     Detail::Invite,
                 ));
-                if matrix {
+                if can.user_directory {
                     people = people.children(self.render_user_matches(
                         &self.invite_input,
                         "invite-match",
@@ -621,7 +621,7 @@ impl AnemoApp {
                                     |this, _, _, cx| {
                                         this.chat.update(cx, |chat, _| {
                                             chat.send_open(|conversation| {
-                                                anemo_core::BackendCommand::SetRoomAvatar {
+                                                anemo_core::RoomCommand::SetRoomAvatar {
                                                     conversation,
                                                     path: None,
                                                 }
@@ -636,8 +636,8 @@ impl AnemoApp {
             Some(settings)
         });
 
-        // How the user files it, on Matrix.
-        let organize = (matrix && !conversation.pending()).then(|| {
+        // How the user files it.
+        let organize = (can.organize && !conversation.pending()).then(|| {
             section("Organize".into()).child(self.render_organize(
                 conversation,
                 palette,
@@ -649,9 +649,8 @@ impl AnemoApp {
             .and_then(|r| self.render_pinned(r, palette, cx))
             .map(|list| section("Pinned messages".into()).child(list));
         let own_server = own_id.split_once(':').map(|(_, s)| s).unwrap_or_default();
-        // XMPP rooms have none of these settings.
         let room_settings = room
-            .filter(|_| matrix)
+            .filter(|_| can.room_settings)
             .map(|r| self.render_room_settings(conversation, r, own_server, palette, window, cx))
             .unwrap_or_default();
 
@@ -680,10 +679,10 @@ impl AnemoApp {
                     format!(
                         "Leave {}? You will stop getting its messages.{}",
                         conversation.name,
-                        if matrix {
-                            ""
-                        } else {
+                        if can.leaves_everywhere {
                             " Your other devices leave it too."
+                        } else {
+                            ""
                         }
                     )
                 } else {
@@ -762,8 +761,7 @@ impl AnemoApp {
                     (false, Some(peer)) => Some(ReportTarget::User(peer.clone())),
                     (false, None) => None,
                 };
-                // XMPP servers take reports about people only.
-                if let Some(target) = target.filter(|_| matrix || !group) {
+                if let Some(target) = target.filter(|_| can.room_reports || !group) {
                     let name = conversation.name.clone();
                     let mut chips = div().flex().flex_wrap().gap_2().ml(px(-8.)).child(
                         action_chip(
@@ -784,7 +782,7 @@ impl AnemoApp {
                         chips = chips.child(
                             action_chip(
                                 "info-ignore".into(),
-                                super::rooms::ignore_label(!matrix, is_ignored),
+                                super::rooms::ignore_label(can.blocks_on_server, is_ignored),
                                 Some(icon(
                                     if is_ignored { Icon::Eye } else { Icon::EyeOff },
                                     14.,
@@ -797,7 +795,7 @@ impl AnemoApp {
                                 move |this, _, _, cx| {
                                     let user = peer.clone();
                                     this.chat.update(cx, |chat, _| {
-                                        chat.send_active(anemo_core::BackendCommand::SetIgnored {
+                                        chat.send_active(anemo_core::AccountCommand::SetIgnored {
                                             user,
                                             ignored: !is_ignored,
                                         })

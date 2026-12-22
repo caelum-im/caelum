@@ -2,8 +2,8 @@
 //! separately for each thread, even when no timeline is open.
 use std::collections::{HashMap, HashSet};
 
-use anemo_core::rt::JoinHandle;
-use anemo_core::{BackendEvent, Conversation, ConversationId, EventSink};
+use anemo_core::{Conversation, ConversationId, EventSink};
+use anemo_core::{TimelineEvent, rt::JoinHandle};
 use futures_util::{
     StreamExt as _,
     stream::{self, BoxStream, SelectAll},
@@ -48,7 +48,7 @@ impl List {
                     ThreadListPaginationState::Idle { end_reached: true }
                 );
                 let entries = service.items().iter().map(convert::thread_entry).collect();
-                if !events.send(BackendEvent::ThreadList {
+                if !events.send(TimelineEvent::ThreadList {
                     conversation: id.clone(),
                     entries,
                     more,

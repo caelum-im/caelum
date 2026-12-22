@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 
 use anemo_core::{
-    BackendEvent, Conversation, ConversationId, ConversationKind, Invite, Member, best_members,
+    Conversation, ConversationId, ConversationKind, Invite, Member, RoomEvent, best_members,
 };
 use anyhow::{Result, anyhow};
 use tokio_xmpp::jid::{BareJid, Jid};
@@ -488,7 +488,7 @@ impl Session {
                     .collect()
             })
             .unwrap_or_default();
-        self.ctx.events.send(BackendEvent::MemberMatches {
+        self.ctx.events.send(RoomEvent::MemberMatches {
             conversation,
             members: best_members(members, &query),
             query,
@@ -536,16 +536,16 @@ impl Session {
         if let Ok(room) = BareJid::new(&conversation.0) {
             members.extend(self.banned_members(&room));
         }
-        self.ctx.events.send(BackendEvent::Members {
+        self.ctx.events.send(RoomEvent::Members {
             conversation,
             members,
         });
     }
 
     pub(crate) fn update_room(&self, jid: &BareJid) {
-        self.ctx.events.send(BackendEvent::ConversationUpserted(
-            self.room_conversation(jid),
-        ));
+        self.ctx
+            .events
+            .send(RoomEvent::ConversationUpserted(self.room_conversation(jid)));
     }
 
     /// The rooms and invitations in the conversation list.
@@ -686,7 +686,7 @@ impl Session {
             if room.joined && asked {
                 self.ctx
                     .events
-                    .send(BackendEvent::ConversationReady(ConversationId(
+                    .send(RoomEvent::ConversationReady(ConversationId(
                         jid.to_string(),
                     )));
             }
@@ -735,7 +735,7 @@ impl Session {
         self.history.remove(jid);
         self.ctx
             .events
-            .send(BackendEvent::ConversationRemoved(ConversationId(
+            .send(RoomEvent::ConversationRemoved(ConversationId(
                 jid.to_string(),
             )));
         if room.joined {
@@ -756,7 +756,7 @@ impl Session {
         }
         self.ctx
             .events
-            .send(BackendEvent::ConversationRemoved(ConversationId(
+            .send(RoomEvent::ConversationRemoved(ConversationId(
                 jid.to_string(),
             )));
         if invitation.mediated {
@@ -889,7 +889,7 @@ impl Session {
                     self.save_rooms();
                     self.ctx
                         .events
-                        .send(BackendEvent::ConversationRemoved(ConversationId(
+                        .send(RoomEvent::ConversationRemoved(ConversationId(
                             bare.to_string(),
                         )));
                     let why = presence
@@ -936,7 +936,7 @@ impl Session {
                     if asked {
                         self.ctx
                             .events
-                            .send(BackendEvent::ConversationReady(ConversationId(
+                            .send(RoomEvent::ConversationReady(ConversationId(
                                 bare.to_string(),
                             )));
                     }

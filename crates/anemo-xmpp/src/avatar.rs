@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anemo_core::{BackendEvent, ConversationId};
+use anemo_core::{AccountEvent, ConversationId, MediaEvent, RoomEvent, TimelineEvent};
 use anyhow::Result;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -151,7 +151,7 @@ impl Session {
         if let Some(own) = self.avatars.known.get(&self.own) {
             self.ctx
                 .events
-                .send(BackendEvent::OwnAvatar(Some(own.hash.clone())));
+                .send(AccountEvent::OwnAvatar(Some(own.hash.clone())));
         }
     }
 
@@ -266,17 +266,17 @@ impl Session {
         let avatar = self.avatar_of(jid);
         self.refresh_sender_avatars(jid, avatar.as_deref());
         if *jid == self.own {
-            self.ctx.events.send(BackendEvent::OwnAvatar(avatar));
+            self.ctx.events.send(AccountEvent::OwnAvatar(avatar));
         } else if self.rooms.contains_key(jid) {
             let conversation = self.room_conversation(jid);
             self.ctx
                 .events
-                .send(BackendEvent::ConversationUpserted(conversation));
+                .send(RoomEvent::ConversationUpserted(conversation));
         } else if let Some(entry) = self.roster.get_mut(jid) {
             entry.avatar = avatar;
             self.ctx
                 .events
-                .send(BackendEvent::ConversationUpserted(entry.clone()));
+                .send(RoomEvent::ConversationUpserted(entry.clone()));
         }
     }
 
@@ -311,7 +311,7 @@ impl Session {
                 continue;
             };
             if !messages.is_empty() {
-                self.ctx.events.send(BackendEvent::MessagesUpserted {
+                self.ctx.events.send(TimelineEvent::MessagesUpserted {
                     conversation: ConversationId(conversation.to_string()),
                     messages,
                 });
@@ -329,7 +329,7 @@ impl Session {
         if let Some(path) = self.avatar_file(&hash)
             && let Ok(bytes) = anemo_core::fs::read(&path)
         {
-            self.ctx.events.send(BackendEvent::Avatar {
+            self.ctx.events.send(MediaEvent::Avatar {
                 key: hash,
                 result: Ok(Arc::new(bytes)),
             });
@@ -429,7 +429,7 @@ impl Session {
                 log::warn!("caching a picture: {e}");
             }
         }
-        self.ctx.events.send(BackendEvent::Avatar {
+        self.ctx.events.send(MediaEvent::Avatar {
             key: hash,
             result: Ok(Arc::new(bytes)),
         });
@@ -437,7 +437,7 @@ impl Session {
 
     fn avatar_failed(&self, hash: String, reason: &str) {
         log::debug!("avatar {hash}: {reason}");
-        self.ctx.events.send(BackendEvent::Avatar {
+        self.ctx.events.send(MediaEvent::Avatar {
             key: hash,
             result: Err(reason.to_owned()),
         });

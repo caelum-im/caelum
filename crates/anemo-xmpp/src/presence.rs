@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 
-use anemo_core::{BackendEvent, OwnPresence, Presence as Availability};
+use anemo_core::{AccountEvent, OwnPresence, Presence as Availability};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use tokio_xmpp::jid::BareJid;
@@ -57,7 +57,7 @@ impl Session {
         }
         self.ctx
             .events
-            .send(BackendEvent::OwnPresence(self.own_presence.clone()));
+            .send(AccountEvent::OwnPresence(self.own_presence.clone()));
     }
 
     fn save_own_presence(&self) {
@@ -123,7 +123,7 @@ impl Session {
         self.save_own_presence();
         self.ctx
             .events
-            .send(BackendEvent::OwnPresence(self.own_presence.clone()));
+            .send(AccountEvent::OwnPresence(self.own_presence.clone()));
         if !self.ever_online {
             // The next stream starts with it.
             return Ok(());

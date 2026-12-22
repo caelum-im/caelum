@@ -850,7 +850,7 @@ impl AnemoApp {
             (AddBox::Contact, Protocol::Matrix) => ("User ID", "Chat"),
             (AddBox::Contact, Protocol::Xmpp) => ("Contact's address", "Add"),
         };
-        let matrix = protocol == Protocol::Matrix;
+        let directory = protocol.capabilities().user_directory;
         let extra = match kind {
             AddBox::Room => Some(
                 div()
@@ -869,7 +869,7 @@ impl AnemoApp {
                     )
                     .into_any_element(),
             ),
-            AddBox::Contact if matrix => self.render_user_matches(
+            AddBox::Contact if directory => self.render_user_matches(
                 &self.contact_input,
                 "contact-match",
                 palette,

@@ -11,6 +11,7 @@
 
 mod account;
 mod code_login;
+mod commands;
 mod convert;
 mod crypto;
 mod error;
@@ -40,16 +41,18 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anemo_core::rt::JoinHandle;
 use anemo_core::{
-    AttachmentKind, BackendCommand, BackendContext, BackendEvent, Conversation, ConversationId,
-    EncryptionStatus, EventSink, IdentityTrust, LocalFile, LoginRequest, NotifyLevel, Protocol,
-    Reader, StartMode, Storage, StoredAccount, VerificationPeer, VerificationStage, secret_keys,
+    AccountCommand, AccountEvent, EncryptionEvent, MediaEvent, RoomEvent, TimelineEvent,
+    rt::JoinHandle,
+};
+use anemo_core::{
+    BackendCommand, BackendContext, BackendEvent, Conversation, ConversationId, EncryptionStatus,
+    EventSink, IdentityTrust, LoginRequest, NotifyLevel, Protocol, Reader, StartMode, Storage,
+    StoredAccount, VerificationPeer, VerificationStage, secret_keys,
 };
 use anyhow::{Context as _, Result, anyhow, bail};
 use eyeball_im::Vector;
 use futures_util::StreamExt as _;
-use matrix_sdk::attachment::{AttachmentInfo, BaseAudioInfo, BaseFileInfo, BaseImageInfo};
 use matrix_sdk::authentication::matrix::MatrixSession;
 use matrix_sdk::authentication::oauth::OAuthSession;
 use matrix_sdk::authentication::oauth::registration::{
@@ -58,26 +61,18 @@ use matrix_sdk::authentication::oauth::registration::{
 use matrix_sdk::deserialized_responses::RawAnySyncOrStrippedTimelineEvent;
 use matrix_sdk::encryption::recovery::RecoveryError;
 use matrix_sdk::encryption::secret_storage::SecretStorageError;
-use matrix_sdk::encryption::verification::{
-    QrVerificationData, ScanError, VerificationRequest, VerificationRequestState,
-};
+use matrix_sdk::encryption::verification::{VerificationRequest, VerificationRequestState};
 use matrix_sdk::encryption::{BackupDownloadStrategy, EncryptionSettings};
 use matrix_sdk::event_handler::EventHandlerHandle;
 use matrix_sdk::media::MediaRequestParameters;
-use matrix_sdk::room::edit::EditedContent;
 use matrix_sdk::ruma::api::client::receipt::create_receipt::v3::ReceiptType;
-use matrix_sdk::ruma::api::error::ErrorKind;
 use matrix_sdk::ruma::events::AnySyncMessageLikeEvent;
 use matrix_sdk::ruma::events::key::verification::request::ToDeviceKeyVerificationRequestEvent;
-use matrix_sdk::ruma::events::poll::unstable_end::UnstablePollEndEventContent;
-use matrix_sdk::ruma::events::poll::unstable_response::UnstablePollResponseEventContent;
 use matrix_sdk::ruma::events::room::message::{
     MessageType, OriginalSyncRoomMessageEvent, RoomMessageEventContentWithoutRelation,
 };
 use matrix_sdk::ruma::serde::Raw;
-use matrix_sdk::ruma::{
-    OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, RoomOrAliasId, UInt, UserId,
-};
+use matrix_sdk::ruma::{OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UInt, UserId};
 use matrix_sdk::utils::UrlOrQuery;
 #[cfg(not(target_family = "wasm"))]
 use matrix_sdk::utils::local_server::{
@@ -784,7 +779,7 @@ impl Session {
         qr_login::check_grant_support(&self.client, &events);
         self.send_account_page().await;
         events.send(BackendEvent::Status("Syncing…".into()));
-        events.send(BackendEvent::PrivateReceipts(
+        events.send(AccountEvent::PrivateReceipts(
             self.settings.private_receipts,
         ));
         account::follow_ignored(&self.client, events.clone());
@@ -800,7 +795,7 @@ impl Session {
         let mut recovery_state = pin!(encryption.recovery().state_stream());
         self.encryption.device = crypto::device_trust(device_trust.get());
         self.encryption.recovery = crypto::recovery_status(encryption.recovery().state());
-        events.send(BackendEvent::Encryption(self.encryption));
+        events.send(EncryptionEvent::Encryption(self.encryption));
 
         let room_list_service = self.sync.room_list_service();
         let all_rooms = room_list_service.all_rooms().await.into_anyhow()?;
@@ -818,7 +813,7 @@ impl Session {
         ])));
         let (filters, mut filter_updates) = self.spaces.subscribe_to_space_filters().await;
         let mut space_filters = filters;
-        events.send(BackendEvent::Spaces(spaces::spaces(
+        events.send(RoomEvent::Spaces(spaces::spaces(
             &space_filters.iter().cloned().collect::<Vec<_>>(),
         )));
         self.send_own_avatar();
@@ -873,7 +868,7 @@ impl Session {
                 }
                 Some(change) = unread.changes.next(), if !unread.changes.is_empty() => {
                     if unread.apply(&self.client, change).await {
-                        events.send(BackendEvent::ConversationsReset(conversations(&rooms, &invites, &peers, &levels, &unread, &previews, &tags, &presence)));
+                        events.send(RoomEvent::ConversationsReset(conversations(&rooms, &invites, &peers, &levels, &unread, &previews, &tags, &presence)));
                     }
                 }
                 diffs = room_stream.next() => {
@@ -926,7 +921,7 @@ impl Session {
                     if !new_peers.is_empty() {
                         account::poll_presence(self.client.clone(), new_peers, self.presence_found.0.clone());
                     }
-                    if !events.send(BackendEvent::ConversationsReset(conversations(&rooms, &invites, &peers, &levels, &unread, &previews, &tags, &presence))) {
+                    if !events.send(RoomEvent::ConversationsReset(conversations(&rooms, &invites, &peers, &levels, &unread, &previews, &tags, &presence))) {
                         break;
                     }
                     // A name, topic or power level of an open room may have
@@ -945,7 +940,7 @@ impl Session {
                     }
                     let listed: Vec<OwnedRoomId> = rooms.iter().map(|r| r.room_id().to_owned()).collect();
                     levels = notify::levels(&self.notify_settings, &listed).await;
-                    events.send(BackendEvent::ConversationsReset(conversations(&rooms, &invites, &peers, &levels, &unread, &previews, &tags, &presence)));
+                    events.send(RoomEvent::ConversationsReset(conversations(&rooms, &invites, &peers, &levels, &unread, &previews, &tags, &presence)));
                 }
                 Some(updates) = identity_updates.next() => {
                     let mut listed = false;
@@ -956,7 +951,7 @@ impl Session {
                         }
                     }
                     if listed {
-                        events.send(BackendEvent::ConversationsReset(conversations(&rooms, &invites, &peers, &levels, &unread, &previews, &tags, &presence)));
+                        events.send(RoomEvent::ConversationsReset(conversations(&rooms, &invites, &peers, &levels, &unread, &previews, &tags, &presence)));
                     }
                 }
                 state = loading.next(), if !loaded => {
@@ -1004,17 +999,17 @@ impl Session {
                 }
                 Some(trust) = device_trust.next() => {
                     self.encryption.device = crypto::device_trust(trust);
-                    events.send(BackendEvent::Encryption(self.encryption));
+                    events.send(EncryptionEvent::Encryption(self.encryption));
                 }
                 Some(state) = recovery_state.next() => {
                     self.encryption.recovery = crypto::recovery_status(state);
-                    events.send(BackendEvent::Encryption(self.encryption));
+                    events.send(EncryptionEvent::Encryption(self.encryption));
                 }
                 Some(request) = self.incoming.recv() => self.follow(request).await,
                 Some(room_id) = self.tags_changed.recv() => {
                     if let Some(room) = self.client.get_room(&room_id) {
                         tags.insert(room_id, convert::user_tags(&room).await);
-                        events.send(BackendEvent::ConversationsReset(conversations(&rooms, &invites, &peers, &levels, &unread, &previews, &tags, &presence)));
+                        events.send(RoomEvent::ConversationsReset(conversations(&rooms, &invites, &peers, &levels, &unread, &previews, &tags, &presence)));
                     }
                 }
                 Some((user, found)) = self.presence_found.1.recv() => {
@@ -1023,7 +1018,7 @@ impl Session {
                         None => presence.remove(&user).is_some(),
                     };
                     if changed {
-                        events.send(BackendEvent::ConversationsReset(conversations(&rooms, &invites, &peers, &levels, &unread, &previews, &tags, &presence)));
+                        events.send(RoomEvent::ConversationsReset(conversations(&rooms, &invites, &peers, &levels, &unread, &previews, &tags, &presence)));
                     }
                 }
                 _ = presence_poll.tick() => {
@@ -1036,7 +1031,7 @@ impl Session {
                     for diff in diffs {
                         diff.apply(&mut space_filters);
                     }
-                    events.send(BackendEvent::Spaces(spaces::spaces(
+                    events.send(RoomEvent::Spaces(spaces::spaces(
                         &space_filters.iter().cloned().collect::<Vec<_>>(),
                     )));
                 }
@@ -1048,7 +1043,7 @@ impl Session {
                             return Ok(());
                         }
                         // A closed account can only be signed out of.
-                        BackendCommand::DeleteAccount { password } => {
+                        BackendCommand::Account(AccountCommand::DeleteAccount { password }) => {
                             if self.deactivate(&password).await {
                                 self.logout().await;
                                 return Ok(());
@@ -1065,927 +1060,6 @@ impl Session {
             }
         }
         self.shutdown().await;
-        Ok(())
-    }
-
-    async fn handle(&mut self, command: BackendCommand) -> Result<()> {
-        match command {
-            // An invited room has no timeline until the user joins.
-            BackendCommand::OpenConversation(id) if self.is_invite(&id) => {
-                self.ctx.events.send(BackendEvent::TimelineReset {
-                    conversation: id.clone(),
-                    messages: Vec::new(),
-                });
-                self.ctx
-                    .events
-                    .send(BackendEvent::HistoryExhausted(id.clone()));
-                self.open_invites.insert(id);
-            }
-            BackendCommand::LoadOlder(id) | BackendCommand::MarkRead(id) if self.is_invite(&id) => {
-            }
-            BackendCommand::SetTyping { conversation, .. } if self.is_invite(&conversation) => {}
-            BackendCommand::OpenConversation(id) => self.open(id).await?,
-            BackendCommand::CloseConversation(id) => {
-                self.open_invites.remove(&id);
-                self.thread_list = None;
-                self.close_thread(&id);
-                if let Some(open) = self.timelines.remove(&id) {
-                    open.abort();
-                    self.update_subscriptions().await;
-                }
-            }
-            BackendCommand::AnswerInvite {
-                conversation,
-                accept,
-            } => self.answer_invite(conversation, accept).await?,
-            BackendCommand::AddContact(address) => self.start_direct_chat(&address).await?,
-            BackendCommand::CreateRoom {
-                name,
-                private,
-                invite,
-            } => self.create_room(&name, private, &invite).await?,
-            BackendCommand::Invite {
-                conversation,
-                address,
-            } => self.invite(&conversation, &address).await?,
-            BackendCommand::Rename { conversation, name } => {
-                self.rename(&conversation, &name).await?
-            }
-            BackendCommand::SetTopic {
-                conversation,
-                topic,
-            } => self.set_topic(&conversation, &topic).await?,
-            BackendCommand::LeaveConversation(id) => {
-                let room = self.room(&id)?;
-                // A rejected leave must keep the current subscriptions alive.
-                room.leave()
-                    .await
-                    .into_anyhow()
-                    .context("leaving the room")?;
-                self.open_invites.remove(&id);
-                self.thread_list = None;
-                self.close_thread(&id);
-                if let Some(open) = self.timelines.remove(&id) {
-                    open.abort();
-                    self.update_subscriptions().await;
-                }
-            }
-            BackendCommand::SendText {
-                conversation,
-                body,
-                reply_to,
-                mentions,
-                thread,
-            } => {
-                let timeline = self.send_timeline(&conversation, thread).await?;
-                let emoticons =
-                    Box::pin(packs::emoticons_for(timeline.room(), &self.spaces, &body)).await;
-                let mut content = mention::text_message(body, &mentions);
-                packs::add_emoticons(&mut content.msgtype, &emoticons);
-                match reply_to {
-                    None => {
-                        timeline
-                            .send(content.with_relation(None).into())
-                            .await
-                            .into_anyhow()?;
-                    }
-                    Some(id) => {
-                        let original = find_event(&timeline, &id).await?;
-                        let event_id = original.event_id().ok_or_else(|| {
-                            anyhow!("that message is still sending; reply once it is sent")
-                        })?;
-                        timeline
-                            .send_reply(content, event_id.to_owned())
-                            .await
-                            .into_anyhow()?;
-                    }
-                }
-            }
-            BackendCommand::SetPush(endpoint) => {
-                let dir = self.ctx.storage.account_dir(&self.ctx.account)?;
-                // Matrix pushes go through a gateway unencrypted.
-                push::set_pusher(&self.client, &dir, endpoint.map(|e| e.url)).await?;
-            }
-            BackendCommand::Pushed(content) => {
-                let Some((room, event)) = push::pushed_event(&content) else {
-                    return Ok(());
-                };
-                let own = self.client.user_id().context("no user id")?.to_owned();
-                // Fetching may wait for the sync; commands go on meanwhile.
-                anemo_core::rt::spawn(push::notify_pushed(
-                    self.client.clone(),
-                    room,
-                    event,
-                    own,
-                    self.notified.clone(),
-                    self.ctx.events.clone(),
-                ));
-            }
-            BackendCommand::FindMembers {
-                conversation,
-                query,
-            } => {
-                self.find_members(conversation, query).await?;
-            }
-            BackendCommand::ListMembers(conversation) => {
-                self.list_members(conversation).await?;
-            }
-            BackendCommand::ToggleReaction {
-                conversation,
-                message_id,
-                key,
-            } => {
-                let (timeline, event) = self.find_message(&conversation, &message_id).await?;
-                timeline
-                    .toggle_reaction(&event.identifier(), &key)
-                    .await
-                    .into_anyhow()?;
-            }
-            BackendCommand::SendFile {
-                conversation,
-                path,
-                thread,
-            } => {
-                let timeline = self.send_timeline(&conversation, thread).await?;
-                let file = LocalFile::read(&path)?;
-                let mime: mime::Mime = file.mime.parse().unwrap_or(mime::APPLICATION_OCTET_STREAM);
-                let size = UInt::try_from(file.size).ok();
-                let image = file.kind == AttachmentKind::Image;
-                let config = AttachmentConfig {
-                    info: Some(match file.kind {
-                        AttachmentKind::Image => AttachmentInfo::Image(BaseImageInfo {
-                            width: file.dimensions.map(|(w, _)| w.into()),
-                            height: file.dimensions.map(|(_, h)| h.into()),
-                            size,
-                            ..Default::default()
-                        }),
-                        _ => AttachmentInfo::File(BaseFileInfo { size }),
-                    }),
-                    ..Default::default()
-                };
-                send_attachment(
-                    timeline,
-                    path,
-                    mime,
-                    config,
-                    image,
-                    file.name,
-                    &self.ctx.events,
-                );
-            }
-            BackendCommand::SendVoice {
-                conversation,
-                path,
-                duration_ms,
-                waveform,
-                thread,
-            } => {
-                let timeline = self.send_timeline(&conversation, thread).await?;
-                let file = LocalFile::read(&path)?;
-                let mime: mime::Mime = file.mime.parse().unwrap_or(mime::APPLICATION_OCTET_STREAM);
-                let config = AttachmentConfig {
-                    info: Some(AttachmentInfo::Voice(BaseAudioInfo {
-                        duration: Some(Duration::from_millis(duration_ms)),
-                        size: UInt::try_from(file.size).ok(),
-                        waveform: Some(
-                            waveform
-                                .iter()
-                                .map(|v| f32::from(*v) / f32::from(anemo_core::WAVEFORM_MAX))
-                                .collect(),
-                        ),
-                    })),
-                    ..Default::default()
-                };
-                send_attachment(
-                    timeline,
-                    path,
-                    mime,
-                    config,
-                    false,
-                    file.name,
-                    &self.ctx.events,
-                );
-            }
-            BackendCommand::FetchMedia {
-                conversation,
-                message_id,
-                thumbnail,
-            } => {
-                let request = self
-                    .media_request(&conversation, &message_id, thumbnail)
-                    .await;
-                let whole = request.as_ref().is_ok_and(|(_, whole)| *whole);
-                let client = self.client.clone();
-                let events = self.ctx.events.clone();
-                // Thumbnails are small; a whole picture may take a while.
-                let download = (!thumbnail).then(|| media::Download {
-                    events: events.clone(),
-                    conversation: conversation.clone(),
-                    message_id: message_id.clone(),
-                });
-                anemo_core::rt::spawn(async move {
-                    let result = match request {
-                        Ok((request, _)) => media::content(&client, &request, download)
-                            .await
-                            .map(Arc::new)
-                            .map_err(|e| e.to_string()),
-                        Err(e) => Err(format!("{e:#}")),
-                    };
-                    events.send(BackendEvent::Media {
-                        conversation,
-                        message_id,
-                        thumbnail,
-                        whole,
-                        result,
-                    });
-                });
-            }
-            BackendCommand::FetchAvatar(key) => self.fetch_picture(key, convert::avatar_request),
-            BackendCommand::FetchImage(key) => self.fetch_picture(key, convert::image_request),
-            BackendCommand::VotePoll {
-                conversation,
-                message_id,
-                answers,
-            } => {
-                let (timeline, event) = self.find_message(&conversation, &message_id).await?;
-                let poll = event
-                    .event_id()
-                    .ok_or_else(|| anyhow!("that poll is still sending"))?
-                    .to_owned();
-                let content = UnstablePollResponseEventContent::new(answers, poll);
-                timeline.send(content.into()).await.into_anyhow()?;
-            }
-            BackendCommand::EndPoll {
-                conversation,
-                message_id,
-            } => {
-                let (timeline, event) = self.find_message(&conversation, &message_id).await?;
-                let poll = event
-                    .event_id()
-                    .ok_or_else(|| anyhow!("that poll is still sending"))?
-                    .to_owned();
-                let content = UnstablePollEndEventContent::new("The poll has ended.", poll);
-                timeline.send(content.into()).await.into_anyhow()?;
-            }
-            BackendCommand::ListSpaceRooms { space, more } => match &self.space_listing {
-                Some(listing) if more && listing.space == space => listing.more(),
-                _ => {
-                    self.space_listing = None;
-                    self.space_listing = Some(
-                        spaces::Listing::start(&self.spaces, space, self.ctx.events.clone())
-                            .await?,
-                    );
-                }
-            },
-            BackendCommand::Search {
-                conversation,
-                query,
-            } => {
-                let room = self.room(&conversation)?;
-                let own = self.client.user_id().context("no user id")?.to_owned();
-                let events = self.ctx.events.clone();
-                anemo_core::rt::spawn(async move {
-                    let (messages, error) = match search::search(&room, &query, &own).await {
-                        Ok(messages) => (messages, None),
-                        Err(e) => (Vec::new(), Some(format!("{e:#}"))),
-                    };
-                    events.send(BackendEvent::SearchResults {
-                        conversation,
-                        query,
-                        messages,
-                        note: Some("Searched the messages this device has loaded.".into()),
-                        error,
-                    });
-                });
-            }
-            BackendCommand::FetchLinkPreview {
-                conversation,
-                url,
-                asked,
-            } => {
-                // The homeserver fetches the page: in an encrypted room it
-                // would learn a link it cannot otherwise read.
-                let encrypted = self
-                    .room(&conversation)
-                    .is_ok_and(|room| room.encryption_state().is_encrypted());
-                if encrypted && !asked {
-                    self.ctx.events.send(BackendEvent::LinkPreview {
-                        conversation,
-                        url,
-                        result: anemo_core::LinkPreviewResult::AskFirst,
-                    });
-                    return Ok(());
-                }
-                let client = self.client.clone();
-                let events = self.ctx.events.clone();
-                anemo_core::rt::spawn(async move {
-                    let result = preview::fetch(&client, &url).await;
-                    events.send(BackendEvent::LinkPreview {
-                        conversation,
-                        url,
-                        result,
-                    });
-                });
-            }
-            BackendCommand::SaveMedia {
-                conversation,
-                message_id,
-                path,
-            } => {
-                let request = self
-                    .media_request(&conversation, &message_id, false)
-                    .await
-                    .map(|(request, _)| request);
-                let client = self.client.clone();
-                let events = self.ctx.events.clone();
-                let download = media::Download {
-                    events: events.clone(),
-                    conversation,
-                    message_id,
-                };
-                anemo_core::rt::spawn(async move {
-                    let saved = async {
-                        let bytes = media::content(&client, &request?, Some(download))
-                            .await
-                            .into_anyhow()?;
-                        anemo_core::media::save_attachment(&path, move |file| {
-                            std::io::Write::write_all(file, &bytes)
-                        })
-                        .await?;
-                        anyhow::Ok(())
-                    };
-                    match saved.await {
-                        Ok(()) => events.send(BackendEvent::Saved(path)),
-                        Err(e) => events.send(BackendEvent::SaveFailed {
-                            path,
-                            error: format!("Could not save the file: {e:#}"),
-                        }),
-                    }
-                });
-            }
-            BackendCommand::EditMessage {
-                conversation,
-                message_id,
-                body,
-            } => {
-                let (timeline, event) = self.find_message(&conversation, &message_id).await?;
-                let emoticons =
-                    Box::pin(packs::emoticons_for(timeline.room(), &self.spaces, &body)).await;
-                let mut message = mention::message_type(body);
-                packs::add_emoticons(&mut message, &emoticons);
-                let content = RoomMessageEventContentWithoutRelation::new(message);
-                timeline
-                    .edit(&event.identifier(), EditedContent::RoomMessage(content))
-                    .await
-                    .into_anyhow()?;
-            }
-            BackendCommand::Forward {
-                conversation,
-                message_id,
-                to,
-            } => Box::pin(self.forward(conversation, message_id, to)).await?,
-            BackendCommand::DeleteMessage {
-                conversation,
-                message_id,
-            } => {
-                let (timeline, event) = self.find_message(&conversation, &message_id).await?;
-                timeline
-                    .redact(&event.identifier(), None)
-                    .await
-                    .into_anyhow()?;
-            }
-            BackendCommand::SetTyping {
-                conversation,
-                typing,
-            } => {
-                let room = self.room(&conversation)?;
-                anemo_core::rt::spawn(async move {
-                    if let Err(e) = room.typing_notice(typing).await {
-                        log::debug!("typing notice: {e}");
-                    }
-                });
-            }
-            BackendCommand::LoadOlder(id) => {
-                if let Err(error) = self.open(id.clone()).await {
-                    self.ctx.events.send(BackendEvent::HistoryPageFinished {
-                        conversation: id,
-                        thread: None,
-                        error: Some(format!("Opening history failed: {error:#}")),
-                    });
-                } else if let Some(open) = self.timelines.get_mut(&id) {
-                    request_history(
-                        &mut open.history,
-                        open.timeline.clone(),
-                        self.ctx.events.clone(),
-                        id,
-                        None,
-                    );
-                }
-            }
-            BackendCommand::LoadOlderInThread(id) => {
-                if let Some(open) = self.threads.get_mut(&id) {
-                    request_history(
-                        &mut open.history,
-                        open.timeline.clone(),
-                        self.ctx.events.clone(),
-                        id,
-                        Some(open.root.clone()),
-                    );
-                }
-            }
-            BackendCommand::CloseThreadList(id) => {
-                if self
-                    .thread_list
-                    .as_ref()
-                    .is_some_and(|list| list.conversation == id)
-                {
-                    self.thread_list = None;
-                }
-            }
-            BackendCommand::ListThreads { conversation, more } => {
-                if let Some(list) = &self.thread_list
-                    && more
-                    && list.conversation == conversation
-                {
-                    list.more();
-                } else {
-                    self.thread_list = Some(threads::List::start(
-                        self.room(&conversation)?,
-                        self.ctx.events.clone(),
-                    ));
-                }
-            }
-            BackendCommand::OpenThread { conversation, root } => {
-                self.thread_list = None;
-                if let Err(error) = self.open_thread(conversation.clone(), root.clone()).await {
-                    self.ctx.events.send(BackendEvent::HistoryPageFinished {
-                        conversation,
-                        thread: Some(root),
-                        error: Some(format!("Opening thread failed: {error:#}")),
-                    });
-                }
-            }
-            BackendCommand::CloseThread(id) => self.close_thread(&id),
-            BackendCommand::MarkRead(id) => {
-                // A thread replaces the main timeline in the UI.
-                let timeline = match self.threads.get(&id) {
-                    Some(open) => open.timeline.clone(),
-                    None => self.timeline(&id).await?,
-                };
-                let receipt = self.receipt_type();
-                let room = self.room(&id).ok();
-                anemo_core::rt::spawn(async move {
-                    if let Err(e) = timeline.mark_as_read(receipt).await {
-                        log::warn!("mark as read: {e}");
-                    }
-                    // With nothing new to send a receipt for, the mark the
-                    // user put on the room still goes.
-                    if let Some(room) = room.filter(|r| r.is_marked_unread())
-                        && let Err(e) = room.set_unread_flag(false).await
-                    {
-                        log::warn!("clearing the unread mark: {e}");
-                    }
-                });
-            }
-            BackendCommand::MarkNotificationRead {
-                conversation,
-                thread,
-            } => {
-                if self.is_invite(&conversation) {
-                    return Ok(());
-                }
-                let timeline = self
-                    .notified_timeline(&conversation, thread.as_deref())
-                    .await?;
-                let receipt = self.receipt_type();
-                anemo_core::rt::spawn(async move {
-                    if let Err(e) = mark_notified_read(&timeline, receipt).await {
-                        log::warn!("mark as read from a notification: {e:#}");
-                    }
-                });
-            }
-            BackendCommand::ReplyToNotification {
-                conversation,
-                thread,
-                body,
-            } => {
-                if self.is_invite(&conversation) {
-                    return Ok(());
-                }
-                let timeline = self
-                    .notified_timeline(&conversation, thread.as_deref())
-                    .await?;
-                let events = self.ctx.events.clone();
-                let receipt = self.receipt_type();
-                anemo_core::rt::spawn(async move {
-                    // Read first, so the receipt goes on what was answered
-                    // rather than waiting for the reply's echo.
-                    if let Err(e) = mark_notified_read(&timeline, receipt).await {
-                        log::warn!("mark as read from a notification: {e:#}");
-                    }
-                    let content = mention::text_message(body, &[]).with_relation(None);
-                    if let Err(e) = timeline.send(content.into()).await {
-                        events.error(format!("Could not send your reply: {e}"));
-                    }
-                });
-            }
-            BackendCommand::Join(target) => {
-                let target = <&RoomOrAliasId>::try_from(target.trim())
-                    .map_err(|_| anyhow!("not a room ID or alias: {target}"))?;
-                // A room listed in a space joins through the servers the
-                // space named for it.
-                let mut via = self
-                    .space_listing
-                    .as_ref()
-                    .map(|listing| listing.via(target.as_str()))
-                    .unwrap_or_default();
-                via.extend(self.directory_via(target.as_str()));
-                let room = match self.client.join_room_by_id_or_alias(target, &via).await {
-                    Ok(room) => room,
-                    // A room that takes requests to join refuses the join
-                    // itself: ask to join instead. A room that takes no
-                    // requests refuses that too, and the join's error says
-                    // why.
-                    Err(e) if e.client_api_error_kind() == Some(&ErrorKind::Forbidden) => {
-                        match self.client.knock(target.to_owned(), None, via).await {
-                            Ok(room) => {
-                                self.ctx.events.send(BackendEvent::Done(
-                                    "Asked to join. You can read and write there once a \
-                                     member lets you in."
-                                        .to_owned(),
-                                ));
-                                room
-                            }
-                            Err(knock) => {
-                                log::debug!("knocking on {target}: {knock}");
-                                return Err(e).into_anyhow();
-                            }
-                        }
-                    }
-                    Err(e) => return Err(e).into_anyhow(),
-                };
-                self.ctx
-                    .events
-                    .send(BackendEvent::ConversationReady(ConversationId(
-                        room.room_id().to_string(),
-                    )));
-            }
-            BackendCommand::Recover(key) => {
-                let client = self.client.clone();
-                let events = self.ctx.events.clone();
-                anemo_core::rt::spawn(async move {
-                    match client.encryption().recovery().recover(key.trim()).await {
-                        Ok(()) => events.send(BackendEvent::RecoveryUnlocked),
-                        Err(e) => {
-                            log::warn!("recovery failed: {e:#}");
-                            events.send(BackendEvent::RecoveryFailed(recovery_error(&e)))
-                        }
-                    };
-                });
-            }
-            BackendCommand::EnableRecovery => {
-                let client = self.client.clone();
-                let events = self.ctx.events.clone();
-                anemo_core::rt::spawn(async move {
-                    match client.encryption().recovery().enable().await {
-                        Ok(key) => events.send(BackendEvent::RecoveryKey(key)),
-                        Err(e) => {
-                            log::warn!("enabling recovery failed: {e:#}");
-                            events.send(BackendEvent::RecoveryFailed(recovery_error(&e)))
-                        }
-                    };
-                });
-            }
-            BackendCommand::StartVerification => {
-                let encryption = self.client.encryption();
-                let own = self
-                    .client
-                    .user_id()
-                    .ok_or_else(|| anyhow!("not signed in"))?;
-                let identity = encryption.get_user_identity(own).await?.ok_or_else(|| {
-                    anyhow!("this account has no cross-signing identity yet; set up recovery first")
-                })?;
-                let request = identity
-                    .request_verification_with_methods(crypto::methods(self.ctx.can_scan_qr))
-                    .await
-                    .into_anyhow()?;
-                self.follow(request).await;
-            }
-            BackendCommand::VerifyUser(user) => {
-                let user = <&UserId>::try_from(user.as_str())
-                    .map_err(|_| anyhow!("not a user ID: {user}"))?;
-                let identity = self
-                    .client
-                    .encryption()
-                    .request_user_identity(user)
-                    .await
-                    .into_anyhow()?
-                    .ok_or_else(|| anyhow!("{user} has not set up encryption keys to verify"))?;
-                // Sent into the direct chat with them, which the SDK creates
-                // if there is none.
-                let request = identity
-                    .request_verification_with_methods(crypto::methods(self.ctx.can_scan_qr))
-                    .await
-                    .into_anyhow()?;
-                self.follow(request).await;
-            }
-            BackendCommand::WithdrawVerification(user) => {
-                let user = <&UserId>::try_from(user.as_str())
-                    .map_err(|_| anyhow!("not a user ID: {user}"))?;
-                if let Some(identity) = self.client.encryption().get_user_identity(user).await? {
-                    identity.withdraw_verification().await?;
-                }
-            }
-            BackendCommand::AcceptIdentity(user) => {
-                let user = <&UserId>::try_from(user.as_str())
-                    .map_err(|_| anyhow!("not a user ID: {user}"))?;
-                // The room's identity stream then reports them pinned.
-                if let Some(identity) = self.client.encryption().get_user_identity(user).await? {
-                    identity.pin().await?;
-                }
-            }
-            BackendCommand::VerifyWithEmojis => {
-                if let Some(flow) = &self.verification {
-                    crypto::start_sas(&flow.request).await;
-                }
-            }
-            BackendCommand::ResetRecovery { password } => self.reset_recovery(password).await,
-            BackendCommand::AcceptVerification => {
-                if let Some(flow) = &self.verification {
-                    flow.request
-                        .accept_with_methods(crypto::methods(self.ctx.can_scan_qr))
-                        .await
-                        .into_anyhow()?;
-                }
-            }
-            BackendCommand::GrantLogin(action) => match action {
-                anemo_core::GrantAction::Start => {
-                    self.grant = Some(qr_login::Grant::start(
-                        self.client.clone(),
-                        self.ctx.events.clone(),
-                    ));
-                }
-                anemo_core::GrantAction::Cancel => self.grant = None,
-                action => {
-                    if let Some(grant) = &self.grant {
-                        grant.respond(action);
-                    }
-                }
-            },
-            BackendCommand::ScannedQr(bytes) => {
-                let flow = self
-                    .verification
-                    .as_ref()
-                    .ok_or_else(|| anyhow!("no verification in progress"))?;
-                let data = QrVerificationData::from_bytes(&bytes).map_err(|_| {
-                    anyhow!("That is not a verification code. Scan the code the other side shows.")
-                })?;
-                // The request moves on to the scanned code's verification,
-                // which `crypto::drive` follows.
-                match flow.request.scan_qr_code(data).await {
-                    Ok(Some(_)) => {}
-                    Ok(None) => bail!("This verification cannot take a scanned code now."),
-                    Err(matrix_sdk::Error::QrCodeScanError(e)) => match *e {
-                        // The keys in the code are not the ones this device
-                        // knows: what scanning is there to catch.
-                        ScanError::KeyMismatch { .. } => {
-                            self.cancel_verification(
-                                "The scanned code does not match the other side's keys, so \
-                                 nothing was verified.",
-                            )
-                            .await;
-                        }
-                        ScanError::FlowIdMismatch { .. } => bail!(
-                            "That code is from another verification. Scan the code the other \
-                             side shows now."
-                        ),
-                        e => bail!("That code cannot be used: {e}"),
-                    },
-                    Err(e) => return Err(e).into_anyhow(),
-                }
-            }
-            BackendCommand::ConfirmVerification(matches) => {
-                let verification = self
-                    .verification
-                    .as_ref()
-                    .and_then(|flow| match flow.request.state() {
-                        VerificationRequestState::Transitioned { verification, .. } => {
-                            Some(verification)
-                        }
-                        _ => None,
-                    })
-                    .ok_or_else(|| anyhow!("no verification in progress"))?;
-                if let Some(sas) = verification.clone().sas() {
-                    if matches {
-                        sas.confirm().await.into_anyhow()?;
-                    } else {
-                        sas.mismatch().await.into_anyhow()?;
-                    }
-                } else if let Some(qr) = verification.qr() {
-                    // The other device scanned the code: confirm only if it
-                    // shows the scan worked.
-                    if matches {
-                        qr.confirm().await.into_anyhow()?;
-                    } else {
-                        qr.cancel().await.into_anyhow()?;
-                    }
-                }
-            }
-            BackendCommand::CancelVerification => {
-                self.cancel_verification("Verification cancelled.").await;
-            }
-            BackendCommand::SetNotify {
-                conversation,
-                level,
-            } => {
-                let room = self.room(&conversation)?;
-                notify::set_level(&self.notify_settings, room.room_id(), level).await?;
-            }
-            // Managing rooms and the account, apart so that `handle`'s
-            // future stays small enough for a worker thread's stack.
-            command @ (BackendCommand::AddAlias { .. }
-            | BackendCommand::Ban { .. }
-            | BackendCommand::Kick { .. }
-            | BackendCommand::ListDevices
-            | BackendCommand::ListPublicRooms { .. }
-            | BackendCommand::ListMutualRooms(_)
-            | BackendCommand::ListImagePacks(_)
-            | BackendCommand::SendSticker { .. }
-            | BackendCommand::OpenSuccessor(_)
-            | BackendCommand::RemoveAlias { .. }
-            | BackendCommand::RenameDevice { .. }
-            | BackendCommand::Report { .. }
-            | BackendCommand::SearchUsers(_)
-            | BackendCommand::SetDisplayName(_)
-            | BackendCommand::SetOwnAvatar(_)
-            | BackendCommand::SetRoomAvatar { .. }
-            | BackendCommand::ChangePassword { .. }
-            | BackendCommand::SetEncryption { .. }
-            | BackendCommand::SetHistoryVisibility { .. }
-            | BackendCommand::SetIgnored { .. }
-            | BackendCommand::SetJoinRule { .. }
-            | BackendCommand::SetMainAlias { .. }
-            | BackendCommand::SetMarkedUnread { .. }
-            | BackendCommand::SetPinned { .. }
-            | BackendCommand::SetPowerLevel { .. }
-            | BackendCommand::SetPresence(_)
-            | BackendCommand::SetPrivateReceipts(_)
-            | BackendCommand::SetPublished { .. }
-            | BackendCommand::SetTag { .. }
-            | BackendCommand::SignOutDevices { .. }
-            | BackendCommand::Unban { .. }
-            | BackendCommand::UpgradeRoom(_)) => Box::pin(self.manage(command)).await?,
-            // Device trust goes through verification instead. Matrix has
-            // no contact list, and room nicknames are not offered.
-            BackendCommand::SetKeyTrust { .. }
-            | BackendCommand::AnswerContactRequest { .. }
-            | BackendCommand::RemoveContact(_)
-            | BackendCommand::SetNickname { .. } => {}
-            // Sliding sync has nothing to hold back: the app syncs only
-            // while it runs, and push wakes it otherwise.
-            BackendCommand::SetInForeground(_) => {}
-            BackendCommand::Logout
-            | BackendCommand::Shutdown
-            | BackendCommand::DeleteAccount { .. } => unreachable!(),
-        }
-        Ok(())
-    }
-
-    /// The commands that manage rooms and the account.
-    async fn manage(&mut self, command: BackendCommand) -> Result<()> {
-        match command {
-            // Encryption in a Matrix room cannot be turned off.
-            BackendCommand::SetEncryption {
-                conversation,
-                enabled,
-            } => {
-                if enabled {
-                    self.enable_encryption(&conversation).await?;
-                }
-            }
-            BackendCommand::SetDisplayName(name) => self.set_display_name(&name).await?,
-            BackendCommand::SetOwnAvatar(path) => self.set_own_avatar(path).await?,
-            BackendCommand::SetRoomAvatar { conversation, path } => {
-                self.set_room_avatar(&conversation, path).await?
-            }
-            BackendCommand::ChangePassword { current, new } => {
-                self.change_password(&current, &new).await?
-            }
-            BackendCommand::SetPresence(own) => self.set_presence(own).await?,
-            BackendCommand::ListDevices => self.list_devices(),
-            BackendCommand::RenameDevice { device, name } => {
-                self.rename_device(&device, &name).await?
-            }
-            BackendCommand::SignOutDevices { devices, password } => {
-                self.sign_out_devices(devices, password).await?
-            }
-            BackendCommand::SetIgnored { user, ignored } => {
-                self.set_ignored(&user, ignored).await?
-            }
-            BackendCommand::Report { target, reason } => self.report(target, reason).await?,
-            BackendCommand::SetPrivateReceipts(private) => self.set_private_receipts(private)?,
-            BackendCommand::SetMarkedUnread {
-                conversation,
-                unread,
-            } => {
-                self.room(&conversation)?
-                    .set_unread_flag(unread)
-                    .await
-                    .into_anyhow()
-                    .context("marking the room")?;
-            }
-            BackendCommand::SetTag {
-                conversation,
-                tag,
-                on,
-            } => self.set_tag(&conversation, tag, on).await?,
-            BackendCommand::SetPinned {
-                conversation,
-                event_id,
-                pinned,
-            } => self.set_pinned(&conversation, &event_id, pinned).await?,
-            BackendCommand::ListPublicRooms {
-                server,
-                query,
-                more,
-            } => self.list_public_rooms(server, query, more).await?,
-            BackendCommand::SearchUsers(query) => self.search_users(query),
-            BackendCommand::Kick {
-                conversation,
-                user,
-                reason,
-            } => {
-                self.moderate(&conversation, &user, manage::Moderation::Kick(reason))
-                    .await?
-            }
-            BackendCommand::Ban {
-                conversation,
-                user,
-                reason,
-            } => {
-                self.moderate(&conversation, &user, manage::Moderation::Ban(reason))
-                    .await?
-            }
-            BackendCommand::Unban { conversation, user } => {
-                self.moderate(&conversation, &user, manage::Moderation::Unban)
-                    .await?
-            }
-            BackendCommand::SetPowerLevel {
-                conversation,
-                user,
-                level,
-            } => self.set_power_level(&conversation, &user, level).await?,
-            BackendCommand::SetJoinRule { conversation, rule } => {
-                self.set_join_rule(&conversation, rule).await?
-            }
-            BackendCommand::SetHistoryVisibility {
-                conversation,
-                visibility,
-            } => {
-                self.set_history_visibility(&conversation, visibility)
-                    .await?
-            }
-            BackendCommand::SetPublished {
-                conversation,
-                published,
-            } => self.set_published(&conversation, published).await?,
-            BackendCommand::AddAlias {
-                conversation,
-                alias,
-            } => self.add_alias(&conversation, &alias).await?,
-            BackendCommand::RemoveAlias {
-                conversation,
-                alias,
-            } => self.remove_alias(&conversation, &alias).await?,
-            BackendCommand::SetMainAlias {
-                conversation,
-                alias,
-            } => self.set_main_alias(&conversation, &alias).await?,
-            BackendCommand::UpgradeRoom(conversation) => self.upgrade_room(&conversation).await?,
-            BackendCommand::OpenSuccessor(conversation) => {
-                self.open_successor(&conversation).await?
-            }
-            BackendCommand::ListMutualRooms(user) => self.list_mutual_rooms(user)?,
-            BackendCommand::ListImagePacks(conversation) => {
-                let room = self.room(&conversation)?;
-                let packs = packs::list(&room, &self.spaces).await?;
-                self.ctx.events.send(BackendEvent::ImagePacks {
-                    conversation,
-                    packs,
-                });
-            }
-            BackendCommand::SendSticker {
-                conversation,
-                pack,
-                shortcode,
-                thread,
-            } => {
-                let timeline = self.send_timeline(&conversation, thread).await?;
-                packs::send_sticker(&timeline, timeline.room(), &self.spaces, &pack, &shortcode)
-                    .await?;
-            }
-            _ => {}
-        }
         Ok(())
     }
 
@@ -2016,7 +1090,9 @@ impl Session {
             VerificationPeer::OwnDevice => "The other device".to_owned(),
             VerificationPeer::User(name) => name.clone(),
         };
-        self.ctx.events.send(BackendEvent::VerificationWith(peer));
+        self.ctx
+            .events
+            .send(EncryptionEvent::VerificationWith(peer));
         let task = anemo_core::rt::spawn(crypto::drive(
             request.clone(),
             self.ctx.events.clone(),
@@ -2091,7 +1167,7 @@ impl Session {
         }
         self.ctx
             .events
-            .send(BackendEvent::Verification(VerificationStage::Cancelled(
+            .send(EncryptionEvent::Verification(VerificationStage::Cancelled(
                 reason.into(),
             )));
     }
@@ -2135,7 +1211,7 @@ impl Session {
         if self.open_invites.remove(&id) {
             self.open(id.clone()).await?;
         }
-        self.ctx.events.send(BackendEvent::ConversationReady(id));
+        self.ctx.events.send(RoomEvent::ConversationReady(id));
         Ok(())
     }
 
@@ -2158,7 +1234,7 @@ impl Session {
         };
         self.ctx
             .events
-            .send(BackendEvent::ConversationReady(ConversationId(
+            .send(RoomEvent::ConversationReady(ConversationId(
                 room.room_id().to_string(),
             )));
         Ok(())
@@ -2179,7 +1255,7 @@ impl Session {
                     .map_err(|e| e.to_string()),
                 None => Err("not a Matrix media address".into()),
             };
-            events.send(BackendEvent::Avatar { key, result });
+            events.send(MediaEvent::Avatar { key, result });
         });
     }
 
@@ -2245,7 +1321,7 @@ impl Session {
             let mut items: Vector<Arc<TimelineItem>> = items;
             let mut fetched = HashSet::new();
             let mut changed = identity::Changed::default();
-            events.send(BackendEvent::Typing {
+            events.send(TimelineEvent::Typing {
                 conversation: conversation.clone(),
                 users: Vec::new(),
             });
@@ -2288,7 +1364,7 @@ impl Session {
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         };
                         let users = display_names(&room, users).await;
-                        events.send(BackendEvent::Typing {
+                        events.send(TimelineEvent::Typing {
                             conversation: conversation.clone(),
                             users,
                         });
@@ -2296,7 +1372,7 @@ impl Session {
                     Some(batch) = identities.next() => {
                         changed.apply(batch);
                         let changes = changed.list(&room).await;
-                        events.send(BackendEvent::IdentityChanges {
+                        events.send(EncryptionEvent::IdentityChanges {
                             conversation: conversation.clone(),
                             changes,
                         });
@@ -2376,7 +1452,7 @@ impl Session {
             let mut items: Vector<Arc<TimelineItem>> = items;
             let send = |items: &Vector<Arc<TimelineItem>>| {
                 let items: Vec<Arc<TimelineItem>> = items.iter().cloned().collect();
-                events.send(BackendEvent::Pinned {
+                events.send(RoomEvent::Pinned {
                     conversation: conversation.clone(),
                     messages: convert::messages(&items, &own, &HashMap::new()),
                 })
@@ -2581,7 +1657,7 @@ impl Session {
                 let items: Vec<Arc<TimelineItem>> = items.iter().cloned().collect();
                 let mut messages = convert::messages(&items, &own, &HashMap::new());
                 retention.keep_current(&mut messages);
-                events.send(BackendEvent::ThreadReset {
+                events.send(TimelineEvent::ThreadReset {
                     conversation: id.clone(),
                     root: first.clone(),
                     messages,
@@ -2636,13 +1712,13 @@ impl Session {
         anemo_core::rt::spawn(async move {
             match client.account().get_avatar_url().await {
                 Ok(url) => {
-                    events.send(BackendEvent::OwnAvatar(url.map(|u| u.to_string())));
+                    events.send(AccountEvent::OwnAvatar(url.map(|u| u.to_string())));
                 }
                 Err(e) => log::debug!("own avatar: {e}"),
             }
             match client.account().get_display_name().await {
                 Ok(name) => {
-                    events.send(BackendEvent::OwnName(name));
+                    events.send(AccountEvent::OwnName(name));
                 }
                 Err(e) => log::debug!("own name: {e}"),
             }
@@ -2743,14 +1819,16 @@ fn request_history(
         let result = load_older(&timeline).await;
         let event = match result {
             Ok(true) => match thread {
-                Some(root) => BackendEvent::ThreadExhausted { conversation, root },
-                None => BackendEvent::HistoryExhausted(conversation),
+                Some(root) => {
+                    BackendEvent::Timeline(TimelineEvent::ThreadExhausted { conversation, root })
+                }
+                None => BackendEvent::Timeline(TimelineEvent::HistoryExhausted(conversation)),
             },
-            result => BackendEvent::HistoryPageFinished {
+            result => BackendEvent::Timeline(TimelineEvent::HistoryPageFinished {
                 conversation,
                 thread,
                 error: result.err().map(|e| format!("Loading history failed: {e}")),
-            },
+            }),
         };
         events.send(event);
     });
@@ -2784,9 +1862,7 @@ async fn message_count(timeline: &Timeline) -> usize {
         .count()
 }
 
-/// The event behind a message id the UI holds.
 impl Session {
-    /// How to download the attachment of a message in an open room.
     /// How to download a message's attachment, or a thumbnail of it, and
     /// whether that is the whole file.
     async fn media_request(
@@ -2898,6 +1974,7 @@ async fn mark_notified_read(timeline: &Timeline, receipt: ReceiptType) -> Result
     Ok(())
 }
 
+/// The event behind a message id the UI holds.
 async fn find_event(timeline: &Timeline, message_id: &str) -> Result<EventTimelineItem> {
     timeline
         .items()
@@ -2979,7 +2056,7 @@ fn send_timeline(
     let items: Vec<Arc<TimelineItem>> = items.iter().cloned().collect();
     let mut messages = convert::messages(&items, own, readers);
     retention.keep_current(&mut messages);
-    events.send(BackendEvent::TimelineReset {
+    events.send(TimelineEvent::TimelineReset {
         conversation: conversation.clone(),
         messages,
     })

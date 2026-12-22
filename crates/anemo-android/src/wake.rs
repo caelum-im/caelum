@@ -14,8 +14,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anemo_core::{
-    AccountHandle, AccountId, BackendCommand, BackendEvent, BackendTask, Conversation,
-    ConversationId, Protocol, PushEndpoint, Runtime, StartMode, Storage, account_channels,
+    AccountEvent, AccountHandle, AccountId, BackendCommand, BackendEvent, BackendTask,
+    Conversation, ConversationCommand, ConversationId, Protocol, PushEndpoint, RoomEvent, Runtime,
+    StartMode, Storage, account_channels,
 };
 use anemo_ui::NotificationAction;
 
@@ -141,16 +142,18 @@ pub fn answer(files_dir: PathBuf, tag: String, action: NotificationAction) {
         return;
     };
     let command = match action.clone() {
-        NotificationAction::MarkRead => BackendCommand::MarkNotificationRead {
-            conversation,
-            thread,
-        },
+        NotificationAction::MarkRead => {
+            BackendCommand::Conversation(ConversationCommand::MarkNotificationRead {
+                conversation,
+                thread,
+            })
+        }
         NotificationAction::Reply(body) if !body.trim().is_empty() => {
-            BackendCommand::ReplyToNotification {
+            BackendCommand::Conversation(ConversationCommand::ReplyToNotification {
                 conversation,
                 thread,
                 body: body.trim().to_owned(),
-            }
+            })
         }
         _ => return,
     };
@@ -270,18 +273,18 @@ fn run(
                             log::warn!("in the background: {e}");
                         }
                         // Kept for the account's next registration.
-                        Ok((account, BackendEvent::PushKey(key))) => {
+                        Ok((account, BackendEvent::Account(AccountEvent::PushKey(key)))) => {
                             crate::android::set_push_key(&account.0, key.as_deref());
                         }
                         // Rooms read elsewhere since: the server pushed
                         // the new unread count, and the sync brings it.
-                        Ok((account, BackendEvent::ConversationsReset(list))) if is_matrix(&account) => {
+                        Ok((account, BackendEvent::Room(RoomEvent::ConversationsReset(list)))) if is_matrix(&account) => {
                             let known = rooms.entry(account.clone()).or_default();
                             for room in list {
                                 dismiss_read(&account, known, room);
                             }
                         }
-                        Ok((account, BackendEvent::ConversationUpserted(room))) if is_matrix(&account) => {
+                        Ok((account, BackendEvent::Room(RoomEvent::ConversationUpserted(room)))) if is_matrix(&account) => {
                             dismiss_read(&account, rooms.entry(account.clone()).or_default(), room);
                         }
                         Ok(_) => {}

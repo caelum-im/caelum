@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use anemo_core::{
-    BackendEvent, DeviceTrust, EventSink, RecoveryStatus, SasEmoji, VerificationStage,
+    DeviceTrust, EncryptionEvent, EventSink, RecoveryStatus, SasEmoji, VerificationStage,
 };
 use futures_util::StreamExt as _;
 use matrix_sdk::encryption::VerificationState;
@@ -56,7 +56,7 @@ pub fn recovery_status(state: RecoveryState) -> RecoveryStatus {
 /// `other` names the other side at the start of messages, such as "The
 /// other device". `can_scan` says this device can scan a QR code.
 pub async fn drive(request: VerificationRequest, events: EventSink, other: String, can_scan: bool) {
-    let stage = |stage| events.send(BackendEvent::Verification(stage));
+    let stage = |stage| events.send(EncryptionEvent::Verification(stage));
     let mut changes = request.changes();
     let mut state = request.state();
     loop {
@@ -168,7 +168,7 @@ fn they_show(request: &VerificationRequest) -> bool {
 /// other's code instead, waits for the other side to confirm. `scan` says
 /// the user may scan the other's code instead of showing this one.
 async fn drive_qr(qr: QrVerification, events: &EventSink, other: &str, scan: bool) {
-    let stage = |stage| events.send(BackendEvent::Verification(stage));
+    let stage = |stage| events.send(EncryptionEvent::Verification(stage));
     let mut changes = qr.changes();
     let mut state = qr.state();
     loop {
@@ -226,7 +226,7 @@ pub async fn start_sas(request: &VerificationRequest) {
 }
 
 async fn drive_sas(sas: SasVerification, events: &EventSink, other: &str) {
-    let stage = |stage| events.send(BackendEvent::Verification(stage));
+    let stage = |stage| events.send(EncryptionEvent::Verification(stage));
     let mut changes = sas.changes();
     let mut state = sas.state();
     loop {

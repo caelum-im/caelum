@@ -9,6 +9,8 @@
 use {getrandom02 as _, getrandom03 as _, getrandom04 as _, uuid as _};
 
 pub mod backend;
+pub mod command;
+pub mod event;
 pub mod fs;
 pub mod links;
 pub mod markup;
@@ -20,8 +22,15 @@ pub mod store;
 pub mod tls;
 
 pub use backend::{
-    AccountHandle, BackendCommand, BackendContext, BackendEvent, BackendTask, EventSink, Runtime,
-    StartMode, account_channels,
+    AccountHandle, BackendContext, BackendTask, EventSink, Runtime, StartMode, account_channels,
+    unsupported,
+};
+pub use command::{
+    AccountCommand, BackendCommand, ConversationCommand, EncryptionCommand, MediaCommand,
+    MessageCommand, RoomCommand, ThreadCommand,
+};
+pub use event::{
+    AccountEvent, BackendEvent, EncryptionEvent, MediaEvent, RoomEvent, TimelineEvent,
 };
 pub use media::LocalFile;
 pub use model::*;

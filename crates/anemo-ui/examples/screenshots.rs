@@ -8,8 +8,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anemo_core::{
-    BackendEvent, DeviceTrust, EncryptionStatus, GrantAction, IdentityTrust, LoginGrant, Protocol,
-    RecoveryStatus, SasEmoji, Storage, VerificationPeer, VerificationStage,
+    BackendEvent, DeviceTrust, EncryptionEvent, EncryptionStatus, GrantAction, IdentityTrust,
+    LoginGrant, Protocol, RecoveryStatus, RoomEvent, SasEmoji, Storage, VerificationPeer,
+    VerificationStage,
 };
 use anemo_ui::{AnemoApp, ChatState, PlatformHooks};
 use gpui::{AppContext as _, HeadlessAppContext, WindowAppearance, px, size};
@@ -441,7 +442,12 @@ const SHOTS: &[Shot] = &[
 
 /// Canned events for a shot's encryption prompt.
 fn security_events(security: Security) -> Vec<BackendEvent> {
-    let status = |device, recovery| BackendEvent::Encryption(EncryptionStatus { device, recovery });
+    let status = |device, recovery| {
+        BackendEvent::Encryption(EncryptionEvent::Encryption(EncryptionStatus {
+            device,
+            recovery,
+        }))
+    };
     match security {
         Security::AccountMenu
         | Security::Viewer
@@ -466,7 +472,9 @@ fn security_events(security: Security) -> Vec<BackendEvent> {
         | Security::Settings => anemo_ui::demo::design_details(),
         Security::Unlock => vec![
             status(DeviceTrust::Unverified, RecoveryStatus::Incomplete),
-            BackendEvent::RecoveryFailed("That recovery key or passphrase is not correct.".into()),
+            BackendEvent::Encryption(EncryptionEvent::RecoveryFailed(
+                "That recovery key or passphrase is not correct.".into(),
+            )),
         ],
         Security::IdentityChanged => {
             let mut ana = anemo_ui::demo::ana();
@@ -475,7 +483,7 @@ fn security_events(security: Security) -> Vec<BackendEvent> {
             }
             vec![
                 status(DeviceTrust::Verified, RecoveryStatus::Enabled),
-                BackendEvent::ConversationUpserted(ana),
+                BackendEvent::Room(RoomEvent::ConversationUpserted(ana)),
             ]
         }
         Security::Numbers | Security::Emojis | Security::PersonEmojis => {
@@ -498,30 +506,32 @@ fn security_events(security: Security) -> Vec<BackendEvent> {
             };
             vec![
                 status(device, recovery),
-                BackendEvent::VerificationWith(with),
-                BackendEvent::Verification(VerificationStage::Compare {
-                    emojis: if security == Security::Numbers {
-                        Vec::new()
-                    } else {
-                        vec![
-                            emoji("🐶", "Dog"),
-                            emoji("🔑", "Key"),
-                            emoji("🌵", "Cactus"),
-                            emoji("🚀", "Rocket"),
-                            emoji("🎸", "Guitar"),
-                            emoji("☂️", "Umbrella"),
-                            emoji("🍌", "Banana"),
-                        ]
+                BackendEvent::Encryption(EncryptionEvent::VerificationWith(with)),
+                BackendEvent::Encryption(EncryptionEvent::Verification(
+                    VerificationStage::Compare {
+                        emojis: if security == Security::Numbers {
+                            Vec::new()
+                        } else {
+                            vec![
+                                emoji("🐶", "Dog"),
+                                emoji("🔑", "Key"),
+                                emoji("🌵", "Cactus"),
+                                emoji("🚀", "Rocket"),
+                                emoji("🎸", "Guitar"),
+                                emoji("☂️", "Umbrella"),
+                                emoji("🍌", "Banana"),
+                            ]
+                        },
+                        decimals: [1234, 5678, 9012],
                     },
-                    decimals: [1234, 5678, 9012],
-                }),
+                )),
             ]
         }
         Security::NewKey => vec![
             status(DeviceTrust::Verified, RecoveryStatus::Enabled),
-            BackendEvent::RecoveryKey(
+            BackendEvent::Encryption(EncryptionEvent::RecoveryKey(
                 "EsTc 4Mkf Ra8e Gk2Q P1gr L6dY h9Wn Vb3x Jq5T u7Zs Ae2K m4Cy".into(),
-            ),
+            )),
         ],
     }
 }
@@ -684,7 +694,11 @@ fn main() -> anyhow::Result<()> {
                     if let Some(id) = chat.active_account.clone() {
                         chat.login_grant(&id, GrantAction::Start, cx);
                     }
-                    chat.demo_event(Protocol::Matrix, BackendEvent::LoginGrant(stage), cx)
+                    chat.demo_event(
+                        Protocol::Matrix,
+                        BackendEvent::Encryption(EncryptionEvent::LoginGrant(stage)),
+                        cx,
+                    )
                 });
             }
             if shot.security == Security::Viewer {

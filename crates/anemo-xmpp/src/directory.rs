@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use anemo_core::{BackendEvent, ConversationId, SpaceChild};
+use anemo_core::{ConversationId, RoomEvent, SpaceChild};
 use anyhow::Result;
 use tokio_xmpp::jid::{BareJid, Jid};
 use tokio_xmpp::minidom::Element;
@@ -232,7 +232,7 @@ impl Session {
         let Some(listing) = &self.directory.listing else {
             return;
         };
-        self.ctx.events.send(BackendEvent::PublicRooms {
+        self.ctx.events.send(RoomEvent::PublicRooms {
             server: listing.server.clone(),
             query: listing.query.clone(),
             rooms: Vec::new(),
@@ -251,7 +251,7 @@ impl Session {
             .filter(|r| matches(r, &listing.query))
             .cloned()
             .collect();
-        self.ctx.events.send(BackendEvent::PublicRooms {
+        self.ctx.events.send(RoomEvent::PublicRooms {
             server: listing.server.clone(),
             query: listing.query.clone(),
             rooms,

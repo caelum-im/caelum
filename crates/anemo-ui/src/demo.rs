@@ -3,10 +3,11 @@
 use std::sync::Arc;
 
 use anemo_core::{
-    Attachment, AttachmentKind, BackendEvent, ContactStatus, Conversation, ConversationId,
-    ConversationKind, ConversationSecurity, DeviceKey, IdentityTrust, Invite, KeyTrust,
-    LinkPreview, LinkPreviewResult, Message, MessageKind, MessageState, PeerIdentity, Poll,
-    PollAnswer, Presence, Protocol, Reaction, Reader, ReplyPreview, Space, SpaceChild, now_ms,
+    AccountEvent, Attachment, AttachmentKind, BackendEvent, ContactStatus, Conversation,
+    ConversationId, ConversationKind, ConversationSecurity, DeviceKey, EncryptionEvent,
+    IdentityTrust, Invite, KeyTrust, LinkPreview, LinkPreviewResult, MediaEvent, Message,
+    MessageKind, MessageState, PeerIdentity, Poll, PollAnswer, Presence, Protocol, Reaction,
+    Reader, ReplyPreview, RoomEvent, Space, SpaceChild, TimelineEvent, now_ms,
 };
 use gpui::{App, Entity};
 
@@ -191,7 +192,7 @@ pub fn space_rooms() -> BackendEvent {
         joined,
         space,
     };
-    BackendEvent::SpaceRooms {
+    BackendEvent::Room(RoomEvent::SpaceRooms {
         space: space(),
         rooms: vec![
             room(
@@ -230,12 +231,12 @@ pub fn space_rooms() -> BackendEvent {
         ],
         more: false,
         error: None,
-    }
+    })
 }
 
 /// What a backend answers when the demo searches [`rust_room`].
 pub fn search_results(query: &str) -> BackendEvent {
-    BackendEvent::SearchResults {
+    BackendEvent::Timeline(TimelineEvent::SearchResults {
         conversation: rust_room(),
         query: query.into(),
         messages: rust_timeline()
@@ -244,7 +245,7 @@ pub fn search_results(query: &str) -> BackendEvent {
             .collect(),
         note: Some("Searched the messages this device has loaded.".into()),
         error: None,
-    }
+    })
 }
 
 /// The design review room's topic and what the user may change, and who is
@@ -253,7 +254,7 @@ pub fn design_details() -> Vec<BackendEvent> {
     let conversation = ConversationId("!design:example.org".into());
     let member = |id: &str, name: &str| anemo_core::Member::new(id, name);
     vec![
-        BackendEvent::Details(anemo_core::ConversationDetails {
+        BackendEvent::Room(RoomEvent::Details(anemo_core::ConversationDetails {
             conversation: conversation.clone(),
             topic: Some("Screens before they ship".into()),
             can_rename: true,
@@ -263,8 +264,8 @@ pub fn design_details() -> Vec<BackendEvent> {
             can_remove: false,
             nickname: None,
             room: None,
-        }),
-        BackendEvent::Members {
+        })),
+        BackendEvent::Room(RoomEvent::Members {
             conversation,
             members: vec![
                 member("@me:example.org", "Me"),
@@ -274,7 +275,7 @@ pub fn design_details() -> Vec<BackendEvent> {
                 member("@mira:example.org", "Mira"),
                 member("@sam:example.org", "Sam"),
             ],
-        },
+        }),
     ]
 }
 
@@ -289,10 +290,10 @@ pub fn devices() -> BackendEvent {
             current,
             verified: Some(verified),
         };
-    BackendEvent::Devices(Ok(vec![
+    BackendEvent::Account(AccountEvent::Devices(Ok(vec![
         device("ABCDEFGHIJ", "Anemo on Linux", 1, true, true),
         device("KLMNOPQRST", "Element X on a phone", 90, false, false),
-    ]))
+    ])))
 }
 
 /// The design review room's threads.
@@ -308,7 +309,7 @@ pub fn threads() -> BackendEvent {
             },
         }
     };
-    BackendEvent::ThreadList {
+    BackendEvent::Timeline(TimelineEvent::ThreadList {
         conversation: ConversationId("!design:example.org".into()),
         entries: vec![
             entry(
@@ -328,18 +329,18 @@ pub fn threads() -> BackendEvent {
         ],
         more: false,
         error: None,
-    }
+    })
 }
 
 /// The design review room's picture failing to load.
 pub fn failed_picture() -> BackendEvent {
-    BackendEvent::Media {
+    BackendEvent::Media(MediaEvent::Media {
         conversation: ConversationId("!design:example.org".into()),
         message_id: "4b".into(),
         thumbnail: true,
         whole: false,
         result: Err("The server no longer has it".into()),
-    }
+    })
 }
 
 /// Adds a Matrix and an XMPP account. Returns the conversation to open.
@@ -642,16 +643,18 @@ pub fn populate(chat: &Entity<ChatState>, cx: &mut App) -> ConversationId {
     rust.avatar = Some("mxc://example.org/rust".into());
     rust.mentions = 1;
     let picture = Arc::new(sample_image());
-    let avatar = |key: &str| BackendEvent::Avatar {
-        key: key.into(),
-        result: Ok(picture.clone()),
+    let avatar = |key: &str| {
+        BackendEvent::Media(MediaEvent::Avatar {
+            key: key.into(),
+            result: Ok(picture.clone()),
+        })
     };
     let matrix_events = vec![
         BackendEvent::LoggedIn {
             user_id: "@me:example.org".into(),
         },
-        BackendEvent::OwnName(Some("Robin".into())),
-        BackendEvent::ConversationsReset(vec![
+        BackendEvent::Account(AccountEvent::OwnName(Some("Robin".into()))),
+        BackendEvent::Room(RoomEvent::ConversationsReset(vec![
             design,
             ana,
             film,
@@ -664,24 +667,24 @@ pub fn populate(chat: &Entity<ChatState>, cx: &mut App) -> ConversationId {
                 "Groceries list updated",
                 400,
             ),
-        ]),
-        BackendEvent::TimelineReset {
+        ])),
+        BackendEvent::Timeline(TimelineEvent::TimelineReset {
             conversation: room.clone(),
             messages: timeline,
-        },
-        BackendEvent::HistoryExhausted(room.clone()),
-        BackendEvent::Typing {
+        }),
+        BackendEvent::Timeline(TimelineEvent::HistoryExhausted(room.clone())),
+        BackendEvent::Timeline(TimelineEvent::Typing {
             conversation: room.clone(),
             users: vec!["Kofi".into()],
-        },
-        BackendEvent::TimelineReset {
+        }),
+        BackendEvent::Timeline(TimelineEvent::TimelineReset {
             conversation: rust_room(),
             messages: rust_timeline(),
-        },
-        BackendEvent::HistoryExhausted(rust_room()),
+        }),
+        BackendEvent::Timeline(TimelineEvent::HistoryExhausted(rust_room())),
         avatar("mxc://example.org/rust"),
         avatar("mxc://example.org/kofi"),
-        BackendEvent::LinkPreview {
+        BackendEvent::Media(MediaEvent::LinkPreview {
             conversation: rust_room(),
             url: BLOG.into(),
             result: LinkPreviewResult::Ready(LinkPreview {
@@ -693,8 +696,8 @@ pub fn populate(chat: &Entity<ChatState>, cx: &mut App) -> ConversationId {
                 site: Some("Example Blog".into()),
                 image: Some(picture.clone()),
             }),
-        },
-        BackendEvent::Spaces(vec![
+        }),
+        BackendEvent::Room(RoomEvent::Spaces(vec![
             Space {
                 id: space(),
                 name: "Anemo".into(),
@@ -709,13 +712,13 @@ pub fn populate(chat: &Entity<ChatState>, cx: &mut App) -> ConversationId {
                 level: 0,
                 rooms: vec![ConversationId("!home:example.org".into())],
             },
-        ]),
+        ])),
     ];
     let xmpp_events = vec![
         BackendEvent::LoggedIn {
             user_id: "me@example.net".into(),
         },
-        BackendEvent::ConversationsReset(vec![
+        BackendEvent::Room(RoomEvent::ConversationsReset(vec![
             juliet,
             mercutio,
             conversation(
@@ -726,13 +729,13 @@ pub fn populate(chat: &Entity<ChatState>, cx: &mut App) -> ConversationId {
                 "romeo: MAM works on the new server",
                 90,
             ),
-        ]),
-        BackendEvent::TimelineReset {
+        ])),
+        BackendEvent::Timeline(TimelineEvent::TimelineReset {
             conversation: juliet_id.clone(),
             messages: juliet_timeline,
-        },
-        BackendEvent::HistoryExhausted(juliet_id),
-        BackendEvent::Security(juliet_security),
+        }),
+        BackendEvent::Timeline(TimelineEvent::HistoryExhausted(juliet_id)),
+        BackendEvent::Encryption(EncryptionEvent::Security(juliet_security)),
     ];
     chat.update(cx, |chat, cx| {
         let matrix = chat.add_demo_account(Protocol::Matrix, "@me:example.org", matrix_events, cx);

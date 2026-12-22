@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use anemo_core::{BackendEvent, ConversationId, secret_keys};
+use anemo_core::{AccountEvent, BackendEvent, ConversationId, secret_keys};
 use anyhow::{Context as _, Result, anyhow, bail};
 use base64::Engine as _;
 use sha1::{Digest as _, Sha1};
@@ -199,7 +199,7 @@ impl Session {
     /// Changes the password on the server (XEP-0077 §3.3).
     pub(crate) async fn change_password(&mut self, current: &str, new: &str) -> Result<()> {
         if !self.check_password(current) {
-            self.ctx.events.send(BackendEvent::PasswordChanged(Err(
+            self.ctx.events.send(AccountEvent::PasswordChanged(Err(
                 "That is not your current password.".into(),
             )));
             return Ok(());
@@ -220,7 +220,7 @@ impl Session {
     /// Closes the account on the server for good (XEP-0077 §3.2).
     pub(crate) async fn delete_account(&mut self, password: &str) -> Result<()> {
         if !self.check_password(password) {
-            self.ctx.events.send(BackendEvent::DeleteFailed(
+            self.ctx.events.send(AccountEvent::DeleteFailed(
                 "That is not your password.".into(),
             ));
             return Ok(());
@@ -316,7 +316,7 @@ impl Session {
                     .set_secret(&self.ctx.account, secret_keys::XMPP_PASSWORD, &new)?;
                 self.password = new;
                 self.reconnect_with_password()?;
-                self.ctx.events.send(BackendEvent::PasswordChanged(Ok(())));
+                self.ctx.events.send(AccountEvent::PasswordChanged(Ok(())));
             }
             (AccountIq::Password(_), Err(error)) => {
                 let message = match error.defined_condition {
@@ -332,7 +332,7 @@ impl Session {
                 };
                 self.ctx
                     .events
-                    .send(BackendEvent::PasswordChanged(Err(message)));
+                    .send(AccountEvent::PasswordChanged(Err(message)));
             }
             (AccountIq::Remove, Ok(_)) => self.account.removed = true,
             (AccountIq::Remove, Err(error)) => {
@@ -344,7 +344,7 @@ impl Session {
                     }
                     _ => format!("Your server did not close the account: {}", reason(&error)),
                 };
-                self.ctx.events.send(BackendEvent::DeleteFailed(message));
+                self.ctx.events.send(AccountEvent::DeleteFailed(message));
             }
             (AccountIq::AvatarData { metadata, .. }, Ok(_)) => {
                 self.publish_avatar_metadata(metadata, true).await?;

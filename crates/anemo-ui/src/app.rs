@@ -9,11 +9,10 @@ use std::time::Duration;
 use crate::widgets::Button;
 use crate::zoom::{self, px};
 use anemo_core::{
-    AccountId, Attachment, AttachmentKind, BackendCommand, ContactStatus, Conversation,
-    ConversationDetails, ConversationKind, ConversationSecurity, DeviceTrust, Features,
-    IdentityChange, IdentityTrust, KeyTrust, Member, Message, MessageKind, MessageState,
-    PeerIdentity, Protocol, Reader, ReplyPreview, ReportTarget, ThreadSummary, format_size,
-    group_fingerprint,
+    AccountId, Attachment, AttachmentKind, ContactStatus, Conversation, ConversationDetails,
+    ConversationKind, ConversationSecurity, DeviceTrust, Features, IdentityChange, IdentityTrust,
+    KeyTrust, Member, Message, MessageKind, MessageState, PeerIdentity, Protocol, Reader,
+    ReplyPreview, ReportTarget, RoomCommand, ThreadSummary, format_size, group_fingerprint,
 };
 use chrono::{Datelike as _, Local, TimeZone as _};
 use gpui::{
@@ -1891,12 +1890,11 @@ impl AnemoApp {
         // The details, where they are open, ask themselves.
         let asked_in_details = self.show_details && !conversation.pending();
         let (tone, mark, text, actions) = if self.confirm_leave && !asked_in_details {
-            let elsewhere =
-                if self.chat.read(cx).active().map(|a| a.protocol) == Some(Protocol::Xmpp) {
-                    " Your other devices leave it too."
-                } else {
-                    ""
-                };
+            let elsewhere = if self.chat.read(cx).capabilities().leaves_everywhere {
+                " Your other devices leave it too."
+            } else {
+                ""
+            };
             (
                 Tone::Warning,
                 Icon::DoorOpen,
@@ -2413,7 +2411,9 @@ impl AnemoApp {
                 cx,
             ))
             .children(
-                (protocol == Protocol::Matrix)
+                protocol
+                    .capabilities()
+                    .user_directory
                     .then(|| {
                         self.render_user_matches(
                             &self.create_invite_input,
@@ -4545,7 +4545,10 @@ impl AnemoApp {
             return Vec::new();
         }
         let chat = self.chat.read(cx);
-        let Some(account) = chat.active().filter(|a| a.protocol == Protocol::Xmpp) else {
+        let Some(account) = chat
+            .active()
+            .filter(|a| !a.protocol.capabilities().names_readers)
+        else {
             return Vec::new();
         };
         let Some(peer) = chat
@@ -4699,16 +4702,12 @@ impl AnemoApp {
     /// why there is no text are shown as they are.
     fn message_rich(&self, message: &Message, cx: &gpui::App) -> anemo_core::markup::Rich {
         use anemo_core::markup::{Block, BlockKind, Rich};
-        let xmpp = self
-            .chat
-            .read(cx)
-            .active()
-            .is_some_and(|a| a.protocol == Protocol::Xmpp);
+        let styled = self.chat.read(cx).capabilities().styled_bodies;
         let mut rich = match message.kind {
             MessageKind::Text | MessageKind::Notice | MessageKind::Emote => {
                 match &message.formatted {
                     Some(formatted) => formatted.clone(),
-                    None if xmpp => Rich::styled(&message.body),
+                    None if styled => Rich::styled(&message.body),
                     None => Rich::plain(&message.body),
                 }
             }
@@ -5348,7 +5347,7 @@ impl AnemoApp {
                 self.menu_action(cx, move |this, _, cx| {
                     let event_id = event_id.clone();
                     this.chat.update(cx, |chat, _| {
-                        chat.send_open(|conversation| BackendCommand::SetPinned {
+                        chat.send_open(|conversation| RoomCommand::SetPinned {
                             conversation,
                             event_id,
                             pinned: !pinned,
@@ -5935,7 +5934,10 @@ fn format_day(ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anemo_core::{BackendEvent, Storage};
+    use anemo_core::{
+        BackendCommand, BackendEvent, ConversationCommand, ConversationId, MediaCommand,
+        MediaEvent, MessageCommand, RoomEvent, Storage, ThreadCommand, TimelineEvent,
+    };
     use gpui::{TestAppContext, VisualTestContext};
 
     #[gpui::test]
@@ -5980,7 +5982,7 @@ mod tests {
             chat.add_demo_account(
                 Protocol::Matrix,
                 "@me:example.org",
-                vec![BackendEvent::ConversationUpserted(room)],
+                vec![BackendEvent::Room(RoomEvent::ConversationUpserted(room))],
                 cx,
             );
         });
@@ -6068,8 +6070,8 @@ mod tests {
                 Protocol::Xmpp,
                 "me@example.net",
                 vec![
-                    BackendEvent::ConversationUpserted(ana),
-                    BackendEvent::ConversationUpserted(bo),
+                    BackendEvent::Room(RoomEvent::ConversationUpserted(ana)),
+                    BackendEvent::Room(RoomEvent::ConversationUpserted(bo)),
                 ],
                 cx,
             );
@@ -6153,7 +6155,6 @@ mod tests {
         assert_eq!(changed_range(&[m("a"), m("a")], &[m("a")]), (1, 2, 1));
     }
 
-    use anemo_core::{BackendCommand, ConversationId};
     struct DummyAudio;
     impl crate::AudioDevice for DummyAudio {
         fn play(&self, _: &std::path::Path) -> Result<(), String> {
@@ -6291,16 +6292,16 @@ mod tests {
                 Protocol::Matrix,
                 "@me:example.org",
                 vec![
-                    BackendEvent::ConversationUpserted(Conversation::new(
+                    BackendEvent::Room(RoomEvent::ConversationUpserted(Conversation::new(
                         "!a:example.org",
                         "A",
                         ConversationKind::Group,
-                    )),
-                    BackendEvent::ConversationUpserted(Conversation::new(
+                    ))),
+                    BackendEvent::Room(RoomEvent::ConversationUpserted(Conversation::new(
                         "!b:example.org",
                         "B",
                         ConversationKind::Group,
-                    )),
+                    ))),
                 ],
                 cx,
             )
@@ -6334,16 +6335,16 @@ mod tests {
         cx.run_until_parked();
         let mut failed = false;
         while let Ok(cmd) = rx.try_recv() {
-            if let BackendCommand::SaveMedia { path, .. } = cmd {
+            if let BackendCommand::Media(MediaCommand::SaveMedia { path, .. }) = cmd {
                 assert_eq!(path, p);
                 failed = true;
                 chat.update(&mut cx, |chat, cx| {
                     chat.apply_test_event(
                         id.clone(),
-                        BackendEvent::SaveFailed {
+                        BackendEvent::Media(MediaEvent::SaveFailed {
                             path,
                             error: "download failed".into(),
-                        },
+                        }),
                         cx,
                     )
                 });
@@ -6370,8 +6371,10 @@ mod tests {
         cx.simulate_path_prompt_response(|_| Some(vec![dir.path().join("photo.jpg")]));
         cx.run_until_parked();
         assert!(
-            !std::iter::from_fn(|| rx.try_recv().ok())
-                .any(|cmd| matches!(cmd, BackendCommand::SendFile { .. }))
+            !std::iter::from_fn(|| rx.try_recv().ok()).any(|cmd| matches!(
+                cmd,
+                BackendCommand::Message(MessageCommand::SendFile { .. })
+            ))
         );
     }
 
@@ -6389,7 +6392,7 @@ mod tests {
         cx.run_until_parked();
         assert!(
             !std::iter::from_fn(|| rx.try_recv().ok())
-                .any(|cmd| matches!(cmd, BackendCommand::SaveMedia { .. }))
+                .any(|cmd| matches!(cmd, BackendCommand::Media(MediaCommand::SaveMedia { .. })))
         );
     }
 
@@ -6406,8 +6409,10 @@ mod tests {
         cx.executor().advance_clock(Duration::from_secs(1));
         assert!(!app.read_with(&cx, |app, _| app.media.recording()));
         assert!(
-            !std::iter::from_fn(|| rx.try_recv().ok())
-                .any(|cmd| matches!(cmd, BackendCommand::SendVoice { .. }))
+            !std::iter::from_fn(|| rx.try_recv().ok()).any(|cmd| matches!(
+                cmd,
+                BackendCommand::Message(MessageCommand::SendVoice { .. })
+            ))
         );
     }
 
@@ -6415,15 +6420,21 @@ mod tests {
     fn reopening_room_restarts_history_pagination(cx: &mut TestAppContext) {
         let (mut cx, app, chat, rx, _dir, id) = chat_fixture(cx);
         let room = ConversationId("!a:example.org".into());
-        let page = |start| BackendEvent::TimelineReset {
-            conversation: room.clone(),
-            messages: (start..60)
-                .map(|n| Message::text(n.to_string(), "@bo:example.org", "text", n))
-                .collect(),
+        let page = |start| {
+            BackendEvent::Timeline(TimelineEvent::TimelineReset {
+                conversation: room.clone(),
+                messages: (start..60)
+                    .map(|n| Message::text(n.to_string(), "@bo:example.org", "text", n))
+                    .collect(),
+            })
         };
         chat.update(&mut cx, |chat, cx| {
             chat.apply_test_event(id.clone(), page(0), cx);
-            chat.apply_test_event(id.clone(), BackendEvent::HistoryExhausted(room.clone()), cx);
+            chat.apply_test_event(
+                id.clone(),
+                BackendEvent::Timeline(TimelineEvent::HistoryExhausted(room.clone())),
+                cx,
+            );
         });
         app.update(&mut cx, |app, cx| {
             app.open_conversation(ConversationId("!b:example.org".into()), cx)
@@ -6437,7 +6448,8 @@ mod tests {
         });
         let mut loaded = false;
         while let Ok(cmd) = rx.try_recv() {
-            if matches!(cmd, BackendCommand::LoadOlder(ref r) if r == &room) {
+            if matches!(cmd, BackendCommand::Conversation(ConversationCommand::LoadOlder(ref r)) if r == &room)
+            {
                 loaded = true
             }
         }
@@ -6463,7 +6475,7 @@ mod tests {
         cx.run_until_parked();
         app.update_in(&mut cx, |app, window, cx| app.send(window, cx));
         assert!(std::iter::from_fn(|| rx.try_recv().ok()).any(|cmd| {
-            matches!(cmd, BackendCommand::EditMessage { message_id, body, .. }
+            matches!(cmd, BackendCommand::Message(MessageCommand::EditMessage { message_id, body, .. })
                 if message_id == "m1" && body == "edited")
         }));
     }
@@ -6508,20 +6520,24 @@ mod tests {
             chat.update(&mut cx, |chat, cx| {
                 chat.apply_test_event(
                     id.clone(),
-                    BackendEvent::ThreadReset {
+                    BackendEvent::Timeline(TimelineEvent::ThreadReset {
                         conversation: ConversationId("!a:example.org".into()),
                         root: root.into(),
                         messages: vec![m.clone()],
-                    },
+                    }),
                     cx,
                 )
             });
             app.update(&mut cx, |app, cx| app.open_media(&m, cx));
             while let Ok(cmd) = rx.try_recv() {
-                if let BackendCommand::SaveMedia { path, .. } = cmd {
+                if let BackendCommand::Media(MediaCommand::SaveMedia { path, .. }) = cmd {
                     std::fs::write(&path, bytes).unwrap();
                     chat.update(&mut cx, |chat, cx| {
-                        chat.apply_test_event(id.clone(), BackendEvent::Saved(path), cx)
+                        chat.apply_test_event(
+                            id.clone(),
+                            BackendEvent::Media(MediaEvent::Saved(path)),
+                            cx,
+                        )
                     });
                 }
             }
@@ -6551,7 +6567,7 @@ mod tests {
     fn saves(rx: &async_channel::Receiver<BackendCommand>) -> Vec<std::path::PathBuf> {
         std::iter::from_fn(|| rx.try_recv().ok())
             .filter_map(|cmd| match cmd {
-                BackendCommand::SaveMedia { path, .. } => Some(path),
+                BackendCommand::Media(MediaCommand::SaveMedia { path, .. }) => Some(path),
                 _ => None,
             })
             .collect()
@@ -6564,10 +6580,10 @@ mod tests {
         chat.update(&mut cx, |chat, cx| {
             chat.apply_test_event(
                 id.clone(),
-                BackendEvent::TimelineReset {
+                BackendEvent::Timeline(TimelineEvent::TimelineReset {
                     conversation: ConversationId("!a:example.org".into()),
                     messages: vec![m.clone()],
-                },
+                }),
                 cx,
             )
         });
@@ -6584,7 +6600,11 @@ mod tests {
         assert_eq!(app.read_with(&cx, |app, _| app.viewed_pixels()), None);
         std::fs::write(&saved[0], png(6, 4)).unwrap();
         chat.update(&mut cx, |chat, cx| {
-            chat.apply_test_event(id.clone(), BackendEvent::Saved(saved[0].clone()), cx)
+            chat.apply_test_event(
+                id.clone(),
+                BackendEvent::Media(MediaEvent::Saved(saved[0].clone())),
+                cx,
+            )
         });
         cx.run_until_parked();
         assert_eq!(
@@ -6611,23 +6631,23 @@ mod tests {
         chat.update(&mut cx, |chat, cx| {
             chat.apply_test_event(
                 id.clone(),
-                BackendEvent::TimelineReset {
+                BackendEvent::Timeline(TimelineEvent::TimelineReset {
                     conversation: conversation.clone(),
                     messages: vec![m.clone()],
-                },
+                }),
                 cx,
             );
             chat.load_media(m.id.clone());
             // As XMPP sends every preview.
             chat.apply_test_event(
                 id.clone(),
-                BackendEvent::Media {
+                BackendEvent::Media(MediaEvent::Media {
                     conversation,
                     message_id: m.id.clone(),
                     thumbnail: true,
                     whole: true,
                     result: Ok(std::sync::Arc::new(png(5, 3))),
-                },
+                }),
                 cx,
             );
         });
@@ -6673,23 +6693,23 @@ mod tests {
         chat.update(&mut cx, |chat, cx| {
             chat.apply_test_event(
                 id.clone(),
-                BackendEvent::TimelineReset {
+                BackendEvent::Timeline(TimelineEvent::TimelineReset {
                     conversation: conversation.clone(),
                     messages: pictures.clone(),
-                },
+                }),
                 cx,
             );
             for m in &pictures {
                 chat.load_media(m.id.clone());
                 chat.apply_test_event(
                     id.clone(),
-                    BackendEvent::Media {
+                    BackendEvent::Media(MediaEvent::Media {
                         conversation: conversation.clone(),
                         message_id: m.id.clone(),
                         thumbnail: true,
                         whole: true,
                         result: Ok(std::sync::Arc::new(png(1200, 900))),
-                    },
+                    }),
                     cx,
                 );
             }
@@ -6725,10 +6745,10 @@ mod tests {
         chat.update(&mut cx, |chat, cx| {
             chat.apply_test_event(
                 id.clone(),
-                BackendEvent::TimelineReset {
+                BackendEvent::Timeline(TimelineEvent::TimelineReset {
                     conversation: conversation.clone(),
                     messages: clips.to_vec(),
-                },
+                }),
                 cx,
             );
         });
@@ -6745,7 +6765,11 @@ mod tests {
         assert_eq!(saved.len(), 1, "{saved:?}");
         std::fs::write(&saved[0], b"a video").unwrap();
         chat.update(&mut cx, |chat, cx| {
-            chat.apply_test_event(id.clone(), BackendEvent::Saved(saved[0].clone()), cx)
+            chat.apply_test_event(
+                id.clone(),
+                BackendEvent::Media(MediaEvent::Saved(saved[0].clone())),
+                cx,
+            )
         });
         draw(&mut cx);
         assert_eq!(video.asked(), ["open video/mp4"]);
@@ -6970,10 +6994,10 @@ mod tests {
         chat.update(&mut cx, |chat, cx| {
             chat.apply_test_event(
                 id.clone(),
-                BackendEvent::TimelineReset {
+                BackendEvent::Timeline(TimelineEvent::TimelineReset {
                     conversation: room.clone(),
                     messages: vec![Message::text("42", "@someone:example.org", "Hi", 42)],
-                },
+                }),
                 cx,
             );
             chat.load_older(cx);
@@ -6981,17 +7005,22 @@ mod tests {
             while rx.try_recv().is_ok() {}
             chat.apply_test_event(
                 id,
-                BackendEvent::HistoryPageFinished {
+                BackendEvent::Timeline(TimelineEvent::HistoryPageFinished {
                     conversation: room.clone(),
                     thread: None,
                     error: Some("Loading history failed: timeout".to_string()),
-                },
+                }),
                 cx,
             );
             chat.load_older(cx);
         });
         assert!(
-            matches!(rx.try_recv(), Ok(BackendCommand::LoadOlder(_))),
+            matches!(
+                rx.try_recv(),
+                Ok(BackendCommand::Conversation(
+                    ConversationCommand::LoadOlder(_)
+                ))
+            ),
             "cannot retry loading history after error"
         );
     }
@@ -7011,11 +7040,11 @@ mod tests {
                 let current = thread.as_deref() == Some("$current");
                 chat.apply_test_event(
                     id.clone(),
-                    BackendEvent::HistoryPageFinished {
+                    BackendEvent::Timeline(TimelineEvent::HistoryPageFinished {
                         conversation: room.clone(),
                         thread,
                         error: Some("timeout".into()),
-                    },
+                    }),
                     cx,
                 );
                 assert_eq!(chat.active_timeline().unwrap().loading_older, !current);
@@ -7025,7 +7054,9 @@ mod tests {
                 }
             }
         });
-        assert!(matches!(rx.try_recv(), Ok(BackendCommand::LoadOlderInThread(c)) if c == room));
+        assert!(
+            matches!(rx.try_recv(), Ok(BackendCommand::Thread(ThreadCommand::LoadOlderInThread(c))) if c == room)
+        );
     }
 
     #[gpui::test]
@@ -7035,10 +7066,10 @@ mod tests {
         chat.update(&mut cx, |chat, cx| {
             chat.apply_test_event(
                 id.clone(),
-                BackendEvent::TimelineReset {
+                BackendEvent::Timeline(TimelineEvent::TimelineReset {
                     conversation: room.clone(),
                     messages: vec![Message::text("42", "@someone:example.org", "Hi", 42)],
-                },
+                }),
                 cx,
             );
             cx.notify();

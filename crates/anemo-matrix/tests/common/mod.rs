@@ -1,0 +1,86 @@
+//! A Matrix backend the live tests drive as the app would.
+
+use std::path::Path;
+use std::time::Duration;
+
+use anemo_core::{
+    AccountHandle, AccountId, BackendCommand, BackendEvent, LoginRequest, Protocol, StartMode,
+    Storage, account_channels,
+};
+use async_channel::Receiver;
+
+/// How long one step of a test may take.
+pub const STEP: Duration = Duration::from_secs(60);
+
+/// A Matrix backend running one account.
+pub struct Anemo {
+    pub events: Receiver<(AccountId, BackendEvent)>,
+    pub handle: AccountHandle,
+    pub task: tokio::task::JoinHandle<()>,
+}
+
+/// A sign-in with nothing filled in but the user and the server.
+pub fn login(server: &str, user: &str) -> LoginRequest {
+    LoginRequest {
+        protocol: Protocol::Matrix,
+        user: user.into(),
+        server: server.into(),
+        password: String::new(),
+        browser: false,
+        code: false,
+        register: false,
+        token: None,
+    }
+}
+
+impl Anemo {
+    /// Starts an account whose data is in `dir`.
+    pub fn start(dir: &Path, account: AccountId, mode: StartMode, can_scan_qr: bool) -> Self {
+        let storage = Storage::new(dir, false).unwrap();
+        let (tx, events) = async_channel::unbounded();
+        let (handle, mut ctx) = account_channels(account, mode, tx, storage);
+        ctx.can_scan_qr = can_scan_qr;
+        let task = tokio::spawn(anemo_matrix::run(ctx));
+        Self {
+            events,
+            handle,
+            task,
+        }
+    }
+
+    /// Waits for the first event `want` accepts and returns its value.
+    /// Sign-in failures and errors fail the test unless `want` accepts them.
+    pub async fn expect<T>(
+        &self,
+        what: &str,
+        mut want: impl FnMut(&BackendEvent) -> Option<T>,
+    ) -> T {
+        let mut seen = Vec::new();
+        let found = tokio::time::timeout(STEP, async {
+            loop {
+                let (_, event) = self.events.recv().await.expect("backend ended");
+                // An expected error is wanted before it counts as a failure.
+                if let Some(value) = want(&event) {
+                    return value;
+                }
+                if let BackendEvent::LoginFailed(reason) | BackendEvent::Error(reason) = &event {
+                    panic!("{what}: backend reported {reason:?}");
+                }
+                seen.push(format!("{event:?}").chars().take(600).collect::<String>());
+            }
+        })
+        .await;
+        match found {
+            Ok(value) => value,
+            Err(_) => panic!("timed out waiting for {what}; saw {seen:#?}"),
+        }
+    }
+
+    pub async fn stop(self) {
+        self.handle.send(BackendCommand::Shutdown);
+        tokio::time::timeout(STEP, self.task)
+            .await
+            .expect("backend did not stop")
+            .unwrap();
+    }
+}

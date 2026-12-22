@@ -1,0 +1,59 @@
+//! What the UI asks of the account, by the groups of [`BackendCommand`].
+
+mod account;
+mod conversation;
+mod encryption;
+mod media;
+mod message;
+mod room;
+mod thread;
+
+use anemo_core::BackendCommand;
+use anyhow::{Context as _, Result};
+
+use crate::{Session, push};
+
+impl Session {
+    /// Each group's future is boxed, so that this one stays small enough for a
+    /// worker thread's stack.
+    pub(super) async fn handle(&mut self, command: BackendCommand) -> Result<()> {
+        match command {
+            BackendCommand::Conversation(command) => {
+                Box::pin(self.conversation_command(command)).await?
+            }
+            BackendCommand::Message(command) => Box::pin(self.message_command(command)).await?,
+            BackendCommand::Thread(command) => Box::pin(self.thread_command(command)).await?,
+            BackendCommand::Media(command) => Box::pin(self.media_command(command)).await?,
+            BackendCommand::Room(command) => Box::pin(self.room_command(command)).await?,
+            BackendCommand::Encryption(command) => {
+                Box::pin(self.encryption_command(command)).await?
+            }
+            BackendCommand::Account(command) => Box::pin(self.account_command(command)).await?,
+            BackendCommand::SetPush(endpoint) => {
+                let dir = self.ctx.storage.account_dir(&self.ctx.account)?;
+                // Matrix pushes go through a gateway unencrypted.
+                push::set_pusher(&self.client, &dir, endpoint.map(|e| e.url)).await?;
+            }
+            BackendCommand::Pushed(content) => {
+                let Some((room, event)) = push::pushed_event(&content) else {
+                    return Ok(());
+                };
+                let own = self.client.user_id().context("no user id")?.to_owned();
+                // Fetching may wait for the sync; commands go on meanwhile.
+                anemo_core::rt::spawn(push::notify_pushed(
+                    self.client.clone(),
+                    room,
+                    event,
+                    own,
+                    self.notified.clone(),
+                    self.ctx.events.clone(),
+                ));
+            }
+            // Sliding sync has nothing to hold back: the app syncs only
+            // while it runs, and push wakes it otherwise.
+            BackendCommand::SetInForeground(_) => {}
+            BackendCommand::Logout | BackendCommand::Shutdown => unreachable!(),
+        }
+        Ok(())
+    }
+}

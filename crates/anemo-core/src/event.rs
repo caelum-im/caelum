@@ -1,0 +1,304 @@
+//! What backends report to the UI.
+
+use crate::model::*;
+
+/// Something a backend reports to the UI.
+#[derive(Debug, Clone)]
+pub enum BackendEvent {
+    /// The messages of conversations and threads.
+    Timeline(TimelineEvent),
+    /// The conversation list, and what is known about conversations.
+    Room(RoomEvent),
+    /// Attachments, pictures and what links point at.
+    Media(MediaEvent),
+    /// End-to-end encryption, verification and recovery.
+    Encryption(EncryptionEvent),
+    /// The user's account, its sessions and the people it knows.
+    Account(AccountEvent),
+    /// Connecting or syncing; `status` is a short human-readable line.
+    Status(String),
+    /// Logged in. `user_id` is the protocol-level id (MXID or bare JID).
+    LoggedIn { user_id: String },
+    /// Login failed; the backend task has ended.
+    LoginFailed(String),
+    /// Sign-in continues on this web page, which the UI opens in the
+    /// browser. The backend waits until the browser returns.
+    ContinueInBrowser(String),
+    /// Sign-in continues on another device, where the user enters this
+    /// code. The backend waits until they approve or decline.
+    SignInCode(SignInCode),
+    /// The connection dropped; the backend keeps retrying.
+    Disconnected(String),
+    /// A non-fatal error worth showing to the user.
+    Error(String),
+    /// Something to tell the user about, as the account's notification
+    /// settings decide. The UI shows it unless the conversation is in front.
+    Notify(Notification),
+    /// Something the user asked for was done, worth a short notice.
+    Done(String),
+    /// The account logged out; the backend task has ended.
+    LoggedOut,
+}
+
+crate::backend::groups!(BackendEvent {
+    Timeline(TimelineEvent),
+    Room(RoomEvent),
+    Media(MediaEvent),
+    Encryption(EncryptionEvent),
+    Account(AccountEvent),
+});
+
+/// The messages of conversations and threads.
+#[derive(Debug, Clone)]
+pub enum TimelineEvent {
+    /// Replace a conversation's timeline, already in display order.
+    TimelineReset {
+        conversation: ConversationId,
+        messages: Vec<Message>,
+    },
+    /// Insert or update messages by id.
+    MessagesUpserted {
+        conversation: ConversationId,
+        messages: Vec<Message>,
+    },
+    /// The recipient confirmed an own message. `Read` also covers every own
+    /// message before it, as chat markers and read receipts do.
+    Receipt {
+        conversation: ConversationId,
+        message_id: String,
+        state: MessageState,
+    },
+    /// Who is typing in a conversation now, by display name; empty when
+    /// nobody is.
+    Typing {
+        conversation: ConversationId,
+        users: Vec<String>,
+    },
+    /// A Matrix history request finished without reaching the start.
+    HistoryPageFinished {
+        conversation: ConversationId,
+        thread: Option<String>,
+        error: Option<String>,
+    },
+    /// No older history exists for this conversation.
+    HistoryExhausted(ConversationId),
+    /// All pages loaded so far, including updates to existing entries.
+    ThreadList {
+        conversation: ConversationId,
+        entries: Vec<ThreadEntry>,
+        more: bool,
+        error: Option<String>,
+    },
+    /// Replace the open thread's timeline, its first message first.
+    ThreadReset {
+        conversation: ConversationId,
+        /// The thread's first message, as `OpenThread` gave it.
+        root: String,
+        messages: Vec<Message>,
+    },
+    /// The open thread's timeline holds all of it.
+    ThreadExhausted {
+        conversation: ConversationId,
+        root: String,
+    },
+    /// The answer to `Search`: matching messages, newest first.
+    SearchResults {
+        conversation: ConversationId,
+        query: String,
+        messages: Vec<Message>,
+        /// Said about how far the search went, such as that only the
+        /// messages loaded on this device were searched.
+        note: Option<String>,
+        error: Option<String>,
+    },
+}
+
+/// The conversation list, and what is known about conversations.
+#[derive(Debug, Clone)]
+pub enum RoomEvent {
+    /// Replace the whole conversation list.
+    ConversationsReset(Vec<Conversation>),
+    /// Insert or update one conversation.
+    ConversationUpserted(Conversation),
+    ConversationRemoved(ConversationId),
+    /// A conversation the user asked for is ready: a contact added, a
+    /// direct chat started, a room joined or an invitation accepted. The UI
+    /// opens it once it is listed.
+    ConversationReady(ConversationId),
+    /// The open conversation's details: topic, and what the user may
+    /// change.
+    Details(ConversationDetails),
+    /// The answer to `FindMembers`: the best few matches, without the user.
+    MemberMatches {
+        conversation: ConversationId,
+        query: String,
+        members: Vec<Member>,
+    },
+    /// The answer to `ListMembers`: everyone in a group conversation, the
+    /// user included, by name.
+    Members {
+        conversation: ConversationId,
+        members: Vec<Member>,
+    },
+    /// The pinned messages of an open room, in the order pinned, as far as
+    /// they loaded (Matrix).
+    Pinned {
+        conversation: ConversationId,
+        messages: Vec<Message>,
+    },
+    /// The spaces the user joined, replacing the earlier list (Matrix).
+    Spaces(Vec<Space>),
+    /// The rooms of a space, as `ListSpaceRooms` asked: all pages loaded so
+    /// far.
+    SpaceRooms {
+        space: ConversationId,
+        rooms: Vec<SpaceChild>,
+        /// More pages can be loaded.
+        more: bool,
+        error: Option<String>,
+    },
+    /// Rooms in a server's public directory, as `ListPublicRooms` asked:
+    /// all pages loaded so far.
+    PublicRooms {
+        /// The server whose directory it is; `None` for the account's own.
+        server: Option<String>,
+        query: String,
+        rooms: Vec<SpaceChild>,
+        more: bool,
+        error: Option<String>,
+    },
+}
+
+/// Attachments, pictures and what links point at.
+#[derive(Debug, Clone)]
+pub enum MediaEvent {
+    /// The content of a message's attachment, as `FetchMedia` asked.
+    Media {
+        conversation: ConversationId,
+        message_id: String,
+        thumbnail: bool,
+        /// The content is the whole file, not a smaller copy, even where a
+        /// thumbnail was asked for (XMPP has none, and Matrix animations
+        /// come whole).
+        whole: bool,
+        result: Result<std::sync::Arc<Vec<u8>>, String>,
+    },
+    /// How far the download of a message's attachment has come, while
+    /// `FetchMedia` loads it at full size or `SaveMedia` saves it. `total`
+    /// is the size in bytes, where the server tells it.
+    DownloadProgress {
+        conversation: ConversationId,
+        message_id: String,
+        received: u64,
+        total: Option<u64>,
+    },
+    /// A file `SaveMedia` asked for is saved at this path.
+    Saved(std::path::PathBuf),
+    /// The file `SaveMedia` asked for at this path could not be saved.
+    SaveFailed {
+        path: std::path::PathBuf,
+        error: String,
+    },
+    /// The content of a picture `FetchAvatar` or `FetchImage` asked for,
+    /// by its key.
+    Avatar {
+        key: String,
+        result: Result<std::sync::Arc<Vec<u8>>, String>,
+    },
+    /// What a link in a message points at, as `FetchLinkPreview` asked.
+    LinkPreview {
+        conversation: ConversationId,
+        url: String,
+        result: LinkPreviewResult,
+    },
+    /// The answer to `ListImagePacks`.
+    ImagePacks {
+        conversation: ConversationId,
+        packs: Vec<ImagePack>,
+    },
+}
+
+/// End-to-end encryption, verification and recovery.
+#[derive(Debug, Clone)]
+pub enum EncryptionEvent {
+    /// This device's encryption state changed (Matrix).
+    Encryption(EncryptionStatus),
+    /// A conversation's end-to-end encryption changed (XMPP OMEMO), or was
+    /// asked for by opening it.
+    Security(ConversationSecurity),
+    /// People in an open conversation whose identity changed, replacing
+    /// the earlier list for it (Matrix).
+    IdentityChanges {
+        conversation: ConversationId,
+        changes: Vec<IdentityChange>,
+    },
+    /// Who the verification whose stages follow is with.
+    VerificationWith(VerificationPeer),
+    /// A device verification started, moved on, or ended (Matrix).
+    Verification(VerificationStage),
+    /// The existing device’s side of a Matrix QR sign-in.
+    LoginGrant(LoginGrant),
+    /// The session uses Matrix OAuth and can offer sign-in to another device.
+    CanGrantLogin,
+    /// Recovery was set up. Show this key once so the user can save it.
+    RecoveryKey(String),
+    /// The recovery key unlocked secret storage.
+    RecoveryUnlocked,
+    /// Unlocking with a recovery key, or setting up or resetting recovery,
+    /// failed.
+    RecoveryFailed(String),
+    /// Resetting the user's encryption needs this first; answer with
+    /// `ResetRecovery` (Matrix).
+    ResetNeeds(ResetAuth),
+}
+
+/// The user's account, its sessions and the people it knows.
+#[derive(Debug, Clone)]
+pub enum AccountEvent {
+    /// The account's own picture, by its key, or none.
+    OwnAvatar(Option<String>),
+    /// The name the account shows to others, or none.
+    OwnName(Option<String>),
+    /// The availability the user set, once known.
+    OwnPresence(OwnPresence),
+    /// Whether read receipts are private (`m.read.private`): others do not
+    /// see how far the user read.
+    PrivateReceipts(bool),
+    /// The public key the account's push app server signs pushes with
+    /// (VAPID, base64url), for the platform to give its push distributor,
+    /// or `None` if it signs none. Only XMPP accounts have one: Matrix push
+    /// gateways do not sign.
+    PushKey(Option<String>),
+    /// People in the user directory matching `query`, as `SearchUsers`
+    /// asked.
+    UserMatches {
+        query: String,
+        users: Vec<Member>,
+        error: Option<String>,
+    },
+    /// The answer to `ListMutualRooms`: the rooms the user shares with
+    /// this person, or `None` where the server can't tell.
+    MutualRooms {
+        user: String,
+        rooms: Option<Vec<ConversationId>>,
+    },
+    /// People whose messages and invitations the user does not see.
+    IgnoredUsers(Vec<String>),
+    /// The account's sessions, this device's first, answering
+    /// `ListDevices`.
+    Devices(Result<Vec<Device>, String>),
+    /// Signing out other sessions needs this first; send
+    /// `SignOutDevices` again with the password, or finish in the browser.
+    SignOutNeeds(ResetAuth),
+    /// How the account's password and the account itself are managed:
+    /// `Some(url)` for an account managed on its server's web page (Matrix
+    /// OAuth 2.0), where Anemo opens it; `None` when Anemo does it.
+    AccountPage(Option<String>),
+    /// Open this page of the account's server for the user, which finishes
+    /// what they asked for there.
+    OpenPage(String),
+    /// The answer to `ChangePassword`.
+    PasswordChanged(Result<(), String>),
+    /// `DeleteAccount` failed; on success the account logs out instead.
+    DeleteFailed(String),
+}
