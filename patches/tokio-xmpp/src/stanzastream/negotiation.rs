@@ -26,6 +26,7 @@ use crate::Stanza;
 use super::queue::{QueueEntry, TransmitQueue};
 use super::stream_management::*;
 use super::worker::{parse_error_to_stream_error, XmppStream};
+use super::Negotiated;
 
 static BIND_REQ_ID: &str = "resource-binding";
 
@@ -56,6 +57,15 @@ pub(super) enum NegotiationState {
 
     /// Receive the bind response.
     ReceiveBindResponse { sm_supported: bool },
+
+    /// Everything was negotiated while signing in (Anemo patch).
+    Done {
+        /// The earlier stream's state, to resume it with.
+        sm_state: Option<SmState>,
+
+        /// What was negotiated. `None` once told.
+        negotiated: Option<Negotiated>,
+    },
 }
 
 /// The ultimate result of a stream negotiation.
@@ -97,6 +107,24 @@ pub(super) enum NegotiationResult {
         /// failure.
         error: StreamError,
     },
+}
+
+/// Takes up a stream the peer resumed, having handled `h` stanzas.
+fn resume(
+    mut sm_state: SmState,
+    h: u32,
+    transmit_queue: &mut TransmitQueue<QueueEntry>,
+) -> NegotiationResult {
+    // Yay!
+    match sm_state.resume(h) {
+        Ok(to_retransmit) => transmit_queue.requeue_all(to_retransmit),
+        Err(e) => {
+            // We kill the stream with an error
+            log::error!("Resumption failed: {e}");
+            return NegotiationResult::StreamError { error: e.into() };
+        }
+    }
+    NegotiationResult::StreamResumed { sm_state }
 }
 
 impl NegotiationState {
@@ -149,6 +177,31 @@ impl NegotiationState {
         // that we can proceed.
         // TODO: define a deadline for negotiation.
         match self {
+            Self::Done {
+                sm_state,
+                negotiated,
+            } => {
+                let result = match (negotiated.take(), sm_state.take()) {
+                    (Some(Negotiated::Bound { jid, sm }), _) => NegotiationResult::StreamReset {
+                        sm_state: sm.map(SmState::from),
+                        bound_jid: jid,
+                    },
+                    (Some(Negotiated::Resumed(resumed)), Some(sm_state)) => {
+                        resume(sm_state, resumed.h, transmit_queue)
+                    }
+                    (Some(Negotiated::Resumed(_)), None) | (None, _) => {
+                        NegotiationResult::Disconnect {
+                            sm_state: None,
+                            error: io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "Peer resumed a stream it was not asked to",
+                            ),
+                        }
+                    }
+                };
+                Poll::Ready(Break(result))
+            }
+
             Self::SendBindRequest { sm_supported } => {
                 match ready!(<XmppStream as Sink<&Stanza>>::poll_ready(
                     stream.as_mut(),
@@ -417,19 +470,8 @@ impl NegotiationState {
 
                     Ok(XmppStreamElement::SM(sm::Nonza::Resumed(resumed))) => match sm_state.take()
                     {
-                        Some(mut sm_state) => {
-                            // Yay!
-                            match sm_state.resume(resumed.h) {
-                                Ok(to_retransmit) => transmit_queue.requeue_all(to_retransmit),
-                                Err(e) => {
-                                    // We kill the stream with an error
-                                    log::error!("Resumption failed: {e}");
-                                    return Poll::Ready(Break(NegotiationResult::StreamError {
-                                        error: e.into(),
-                                    }));
-                                }
-                            }
-                            Poll::Ready(Break(NegotiationResult::StreamResumed { sm_state }))
+                        Some(sm_state) => {
+                            Poll::Ready(Break(resume(sm_state, resumed.h, transmit_queue)))
                         }
                         None => {
                             // Okay, the peer violated the stream management

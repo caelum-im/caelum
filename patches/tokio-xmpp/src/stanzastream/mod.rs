@@ -38,6 +38,7 @@ use xmpp_parsers::{jid::Jid, stream_error::ReceivedStreamError, stream_features:
 
 use crate::connect::ServerConnector;
 use crate::xmlstream::Timeouts;
+use crate::Sasl2;
 use crate::Stanza;
 
 mod connected;
@@ -52,8 +53,9 @@ mod worker;
 use self::queue::QueueEntry;
 pub use self::queue::{StanzaStage, StanzaState, StanzaToken};
 use self::stream_management::SmState;
+pub use crate::client::sasl2::Negotiated;
 pub use self::worker::{Connection, XmppStream};
-use self::worker::{StanzaStreamWorker, LOCAL_SHUTDOWN_TIMEOUT};
+use self::worker::{Reconnector, StanzaStreamWorker, LOCAL_SHUTDOWN_TIMEOUT};
 
 /// Event informing about the change of the [`StanzaStream`]'s status.
 #[derive(Debug)]
@@ -113,6 +115,10 @@ pub struct Resumption {
 
     /// Stanzas received and handled since the stream was reset.
     pub inbound: u32,
+
+    /// Whether the peer supports XEP-0352, as its features said when the
+    /// stream was reset.
+    pub csi: bool,
 }
 
 /// Frontend interface to a reliable, always-online stanza stream.
@@ -152,25 +158,31 @@ impl StanzaStream {
         timeouts: Timeouts,
         queue_depth: usize,
     ) -> Self {
-        Self::new_c2s_resuming(server, jid, password, timeouts, queue_depth, None)
+        Self::new_c2s_resuming(server, jid, password, None, timeouts, queue_depth, None)
     }
 
     /// Like [`Self::new_c2s`], but first tries to resume a stream an earlier
     /// process left (Anemo patch). If the peer refuses, a new stream is
-    /// set up as usual, with a [`StreamEvent::Reset`].
+    /// set up as usual, with a [`StreamEvent::Reset`]. With `sasl2`, it
+    /// signs in with SASL2 where the server offers it.
     pub fn new_c2s_resuming<C: ServerConnector>(
         server: C,
         jid: Jid,
         password: String,
+        sasl2: Option<Sasl2>,
         timeouts: Timeouts,
         queue_depth: usize,
         resumption: Option<Resumption>,
     ) -> Self {
+        if let (Some(sasl2), Some(resumption)) = (&sasl2, &resumption) {
+            sasl2.set_csi(resumption.csi);
+        }
         let reconnector = Box::new(
-            move |_preferred_location: Option<String>, slot: oneshot::Sender<Connection>| {
+            move |resumption: Option<Resumption>, slot: oneshot::Sender<Connection>| {
                 let jid = jid.clone();
                 let server = server.clone();
                 let password = password.clone();
+                let sasl2 = sasl2.clone();
                 crate::rt::spawn(async move {
                     const MAX_DELAY: Duration = Duration::new(30, 0);
                     let mut delay = Duration::new(1, 0);
@@ -180,17 +192,20 @@ impl StanzaStream {
                             server.clone(),
                             jid.clone(),
                             password.clone(),
+                            sasl2.as_ref(),
+                            resumption.as_ref(),
                             timeouts,
                         )
                         .await
                         {
-                            Ok((features, stream)) => {
+                            Ok((features, stream, negotiated)) => {
                                 log::debug!("Connection as {} established", jid);
                                 let stream = stream.box_stream();
                                 let Err(mut conn) = slot.send(Connection {
                                     stream,
                                     features,
                                     identity: jid,
+                                    negotiated,
                                 }) else {
                                     // Send succeeded, we're done here.
                                     return;
@@ -256,14 +271,18 @@ impl StanzaStream {
     /// full for example because of a slow server, you can still receive
     /// data).
     pub fn new(
-        connector: Box<dyn FnMut(Option<String>, oneshot::Sender<Connection>) + Send + 'static>,
+        mut connector: Box<dyn FnMut(Option<String>, oneshot::Sender<Connection>) + Send + 'static>,
         queue_depth: usize,
     ) -> Self {
-        Self::spawn(connector, queue_depth, None)
+        Self::spawn(
+            Box::new(move |_, slot| connector(None, slot)),
+            queue_depth,
+            None,
+        )
     }
 
     fn spawn(
-        connector: Box<dyn FnMut(Option<String>, oneshot::Sender<Connection>) + Send + 'static>,
+        connector: Reconnector,
         queue_depth: usize,
         sm_state: Option<SmState>,
     ) -> Self {

@@ -79,6 +79,8 @@ api_permissions:
       - get_roster
 modules:
   mod_admin_extra: {}
+  # Tokens to sign in with instead of the password (XEP-0484).
+  mod_auth_fast: {}
   # Blocking people (XEP-0191), which needs privacy lists.
   mod_blocking: {}
   mod_bosh: {}

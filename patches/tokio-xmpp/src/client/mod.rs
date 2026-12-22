@@ -32,6 +32,7 @@ use crate::connect::TcpServerConnector;
 mod iq;
 pub(crate) mod login;
 pub(crate) mod receiver;
+pub(crate) mod sasl2;
 pub(crate) mod sender;
 mod stream;
 mod worker;

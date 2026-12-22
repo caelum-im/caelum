@@ -676,6 +676,85 @@ async fn presence_after_a_reconnect() {
     alice.shutdown().await;
 }
 
+/// The next run signs in with the token the server gave, not the password
+/// (XEP-0484), and gets what was missed from the archive, as the server
+/// keeps no offline messages for a session bound with Bind 2 (XEP-0386).
+/// What another device read meanwhile is not unread.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a test XMPP server; see the module docs"]
+async fn the_next_run_signs_in_with_a_token_and_catches_up() {
+    let server = server();
+    let alice_jid = server.register("alice").await;
+    let bob_jid = server.register("bob").await;
+    server.befriend(&alice_jid, &bob_jid).await;
+    let alice = Anemo::sign_in(&server, &alice_jid);
+    let tablet = Anemo::sign_in(&server, &alice_jid);
+    let bob = Anemo::sign_in(&server, &bob_jid);
+    for session in [&alice, &tablet, &bob] {
+        session.online().await;
+    }
+    for session in [&alice, &tablet] {
+        session
+            .contact("Bob online", &bob_jid, |c| {
+                c.presence == Some(Presence::Online)
+            })
+            .await;
+    }
+    bob.say(&alice_jid, "the kettle is on");
+    for session in [&alice, &tablet] {
+        session
+            .message("Bob's message", &bob_jid, |m| m.body == "the kettle is on")
+            .await;
+    }
+    alice
+        .contact("one unread", &bob_jid, |c| c.unread == 1)
+        .await;
+
+    let (jid, id, dir) = alice.shutdown().await;
+    // ejabberd offers tokens over TCP only.
+    if !server.address.starts_with("wss://") && !server.address.starts_with("https://") {
+        let storage = Storage::new(dir.path(), false).unwrap();
+        assert!(storage.secret(&id, "xmpp-token").is_some());
+        storage
+            .set_secret(&id, "xmpp-password", "not the password")
+            .unwrap();
+    }
+
+    bob.say(&alice_jid, "tea is ready");
+    tablet
+        .message("the tea", &bob_jid, |m| m.body == "tea is ready")
+        .await;
+    tablet.open(&bob_jid);
+    tablet.send(ConversationCommand::MarkRead(conversation(&bob_jid)));
+    bob.expect("the read receipt", |e| {
+        let read = |state: &MessageState| *state == MessageState::Read;
+        matches!(e, BackendEvent::Timeline(TimelineEvent::Receipt { state, .. }) if read(state))
+            .then_some(())
+    })
+    .await;
+    tablet.send(ConversationCommand::CloseConversation(conversation(
+        &bob_jid,
+    )));
+    for text in ["it is getting cold", "I drank it"] {
+        bob.say(&alice_jid, text);
+        tablet.message(text, &bob_jid, |m| m.body == text).await;
+    }
+
+    let alice = Anemo::start(&jid, id, StartMode::Restore, dir);
+    alice.online().await;
+    for text in ["tea is ready", "it is getting cold", "I drank it"] {
+        alice.message(text, &bob_jid, |m| m.body == text).await;
+    }
+    alice
+        .contact("two unread", &bob_jid, |c| {
+            c.unread == 2 && c.last_message.as_deref() == Some("I drank it")
+        })
+        .await;
+    for session in [alice, tablet, bob] {
+        session.shutdown().await;
+    }
+}
+
 /// Two sessions of one account on one device bind the same resource, as
 /// two copies of Anemo on the same data would. The one pushed off says so
 /// and stays off, instead of pushing the other off in turn every second.

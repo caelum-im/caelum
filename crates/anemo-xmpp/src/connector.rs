@@ -21,6 +21,7 @@ use hickory_resolver::{TokioResolver, proto::rr::RData};
 use reqwest::Url;
 use sasl::common::ChannelBinding;
 use tokio::sync::mpsc;
+use tokio_xmpp::FastToken;
 use tokio_xmpp::connect::{AsyncReadAndWrite, ServerConnector};
 #[cfg(not(target_family = "wasm"))]
 use tokio_xmpp::connect::{DirectTlsServerConnector, DnsConfig, StartTlsServerConnector};
@@ -36,6 +37,9 @@ pub enum Attempt {
     Started,
     /// DNS, TCP, TLS, HTTP or the stream header failed.
     Failed(String),
+    /// The server gave a token to sign in with from now on (XEP-0484), or
+    /// refused the last one.
+    Token(Option<FastToken>),
 }
 
 /// Every transport's stream, as tokio-xmpp reads and writes it.
@@ -61,6 +65,11 @@ impl ReportingConnector {
             fallback: Arc::default(),
         };
         Ok((connector, rx))
+    }
+
+    /// Where attempts are reported.
+    pub fn attempts(&self) -> mpsc::UnboundedSender<Attempt> {
+        self.attempts.clone()
     }
 }
 

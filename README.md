@@ -176,7 +176,8 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     XEP-0454).
     The lock in a chat's header shows fingerprints to verify, and turns
     encryption off or on for that chat.
-  - Message Carbons, so messages sent from other clients show up too.
+  - Message Carbons, so messages sent from other clients show up too, and
+    those from while Anemo was closed are fetched from the archive.
   - History from the server archive (MAM), which search also asks where
     the server supports full-text search (XEP-0431).
   - Pictures of contacts and of yourself (XEP-0084, or the vCard picture
@@ -190,7 +191,10 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     one of their messages (XEP-0377).
   - Link previews are loaded by Anemo itself, and only once you tap
     them, as the site learns your IP address.
-  - Stream Management.
+  - Stream Management, and quick reconnects where the server offers them:
+    one round trip signs in with a token instead of the password and
+    resumes or sets up the session (SASL2, Bind 2 and FAST; XEP-0388,
+    XEP-0386, XEP-0484).
 - Notifications for new messages in chats you are not looking at, with the
   sender and the start of the message. Clicking one opens the chat, and
   reading the chat, here or on another device, removes it. The bell in a
@@ -459,6 +463,9 @@ host-meta, and for uploads with `custom_headers` under `mod_http_upload`
   for each one. On ejabberd, that is `mod_stream_mgmt`, `mod_client_state`
   and `mod_push_keepalive` (which keeps such sessions for 72 hours);
   `resend_on_timeout: if_offline` keeps the messages of one that timed out.
+  For signing in with a token on reconnects, enable ejabberd's
+  `mod_auth_fast`; ejabberd 26.09 offers it over TCP only, not over
+  WebSocket or BOSH.
   A distributor may change the endpoint at any time, as those whose
   endpoints expire do (Conversations and its forks, with ejabberd's
   `mod_unified_push`, renew them daily). While Anemo is closed, it then

@@ -135,6 +135,9 @@ pub use client::{
     IqRequest, IqResponse, IqResponseToken,
 };
 
+// Anemo patch: signing in with SASL2.
+pub use client::sasl2::{FastToken, Sasl2};
+
 #[cfg(feature = "insecure-tcp")]
 pub use component::Component;
 pub use event::Event;

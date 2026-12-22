@@ -11,7 +11,10 @@ use rxml::NcNameStr;
 
 use xso::{error::Error, fromxml::FallibleBuilder, AsXml, FromEventsBuilder, FromXml};
 
-use xmpp_parsers::{component, csi, sasl, sm, starttls, stream_error::ReceivedStreamError};
+use xmpp_parsers::{
+    component, csi, sasl, sasl2, sm, starttls, stream_error::ReceivedStreamError,
+    stream_features::StreamFeatures,
+};
 
 use crate::Stanza;
 
@@ -56,6 +59,43 @@ pub enum XmppStreamElement {
     /// XEP-0352 `<inactive/>` (Anemo patch)
     #[xml(transparent)]
     CsiInactive(csi::Inactive),
+
+    /// SASL2-related nonza (Anemo patch)
+    #[xml(transparent)]
+    Sasl2(Sasl2Nonza),
+
+    /// Stream features without a new stream, after SASL2 (Anemo patch)
+    #[xml(transparent)]
+    Features(StreamFeatures),
+}
+
+/// The elements signing in with SASL2 (XEP-0388) takes (Anemo patch).
+#[derive(FromXml, AsXml, Debug)]
+#[xml()]
+pub enum Sasl2Nonza {
+    /// Starts signing in.
+    #[xml(transparent)]
+    Authenticate(sasl2::Authenticate),
+
+    /// Asks for a response.
+    #[xml(transparent)]
+    Challenge(sasl2::Challenge),
+
+    /// Answers a challenge.
+    #[xml(transparent)]
+    Response(sasl2::Response),
+
+    /// The client is signed in.
+    #[xml(transparent)]
+    Success(sasl2::Success),
+
+    /// It is not.
+    #[xml(transparent)]
+    Failure(sasl2::Failure),
+
+    /// It is not yet: the server asks for more.
+    #[xml(transparent)]
+    Continue(sasl2::Continue),
 }
 
 /// XEP-0198 `<failed/>`, whose `h` is optional (Anemo patch).

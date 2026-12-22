@@ -11,6 +11,7 @@ mod account;
 mod avatar;
 mod blocking;
 mod bosh;
+mod catch_up;
 mod commands;
 mod connection;
 mod connector;
@@ -41,6 +42,7 @@ mod websocket;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use web_time::Instant;
@@ -78,16 +80,18 @@ use tokio_xmpp::parsers::reactions::{Reaction as XmppReaction, Reactions};
 use tokio_xmpp::parsers::receipts;
 use tokio_xmpp::parsers::roster::{Ask, Item as RosterItem, Roster, Subscription};
 use tokio_xmpp::parsers::rsm::SetQuery;
+use tokio_xmpp::parsers::sasl2::UserAgent;
 use tokio_xmpp::parsers::stanza_error::{DefinedCondition, ErrorType, StanzaError};
 use tokio_xmpp::parsers::stanza_id::OriginId;
-use tokio_xmpp::{Event, Stanza};
+use tokio_xmpp::{Event, FastToken, Sasl2, Stanza};
 
+use crate::catch_up::CatchUp;
 use crate::connection::Connection;
 use crate::connector::{Attempt, ReportingConnector};
 use crate::muc::{MucSession, Room};
 use crate::omemo::{Incoming, OmemoSession, QueuedSend};
 use crate::parse::{
-    Action, Envelope, NS_FALLBACK, NS_REPLY, NS_RETRACT, ParseContext, Parsed, ReplyRef,
+    Action, Envelope, NS_FALLBACK, NS_REPLY, NS_RETRACT, ParseContext, Parsed, ReplyRef, Unwrapped,
 };
 use crate::sharing::{Remote, Share};
 use crate::spoiler::{Text, Written};
@@ -288,6 +292,7 @@ struct Session {
     /// Pictures of contacts, rooms and the user.
     avatars: avatar::AvatarSession,
     mds: mds::MdsSession,
+    catch_up: CatchUp,
     moderation: moderation::ModerationSession,
     /// Searches of the archive.
     search: search::SearchSession,
@@ -332,7 +337,15 @@ impl Session {
         };
         let resource = hibernate::resource(&ctx.account);
         let saved_stream = saved_session.as_ref().map(|s| s.stream.clone());
-        let (client, attempts) = connect(&own, &resource, &server, &password, saved_stream)?;
+        let catch_up = CatchUp::load(&ctx.storage, &ctx.account);
+        let (client, attempts) = connect(
+            &own,
+            &resource,
+            &server,
+            &password,
+            sasl2(&ctx, &catch_up),
+            saved_stream,
+        )?;
         let (internal_tx, internal) = mpsc::unbounded_channel();
         ctx.events.send(BackendEvent::Status("Connecting…".into()));
         Ok(Self {
@@ -387,6 +400,7 @@ impl Session {
             saved_session,
             avatars: avatar::AvatarSession::default(),
             mds: mds::MdsSession::default(),
+            catch_up,
             moderation: moderation::ModerationSession::default(),
             directory: directory::DirectorySession::default(),
             search: search::SearchSession::default(),
@@ -410,6 +424,7 @@ impl Session {
                         log::warn!("xmpp: {e:#}");
                     }
                     self.save_omemo_history();
+                    self.save_seen();
                 }
                 event = self.client.next() => {
                     let Some(event) = event else { break };
@@ -452,6 +467,7 @@ impl Session {
             }
         }
         self.save_omemo_history();
+        self.save_seen();
         if self.should_hibernate() {
             // Pushes wake the app for what arrives; the next run resumes.
             self.save_session();
@@ -477,6 +493,10 @@ impl Session {
                 // server refused authentication or resource binding.
                 "the server did not accept the sign-in; check the JID and password".to_owned()
             }
+            Attempt::Token(token) => {
+                self.keep_token(token);
+                return true;
+            }
             Attempt::Failed(reason) => {
                 self.last_attempt_failed = true;
                 reason
@@ -490,6 +510,19 @@ impl Session {
             .events
             .send(BackendEvent::Status(format!("Retrying: {failure}")));
         true
+    }
+
+    /// Keeps the token to sign in with for the next run, or forgets it.
+    fn keep_token(&self, token: Option<FastToken>) {
+        let (storage, account) = (&self.ctx.storage, &self.ctx.account);
+        let Some(FastToken { mechanism, token }) = token else {
+            storage.delete_secret(account, secret_keys::XMPP_TOKEN);
+            return;
+        };
+        let token = format!("{mechanism} {token}");
+        if let Err(e) = storage.set_secret(account, secret_keys::XMPP_TOKEN, &token) {
+            log::warn!("keeping the token to sign in with: {e:#}");
+        }
     }
 
     /// Returns `false` when the session must end.
@@ -604,8 +637,16 @@ impl Session {
     fn reconnect_with_password(&mut self) -> Result<()> {
         let saved = self.client.resumption();
         let resource = hibernate::resource(&self.ctx.account);
-        let (client, attempts) =
-            connect(&self.own, &resource, &self.server, &self.password, saved)?;
+        // The server takes back its tokens when the password changes.
+        self.keep_token(None);
+        let (client, attempts) = connect(
+            &self.own,
+            &resource,
+            &self.server,
+            &self.password,
+            sasl2(&self.ctx, &self.catch_up),
+            saved,
+        )?;
         let old = std::mem::replace(&mut self.client, client);
         self.client
             .set_inactive(self.in_background || self.push.woken);
@@ -619,6 +660,7 @@ impl Session {
     /// Session setup after a fresh (not resumed) stream: presence, roster,
     /// carbons, and rejoining rooms.
     async fn on_new_stream(&mut self) -> Result<()> {
+        self.catch_up.stream_started();
         let presence = self.own_available();
         self.send(presence.into()).await?;
         self.send(
@@ -709,7 +751,7 @@ impl Session {
         if self.on_invitation(&message) || self.on_room_notice(&message).await? {
             return Ok(());
         }
-        let mut unwrapped = parse::unwrap(message, &self.own);
+        let unwrapped = parse::unwrap(message, &self.own);
         if let Envelope::Archive {
             query_id: Some(query_id),
             ..
@@ -719,10 +761,33 @@ impl Session {
             self.on_search_result(unwrapped);
             return Ok(());
         }
+        if let Envelope::Archive {
+            query_id: Some(query_id),
+            result_id,
+            archive,
+        } = &unwrapped.envelope
+            && self.catch_up.is_query(query_id)
+        {
+            if *archive == self.own {
+                self.catch_up.found(result_id.clone(), unwrapped);
+            }
+            return Ok(());
+        }
+        if !matches!(unwrapped.envelope, Envelope::Archive { .. }) {
+            self.catch_up.came(&unwrapped.message, &self.own);
+        }
+        self.on_unwrapped(unwrapped, None).await
+    }
+
+    /// Handles a message freed of its wrapper. `missed` for one that came
+    /// while there was no session (see `catch_up`), and whether it is still
+    /// unread.
+    async fn on_unwrapped(&mut self, mut unwrapped: Unwrapped, missed: Option<bool>) -> Result<()> {
         let mut archive_query = None;
         if let Envelope::Archive {
             query_id, archive, ..
         } = &unwrapped.envelope
+            && missed.is_none()
         {
             // Only accept results for queries we made, from the archive we asked.
             let Some(query) = query_id.as_ref().and_then(|q| self.mam_queries.get(q)) else {
@@ -733,8 +798,10 @@ impl Session {
             }
             archive_query = Some(query.conversation.clone());
         }
-        let live = unwrapped.envelope != Envelope::CarbonSent && archive_query.is_none();
-        let sender = self.real_sender(&unwrapped.message, archive_query.is_some());
+        let live =
+            missed.unwrap_or(unwrapped.envelope != Envelope::CarbonSent && archive_query.is_none());
+        let archived = archive_query.is_some() || missed.is_some();
+        let sender = self.real_sender(&unwrapped.message, archived);
         let incoming = self
             .decrypt_incoming(&mut unwrapped.message, sender.as_ref())
             .await;
@@ -746,6 +813,9 @@ impl Session {
         match unwrapped.envelope {
             Envelope::Live => self.on_signals(&unwrapped.message, true).await?,
             Envelope::CarbonReceived => self.on_signals(&unwrapped.message, false).await?,
+            Envelope::Archive { .. } if missed.is_some() => {
+                self.on_signals(&unwrapped.message, live).await?
+            }
             Envelope::CarbonSent | Envelope::Archive { .. } => {}
         }
         let rooms = &self.rooms;
@@ -803,13 +873,26 @@ impl Session {
                 .is_some();
             if !seen {
                 let mention = live && self.mentions_user(&parsed);
-                self.touch_conversation(
-                    &parsed.conversation,
-                    parsed.group,
-                    &parsed.message,
-                    live,
-                    mention,
-                );
+                let newer = missed
+                    .and_then(|_| self.roster.get_mut(&parsed.conversation))
+                    .filter(|c| c.last_activity_ms > Some(parsed.message.timestamp_ms));
+                if let Some(contact) = newer {
+                    // Something came since, which the preview keeps to.
+                    if live && !parsed.message.own && !self.open.contains(&parsed.conversation) {
+                        contact.unread += 1;
+                        self.ctx
+                            .events
+                            .send(RoomEvent::ConversationUpserted(contact.clone()));
+                    }
+                } else {
+                    self.touch_conversation(
+                        &parsed.conversation,
+                        parsed.group,
+                        &parsed.message,
+                        live,
+                        mention,
+                    );
+                }
                 if live {
                     self.notify_message(
                         &parsed.conversation,
@@ -1374,6 +1457,9 @@ impl Session {
                     self.on_avatar_iq(kind, Ok(payload));
                 } else if let Some(kind) = self.mds.iqs.remove(&id) {
                     self.on_mds_iq(kind, Ok(payload));
+                    self.catch_up().await?;
+                } else if self.catch_up.is_query(&id) {
+                    self.on_missed(Ok(payload)).await?;
                 } else if let Some(kind) = self.moderation.iqs.remove(&id) {
                     self.on_moderation_iq(kind, Ok(payload)).await?;
                 } else if let Some(kind) = self.directory.iqs.remove(&id) {
@@ -1426,6 +1512,9 @@ impl Session {
                     self.on_avatar_iq(kind, Err(error));
                 } else if let Some(kind) = self.mds.iqs.remove(&id) {
                     self.on_mds_iq(kind, Err(error));
+                    self.catch_up().await?;
+                } else if self.catch_up.is_query(&id) {
+                    self.on_missed(Err(error)).await?;
                 } else if let Some(kind) = self.moderation.iqs.remove(&id) {
                     self.on_moderation_iq(kind, Err(error)).await?;
                 } else if let Some(kind) = self.directory.iqs.remove(&id) {
@@ -2516,13 +2605,59 @@ fn connect(
     resource: &str,
     server: &str,
     password: &str,
+    sasl2: SignIn,
     saved: Option<connection::SavedStream>,
 ) -> Result<(Connection, mpsc::UnboundedReceiver<Attempt>)> {
     set_tls_config();
     let (connector, attempts) = ReportingConnector::new(server)?;
     let jid = own.with_resource_str(resource)?;
-    let client = Connection::new(jid.into(), password.to_owned(), connector, saved);
+    let told = connector.attempts();
+    let sasl2 = Sasl2::new(
+        sasl2.client,
+        "Anemo".to_owned(),
+        sasl2.may_bind,
+        sasl2.token,
+        Arc::new(move |token| {
+            let _ = told.send(Attempt::Token(token.cloned()));
+        }),
+    );
+    let client = Connection::new(jid.into(), password.to_owned(), sasl2, connector, saved);
     Ok((client, attempts))
+}
+
+/// What signing in with SASL2 (XEP-0388) takes besides the password.
+struct SignIn {
+    client: UserAgent,
+    /// Whether to bind with Bind 2 (XEP-0386).
+    may_bind: Arc<AtomicBool>,
+    /// Used instead of the password (XEP-0484).
+    token: Option<FastToken>,
+}
+
+fn sasl2(ctx: &BackendContext, catch_up: &CatchUp) -> SignIn {
+    let client = Element::builder("user-agent", ns::SASL2)
+        .attr(xml_ncname!("id").into(), hibernate::client_id(&ctx.account))
+        .append(
+            Element::builder("software", ns::SASL2)
+                .append("Anemo")
+                .build(),
+        )
+        .build();
+    let token = match ctx.mode {
+        StartMode::Restore => ctx.storage.secret(&ctx.account, secret_keys::XMPP_TOKEN),
+        StartMode::Login(_) | StartMode::QrLogin(_) => None,
+    };
+    SignIn {
+        client: UserAgent::try_from(client).expect("a user agent with an id"),
+        may_bind: catch_up.may_bind(),
+        token: token.and_then(|t| {
+            let (mechanism, token) = t.split_once(' ')?;
+            Some(FastToken {
+                mechanism: mechanism.to_owned(),
+                token: token.to_owned(),
+            })
+        }),
+    }
 }
 
 /// Sets what XMPP connections trust. The browser makes its own connections, and checks them itself.

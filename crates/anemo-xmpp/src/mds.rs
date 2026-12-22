@@ -118,6 +118,13 @@ fn read_items(items: &Element, namespace: &str) -> Vec<(BareJid, String, BareJid
         .collect()
 }
 
+impl MdsSession {
+    /// The archive id of the last message read in a conversation.
+    pub fn read_up_to(&self, conversation: &BareJid) -> Option<&String> {
+        self.displayed.get(conversation)
+    }
+}
+
 impl Session {
     /// The archive that keeps a conversation: the room's, or the
     /// account's.

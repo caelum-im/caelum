@@ -608,6 +608,12 @@ impl ConnectedState {
                         Poll::Ready(None)
                     }
 
+                    // Anemo patch: some servers may send features again
+                    // after a stream was resumed while signing in.
+                    Ok(FallibleStreamElement::Ok(XmppStreamElement::Features(_))) => {
+                        Poll::Ready(None)
+                    }
+
                     Ok(FallibleStreamElement::Ok(other)) => {
                         log::warn!(
                             "Received unsupported stream element: {other:?}. Emitting stream error.",

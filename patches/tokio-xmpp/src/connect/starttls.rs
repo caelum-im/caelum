@@ -74,7 +74,8 @@ impl ServerConnector for StartTlsServerConnector {
                     ns,
                     StreamHeader {
                         to: Some(Cow::Borrowed(jid.domain().as_str())),
-                        from: None,
+                        // Anemo patch: as with direct TLS, for SASL2.
+                        from: Some(Cow::Borrowed(jid.to_bare().as_str())),
                         id: None,
                     },
                     timeouts,

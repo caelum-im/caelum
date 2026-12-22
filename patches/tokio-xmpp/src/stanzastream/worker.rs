@@ -35,7 +35,7 @@ use super::connected::{ConnectedEvent, ConnectedState};
 use super::negotiation::NegotiationState;
 use super::queue::{QueueEntry, TransmitQueue};
 use super::stream_management::SmState;
-use super::{Event, StreamEvent};
+use super::{Event, Negotiated, Resumption, StreamEvent};
 
 /// Convenience alias for [`XmlStreams`][`crate::xmlstream::XmlStream`] which
 /// may be used with [`StanzaStream`][`super::StanzaStream`].
@@ -57,6 +57,10 @@ pub struct Connection {
     /// bind time. If `identity` is a bare JID, the peer will assign the
     /// resource.
     pub identity: Jid,
+
+    /// What was negotiated along with authentication, if anything (Anemo
+    /// patch).
+    pub negotiated: Option<Negotiated>,
 }
 
 // Allow for up to 10s for local shutdown.
@@ -64,6 +68,11 @@ pub struct Connection {
 pub(super) static LOCAL_SHUTDOWN_TIMEOUT: Duration = Duration::new(10, 0);
 pub(super) static REMOTE_SHUTDOWN_TIMEOUT: Duration = Duration::new(5, 0);
 pub(super) static PING_PROBE_ID_PREFIX: &str = "xmpp-rs-stanzastream-liveness-probe";
+
+/// Makes a new connection, along with which the stream named may be resumed
+/// (Anemo patch: upstream passes a preferred location, always `None`).
+pub(super) type Reconnector =
+    Box<dyn FnMut(Option<Resumption>, oneshot::Sender<Connection>) + Send + 'static>;
 
 pub(super) enum Never {}
 
@@ -164,14 +173,22 @@ impl WorkerStream {
                             stream,
                             features,
                             identity,
+                            negotiated,
                         }) => {
                             let substate = ConnectedState::Negotiating {
-                                // We panic here, but that is ok-ish, because
-                                // that will "only" crash the worker and thus
-                                // the stream, and that is kind of exactly
-                                // what we want.
-                                substate: NegotiationState::new(&features, sm_state.take())
-                                    .expect("Non-negotiable stream"),
+                                substate: match negotiated {
+                                    // Anemo patch: done while signing in.
+                                    Some(negotiated) => NegotiationState::Done {
+                                        sm_state: sm_state.take(),
+                                        negotiated: Some(negotiated),
+                                    },
+                                    // We panic here, but that is ok-ish, because
+                                    // that will "only" crash the worker and thus
+                                    // the stream, and that is kind of exactly
+                                    // what we want.
+                                    None => NegotiationState::new(&features, sm_state.take())
+                                        .expect("Non-negotiable stream"),
+                                },
                             };
                             *this = Self::Connected {
                                 substate,
@@ -407,9 +424,20 @@ pub(super) fn parse_error_to_stream_error(e: xso::error::Error) -> StreamError {
     StreamError::new(condition, "en", e.to_string())
 }
 
+/// What resuming the stream of `sm_state` takes (Anemo patch).
+fn resumption(sm_state: &Option<SmState>) -> Option<Resumption> {
+    let (id, inbound) = sm_state.as_ref()?.resume_info()?;
+    Some(Resumption {
+        id: id.to_owned(),
+        inbound,
+        // Only of use for the first connection of a process.
+        csi: false,
+    })
+}
+
 /// Worker system for a [`StanzaStream`].
 pub(super) struct StanzaStreamWorker {
-    reconnector: Box<dyn FnMut(Option<String>, oneshot::Sender<Connection>) + Send + 'static>,
+    reconnector: Reconnector,
     frontend_tx: mpsc::Sender<Event>,
     stream: WorkerStream,
     transmit_queue: TransmitQueue<QueueEntry>,
@@ -447,16 +475,14 @@ macro_rules! send_or_break {
 
 impl StanzaStreamWorker {
     pub fn spawn(
-        mut reconnector: Box<
-            dyn FnMut(Option<String>, oneshot::Sender<Connection>) + Send + 'static,
-        >,
+        mut reconnector: Reconnector,
         queue_depth: usize,
         sm_state: Option<SmState>,
         inactive: watch::Receiver<bool>,
         hibernate: Arc<AtomicBool>,
     ) -> (mpsc::Sender<QueueEntry>, mpsc::Receiver<Event>) {
         let (conn_tx, conn_rx) = oneshot::channel();
-        reconnector(None, conn_tx);
+        reconnector(resumption(&sm_state), conn_tx);
         // c2f = core to frontend
         let (c2f_tx, c2f_rx) = mpsc::channel(queue_depth);
         // f2c = frontend to core
@@ -621,7 +647,11 @@ impl StanzaStreamWorker {
                                 self.transmit_queue.fail_until_closed(&error.into()).await;
                                 break;
                             }
-                            (self.reconnector)(None, slot);
+                            let resumption = match &self.stream {
+                                WorkerStream::Connecting { sm_state, .. } => resumption(sm_state),
+                                _ => None,
+                            };
+                            (self.reconnector)(resumption, slot);
                         }
                         WorkerEvent::Resumed => {
                             send_or_break!(

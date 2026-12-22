@@ -257,14 +257,18 @@ pub mod secret_keys {
     pub const MATRIX_SESSION: &str = "matrix-session";
     pub const MATRIX_STORE_PASSPHRASE: &str = "matrix-store-passphrase";
     pub const XMPP_PASSWORD: &str = "xmpp-password";
+    /// The token to sign in with instead of the password (XEP-0484), after
+    /// the name of its mechanism.
+    pub const XMPP_TOKEN: &str = "xmpp-token";
     /// The key that encrypts the OMEMO state files.
     pub const XMPP_OMEMO_KEY: &str = "xmpp-omemo-key";
 }
 
-const SECRET_KEYS: [&str; 4] = [
+const SECRET_KEYS: [&str; 5] = [
     secret_keys::MATRIX_SESSION,
     secret_keys::MATRIX_STORE_PASSPHRASE,
     secret_keys::XMPP_PASSWORD,
+    secret_keys::XMPP_TOKEN,
     secret_keys::XMPP_OMEMO_KEY,
 ];
 

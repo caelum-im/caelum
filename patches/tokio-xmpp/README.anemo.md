@@ -61,7 +61,22 @@ off the server without end:
   error of our own and reconnected after silently. After a `conflict` the
   stream does not reconnect: it fails what is sent until it is closed.
 
+One more signs in faster, in as few round trips as the server allows:
+
+- `client/sasl2.rs` signs in with SASL2 (XEP-0388) where the server offers
+  it, checks the server's own proof, and along with it resumes the last
+  stream (XEP-0198) or binds a new one with Bind 2 (XEP-0386), Message
+  Carbons and stream management included. It asks for a token (XEP-0484)
+  and signs in with that from then on, falling back to the password when
+  the server refuses it. `StanzaStream::new_c2s_resuming` takes what this
+  needs as `Sasl2`, and `Connection::negotiated` hands the outcome to the
+  worker, which skips the negotiation. `Client` signs in as before.
+- The STARTTLS connector names the account in the header of the encrypted
+  stream, as the direct TLS one does: servers only offer SASL2 then.
+- SCRAM is also used without channel binding when the server does not offer
+  the connection's kind; upstream went straight to PLAIN.
+
 The changes touch `stanzastream/{mod,worker,connected,queue,stream_management}.rs`,
-`stanzastream/negotiation.rs`, `client/{mod,worker}.rs`, `xmlstream/{mod,xmpp,initiator,common}.rs`,
-`connect/{tls_common,dns}.rs`, `lib.rs`, the new `rt.rs` and `Cargo.toml`. Drop the patch once upstream
+`stanzastream/negotiation.rs`, `client/{mod,worker,login}.rs`, the new `client/sasl2.rs`, `xmlstream/{mod,xmpp,initiator,common}.rs`,
+`connect/{tls_common,dns,starttls}.rs`, `lib.rs`, the new `rt.rs` and `Cargo.toml`. Drop the patch once upstream
 can do all of this.

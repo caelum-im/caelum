@@ -85,6 +85,30 @@ pub(crate) fn resource(account: &AccountId) -> String {
     format!("Anemo.{}", &id[start..])
 }
 
+/// The id servers know this client by (XEP-0388): the same in every run, as
+/// tokens are given for it. Made from the account's id, and so different on
+/// every device and after signing in anew.
+pub(crate) fn client_id(account: &AccountId) -> String {
+    use tokio_xmpp::parsers::hashes::Algo;
+    let hash = crate::sharing::hash(account.0.as_bytes(), &Algo::Sha_256);
+    let mut bytes = [0; 16];
+    if let Some(hash) = hash {
+        bytes.copy_from_slice(&hash.hash[..16]);
+    }
+    // The form of a random UUID (RFC 9562, version 4).
+    bytes[6] = bytes[6] & 0x0f | 0x40;
+    bytes[8] = bytes[8] & 0x3f | 0x80;
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    )
+}
+
 /// Takes the session an earlier run left. Only once: if this run cannot
 /// resume it, the next one must not try with the same count either.
 pub(crate) fn take_saved(storage: &Storage, account: &AccountId) -> Option<SavedSession> {
@@ -275,6 +299,14 @@ mod tests {
         let account = AccountId("xmpp-18f07b07d52c0e5a".into());
         assert_eq!(resource(&account), "Anemo.d52c0e5a");
         assert_eq!(resource(&AccountId("x".into())), "Anemo.x");
+    }
+
+    #[test]
+    fn client_ids_stay_the_same_per_account() {
+        let id = client_id(&AccountId("xmpp-1".into()));
+        assert_eq!(id, client_id(&AccountId("xmpp-1".into())));
+        assert_ne!(id, client_id(&AccountId("xmpp-2".into())));
+        assert_eq!((id.len(), id.as_bytes()[14]), (36, b'4'));
     }
 
     #[test]

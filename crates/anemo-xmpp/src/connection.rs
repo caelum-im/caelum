@@ -20,11 +20,12 @@ use std::task::{Context, Poll, ready};
 use futures_util::{Stream, StreamExt as _};
 use tokio_xmpp::connect::ServerConnector;
 use tokio_xmpp::jid::Jid;
+use tokio_xmpp::parsers::ns;
 use tokio_xmpp::parsers::stream_features::StreamFeatures;
 use tokio_xmpp::stanzastream::{
     Event as StreamEvent, Resumption, StanzaStage, StanzaState, StanzaStream, StreamEvent as Change,
 };
-use tokio_xmpp::{Event, Stanza};
+use tokio_xmpp::{Event, Sasl2, Stanza};
 
 /// Stanzas queued in each direction before the other side has to wait.
 const QUEUE_DEPTH: usize = 16;
@@ -36,6 +37,8 @@ pub struct Connection {
     online: Option<(Jid, StreamFeatures)>,
     /// The stream's XEP-0198 id, when the server lets it be resumed.
     resumable: Option<String>,
+    /// The server supports XEP-0352, as it said when the stream started.
+    csi: bool,
     /// Stanzas handed to the session since the stream was reset: the count
     /// a resumption tells the server, so that it sends the rest again.
     inbound: u32,
@@ -50,26 +53,34 @@ pub struct SavedStream {
     pub id: String,
     pub inbound: u32,
     pub bound_jid: String,
+    /// Whether the server takes that the client is inactive (XEP-0352).
+    #[serde(default)]
+    pub csi: bool,
 }
 
 impl Connection {
-    /// Connects as `jid`, first trying to resume `saved`.
+    /// Connects as `jid`, first trying to resume `saved`. Signs in with
+    /// `sasl2` where the server offers it.
     pub fn new<C: ServerConnector>(
         jid: Jid,
         password: String,
+        sasl2: Sasl2,
         connector: C,
         saved: Option<SavedStream>,
     ) -> Self {
+        let csi = saved.as_ref().is_some_and(|s| s.csi);
         let saved = saved.and_then(|s| Some((Jid::new(&s.bound_jid).ok()?, s.id, s.inbound)));
         let resumption = saved.as_ref().map(|(_, id, inbound)| Resumption {
             id: id.clone(),
             inbound: *inbound,
+            csi,
         });
         Self {
             stream: StanzaStream::new_c2s_resuming(
                 connector,
                 jid,
                 password,
+                Some(sasl2),
                 Default::default(),
                 QUEUE_DEPTH,
                 resumption,
@@ -77,6 +88,7 @@ impl Connection {
             online: saved
                 .as_ref()
                 .map(|(bound, _, _)| (bound.clone(), StreamFeatures::default())),
+            csi,
             resumable: saved.as_ref().map(|(_, id, _)| id.clone()),
             inbound: saved.map_or(0, |(_, _, inbound)| inbound),
             ended_with_error: false,
@@ -89,6 +101,7 @@ impl Connection {
             id: self.resumable.clone()?,
             inbound: self.inbound,
             bound_jid: self.online.as_ref()?.0.to_string(),
+            csi: self.csi,
         })
     }
 
@@ -144,6 +157,7 @@ impl Stream for Connection {
                 }) => {
                     self.online = Some((bound_jid.clone(), features.clone()));
                     self.resumable = resumable;
+                    self.csi = features.others.iter().any(|e| e.is("csi", ns::CSI));
                     self.inbound = 0;
                     self.ended_with_error = false;
                     Event::Online {

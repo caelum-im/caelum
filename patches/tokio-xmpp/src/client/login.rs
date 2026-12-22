@@ -4,7 +4,7 @@ use futures::{SinkExt, StreamExt};
 use sasl::client::mechanisms::{Anonymous, Plain, Scram};
 use sasl::client::Mechanism;
 use sasl::common::scram::{Sha1, Sha256};
-use sasl::common::Credentials;
+use sasl::common::{ChannelBinding, Credentials};
 use std::collections::BTreeSet;
 use std::io;
 use tokio::io::{AsyncBufRead, AsyncWrite};
@@ -12,12 +12,15 @@ use xmpp_parsers::{
     jid::Jid,
     ns,
     sasl::{Auth, Mechanism as XMPPMechanism, Nonza, Response},
+    sasl_cb::{self, SaslChannelBinding},
     stream_features::StreamFeatures,
 };
 
 use crate::{
+    client::sasl2::{self, Negotiated, Sasl2},
     connect::ServerConnector,
     error::{AuthError, Error, ProtocolError},
+    stanzastream::Resumption,
     xmlstream::{
         xmpp::XmppStreamElement, InitiatingStream, ReadError, StreamHeader, Timeouts, XmppStream,
     },
@@ -29,20 +32,70 @@ use crate::{
 /// authentication handshake. As authentication ends with a stream reset,
 /// this returns the `stream` as [`InitiatingStream`] on success.
 pub async fn auth<S: AsyncBufRead + AsyncWrite + Unpin>(
-    mut stream: XmppStream<S>,
+    stream: XmppStream<S>,
     sasl_mechanisms: BTreeSet<String>,
     creds: Credentials,
 ) -> Result<InitiatingStream<S>, Error> {
-    let local_mechs: Vec<Box<dyn Fn() -> Box<dyn Mechanism + Send + Sync> + Send>> = vec![
-        Box::new(|| Box::new(Scram::<Sha256>::from_credentials(creds.clone()).unwrap())),
-        Box::new(|| Box::new(Scram::<Sha1>::from_credentials(creds.clone()).unwrap())),
-        Box::new(|| Box::new(Plain::from_credentials(creds.clone()).unwrap())),
-        Box::new(|| Box::new(Anonymous::new())),
-    ];
+    auth_binding(stream, sasl_mechanisms, None, creds).await
+}
 
-    for local_mech in local_mechs {
-        let mut mechanism = local_mech();
-        if sasl_mechanisms.contains(mechanism.name()) {
+/// The mechanisms `offered` that `creds` can be used with, best first
+/// (Anemo patch). SCRAM is also used without channel binding, where the
+/// server does not offer it with the connection's type.
+pub(crate) fn password_mechanisms(
+    creds: Credentials,
+    server_binding: Option<&SaslChannelBinding>,
+    offered: &dyn Fn(&str) -> bool,
+) -> Vec<Box<dyn Mechanism + Send + Sync>> {
+    let with = |binding| creds.clone().with_channel_binding(binding);
+    let binding = &creds.channel_binding;
+    let kind = match binding {
+        ChannelBinding::TlsExporter(_) => Some(sasl_cb::Type::TlsExporter),
+        ChannelBinding::TlsUnique(_) => Some(sasl_cb::Type::TlsUnique),
+        ChannelBinding::None | ChannelBinding::Unsupported => None,
+    };
+    let bound = kind
+        .as_ref()
+        .is_some_and(|kind| server_binding.is_none_or(|s| s.types.contains(kind)))
+        .then(|| with(binding.clone()));
+    // Without it, tell the server that it was not seen offering any, so
+    // that it notices if someone took its offer away (RFC 5802).
+    let offers_any = offered("SCRAM-SHA-256-PLUS") || offered("SCRAM-SHA-1-PLUS");
+    let unbound = with(match kind {
+        Some(_) if !offers_any => ChannelBinding::Unsupported,
+        _ => ChannelBinding::None,
+    });
+
+    let mut mechanisms: Vec<Box<dyn Mechanism + Send + Sync>> = Vec::new();
+    for creds in bound.into_iter().chain([unbound]) {
+        if let Ok(scram) = Scram::<Sha256>::from_credentials(creds.clone()) {
+            mechanisms.push(Box::new(scram));
+        }
+        if let Ok(scram) = Scram::<Sha1>::from_credentials(creds) {
+            mechanisms.push(Box::new(scram));
+        }
+    }
+    if let Ok(plain) = Plain::from_credentials(creds.clone()) {
+        mechanisms.push(Box::new(plain));
+    }
+    mechanisms.push(Box::new(Anonymous::new()));
+    mechanisms.retain(|m| offered(m.name()));
+    mechanisms
+}
+
+/// Like [`auth`], with the channel bindings the server names (Anemo patch).
+async fn auth_binding<S: AsyncBufRead + AsyncWrite + Unpin>(
+    mut stream: XmppStream<S>,
+    sasl_mechanisms: BTreeSet<String>,
+    server_binding: Option<&SaslChannelBinding>,
+    creds: Credentials,
+) -> Result<InitiatingStream<S>, Error> {
+    let mechanisms = password_mechanisms(creds, server_binding, &|name| {
+        sasl_mechanisms.contains(name)
+    });
+
+    for mut mechanism in mechanisms {
+        {
             let initial = mechanism.initial();
             let mechanism_name =
                 XMPPMechanism::from_str(mechanism.name()).map_err(ProtocolError::Parsers)?;
@@ -109,24 +162,51 @@ pub async fn auth<S: AsyncBufRead + AsyncWrite + Unpin>(
     Err(AuthError::NoMechanism.into())
 }
 
-/// Authenticate to an XMPP server, but do not bind a resource.
-pub async fn client_auth<C: ServerConnector>(
+/// A stream ready for use, its features, and what of the session was
+/// negotiated already.
+type SignedIn<S> = (StreamFeatures, XmppStream<S>, Option<Negotiated>);
+
+/// Authenticate to an XMPP server, but do not bind a resource, unless
+/// `sasl2` is given and the server lets that happen along with it, or
+/// resumes `resumption` (Anemo patch).
+pub(crate) async fn client_auth<C: ServerConnector>(
     server: C,
     jid: Jid,
     password: String,
+    sasl2: Option<&Sasl2>,
+    resumption: Option<&Resumption>,
     timeouts: Timeouts,
-) -> Result<(StreamFeatures, XmppStream<C::Stream>), Error> {
+) -> Result<SignedIn<C::Stream>, Error> {
     let username = jid.node().unwrap().as_str();
 
     let (xmpp_stream, channel_binding) = server.connect(&jid, ns::JABBER_CLIENT, timeouts).await?;
-    let (features, xmpp_stream) = xmpp_stream.recv_features().await?;
+    let (features, mut xmpp_stream) = xmpp_stream.recv_features().await?;
 
     let creds = Credentials::default()
         .with_username(username)
         .with_password(password)
         .with_channel_binding(channel_binding);
+    if let Some((sasl2, offer)) = sasl2.zip(features.sasl2.as_ref()) {
+        let (features, negotiated) = sasl2::authenticate(
+            &mut xmpp_stream,
+            &features,
+            offer,
+            username,
+            creds,
+            sasl2,
+            resumption,
+        )
+        .await?;
+        return Ok((features, xmpp_stream, negotiated));
+    }
     // Authenticated (unspecified) stream
-    let stream = auth(xmpp_stream, features.sasl_mechanisms, creds).await?;
+    let stream = auth_binding(
+        xmpp_stream,
+        features.sasl_mechanisms,
+        features.sasl_cb.as_ref(),
+        creds,
+    )
+    .await?;
     let stream = stream
         .send_header(StreamHeader {
             to: Some(Cow::Borrowed(jid.domain().as_str())),
@@ -134,5 +214,6 @@ pub async fn client_auth<C: ServerConnector>(
             id: None,
         })
         .await?;
-    Ok(stream.recv_features().await?)
+    let (features, stream) = stream.recv_features().await?;
+    Ok((features, stream, None))
 }
