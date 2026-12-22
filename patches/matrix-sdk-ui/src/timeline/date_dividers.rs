@@ -43,10 +43,42 @@ impl Date {
 fn timestamp_to_date(ts: MilliSecondsSinceUnixEpoch) -> Date {
     let date = ZonedDateTime::new(
         Timestamp::from_millisecond(ts.0.into()).unwrap_or_else(|_| Timestamp::now()),
-        TimeZone::system(),
+        system_time_zone(),
     );
 
     Date { month: date.month(), year: date.year(), day: date.day() }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn system_time_zone() -> TimeZone {
+    TimeZone::system()
+}
+
+/// Anemo patch: the browser's time zone, asked for once a minute. jiff keeps
+/// the system's for a while natively, but in the browser asks `Intl` each
+/// time, which for every item of a timeline on every change took most of a
+/// second with a few thousand of them.
+#[cfg(target_family = "wasm")]
+fn system_time_zone() -> TimeZone {
+    use std::cell::RefCell;
+
+    const KEPT_SECONDS: i64 = 60;
+
+    thread_local! {
+        static KEPT: RefCell<Option<(i64, TimeZone)>> = const { RefCell::new(None) };
+    }
+
+    let now = Timestamp::now().as_second();
+    KEPT.with_borrow_mut(|kept| {
+        if let Some((since, time_zone)) = kept
+            && (*since..*since + KEPT_SECONDS).contains(&now)
+        {
+            return time_zone.clone();
+        }
+        let time_zone = TimeZone::system();
+        *kept = Some((now, time_zone.clone()));
+        time_zone
+    })
 }
 
 /// Algorithm ensuring that date dividers are adjusted correctly, according to
