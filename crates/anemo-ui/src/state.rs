@@ -237,6 +237,14 @@ pub struct RoomForm {
     pub error: Option<String>,
 }
 
+/// A room the user looks at before joining it.
+pub struct PreviewedRoom {
+    /// The address it was asked for by, which joining goes by too.
+    pub target: String,
+    /// `None` until the server answered.
+    pub result: Option<Result<anemo_core::RoomPreview, String>>,
+}
+
 /// A server's public room directory, as the user browses it.
 pub struct Directory {
     /// Whose directory: `None` for the account's own server.
@@ -418,6 +426,8 @@ pub struct ChatState {
     pub space: Option<ConversationId>,
     /// The rooms of a space the user browses, to join them.
     pub space_rooms: Option<SpaceRooms>,
+    /// The room the user looks at before joining it.
+    pub previewed: Option<PreviewedRoom>,
     /// The settings of a room the user changes (XMPP).
     pub room_form: Option<RoomForm>,
     /// The search of the open conversation, while it shows.
@@ -515,6 +525,7 @@ impl ChatState {
             drafts,
             space: None,
             space_rooms: None,
+            previewed: None,
             room_form: None,
             search: None,
             directory: None,
@@ -846,6 +857,7 @@ impl ChatState {
             self.active_account = Some(id);
             self.space = None;
             self.space_rooms = None;
+            self.previewed = None;
             self.room_form = None;
             self.directory = None;
             self.list_filter = ListFilter::All;
@@ -1967,6 +1979,23 @@ impl ChatState {
         cx.notify();
     }
 
+    /// Joins a room, or shows it first where its server can tell about it.
+    pub fn look_at(&mut self, target: String, cx: &mut Context<Self>) {
+        let previews = self
+            .active()
+            .is_some_and(|a| a.protocol.capabilities().room_previews);
+        if !previews {
+            self.join(target);
+            return;
+        }
+        self.send_active(RoomCommand::PreviewRoom(target.clone()));
+        self.previewed = Some(PreviewedRoom {
+            target,
+            result: None,
+        });
+        cx.notify();
+    }
+
     /// Asks for the settings the open room's server offers.
     pub fn open_room_form(&mut self, cx: &mut Context<Self>) {
         let Some(conversation) = self.active_conversation.clone() else {
@@ -1984,6 +2013,11 @@ impl ChatState {
 
     pub fn close_room_form(&mut self, cx: &mut Context<Self>) {
         self.room_form = None;
+        cx.notify();
+    }
+
+    pub fn close_preview(&mut self, cx: &mut Context<Self>) {
+        self.previewed = None;
         cx.notify();
     }
 

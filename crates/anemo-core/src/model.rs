@@ -62,6 +62,7 @@ impl Protocol {
                 bare_user_names: true,
                 captions: true,
                 polls: true,
+                room_previews: true,
                 spaces: true,
             },
             Protocol::Xmpp => Capabilities {
@@ -88,6 +89,7 @@ impl Protocol {
                 bare_user_names: false,
                 captions: false,
                 polls: false,
+                room_previews: false,
                 spaces: false,
             },
         }
@@ -145,6 +147,8 @@ pub struct Capabilities {
     pub captions: bool,
     /// The user can start polls.
     pub polls: bool,
+    /// A room can be looked at before joining it.
+    pub room_previews: bool,
     /// Rooms are grouped in spaces, which the user can create.
     pub spaces: bool,
 }
@@ -175,6 +179,7 @@ impl Capabilities {
         bare_user_names: false,
         captions: false,
         polls: false,
+        room_previews: false,
         spaces: false,
     };
 }
@@ -645,6 +650,16 @@ pub struct SpaceChild {
     pub space: bool,
     /// Its main address, such as `#room:example.org`, when it has one.
     pub alias: Option<String>,
+}
+
+/// A room before the user joins it, as far as its server tells.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RoomPreview {
+    pub room: SpaceChild,
+    /// Who may join; `None` where the server did not say.
+    pub join_rule: Option<JoinRule>,
+    /// Anyone may read its messages.
+    pub world_readable: bool,
 }
 
 /// What a link points at, as a message shows it under its text.

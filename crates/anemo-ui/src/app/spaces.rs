@@ -55,22 +55,17 @@ impl AnemoApp {
                     .min_h(target_size(36.) + px(17.))
                     .border_b_1()
                     .border_color(palette.border)
-                    .hover_fade(
-                        gpui::transparent_black(),
-                        if joined && !room.space {
-                            hover
-                        } else {
-                            gpui::transparent_black()
-                        },
-                    )
-                    .when(joined && !room.space, |d| {
+                    .hover_fade(gpui::transparent_black(), hover)
+                    .cursor_pointer()
+                    .on_click(cx.listener({
                         let id = id.clone();
-                        d.cursor_pointer().on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.open_conversation(id.clone(), cx)
-                            }),
-                        )
-                    })
+                        move |this, _, _, cx| match joined {
+                            true => this.open_known(id.clone(), cx),
+                            false => this
+                                .chat
+                                .update(cx, |chat, cx| chat.look_at(id.0.clone(), cx)),
+                        }
+                    }))
                     .child(avatar_or_image(
                         account.avatar_image(room.avatar.as_deref()),
                         &room.id.0,

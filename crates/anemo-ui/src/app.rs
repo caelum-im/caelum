@@ -158,6 +158,7 @@ mod navigation;
 mod open;
 mod overlays;
 mod poll;
+mod preview;
 mod room_form;
 mod rooms;
 mod search;
@@ -643,6 +644,7 @@ impl Render for AnemoApp {
                     .child(self.settings.clone())
                     .children(self.render_report_dialog(&palette, window, cx))
                     .children(self.render_room_form(&palette, window, cx))
+                    .children(self.render_room_preview(&palette, cx))
             })
             .children(viewer)
             .children(menu)

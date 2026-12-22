@@ -265,6 +265,10 @@ pub enum MediaCommand {
 pub enum RoomCommand {
     /// Join a Matrix room (id or alias) or an XMPP MUC (bare JID).
     Join(String),
+    /// What there is to know about a room before joining it, by its id or
+    /// alias; answered by `RoomPreview`. Only where
+    /// [`Capabilities::room_previews`](crate::Capabilities::room_previews).
+    PreviewRoom(String),
     /// Create a group chat and invite people to it; answered by
     /// `ConversationReady` once it is set up. A `private` one is for its
     /// members only, and encrypted.

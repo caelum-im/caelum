@@ -71,10 +71,11 @@ impl Session {
                 self.save_settings_form(&BareJid::new(&conversation.0)?, changes)
                     .await?
             }
-            // Matrix spaces.
+            // Matrix spaces and previews.
             command @ (RoomCommand::ListSpaceRooms { .. }
             | RoomCommand::CreateSpace { .. }
-            | RoomCommand::SetInSpace { .. }) => anemo_core::unsupported(Protocol::Xmpp, &command),
+            | RoomCommand::SetInSpace { .. }
+            | RoomCommand::PreviewRoom(_)) => anemo_core::unsupported(Protocol::Xmpp, &command),
             command @ (RoomCommand::SetPinned { .. }
             | RoomCommand::SetJoinRule { .. }
             | RoomCommand::SetHistoryVisibility { .. }

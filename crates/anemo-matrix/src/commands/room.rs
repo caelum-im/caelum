@@ -1,11 +1,8 @@
 //! Finding, making and managing group conversations.
 
-use anemo_core::{BackendEvent, ConversationId, Protocol, RoomCommand, RoomEvent};
-use anyhow::{Result, anyhow};
-use matrix_sdk::ruma::RoomOrAliasId;
-use matrix_sdk::ruma::api::error::ErrorKind;
+use anemo_core::{Protocol, RoomCommand};
+use anyhow::Result;
 
-use crate::error::SdkResult as _;
 use crate::{Session, manage};
 
 impl Session {
@@ -27,6 +24,7 @@ impl Session {
                 room,
                 listed,
             } => self.set_in_space(space, room, listed).await?,
+            RoomCommand::PreviewRoom(target) => self.preview_room(target),
             RoomCommand::Invite {
                 conversation,
                 address,
@@ -126,49 +124,6 @@ impl Session {
             RoomCommand::UpgradeRoom(conversation) => self.upgrade_room(&conversation).await?,
             RoomCommand::OpenSuccessor(conversation) => self.open_successor(&conversation).await?,
         }
-        Ok(())
-    }
-
-    async fn join(&mut self, target: String) -> Result<()> {
-        let target = <&RoomOrAliasId>::try_from(target.trim())
-            .map_err(|_| anyhow!("not a room ID or alias: {target}"))?;
-        // A room listed in a space joins through the servers the
-        // space named for it.
-        let mut via = self
-            .space_listing
-            .as_ref()
-            .map(|listing| listing.via(target.as_str()))
-            .unwrap_or_default();
-        via.extend(self.directory_via(target.as_str()));
-        let room = match self.client.join_room_by_id_or_alias(target, &via).await {
-            Ok(room) => room,
-            // A room that takes requests to join refuses the join
-            // itself: ask to join instead. A room that takes no
-            // requests refuses that too, and the join's error says
-            // why.
-            Err(e) if e.client_api_error_kind() == Some(&ErrorKind::Forbidden) => {
-                match self.client.knock(target.to_owned(), None, via).await {
-                    Ok(room) => {
-                        self.ctx.events.send(BackendEvent::Done(
-                            "Asked to join. You can read and write there once a \
-                             member lets you in."
-                                .to_owned(),
-                        ));
-                        room
-                    }
-                    Err(knock) => {
-                        log::debug!("knocking on {target}: {knock}");
-                        return Err(e).into_anyhow();
-                    }
-                }
-            }
-            Err(e) => return Err(e).into_anyhow(),
-        };
-        self.ctx
-            .events
-            .send(RoomEvent::ConversationReady(ConversationId(
-                room.room_id().to_string(),
-            )));
         Ok(())
     }
 }

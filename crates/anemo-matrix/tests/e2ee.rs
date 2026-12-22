@@ -2747,7 +2747,8 @@ async fn members_of_a_space_join_its_rooms() {
     )
     .await;
 
-    // Bob is invited to the space only, and may not change it.
+    // Bob is invited to the space only, and may not change it. He looks at
+    // the room before he joins it.
     expect_listed(
         &bob_anemo,
         "the invitation",
@@ -2763,8 +2764,39 @@ async fn members_of_a_space_join_its_rooms() {
         !s.can_edit && !s.can_rename
     })
     .await;
+    bob_anemo
+        .handle
+        .send(RoomCommand::PreviewRoom(room.0.clone()));
+    let preview = bob_anemo
+        .expect("the room before joining", |e| match e {
+            BackendEvent::Room(RoomEvent::RoomPreview { target, result }) if *target == room.0 => {
+                Some(result.clone())
+            }
+            _ => None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(preview.room.name, "Beds");
+    assert_eq!(preview.room.members, 1);
+    assert!(!preview.room.joined && !preview.room.space && !preview.world_readable);
+    assert_eq!(preview.join_rule, Some(JoinRule::Restricted));
     bob_anemo.handle.send(RoomCommand::Join(room.0.clone()));
     assert_eq!(bob_anemo.ready("joined without an invitation").await, room);
+
+    // Nothing can be seen of a room that does not exist.
+    let nowhere = "#nowhere-at-all:localhost";
+    bob_anemo
+        .handle
+        .send(RoomCommand::PreviewRoom(nowhere.into()));
+    let failed = bob_anemo
+        .expect("no such room", |e| match e {
+            BackendEvent::Room(RoomEvent::RoomPreview { target, result }) if target == nowhere => {
+                Some(result.is_err())
+            }
+            _ => None,
+        })
+        .await;
+    assert!(failed);
 
     // Alice takes the room out of the space and puts it back.
     for listed in [false, true] {

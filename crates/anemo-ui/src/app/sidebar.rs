@@ -857,7 +857,7 @@ impl AnemoApp {
                     .render_create_box(kind, protocol, palette, window, cx)
                     .into_any_element();
             }
-            (AddBox::Room, Protocol::Matrix) => ("Room ID or alias", "Join"),
+            (AddBox::Room, Protocol::Matrix) => ("Room ID or alias", "Look up"),
             (AddBox::Room, Protocol::Xmpp) => ("Room address", "Join"),
             (AddBox::Contact, Protocol::Matrix) => ("User ID", "Chat"),
             (AddBox::Contact, Protocol::Xmpp) => ("Contact's address", "Add"),

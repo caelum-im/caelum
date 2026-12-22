@@ -77,8 +77,8 @@ impl AnemoApp {
         if target.is_empty() {
             return;
         }
-        self.chat.update(cx, |chat, _| match kind {
-            AddBox::Room => chat.join(target),
+        self.chat.update(cx, |chat, cx| match kind {
+            AddBox::Room => chat.look_at(target, cx),
             AddBox::Contact => chat.add_contact(target),
             AddBox::Create | AddBox::Space => {}
         });

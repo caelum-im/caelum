@@ -1,20 +1,23 @@
 //! Spaces: the groups of rooms the user joined, which the room list can
-//! show one at a time, and the rooms a space lists, joined or not.
+//! show one at a time, and the rooms a space lists, joined or not. Also
+//! finding a room to join it: looking at it first, and through which servers.
 use std::sync::Arc;
 
-use anemo_core::{ConversationId, EventSink, Space, SpaceChild};
-use anemo_core::{RoomEvent, rt::JoinHandle};
-use anyhow::{Context as _, Result};
+use anemo_core::{BackendEvent, RoomEvent, rt::JoinHandle};
+use anemo_core::{ConversationId, EventSink, JoinRule, RoomPreview, Space, SpaceChild};
+use anyhow::{Context as _, Result, anyhow};
 use futures_util::StreamExt as _;
+use matrix_sdk::room_preview::RoomPreview as SdkPreview;
 use matrix_sdk::ruma::api::client::room::create_room;
+use matrix_sdk::ruma::api::error::ErrorKind;
 use matrix_sdk::ruma::events::room::history_visibility::{
     HistoryVisibility, RoomHistoryVisibilityEventContent,
 };
 use matrix_sdk::ruma::events::room::power_levels::RoomPowerLevels;
 use matrix_sdk::ruma::events::{InitialStateEvent, StateEventType};
-use matrix_sdk::ruma::room::RoomType;
+use matrix_sdk::ruma::room::{JoinRuleSummary, RoomType};
 use matrix_sdk::ruma::serde::Raw;
-use matrix_sdk::ruma::{OwnedRoomId, OwnedServerName, UserId};
+use matrix_sdk::ruma::{OwnedRoomId, OwnedServerName, RoomOrAliasId, UserId};
 use matrix_sdk::{Client, RoomState};
 use matrix_sdk_ui::spaces::room_list::SpaceRoomListPaginationState;
 use matrix_sdk_ui::spaces::{SpaceFilter, SpaceRoom, SpaceService};
@@ -143,6 +146,105 @@ impl Session {
         self.space_listing =
             Some(Listing::start(&self.spaces, space, self.ctx.events.clone()).await?);
         Ok(())
+    }
+
+    /// The servers to reach a room through that the user found in a space
+    /// or a directory.
+    fn via(&self, room: &str) -> Vec<OwnedServerName> {
+        let mut via = self
+            .space_listing
+            .as_ref()
+            .map(|listing| listing.via(room))
+            .unwrap_or_default();
+        via.extend(self.directory_via(room));
+        via
+    }
+
+    /// Answers `PreviewRoom`.
+    pub(crate) fn preview_room(&self, target: String) {
+        let client = self.client.clone();
+        let events = self.ctx.events.clone();
+        let via = self.via(target.trim());
+        anemo_core::rt::spawn(async move {
+            let result = match <&RoomOrAliasId>::try_from(target.trim()) {
+                Ok(room) => client
+                    .get_room_preview(room, via)
+                    .await
+                    .map(preview)
+                    .map_err(|e| e.to_string()),
+                Err(_) => Err("That is not a room ID or alias.".to_owned()),
+            };
+            events.send(RoomEvent::RoomPreview { target, result });
+        });
+    }
+
+    pub(crate) async fn join(&mut self, target: String) -> Result<()> {
+        let target = <&RoomOrAliasId>::try_from(target.trim())
+            .map_err(|_| anyhow!("not a room ID or alias: {target}"))?;
+        // A room listed in a space joins through the servers the
+        // space named for it.
+        let via = self.via(target.as_str());
+        let room = match self.client.join_room_by_id_or_alias(target, &via).await {
+            Ok(room) => room,
+            // A room that takes requests to join refuses the join
+            // itself: ask to join instead. A room that takes no
+            // requests refuses that too, and the join's error says
+            // why.
+            Err(e) if e.client_api_error_kind() == Some(&ErrorKind::Forbidden) => {
+                match self.client.knock(target.to_owned(), None, via).await {
+                    Ok(room) => {
+                        self.ctx.events.send(BackendEvent::Done(
+                            "Asked to join. You can read and write there once a \
+                             member lets you in."
+                                .to_owned(),
+                        ));
+                        room
+                    }
+                    Err(knock) => {
+                        log::debug!("knocking on {target}: {knock}");
+                        return Err(e).into_anyhow();
+                    }
+                }
+            }
+            Err(e) => return Err(e).into_anyhow(),
+        };
+        self.ctx
+            .events
+            .send(RoomEvent::ConversationReady(ConversationId(
+                room.room_id().to_string(),
+            )));
+        Ok(())
+    }
+}
+
+/// A room as the user sees it before joining.
+fn preview(room: SdkPreview) -> RoomPreview {
+    let id = room.room_id.to_string();
+    let alias = room.canonical_alias.map(|a| a.to_string());
+    RoomPreview {
+        room: SpaceChild {
+            name: room
+                .name
+                .filter(|name| !name.trim().is_empty())
+                .or_else(|| alias.clone())
+                .unwrap_or_else(|| id.clone()),
+            id: ConversationId(id),
+            topic: room.topic.filter(|t| !t.trim().is_empty()),
+            avatar: room.avatar_url.map(|url| url.to_string()),
+            members: room.num_joined_members,
+            joined: room.state == Some(RoomState::Joined),
+            space: room.room_type == Some(RoomType::Space),
+            alias,
+        },
+        join_rule: room.join_rule.map(|rule| match rule {
+            JoinRuleSummary::Public => JoinRule::Public,
+            JoinRuleSummary::Knock => JoinRule::Knock,
+            JoinRuleSummary::Restricted(_) => JoinRule::Restricted,
+            JoinRuleSummary::KnockRestricted(_) => JoinRule::KnockRestricted,
+            JoinRuleSummary::Invite | JoinRuleSummary::Private => JoinRule::Invite,
+            _ => JoinRule::Other,
+        }),
+        world_readable: room.is_world_readable == Some(true),
     }
 }
 

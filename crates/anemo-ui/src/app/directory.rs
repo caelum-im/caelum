@@ -50,12 +50,16 @@ impl AnemoApp {
         cx: &Context<Self>,
     ) -> AnyElement {
         let hover = palette.accent;
+        let previews = account.protocol.capabilities().room_previews;
         let rows = directory
             .rooms
             .iter()
             .enumerate()
             .map(|(ix, room)| {
                 let id = room.id.clone();
+                // Its address joins through any server that knows it; its
+                // ID through the directory's server.
+                let target = room.alias.clone().unwrap_or_else(|| room.id.0.clone());
                 // Joined since the directory was listed counts too.
                 let joined = room.joined
                     || account
@@ -84,7 +88,7 @@ impl AnemoApp {
                     .border_color(palette.border)
                     .hover_fade(
                         gpui::transparent_black(),
-                        if joined {
+                        if joined || previews {
                             hover
                         } else {
                             gpui::transparent_black()
@@ -97,6 +101,14 @@ impl AnemoApp {
                                 this.open_conversation(id.clone(), cx)
                             }),
                         )
+                    })
+                    .when(!joined && previews, |d| {
+                        let target = target.clone();
+                        d.cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let target = target.clone();
+                                this.chat.update(cx, |chat, cx| chat.look_at(target, cx));
+                            }))
                     })
                     .child(avatar_or_image(
                         account.avatar_image(room.avatar.as_deref()),
@@ -144,9 +156,6 @@ impl AnemoApp {
                             .child("Joined")
                             .into_any_element()
                     } else {
-                        // Its address joins through any server that knows
-                        // it; its ID through the directory's server.
-                        let target = room.alias.clone().unwrap_or_else(|| room.id.0.clone());
                         button(
                             gpui::ElementId::Name(format!("directory-join-{}", room.id).into()),
                             "Join",

@@ -7,8 +7,9 @@ use super::*;
 use anemo_core::{
     AccountId, Attachment, AttachmentKind, BackendCommand, BackendEvent, Conversation,
     ConversationCommand, ConversationId, ConversationKind, JoinRule, MediaCommand, MediaEvent,
-    Message, MessageCommand, Protocol, RoomCommand, RoomEvent, SettingsField, SettingsForm,
-    SettingsInput, SettingsOption, Space, SpaceChild, Storage, ThreadCommand, TimelineEvent,
+    Message, MessageCommand, Protocol, RoomCommand, RoomEvent, RoomPreview, SettingsField,
+    SettingsForm, SettingsInput, SettingsOption, Space, SpaceChild, Storage, ThreadCommand,
+    TimelineEvent,
 };
 use gpui::{AppContext as _, TestAppContext, VisualTestContext};
 
@@ -1291,6 +1292,57 @@ fn own_space(rooms: &[&str]) -> Space {
         can_invite: true,
         ..Default::default()
     }
+}
+
+#[gpui::test]
+fn a_room_is_shown_before_it_is_joined(cx: &mut TestAppContext) {
+    let (mut cx, app, chat, rx, _dir, id) = chat_fixture(cx);
+    let target = "#cats:example.org".to_owned();
+    app.update_in(&mut cx, |app, window, cx| {
+        app.toggle_add_box(AddBox::Room, window, cx);
+        app.fields
+            .join
+            .update(cx, |s, cx| s.set_value(target.clone(), window, cx));
+        app.submit_add_box(window, cx);
+    });
+    assert!(matches!(
+        &room_commands(&rx)[..],
+        [RoomCommand::PreviewRoom(asked)] if *asked == target
+    ));
+    let answer = |cx: &mut VisualTestContext, target: &str| {
+        let preview = RoomPreview {
+            room: SpaceChild {
+                id: ConversationId("!cats:example.org".into()),
+                name: "Cats".into(),
+                topic: Some("Pictures".into()),
+                avatar: None,
+                members: 3,
+                joined: false,
+                space: false,
+                alias: Some(target.to_owned()),
+            },
+            join_rule: Some(JoinRule::Public),
+            world_readable: true,
+        };
+        chat.update(cx, |chat, cx| {
+            let event = RoomEvent::RoomPreview {
+                target: target.to_owned(),
+                result: Ok(preview),
+            };
+            chat.apply_test_event(id.clone(), BackendEvent::Room(event), cx);
+        });
+    };
+    let answered = |cx: &VisualTestContext| {
+        chat.read_with(cx, |chat, _| {
+            chat.previewed.as_ref().is_some_and(|p| p.result.is_some())
+        })
+    };
+    answer(&mut cx, "#dogs:example.org");
+    assert!(!answered(&cx), "an answer about another room is not shown");
+    answer(&mut cx, &target);
+    assert!(answered(&cx));
+    draw(&mut cx);
+    assert!(room_commands(&rx).is_empty(), "looking does not join");
 }
 
 #[gpui::test]

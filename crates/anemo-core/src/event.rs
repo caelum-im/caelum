@@ -157,6 +157,11 @@ pub enum RoomEvent {
         more: bool,
         error: Option<String>,
     },
+    /// A room as `PreviewRoom` asked for it, by the same `target`.
+    RoomPreview {
+        target: String,
+        result: Result<RoomPreview, String>,
+    },
     /// A room's settings, as `FetchSettingsForm` asked, or why there are
     /// none.
     SettingsForm {

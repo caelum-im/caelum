@@ -62,8 +62,10 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
   - Simplified Sliding Sync (MSC4186) room list.
   - Timelines with scroll-back.
   - Start direct chats by user ID, join rooms by alias or ID, and accept
-    or decline invitations. Joining a room that takes requests asks to
-    join; its members let you in from the room's details.
+    or decline invitations. Before you join a room by its address, Anemo
+    shows its name, topic, members and who can join. Joining a room that
+    takes requests asks to join; its members let you in from the room's
+    details.
   - Create group rooms, private and encrypted or public, and invite
     people. A room's details (the ⓘ in its header) show its topic and,
     where your power level allows, change its name and topic or invite

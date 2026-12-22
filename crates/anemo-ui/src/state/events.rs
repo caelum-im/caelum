@@ -316,6 +316,18 @@ impl ChatState {
                     (None, Ok(())) => {}
                 }
             }
+            RoomEvent::RoomPreview { target, result } => {
+                if let Ok(preview) = &result {
+                    account.request_avatars(preview.room.avatar.as_ref());
+                }
+                if let Some(previewed) = self
+                    .previewed
+                    .as_mut()
+                    .filter(|p| is_active && p.target == target)
+                {
+                    previewed.result = Some(result);
+                }
+            }
             RoomEvent::SpaceRooms {
                 space,
                 rooms,
