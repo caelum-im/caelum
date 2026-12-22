@@ -50,6 +50,11 @@ pub struct SettingsPanel {
     deleting: bool,
     /// What is wrong with the new password as typed.
     password_problem: Option<&'static str>,
+    /// The passphrase that locks the accounts in the browser: the one
+    /// there is, a new one, and that again.
+    lock: [Entity<InputState>; 3],
+    /// What came of changing it, and whether that went wrong.
+    lock_result: Option<(String, bool)>,
     _subscriptions: Vec<gpui::Subscription>,
 }
 
@@ -81,7 +86,21 @@ impl SettingsPanel {
         ] {
             hooks.bind_input(input, crate::ime::Field::Secret, window, cx);
         }
+        let lock = std::array::from_fn(|_| {
+            let input = cx.new(|cx| InputState::new(window, cx).masked(true));
+            hooks.bind_input(&input, crate::ime::Field::Secret, window, cx);
+            input
+        });
         let subscriptions = vec![
+            cx.subscribe_in(
+                &lock[2],
+                window,
+                |this, _, event: &InputEvent, window, cx| {
+                    if let InputEvent::PressEnter { .. } = event {
+                        this.set_passphrase(true, window, cx);
+                    }
+                },
+            ),
             cx.subscribe(&name, |this, _, event: &InputEvent, cx| {
                 if let InputEvent::PressEnter { .. } = event {
                     this.save_name(cx);
@@ -156,6 +175,8 @@ impl SettingsPanel {
             delete_password,
             deleting: false,
             password_problem: None,
+            lock,
+            lock_result: None,
             _subscriptions: subscriptions,
         }
     }
@@ -187,12 +208,14 @@ impl SettingsPanel {
         self.approval_opened = None;
         self.deleting = false;
         self.password_problem = None;
-        for input in [
+        self.lock_result = None;
+        let fields = [
             &self.current_password,
             &self.new_password,
             &self.repeat_password,
             &self.delete_password,
-        ] {
+        ];
+        for input in fields.into_iter().chain(&self.lock) {
             input.update(cx, |input, cx| input.set_value("", window, cx));
         }
         let id = account.clone();
@@ -320,6 +343,63 @@ impl SettingsPanel {
             );
         }
         cx.notify();
+    }
+
+    /// Locks the accounts with the passphrase typed, or with `on` false
+    /// stops locking them.
+    fn set_passphrase(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let storage = self.chat.read(cx).storage().clone();
+        let locked = storage.has_passphrase();
+        let [current, new, repeat] = [0, 1, 2].map(|n| self.lock[n].read(cx).value().to_string());
+        let problem = if on && new.chars().count() < 8 {
+            Some("Choose a passphrase of at least 8 characters.")
+        } else if on && new != repeat {
+            Some("The new passphrases do not match.")
+        } else {
+            None
+        };
+        self.lock_result = Some(match problem {
+            Some(problem) => (problem.to_owned(), true),
+            None => {
+                let current = locked.then_some(current.as_str());
+                match storage.set_passphrase(current, on.then_some(new.as_str())) {
+                    Ok(true) => {
+                        for input in &self.lock {
+                            input.update(cx, |input, cx| input.set_value("", window, cx));
+                        }
+                        if let Some(changed) = &self.hooks.passphrase_changed {
+                            changed();
+                        }
+                        let text = if on {
+                            "Anemo asks for the passphrase the next time it opens."
+                        } else {
+                            "Anemo opens without a passphrase."
+                        };
+                        (text.to_owned(), false)
+                    }
+                    Ok(false) => ("That is not the current passphrase.".to_owned(), true),
+                    Err(e) => (format!("The passphrase is not changed: {e:#}"), true),
+                }
+            }
+        });
+        cx.notify();
+    }
+
+    /// Types into the passphrase fields and submits them.
+    #[cfg(test)]
+    pub fn try_passphrase(
+        &mut self,
+        on: bool,
+        fields: [&str; 3],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<String, String> {
+        for (input, text) in self.lock.iter().zip(fields) {
+            input.update(cx, |input, cx| input.set_value(text.to_owned(), window, cx));
+        }
+        self.set_passphrase(on, window, cx);
+        let (text, wrong) = self.lock_result.clone().unwrap();
+        if wrong { Err(text) } else { Ok(text) }
     }
 
     fn delete_account(&mut self, cx: &mut Context<Self>) {
@@ -754,6 +834,67 @@ impl SettingsPanel {
 
     /// Staying connected while the app is closed, for every account on the
     /// device.
+    /// The passphrase that locks the accounts in the browser.
+    fn render_lock(&self, palette: &Palette, window: &Window, cx: &Context<Self>) -> gpui::Div {
+        let locked = self.chat.read(cx).storage().has_passphrase();
+        let mut column = div().flex().flex_col().gap_3().child(
+            div()
+                .t_small()
+                .text_color(palette.muted_foreground)
+                .child(if locked {
+                    "Anemo asks for your passphrase each time it opens here. If you forget it, \
+                     you have to sign in to all your accounts again."
+                } else {
+                    "This browser keeps your passwords, sign-ins and encryption keys where others \
+                     who use its profile can read them. With a passphrase they are encrypted, \
+                     and Anemo asks for it each time it opens. It goes for all your accounts \
+                     here."
+                }),
+        );
+        let fields = [
+            ("lock-current", "Current passphrase"),
+            ("lock-new", "New passphrase"),
+            ("lock-repeat", "New passphrase again"),
+        ];
+        for ((id, label), input) in fields.into_iter().zip(&self.lock).skip(!locked as usize) {
+            column = column.child(text_field(id, label, input, palette, window, cx));
+        }
+        if let Some((text, wrong)) = &self.lock_result {
+            let color = if *wrong {
+                palette.destructive
+            } else {
+                palette.brand
+            };
+            column = column.child(div().t_small().text_color(color).child(text.clone()));
+        }
+        column.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .child(button(
+                    "lock-set",
+                    if locked {
+                        "Change passphrase"
+                    } else {
+                        "Set passphrase"
+                    },
+                    ButtonKind::Secondary,
+                    palette,
+                    cx.listener(|this, _, window, cx| this.set_passphrase(true, window, cx)),
+                ))
+                .when(locked, |d| {
+                    d.child(button(
+                        "lock-off",
+                        "Turn off",
+                        ButtonKind::Outline,
+                        palette,
+                        cx.listener(|this, _, window, cx| this.set_passphrase(false, window, cx)),
+                    ))
+                }),
+        )
+    }
+
     fn render_background(
         &self,
         state: crate::BackgroundState,
@@ -1248,6 +1389,10 @@ impl Render for SettingsPanel {
                     self.render_background(state, &palette, cx),
                 ),
             );
+        }
+        if self.hooks.passphrase_changed.is_some() {
+            let lock = self.render_lock(&palette, window, cx);
+            sections.insert(1, ("Passphrase", lock));
         }
         let body = sections.into_iter().map(|(title, content)| {
             div()

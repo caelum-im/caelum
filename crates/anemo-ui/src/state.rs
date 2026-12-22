@@ -1506,6 +1506,11 @@ impl ChatState {
         }
     }
 
+    /// Where the accounts and their secrets are kept.
+    pub fn storage(&self) -> &Storage {
+        &self.storage
+    }
+
     /// Shows `image` for every image preview waiting in the open
     /// conversation, as if the backend had sent it.
     #[cfg(feature = "demo")]

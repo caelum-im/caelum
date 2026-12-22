@@ -197,6 +197,9 @@ pub struct PlatformHooks {
     pub open_file: Option<FileOpener>,
     /// Scans Matrix sign-in and device verification codes with the camera (Android).
     pub qr_scanner: Option<QrScanner>,
+    /// Lets the user lock the accounts with a passphrase, where nothing else
+    /// keeps the secrets (the browser); told when that changed.
+    pub passphrase_changed: Option<Rc<dyn Fn()>>,
     /// Lets the user pick a file to send, where GPUI's `prompt_for_paths`
     /// cannot (the browser).
     pub pick_file: Option<FilePicker>,

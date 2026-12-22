@@ -27,6 +27,7 @@ wasm-bindgen-futures.workspace = true
 js-sys.workspace = true
 web-sys = { workspace = true, features = [
     "console",
+    "BroadcastChannel",
     "Blob",
     "BlobPropertyBag",
     "CanvasRenderingContext2d",

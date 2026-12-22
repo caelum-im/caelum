@@ -1710,3 +1710,49 @@ fn own_sticker_packs_are_added_sent_and_removed(cx: &mut TestAppContext) {
         assert!(app.picker.stickers && app.picker.rows.is_empty())
     });
 }
+
+#[gpui::test]
+fn a_passphrase_locks_the_accounts_from_the_settings(cx: &mut TestAppContext) {
+    cx.update(gpui_base::init);
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::new(dir.path(), false).unwrap();
+    let chat = cx.new(|cx| ChatState::new(storage.clone(), cx));
+    let told = Rc::new(std::cell::Cell::new(0));
+    let hooks = PlatformHooks {
+        passphrase_changed: Some(Rc::new({
+            let told = told.clone();
+            move || told.set(told.get() + 1)
+        })),
+        ..Default::default()
+    };
+    let (account, _rx) = chat.update(cx, |chat, cx| {
+        chat.add_offline_account(Protocol::Xmpp, "me@example.net", Vec::new(), cx)
+    });
+    let mut panel = None;
+    let window = cx.add_window(|window, cx| {
+        let settings = cx.new(|cx| crate::settings::SettingsPanel::new(chat, hooks, window, cx));
+        panel = Some(settings.clone());
+        gpui_base::Root::new(settings, window, cx)
+    });
+    let panel = panel.unwrap();
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    panel.update_in(&mut cx, |panel, window, cx| {
+        panel.open(&account, window, cx)
+    });
+    draw(&mut cx);
+    let mut set = |on: bool, fields: [&str; 3]| {
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.try_passphrase(on, fields, window, cx)
+        })
+    };
+    assert!(set(true, ["", "short", "short"]).is_err());
+    assert!(set(true, ["", "long enough", "but different"]).is_err());
+    assert!(!storage.has_passphrase() && told.get() == 0);
+    assert!(set(true, ["", "long enough", "long enough"]).is_ok());
+    assert!(storage.has_passphrase() && told.get() == 1);
+    assert!(set(false, ["a wrong guess", "", ""]).is_err());
+    assert!(storage.has_passphrase() && told.get() == 1);
+    assert!(set(false, ["long enough", "", ""]).is_ok());
+    assert!(!storage.has_passphrase() && told.get() == 2);
+    draw(&mut cx);
+}

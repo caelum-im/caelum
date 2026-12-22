@@ -6,7 +6,7 @@
 // In the browser these are here only to turn on their JavaScript support
 // (randomness from `crypto.getRandomValues`) for the crates that use them.
 #[cfg(target_family = "wasm")]
-use {getrandom02 as _, getrandom03 as _, getrandom04 as _, uuid as _};
+use {getrandom as _, getrandom02 as _, getrandom04 as _, uuid as _};
 
 pub mod backend;
 pub mod command;
@@ -16,6 +16,7 @@ pub mod links;
 pub mod markup;
 pub mod media;
 pub mod model;
+mod passphrase;
 pub mod rt;
 pub mod storage;
 pub mod store;

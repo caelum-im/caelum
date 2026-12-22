@@ -8,7 +8,8 @@
 //! to `secrets.json` in the data directory with owner-only permissions. In
 //! the browser, files are those of [`crate::fs`], kept in the page's
 //! storage, and secrets go to `secrets.json` there, as other web clients keep
-//! their tokens.
+//! their tokens, or to `secrets.sealed` once the user sets a passphrase, which
+//! Anemo then asks for at each start (see [`Storage::unlock`]).
 
 use crate::fs;
 use std::collections::BTreeMap;
@@ -19,6 +20,7 @@ use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{AccountId, Protocol};
+use crate::passphrase::PassphraseSealer;
 
 const SERVICE: &str = "im.anemo.Anemo";
 const PLAIN_SECRETS: &str = "secrets.json";
@@ -50,7 +52,7 @@ pub struct Storage {
 struct Inner {
     root: PathBuf,
     use_keyring: bool,
-    sealer: Option<Arc<dyn SecretSealer>>,
+    sealer: std::sync::Mutex<Option<Arc<dyn SecretSealer>>>,
     lock: std::sync::Mutex<()>,
 }
 
@@ -65,7 +67,7 @@ impl Storage {
             inner: Arc::new(Inner {
                 root,
                 use_keyring,
-                sealer: None,
+                sealer: Default::default(),
                 lock: std::sync::Mutex::new(()),
             }),
         })
@@ -76,12 +78,13 @@ impl Storage {
     /// sealed file.
     pub fn sealed(root: impl Into<PathBuf>, sealer: Arc<dyn SecretSealer>) -> Result<Self> {
         let root = root.into();
+        fs::set_persistent_root(&root);
         fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
         let storage = Self {
             inner: Arc::new(Inner {
                 root,
                 use_keyring: false,
-                sealer: Some(sealer),
+                sealer: std::sync::Mutex::new(Some(sealer)),
                 lock: std::sync::Mutex::new(()),
             }),
         };
@@ -94,6 +97,58 @@ impl Storage {
             }
         }
         Ok(storage)
+    }
+
+    /// Whether the secrets under `root` need their passphrase to be read.
+    /// Only where nothing else seals them.
+    pub fn locked(root: &Path) -> bool {
+        fs::exists(root.join(SEALED_SECRETS))
+    }
+
+    /// Storage rooted at `root`, whose secrets `passphrase` opens; `None` if
+    /// it is not the one they were sealed with.
+    pub fn unlock(root: impl Into<PathBuf>, passphrase: &str) -> Result<Option<Self>> {
+        let root = root.into();
+        let sealed = fs::read(root.join(SEALED_SECRETS)).context("reading the secrets")?;
+        match PassphraseSealer::of(&sealed, passphrase)? {
+            Some(sealer) => Ok(Some(Self::sealed(root, Arc::new(sealer))?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Whether a passphrase seals the secrets, where nothing else does.
+    pub fn has_passphrase(&self) -> bool {
+        self.sealer().is_some()
+    }
+
+    /// Seals the secrets with the passphrase `new`, or leaves them unsealed
+    /// without one. `current` is the one they are sealed with, if any;
+    /// returns `false` if it is wrong.
+    pub fn set_passphrase(&self, current: Option<&str>, new: Option<&str>) -> Result<bool> {
+        let _guard = self.inner.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let path = self.inner.root.join(SEALED_SECRETS);
+        if self.has_passphrase() {
+            let sealed = fs::read(&path).context("reading the secrets")?;
+            if PassphraseSealer::of(&sealed, current.unwrap_or_default())?.is_none() {
+                return Ok(false);
+            }
+        }
+        let secrets = self.load_file_secrets();
+        let sealer = new
+            .map(PassphraseSealer::new)
+            .transpose()?
+            .map(|sealer| Arc::new(sealer) as Arc<dyn SecretSealer>);
+        self.store_with(sealer.as_deref(), &secrets)?;
+        if sealer.is_none() && fs::exists(&path) {
+            fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+        }
+        *self.inner.sealer.lock().unwrap_or_else(|e| e.into_inner()) = sealer;
+        Ok(true)
+    }
+
+    fn sealer(&self) -> Option<Arc<dyn SecretSealer>> {
+        let sealer = self.inner.sealer.lock().unwrap_or_else(|e| e.into_inner());
+        sealer.clone()
     }
 
     /// The per-user data directory on desktop (`$XDG_DATA_HOME/anemo`,
@@ -205,7 +260,7 @@ impl Storage {
         let plain = fs::read(self.inner.root.join(PLAIN_SECRETS))
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok());
-        let Some(sealer) = &self.inner.sealer else {
+        let Some(sealer) = self.sealer() else {
             return plain.unwrap_or_default();
         };
         let mut secrets = plain.unwrap_or_default();
@@ -227,7 +282,15 @@ impl Storage {
     }
 
     fn store_file_secrets(&self, secrets: &BTreeMap<String, String>) -> Result<()> {
-        let Some(sealer) = &self.inner.sealer else {
+        self.store_with(self.sealer().as_deref(), secrets)
+    }
+
+    fn store_with(
+        &self,
+        sealer: Option<&dyn SecretSealer>,
+        secrets: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        let Some(sealer) = sealer else {
             return self.write_json(PLAIN_SECRETS, secrets, true);
         };
         let sealed = sealer.seal(&serde_json::to_vec(secrets)?)?;
@@ -511,6 +574,46 @@ mod tests {
             storage.secret(&id, secret_keys::XMPP_PASSWORD).as_deref(),
             Some("pw")
         );
+    }
+
+    #[test]
+    fn a_passphrase_seals_the_secrets_until_it_is_turned_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = AccountId("one".into());
+        let token = |storage: &Storage| storage.secret(&id, secret_keys::MATRIX_SESSION);
+        let storage = Storage::new(dir.path(), false).unwrap();
+        storage
+            .set_secret(&id, secret_keys::MATRIX_SESSION, "token")
+            .unwrap();
+        assert!(!Storage::locked(dir.path()) && !storage.has_passphrase());
+
+        assert!(storage.set_passphrase(None, Some("first one")).unwrap());
+        assert!(Storage::locked(dir.path()) && storage.has_passphrase());
+        assert!(!dir.path().join(PLAIN_SECRETS).exists());
+        assert_eq!(token(&storage).as_deref(), Some("token"));
+        storage
+            .set_secret(&id, secret_keys::MATRIX_SESSION, "newer")
+            .unwrap();
+
+        assert!(Storage::unlock(dir.path(), "guess").unwrap().is_none());
+        let storage = Storage::unlock(dir.path(), "first one").unwrap().unwrap();
+        assert_eq!(token(&storage).as_deref(), Some("newer"));
+
+        // Changing it, or turning it off, needs the one there is.
+        for wrong in [None, Some("guess")] {
+            assert!(!storage.set_passphrase(wrong, Some("other")).unwrap());
+            assert!(!storage.set_passphrase(wrong, None).unwrap());
+        }
+        assert!(
+            storage
+                .set_passphrase(Some("first one"), Some("second"))
+                .unwrap()
+        );
+        assert!(Storage::unlock(dir.path(), "first one").unwrap().is_none());
+        let storage = Storage::unlock(dir.path(), "second").unwrap().unwrap();
+        assert!(storage.set_passphrase(Some("second"), None).unwrap());
+        assert!(!Storage::locked(dir.path()) && !storage.has_passphrase());
+        assert_eq!(token(&storage).as_deref(), Some("newer"));
     }
 
     #[test]

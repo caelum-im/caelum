@@ -242,8 +242,9 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
   Secret Service on Linux, Keychain on macOS and Credential Manager on
   Windows. On Android they are
   encrypted with a key held in the Android Keystore. In the browser they
-  are kept in the site's storage, as other web clients keep theirs (see
-  Known limitations).
+  are kept in the site's storage, as other web clients keep theirs. Set a
+  passphrase in **Account settings** to encrypt them there: Anemo then
+  asks for it each time it opens (see Known limitations).
 - Animated GIF, WebP, PNG (APNG) and AVIF pictures play inline while the
   window is active. The system’s reduced-motion setting keeps them still.
 - Tapping a picture shows it whole over the window, downloading the original
@@ -709,10 +710,12 @@ that expects a refusal there.
 - **Android debug builds:** wgpu's debug object labels are switched off
   (see `Cargo.toml`), because they crash the emulator's Vulkan driver.
 - **Web:** notifications come only while the tab is open; there is no
-  push. Passwords, tokens and store keys are kept unencrypted in the
-  site's IndexedDB, where scripts running on the same origin and anyone
-  with the browser profile can read them; serve Anemo from an origin of
-  its own. XMPP works only with servers that offer WebSocket or BOSH. Search
+  push. Unless you set a passphrase, passwords, tokens and store keys are
+  kept unencrypted in the site's IndexedDB, where anyone with the browser
+  profile can read them. The passphrase does not cover the addresses of
+  your accounts and unsent drafts, nor does it keep out scripts running on
+  the same origin while Anemo is open; serve Anemo from an origin of its
+  own. XMPP works only with servers that offer WebSocket or BOSH. Search
   in Matrix rooms covers only the messages loaded in the room, as there is
   no search index. Files to send are read into memory, and saved files go
   to the browser's downloads.

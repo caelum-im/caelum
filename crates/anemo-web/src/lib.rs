@@ -1,7 +1,8 @@
 //! Anemo in the browser.
 //!
-//! `index.html` loads the WebAssembly module and calls [`run`], which loads
-//! the fonts and the files kept in IndexedDB, then runs GPUI's web platform
+//! `index.html` loads the WebAssembly module and calls [`load`], which
+//! reads the files kept in IndexedDB, asks for the passphrase if the user
+//! set one, and calls [`run`], which loads the fonts and runs GPUI's web platform
 //! on a canvas filling the page. The backends run in the page
 //! too: Matrix keeps its stores in IndexedDB, and XMPP connects over
 //! WebSocket or BOSH. What the UI needs from the platform (picking, saving
@@ -37,16 +38,36 @@ const FONTS: [&str; 9] = [
     "NotoSansMono-Bold.ttf",
 ];
 
-/// Loads the fonts and the kept files, and starts Anemo. `index.html`
-/// calls this once the module is loaded, and shows the error if it fails.
+/// Tells the other tabs that the passphrase changed: they load again, as
+/// theirs no longer fits the kept files.
+const LOCK_CHANNEL: &str = "anemo-lock";
+
+/// Loads the kept files, once, before [`run`]. Returns whether they are
+/// locked, so that `index.html` asks for the passphrase.
 #[wasm_bindgen]
-pub async fn run() -> Result<(), JsValue> {
+pub async fn load() -> Result<bool, JsValue> {
     logging::init();
     keep_storage();
-    let fonts = load_fonts().await?;
     anemo_core::fs::load().await?;
-    let root = Storage::default_root().ok_or("no data directory")?;
-    let storage = Storage::new(&root, false).map_err(|e| format!("cannot open storage: {e:#}"))?;
+    Ok(Storage::locked(&root()?))
+}
+
+fn root() -> Result<std::path::PathBuf, JsValue> {
+    Storage::default_root().ok_or_else(|| "no data directory".into())
+}
+
+/// Starts Anemo, with the passphrase if [`load`] found it locked. Returns
+/// `false` if that is wrong. `index.html` shows the error if it fails.
+#[wasm_bindgen]
+pub async fn run(passphrase: Option<String>) -> Result<bool, JsValue> {
+    let storage = match passphrase {
+        Some(passphrase) => Storage::unlock(root()?, &passphrase),
+        None => Storage::new(root()?, false).map(Some),
+    };
+    let Some(storage) = storage.map_err(|e| format!("cannot open storage: {e:#}"))? else {
+        return Ok(false);
+    };
+    let fonts = load_fonts().await?;
     gpui_platform::single_threaded_web()
         .with_assets(anemo_ui::Assets)
         .run(move |cx| {
@@ -61,7 +82,7 @@ pub async fn run() -> Result<(), JsValue> {
             // The page is the window: the browser owns its size.
             anemo_ui::open_main_window(storage, hooks, true, cx).detach_and_log_err(cx);
         });
-    Ok(())
+    Ok(true)
 }
 
 /// Asks the browser not to clear this site's storage, where the accounts,
@@ -118,6 +139,14 @@ fn hooks(root: &std::path::Path) -> anemo_ui::PlatformHooks {
         save_download: Some(files::downloader()),
         open_file: Some(files::opener()),
         video: Some(Rc::new(video::WebVideo)),
+        passphrase_changed: Some(Rc::new(|| {
+            let told = web_sys::BroadcastChannel::new(LOCK_CHANNEL)
+                .and_then(|channel| channel.post_message(&JsValue::TRUE).map(|()| channel));
+            match told {
+                Ok(channel) => channel.close(),
+                Err(e) => log::warn!("other tabs keep the old passphrase: {e:?}"),
+            }
+        })),
         ..Default::default()
     }
 }

@@ -14,16 +14,99 @@
   }
   html, body { margin: 0; height: 100%; overflow: hidden; background: #ffffff; color: #1b1b1d; }
   @media (prefers-color-scheme: dark) { html, body { background: #222225; color: #ececee; } }
-  #status {
+  #status, #lock {
     position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
     font: 16px Inter, system-ui, sans-serif; text-align: center; padding: 1em;
   }
+  #lock { flex-direction: column; gap: 12px; }
+  [hidden] { display: none !important; }
+  #lock h1 { font-size: 20px; margin: 0; }
+  #lock p { margin: 0; max-width: 22rem; }
+  #lock input, #lock button {
+    box-sizing: border-box; width: 100%; max-width: 20rem; min-height: 44px; padding: 0 12px;
+    font: inherit; color: inherit; border-radius: 10px; border: 1px solid #8a8a93; background: none;
+  }
+  #lock button { cursor: pointer; }
+  #lock button[type=submit] { background: #0f766e; border-color: #0f766e; color: #ffffff; }
+  #lock button[type=button] { border-color: transparent; font-size: 14px; }
+  #lock :focus-visible { outline: 2px solid #14b8a6; outline-offset: 2px; }
+  #problem { min-height: 1.4em; }
 </style>
 </head>
 <body>
 <div id="status">Loading Anemo…</div>
+<form id="lock" hidden>
+  <h1>Anemo is locked</h1>
+  <label for="passphrase">Enter the passphrase you set for Anemo in this browser.</label>
+  <input type="text" name="username" value="Anemo" autocomplete="username" hidden>
+  <input type="password" id="passphrase" autocomplete="current-password" required>
+  <button type="submit">Unlock</button>
+  <p id="problem" role="alert"></p>
+  <button type="button" id="forgot">Forgot the passphrase?</button>
+</form>
 <script type="module">
   const status = document.getElementById('status');
+  const lock = document.getElementById('lock');
+  const problem = document.getElementById('problem');
+  const RESET = 'anemo-reset';
+
+  // Resolves once the user typed the right passphrase, and Anemo runs.
+  function unlock(run) {
+    const field = document.getElementById('passphrase');
+    const submit = lock.querySelector('[type=submit]');
+    status.hidden = true;
+    lock.hidden = false;
+    field.focus();
+    document.getElementById('forgot').onclick = () => {
+      if (confirm('Remove all your accounts from this browser, with their messages and ' +
+          'encryption keys? Without another device or a recovery key, encrypted messages ' +
+          'cannot be read again. Your accounts themselves stay, and you can sign in again.')) {
+        sessionStorage.setItem(RESET, 'yes');
+        location.reload();
+      }
+    };
+    return new Promise((resolve, reject) => {
+      lock.onsubmit = (event) => {
+        event.preventDefault();
+        submit.disabled = true;
+        problem.textContent = 'Unlocking…';
+        // Making the key holds the page up, so let it draw that first.
+        setTimeout(async () => {
+          try {
+            if (await run(field.value)) {
+              field.value = '';
+              lock.remove();
+              resolve();
+              return;
+            }
+            problem.textContent = 'That is not the passphrase.';
+            submit.disabled = false;
+            field.select();
+          } catch (error) {
+            lock.remove();
+            status.hidden = false;
+            reject(error);
+          }
+        }, 50);
+      };
+    });
+  }
+
+  // Deletes what Anemo keeps here, before anything of it is open.
+  async function reset() {
+    const databases = (await indexedDB.databases()).map((d) => d.name)
+      .filter((name) => name.startsWith('anemo-') || name.startsWith('/anemo/'));
+    await Promise.all(databases.map((name) => new Promise((resolve, reject) => {
+      const request = indexedDB.deleteDatabase(name);
+      request.onsuccess = resolve;
+      request.onerror = () => reject(request.error);
+      request.onblocked = () => {
+        status.textContent = 'Close the other tabs Anemo is open in.';
+      };
+    })));
+    sessionStorage.removeItem(RESET);
+  }
+
   const params = new URLSearchParams(location.search);
   if ((params.has('state') && (params.has('code') || params.has('error'))) ||
       params.has('loginToken')) {
@@ -36,9 +119,13 @@
     window.close();
   } else {
     try {
-      const { default: init, run } = await import('./anemo_web.js');
+      if (sessionStorage.getItem(RESET)) await reset();
+      const { default: init, load, run } = await import('./anemo_web.js');
       await init();
-      await run();
+      // Another tab set, changed or removed the passphrase.
+      new BroadcastChannel('anemo-lock').onmessage = () => location.reload();
+      if (await load()) await unlock(run);
+      else await run();
       status.remove();
     } catch (error) {
       console.error(error);
