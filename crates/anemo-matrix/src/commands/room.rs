@@ -68,9 +68,8 @@ impl Session {
             command @ (RoomCommand::SetNickname { .. }
             | RoomCommand::DestroyRoom(_)
             | RoomCommand::AskToWrite(_)
-            | RoomCommand::AnswerAskToWrite { .. }) => {
-                anemo_core::unsupported(Protocol::Matrix, &command)
-            }
+            | RoomCommand::AnswerAskToWrite { .. }
+            | RoomCommand::SetVoice { .. }) => anemo_core::unsupported(Protocol::Matrix, &command),
             RoomCommand::SetRoomAvatar { conversation, path } => {
                 self.set_room_avatar(&conversation, path).await?
             }

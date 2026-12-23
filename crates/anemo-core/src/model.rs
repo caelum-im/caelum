@@ -625,6 +625,9 @@ pub struct Member {
     /// for moderators by default.
     pub power: i64,
     pub membership: Membership,
+    /// They may only read, in a room where writing takes leave (XMPP
+    /// visitors).
+    pub only_reads: bool,
 }
 
 impl Member {
@@ -1539,6 +1542,9 @@ pub struct RoomSettings {
     pub kick_power: i64,
     pub ban_power: i64,
     pub change_power: i64,
+    /// The user may let members of no rank write, or only read (XMPP
+    /// moderated rooms).
+    pub can_give_voice: bool,
     /// The power level needed to delete other people's messages; `None`
     /// where nobody can.
     pub redact_power: Option<i64>,

@@ -1,6 +1,6 @@
 //! Notification settings kept in a room's bookmark (XEP-0492), where the
 //! user's other clients find them. The bookmarks have no place for those of
-//! one-to-one chats, which stay on this device.
+//! one-to-one chats: see `contact_notify`.
 
 use anemo_core::NotifyLevel;
 use tokio_xmpp::minidom::{Element, Node};

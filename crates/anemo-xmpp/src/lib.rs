@@ -15,11 +15,13 @@ mod catch_up;
 mod commands;
 mod connection;
 mod connector;
+mod contact_notify;
 mod directory;
 mod framing;
 mod hibernate;
 mod hostmeta;
 mod index;
+mod legacy_bookmarks;
 mod manage;
 mod mds;
 mod media;
@@ -32,6 +34,7 @@ mod notify_sync;
 mod omemo;
 mod parse;
 mod people;
+mod pep;
 mod pm;
 mod presence;
 mod preview;
@@ -353,6 +356,7 @@ struct Session {
     avatars: avatar::AvatarSession,
     notifications: NotificationQueue,
     mds: mds::MdsSession,
+    contact_notify: contact_notify::ContactNotifySession,
     catch_up: CatchUp,
     moderation: moderation::ModerationSession,
     /// Searches of the archive.
@@ -468,6 +472,7 @@ impl Session {
             avatars: avatar::AvatarSession::default(),
             notifications,
             mds: mds::MdsSession::default(),
+            contact_notify: Default::default(),
             catch_up,
             moderation: moderation::ModerationSession::default(),
             directory: directory::DirectorySession::default(),
@@ -480,6 +485,7 @@ impl Session {
 
     async fn run(mut self) {
         self.load_notify_levels();
+        self.load_unsaved_levels();
         self.load_own_presence();
         self.load_answers();
         self.load_rooms();
@@ -660,6 +666,7 @@ impl Session {
             room.info_ready = false;
             room.occupants.clear();
             room.powers.clear();
+            room.visitors.clear();
             room.ids.clear();
         }
         self.muc.bookmarks = None;
@@ -751,6 +758,7 @@ impl Session {
         self.blocking_stream_started().await?;
         self.rooms_stream_started().await?;
         self.mds_stream_started().await?;
+        self.contact_notify_stream_started().await?;
         self.omemo_stream_started().await
     }
 
@@ -783,6 +791,7 @@ impl Session {
             self.request_room_info(&jid).await?;
         }
         self.mds_stream_started().await?;
+        self.contact_notify_stream_started().await?;
         self.omemo_stream_started().await
     }
 
@@ -815,6 +824,7 @@ impl Session {
         if self.on_avatar_event(&message)
             || self.on_nickname_event(&message)
             || self.on_mds_event(&message)
+            || self.on_contact_notify_event(&message)
             || self.on_bookmarks_event(&message).await?
             || self.on_pep_event(&message).await?
         {
@@ -1553,6 +1563,8 @@ impl Session {
                     self.on_avatar_iq(kind, Ok(payload));
                 } else if let Some(kind) = self.mds.iqs.remove(&id) {
                     self.on_mds_iq(kind, Ok(payload));
+                } else if let Some(kind) = self.contact_notify.iqs.remove(&id) {
+                    self.on_contact_notify_iq(kind, Ok(payload)).await?;
                     self.catch_up().await?;
                 } else if self.catch_up.is_query(&id) {
                     self.on_missed(Ok(payload)).await?;
@@ -1615,6 +1627,8 @@ impl Session {
                     self.on_avatar_iq(kind, Err(error));
                 } else if let Some(kind) = self.mds.iqs.remove(&id) {
                     self.on_mds_iq(kind, Err(error));
+                } else if let Some(kind) = self.contact_notify.iqs.remove(&id) {
+                    self.on_contact_notify_iq(kind, Err(error)).await?;
                     self.catch_up().await?;
                 } else if self.catch_up.is_query(&id) {
                     self.on_missed(Err(error)).await?;
@@ -3094,6 +3108,7 @@ fn disco_info(node: Option<String>) -> DiscoInfoResult {
             muc::BOOKMARKS_NOTIFY,
             avatar::METADATA_NOTIFY,
             mds::NOTIFY,
+            contact_notify::NOTIFY,
             nick::NOTIFY,
         ]
         .into_iter()

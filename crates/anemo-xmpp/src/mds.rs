@@ -52,53 +52,7 @@ fn displayed(by: &BareJid, id: &str) -> Element {
 /// A publish of the marker for `conversation`, private to the account and
 /// kept for every conversation (XEP-0490 §4).
 fn publish_request(conversation: &BareJid, item: Element) -> Element {
-    let field = |var: &str, value: &str| {
-        Element::builder("field", ns::DATA_FORMS)
-            .attr(xml_ncname!("var").into(), var)
-            .append(
-                Element::builder("value", ns::DATA_FORMS)
-                    .append(value)
-                    .build(),
-            )
-            .build()
-    };
-    Element::builder("pubsub", ns::PUBSUB)
-        .append(
-            Element::builder("publish", ns::PUBSUB)
-                .attr(xml_ncname!("node").into(), NODE)
-                .append(
-                    Element::builder("item", ns::PUBSUB)
-                        .attr(xml_ncname!("id").into(), conversation.as_str())
-                        .append(item)
-                        .build(),
-                )
-                .build(),
-        )
-        .append(
-            Element::builder("publish-options", ns::PUBSUB)
-                .append(
-                    Element::builder("x", ns::DATA_FORMS)
-                        .attr(xml_ncname!("type").into(), "submit")
-                        .append(
-                            Element::builder("field", ns::DATA_FORMS)
-                                .attr(xml_ncname!("var").into(), "FORM_TYPE")
-                                .attr(xml_ncname!("type").into(), "hidden")
-                                .append(
-                                    Element::builder("value", ns::DATA_FORMS)
-                                        .append("http://jabber.org/protocol/pubsub#publish-options")
-                                        .build(),
-                                )
-                                .build(),
-                        )
-                        .append(field("pubsub#persist_items", "true"))
-                        .append(field("pubsub#max_items", "max"))
-                        .append(field("pubsub#send_last_published_item", "never"))
-                        .append(field("pubsub#access_model", "whitelist"))
-                        .build(),
-                )
-                .build(),
-        )
-        .build()
+    crate::pep::publish_private(NODE, conversation.as_str(), item)
 }
 
 /// The conversations the items of the node name, each with the archive
@@ -141,13 +95,7 @@ impl Session {
     pub(crate) async fn mds_stream_started(&mut self) -> Result<()> {
         let id = self.next_id("mds");
         self.mds.iqs.insert(id.clone(), MdsIq::Fetch);
-        let payload = Element::builder("pubsub", ns::PUBSUB)
-            .append(
-                Element::builder("items", ns::PUBSUB)
-                    .attr(xml_ncname!("node").into(), NODE)
-                    .build(),
-            )
-            .build();
+        let payload = crate::pep::items_request(NODE);
         self.send(crate::iq_get(id, None, payload).into()).await
     }
 

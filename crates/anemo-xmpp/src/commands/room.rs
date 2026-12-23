@@ -103,6 +103,11 @@ impl Session {
                 user,
                 allow,
             } => self.answer_ask_to_write(conversation, user, allow).await?,
+            RoomCommand::SetVoice {
+                conversation,
+                user,
+                voice,
+            } => self.set_voice(conversation, user, voice).await?,
             RoomCommand::Kick {
                 conversation,
                 user,

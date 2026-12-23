@@ -129,6 +129,7 @@ fn member(m: &matrix_sdk::room::RoomMember) -> Member {
             MembershipState::Knock => Membership::Knocking,
             _ => Membership::Joined,
         },
+        only_reads: false,
     }
 }
 

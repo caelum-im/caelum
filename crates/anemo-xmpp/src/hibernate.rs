@@ -37,6 +37,9 @@ struct SavedOccupancy {
     /// Their ranks as power levels.
     #[serde(default)]
     powers: Vec<(String, i64)>,
+    /// Those who may only read.
+    #[serde(default)]
+    visitors: Vec<String>,
     /// Occupants' ids, by nickname.
     #[serde(default)]
     ids: Vec<(String, String)>,
@@ -49,6 +52,8 @@ struct SavedOccupancy {
     private: bool,
     #[serde(default)]
     members_only: bool,
+    #[serde(default)]
+    moderated: bool,
     #[serde(default)]
     occupant_ids: bool,
     #[serde(default)]
@@ -187,6 +192,7 @@ impl Session {
                     .map(|(nick, real)| (nick.clone(), real.as_ref().map(|j| j.to_string())))
                     .collect(),
                 powers: room.powers.iter().map(|(n, p)| (n.clone(), *p)).collect(),
+                visitors: room.visitors.iter().cloned().collect(),
                 ids: room
                     .ids
                     .iter()
@@ -197,6 +203,7 @@ impl Session {
                 subject: room.subject.clone(),
                 private: room.private,
                 members_only: room.members_only,
+                moderated: room.moderated,
                 occupant_ids: room.occupant_ids,
                 own_occupant_id: room.own_occupant_id.clone(),
                 moderate: room.moderate.map(str::to_owned),
@@ -261,12 +268,14 @@ impl Session {
                 .map(|(nick, real)| (nick, real.and_then(|j| BareJid::new(&j).ok())))
                 .collect();
             room.powers = occupancy.powers.into_iter().collect();
+            room.visitors = occupancy.visitors.into_iter().collect();
             room.ids = occupancy.ids.into_iter().collect();
             room.affiliation = affiliation_from(&occupancy.affiliation);
             room.moderator = occupancy.moderator;
             room.subject = occupancy.subject;
             room.private = occupancy.private;
             room.members_only = occupancy.members_only;
+            room.moderated = occupancy.moderated;
             room.occupant_ids = occupancy.occupant_ids;
             room.own_occupant_id = occupancy.own_occupant_id;
             room.moderate = [crate::parse::NS_MODERATE, crate::parse::NS_MODERATE_0]

@@ -1,7 +1,8 @@
 //! What notifies the user: new messages from others, room invitations and
 //! contact requests, filtered by each conversation's notification level,
 //! which this device keeps per account. Those of rooms are in their
-//! bookmarks too (see `notify_sync`).
+//! bookmarks too (see `notify_sync`), and contacts' in a private node (see
+//! `contact_notify`).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -187,14 +188,16 @@ impl Session {
             if bookmarked {
                 self.publish_bookmark(&jid, true).await?;
             }
+        } else if !self.is_invitation(&jid) {
+            self.contact_notify_changed(&jid).await?;
         }
         Ok(())
     }
 
-    /// Takes over the level another client set in a room's bookmark.
-    pub(crate) fn notify_synced(&mut self, room: &BareJid, level: NotifyLevel) {
-        if self.notify_level(room) != level {
-            self.keep_notify_level(room, level);
+    /// Takes over the level another client set for a conversation.
+    pub(crate) fn notify_synced(&mut self, jid: &BareJid, level: NotifyLevel) {
+        if self.notify_level(jid) != level {
+            self.keep_notify_level(jid, level);
         }
     }
 

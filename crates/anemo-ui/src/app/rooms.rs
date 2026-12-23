@@ -1118,6 +1118,35 @@ impl AnemoApp {
                     );
                 }
             }
+            // Moderators and above always write.
+            if !own
+                && settings.can_give_voice
+                && member.power == 0
+                && member.membership == Membership::Joined
+            {
+                let voice = member.only_reads;
+                let user = member.id.clone();
+                let (label, glyph) = match voice {
+                    true => ("Let them write", Icon::Check),
+                    false => ("Only let them read", Icon::EyeOff),
+                };
+                actions = actions.child(
+                    action_chip(
+                        format!("member-voice-{user}"),
+                        label,
+                        Some(icon(glyph, 14., palette.foreground)),
+                        palette,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let user = user.clone();
+                        this.command(cx, |conversation| anemo_core::RoomCommand::SetVoice {
+                            conversation,
+                            user,
+                            voice,
+                        })
+                    })),
+                );
+            }
             if !own && settings.can_kick(member.power) {
                 let (user, name) = (member.id.clone(), name.clone());
                 actions = actions.child(

@@ -305,6 +305,7 @@ fn member_detail(member: &Member) -> Option<String> {
         Membership::Invited => Some("Invited"),
         Membership::Knocking => Some("Asks to join"),
         Membership::AsksToWrite => Some("Asks to write"),
+        Membership::Joined if member.only_reads => Some("Only reads"),
         _ => None,
     };
     let parts: Vec<&str> = address.into_iter().chain(state).collect();
@@ -372,5 +373,10 @@ mod tests {
             member_detail(&invited).as_deref(),
             Some("@bo:example.org · Invited")
         );
+        let reads = Member {
+            only_reads: true,
+            ..occupant
+        };
+        assert_eq!(member_detail(&reads).as_deref(), Some("Only reads"));
     }
 }

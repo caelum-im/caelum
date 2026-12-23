@@ -140,6 +140,7 @@ impl Session {
             kick_power: MODERATOR,
             ban_power: ADMIN,
             change_power: ADMIN,
+            can_give_voice: room.moderated && room.moderator,
             redact_power: room.moderate.map(|_| MODERATOR),
             ..Default::default()
         })
@@ -260,6 +261,24 @@ impl Session {
             _ => admin_query(("nick", &nick), "role", "participant", None),
         };
         self.send_admin(room, query, "change their role").await
+    }
+
+    /// Lets an occupant write in a moderated room, or only read (XEP-0045
+    /// §8.3, §8.5), for as long as they stay.
+    pub(crate) async fn set_voice(
+        &mut self,
+        conversation: ConversationId,
+        user: String,
+        voice: bool,
+    ) -> Result<()> {
+        let (room, nick) = self.occupant(&conversation, &user)?;
+        // A request they made meanwhile is answered with this.
+        if let Some(r) = self.rooms.get_mut(&room) {
+            r.asking_to_write.remove(&nick);
+        }
+        let role = if voice { "participant" } else { "visitor" };
+        let query = admin_query(("nick", &nick), "role", role, None);
+        self.send_admin(room, query, "change who may write").await
     }
 
     /// Asks a room for the people banned from it, which only its admins may

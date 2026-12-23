@@ -415,6 +415,13 @@ pub enum RoomCommand {
         user: String,
         allow: bool,
     },
+    /// Let someone write in a moderated room, or only read, without their
+    /// asking (XMPP). Only where `RoomSettings::can_give_voice`.
+    SetVoice {
+        conversation: ConversationId,
+        user: String,
+        voice: bool,
+    },
     /// Remove someone from a room and keep them out.
     Ban {
         conversation: ConversationId,

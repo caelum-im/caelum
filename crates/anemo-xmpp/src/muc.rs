@@ -53,6 +53,8 @@ pub struct Room {
     pub occupants: HashMap<String, Option<BareJid>>,
     /// Occupants' ranks as power levels, by nickname (see `moderation`).
     pub powers: HashMap<String, i64>,
+    /// Occupants who may only read, by nickname.
+    pub visitors: HashSet<String>,
     /// Occupants' ids (XEP-0421), by nickname.
     pub ids: HashMap<String, String>,
     /// The people banned from the room, when the user is an admin.
@@ -83,6 +85,8 @@ pub struct Room {
     pub asking_to_write: HashMap<String, DataForm>,
     /// The user asked the room to close.
     pub closing: bool,
+    /// Only those with voice may write.
+    pub moderated: bool,
     /// Only members may join.
     pub members_only: bool,
     /// The room gives each occupant a stable id (XEP-0421).
@@ -138,6 +142,7 @@ impl Room {
             private: false,
             occupants: HashMap::new(),
             powers: HashMap::new(),
+            visitors: HashSet::new(),
             ids: HashMap::new(),
             banned: Vec::new(),
             members: HashSet::new(),
@@ -152,6 +157,7 @@ impl Room {
             asked_to_write: false,
             asking_to_write: HashMap::new(),
             closing: false,
+            moderated: false,
             members_only: false,
             occupant_ids: false,
             own_occupant_id: None,
@@ -225,6 +231,8 @@ pub enum MucIq {
     Members(BareJid),
     /// The user's bookmarks.
     Bookmarks,
+    /// A list of bookmarks older clients kept (see `legacy_bookmarks`).
+    LegacyBookmarks,
     /// Publishing (with the item) or retracting one bookmark.
     Bookmark {
         room: BareJid,
@@ -266,6 +274,15 @@ pub struct MucSession {
     /// bookmark, which may still arrive from before, does not join them
     /// again, but the user may.
     removed: HashSet<BareJid>,
+    /// How many lists of older bookmarks are yet to come.
+    pub legacy_waiting: u8,
+}
+
+impl MucSession {
+    /// Whether the user was removed from a room during this run.
+    pub fn was_removed(&self, room: &BareJid) -> bool {
+        self.removed.contains(room)
+    }
 }
 
 /// One bookmark, as kept on the server.
@@ -639,6 +656,7 @@ impl Session {
                         },
                         false => Member {
                             power: room.powers.get(nick).copied().unwrap_or(0),
+                            only_reads: room.visitors.contains(nick),
                             membership: match room.asking_to_write.contains_key(nick) {
                                 true => Membership::AsksToWrite,
                                 false => Membership::Joined,
@@ -1097,6 +1115,9 @@ impl Session {
                         .is_some_and(|item| item.role != Role::Visitor);
                     if writes {
                         room.asking_to_write.remove(&nick);
+                        room.visitors.remove(&nick);
+                    } else {
+                        room.visitors.insert(nick.clone());
                     }
                     if let Some(id) = occupant_id(&presence.payloads) {
                         room.ids.insert(nick.clone(), id.to_owned());
@@ -1120,6 +1141,7 @@ impl Session {
                 if let Some(old) = &nick {
                     room.occupants.remove(old);
                     room.powers.remove(old);
+                    room.visitors.remove(old);
                     room.ids.remove(old);
                 }
                 room.nick = new;
@@ -1183,6 +1205,7 @@ impl Session {
                     room.asking_to_write.remove(nick);
                     room.occupants.remove(nick);
                     room.powers.remove(nick);
+                    room.visitors.remove(nick);
                     room.ids.remove(nick);
                 }
                 // Their membership ended: kicked, banned or let go.
@@ -1292,6 +1315,7 @@ impl Session {
                 };
                 let has = |feature: &str| info.features.iter().any(|f| f == feature);
                 room.members_only = has("muc_membersonly");
+                room.moderated = has("muc_moderated");
                 room.occupant_ids = has(crate::parse::NS_OCCUPANT_ID);
                 room.moderate = [crate::parse::NS_MODERATE, crate::parse::NS_MODERATE_0]
                     .into_iter()
@@ -1370,7 +1394,12 @@ impl Session {
                     self.member_joined(&jid, &member).await?;
                 }
             }
-            MucIq::Bookmarks => self.on_bookmarks(result).await?,
+            MucIq::Bookmarks => {
+                self.on_bookmarks(result).await?;
+                self.fetch_legacy_bookmarks().await?
+            }
+            // No such list, more often than not.
+            MucIq::LegacyBookmarks => self.on_legacy_bookmarks(result.ok().flatten()).await?,
             MucIq::ConfigForm { room, changes } => {
                 self.on_config_form(room, changes, result).await?
             }

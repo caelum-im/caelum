@@ -179,12 +179,14 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     moderators or members. Owners change any setting the server offers
     for the room under **More settings**, and can close the room for
     everyone. Where only some may write, ask the moderators to let you, or
-    answer such requests in the member list. Change your nickname in a
+    answer such requests in the member list, where moderators also let
+    someone write or only read. Change your nickname in a
     room's details, and message an occupant privately from the members
     list. **Browse public rooms** on your server's group chat service or
     another server's, and search them by name or description. Rooms are
     kept as bookmarks on the server (XEP-0402), so your other clients
-    join and leave them too.
+    join and leave them too. Rooms that older clients bookmarked
+    (XEP-0048) are joined the first time you sign in.
   - Mention people in a group chat by typing @ and picking them, or
     `@room` for everyone (XEP-0513, and XEP-0372 for older clients).
   - Reactions (XEP-0444), replies (XEP-0461), corrections (XEP-0308) and
@@ -239,8 +241,8 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
   which your other clients share, and the account's settings change its
   defaults and the keywords that notify you, or turn all of them off; on
   XMPP those of group chats are shared
-  through their bookmarks (XEP-0492) and those of one-to-one chats kept on
-  this device, and the default is every message in one-to-one chats and
+  through their bookmarks (XEP-0492) and those of one-to-one chats with
+  your other Anemo devices, and the default is every message in one-to-one chats and
   private group chats, and messages mentioning you in public rooms.
 - On Android, Anemo stays connected in the background while an account is
   signed in, through a foreground service with a silent "Connected"
@@ -728,8 +730,8 @@ that expects a refusal there.
   start it for one room at a time, and it takes as long as loading the
   room's history does.
 - **XMPP:** public rooms cannot be encrypted, as OMEMO needs to know every
-  member. The notification settings of one-to-one chats are not shared
-  with your other clients. Searching public rooms reads the
+  member. The notification settings of one-to-one chats are shared only
+  with your other Anemo devices, as XMPP names no place for them. Searching public rooms reads the
   service's list a page at a time, as XMPP has no search for them, so
   on a service with thousands of rooms a search may stop short.
   Your stickers are all in one

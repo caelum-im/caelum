@@ -3472,6 +3472,27 @@ async fn asking_to_write_and_closing_a_room() {
         .message("Bob's message", &room, |m| m.body == "Thank you")
         .await;
 
+    // Taken away and given back without his asking.
+    for voice in [false, true] {
+        alice.send(RoomCommand::SetVoice {
+            conversation: conversation(&room),
+            user: members[0].id.clone(),
+            voice,
+        });
+        let expected = if voice {
+            Voice::Granted
+        } else {
+            Voice::Missing
+        };
+        bob.details("the change", &room, |d| d.voice == expected)
+            .await;
+        alice
+            .members("Bob's rights", &room, |m| {
+                m.len() == 2 && m.iter().any(|m| m.only_reads) != voice
+            })
+            .await;
+    }
+
     alice.send(RoomCommand::DestroyRoom(conversation(&room)));
     alice.expect("the room gone", removed(&room)).await;
     let notice = bob.error("the room closed").await;
@@ -4078,4 +4099,50 @@ async fn room_settings_and_notifications_follow_the_user() {
     for device in [laptop, phone, tablet] {
         device.shutdown().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a test XMPP server; see the module docs"]
+async fn a_contacts_notification_level_follows_the_user() {
+    let server = server();
+    let alice_jid = server.register("alice").await;
+    let bob_jid = server.register("bob").await;
+    server.befriend(&alice_jid, &bob_jid).await;
+    let here = Anemo::sign_in(&server, &alice_jid);
+    here.online().await;
+    let there = Anemo::sign_in(&server, &alice_jid);
+    there.online().await;
+    let is = |level: NotifyLevel| {
+        let bob = bob_jid.clone();
+        move |e: &BackendEvent| match e {
+            BackendEvent::Room(RoomEvent::ConversationUpserted(c))
+                if c.id.0 == bob && c.notify == level =>
+            {
+                Some(())
+            }
+            _ => None,
+        }
+    };
+    let set = |level| ConversationCommand::SetNotify {
+        conversation: conversation(&bob_jid),
+        level,
+    };
+    here.send(set(NotifyLevel::Off));
+    there.expect("Bob muted", is(NotifyLevel::Off)).await;
+    there.send(set(NotifyLevel::Default));
+    here.expect("Bob muted here", is(NotifyLevel::Off)).await;
+    here.expect("Bob back to normal", is(NotifyLevel::Default))
+        .await;
+
+    // On a device that was away, and one that is new. It first hears that
+    // its own change was saved: one that was not wins once it is back.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (jid, id, dir) = there.shutdown().await;
+    here.send(set(NotifyLevel::Mentions));
+    here.expect("the level here", is(NotifyLevel::Mentions))
+        .await;
+    let there = Anemo::start(&jid, id, StartMode::Restore, dir);
+    there.expect("missed", is(NotifyLevel::Mentions)).await;
+    let new = Anemo::sign_in(&server, &alice_jid);
+    new.expect("the level", is(NotifyLevel::Mentions)).await;
 }
