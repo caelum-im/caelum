@@ -12,6 +12,10 @@ mod instance;
 #[cfg(target_os = "linux")]
 mod notifications;
 mod running;
+#[cfg(any(windows, test))]
+mod toast_xml;
+#[cfg(windows)]
+mod toasts;
 mod tray;
 mod video;
 
@@ -121,7 +125,8 @@ fn macos_menu(cx: &mut gpui::App) {
     ])]);
 }
 
-/// Linux uses D-Bus. The UI uses GPUI notifications on Windows and macOS.
+/// Notifications go over D-Bus on Linux and as toasts on Windows. On macOS
+/// the UI uses GPUI's.
 fn hooks(running: anemo_ui::RunningHooks) -> anemo_ui::PlatformHooks {
     let audio = std::rc::Rc::new(anemo_audio::Audio::new());
     #[allow(unused_mut)]
@@ -135,6 +140,12 @@ fn hooks(running: anemo_ui::RunningHooks) -> anemo_ui::PlatformHooks {
     #[cfg(target_os = "linux")]
     {
         let (notifier, actions) = notifications::LinuxNotifier::start();
+        hooks.notifier = Some(notifier);
+        hooks.notification_actions = Some(actions);
+    }
+    #[cfg(windows)]
+    {
+        let (notifier, actions) = toasts::WindowsNotifier::start();
         hooks.notifier = Some(notifier);
         hooks.notification_actions = Some(actions);
     }

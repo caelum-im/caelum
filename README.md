@@ -256,8 +256,7 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
   which your other clients share, and the account's settings change its
   defaults and the keywords that notify you, whether each kind of message
   makes a sound and is highlighted (servers start with rooms silent), or
-  turn all of them off. macOS and Windows leave the app no say in the
-  sound. On
+  turn all of them off. macOS leaves the app no say in the sound. On
   XMPP those of group chats are shared
   through their bookmarks (XEP-0492) and those of one-to-one chats with
   your other Anemo devices, and the default is every message in one-to-one chats and
@@ -775,9 +774,9 @@ that expects a refusal there.
   while the phone was off, at most the last ten of each room notify. XMPP
   pushes need a server with XEP-0357, and for group chats one that lets
   streams be resumed (XEP-0198) for long enough.
-  Until its battery limits are lifted, Doze may delay messages. Windows
-  notifications are silent. On Wayland, clicking a notification may not
-  bring the window forward, as the compositor decides. A desktop without a tray, such as GNOME without an
+  Until its battery limits are lifted, Doze may delay messages. On Wayland,
+  clicking a notification may not bring the window forward, as the
+  compositor decides. A desktop without a tray, such as GNOME without an
   extension, shows no icon for Anemo while its window is closed: start
   Anemo again to open it.
 - **Media:** only one audio message plays at a time, while its
