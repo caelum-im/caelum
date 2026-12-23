@@ -625,8 +625,8 @@ struct Session {
     directory: Option<manage::Directory>,
     /// Availability of people, as fetched.
     presence_found: (
-        mpsc::UnboundedSender<PresenceFound>,
-        mpsc::UnboundedReceiver<PresenceFound>,
+        mpsc::UnboundedSender<Vec<PresenceFound>>,
+        mpsc::UnboundedReceiver<Vec<PresenceFound>>,
     ),
     /// Rooms whose tags changed.
     tags_changed: mpsc::UnboundedReceiver<OwnedRoomId>,
@@ -645,7 +645,8 @@ struct Session {
 /// A person's availability, or `None` where the server does not share it.
 pub(crate) type PresenceFound = (OwnedUserId, Option<(anemo_core::Presence, Option<String>)>);
 
-/// How often the availability of direct chat peers is fetched again.
+/// How often the availability of direct chat peers is fetched again, while
+/// the app is in front.
 const PRESENCE_POLL: Duration = Duration::from_secs(180);
 
 impl Session {
@@ -834,6 +835,17 @@ impl Session {
         })
     }
 
+    /// Fetches the availability of `users` again.
+    fn poll_presence(&self, users: &HashSet<OwnedUserId>) {
+        if !users.is_empty() {
+            account::poll_presence(
+                self.client.clone(),
+                users.iter().cloned().collect(),
+                self.presence_found.0.clone(),
+            );
+        }
+    }
+
     /// Starts loading the last months of every room to search them.
     fn fill_search_index(&mut self) {
         let Ok(dir) = self.ctx.storage.account_dir(&self.ctx.account) else {
@@ -932,6 +944,10 @@ impl Session {
             HashMap::new();
         let mut presence_poll = anemo_core::rt::time::interval(PRESENCE_POLL);
         let mut asked_presence: HashSet<OwnedUserId> = HashSet::new();
+        // In the background nobody looks at it: a poll waits until the app
+        // is in front again.
+        let mut in_background = false;
+        let mut presence_due = false;
         loop {
             tokio::select! {
                 update = updates.recv() => {
@@ -1106,19 +1122,23 @@ impl Session {
                         events.send(RoomEvent::ConversationsReset(conversations(&rooms, &invites, &peers, &levels, &unread, &previews, &tags, &presence)));
                     }
                 }
-                Some((user, found)) = self.presence_found.1.recv() => {
-                    let changed = match found {
-                        Some(found) => presence.insert(user, found.clone()) != Some(found),
-                        None => presence.remove(&user).is_some(),
-                    };
+                Some(results) = self.presence_found.1.recv() => {
+                    let mut changed = false;
+                    for (user, found) in results {
+                        changed |= match found {
+                            Some(found) => presence.insert(user, found.clone()) != Some(found),
+                            None => presence.remove(&user).is_some(),
+                        };
+                    }
                     if changed {
                         events.send(RoomEvent::ConversationsReset(conversations(&rooms, &invites, &peers, &levels, &unread, &previews, &tags, &presence)));
                     }
                 }
                 _ = presence_poll.tick() => {
-                    let users: Vec<OwnedUserId> = asked_presence.iter().cloned().collect();
-                    if !users.is_empty() {
-                        account::poll_presence(self.client.clone(), users, self.presence_found.0.clone());
+                    if in_background {
+                        presence_due = true;
+                    } else {
+                        self.poll_presence(&asked_presence);
                     }
                 }
                 Some(diffs) = filter_updates.next() => {
@@ -1142,6 +1162,12 @@ impl Session {
                             }
                         }
                         BackendCommand::Shutdown => break,
+                        BackendCommand::SetInForeground(foreground) => {
+                            in_background = !foreground;
+                            if foreground && std::mem::take(&mut presence_due) {
+                                self.poll_presence(&asked_presence);
+                            }
+                        }
                         other => {
                             if let Err(e) = self.handle(other).await {
                                 events.error(format!("{e:#}"));
@@ -1367,7 +1393,8 @@ impl Session {
 
     /// Builds the room's timeline and streams it to the UI. Each batch of
     /// diffs is applied to a local mirror and sent as a full reset: simple,
-    /// and cheap at the sizes a chat view holds.
+    /// and cheap at the sizes a chat view holds, as only the items that
+    /// changed are converted.
     async fn open(&mut self, id: ConversationId) -> Result<()> {
         if self.timelines.contains_key(&id) {
             return Ok(());
@@ -1419,6 +1446,7 @@ impl Session {
             });
             // Who read up to where, by their names in the room.
             let mut readers = HashMap::new();
+            let mut converted = convert::Converted::default();
             name_readers(&room, &items, &own, &mut readers).await;
             send_timeline(
                 &events,
@@ -1426,6 +1454,7 @@ impl Session {
                 &items,
                 &own,
                 &readers,
+                &mut converted,
                 &retention.borrow(),
             );
             fetch_replies(&fetcher, &items, &mut fetched);
@@ -1437,7 +1466,7 @@ impl Session {
                             diff.apply(&mut items);
                         }
                         name_readers(&room, &items, &own, &mut readers).await;
-                        if !send_timeline(&events, &conversation, &items, &own, &readers, &retention.borrow()) {
+                        if !send_timeline(&events, &conversation, &items, &own, &readers, &mut converted, &retention.borrow()) {
                             break;
                         }
                         fetch_replies(&fetcher, &items, &mut fetched);
@@ -1445,7 +1474,7 @@ impl Session {
                     // Messages expired.
                     Ok(()) = retention.changed() => {
                         let current = retention.borrow_and_update().clone();
-                        if !send_timeline(&events, &conversation, &items, &own, &readers, &current) {
+                        if !send_timeline(&events, &conversation, &items, &own, &readers, &mut converted, &current) {
                             break;
                         }
                     }
@@ -1542,11 +1571,12 @@ impl Session {
             };
             let (items, mut stream) = timeline.subscribe().await;
             let mut items: Vector<Arc<TimelineItem>> = items;
-            let send = |items: &Vector<Arc<TimelineItem>>| {
+            let mut converted = convert::Converted::default();
+            let mut send = |items: &Vector<Arc<TimelineItem>>| {
                 let items: Vec<Arc<TimelineItem>> = items.iter().cloned().collect();
                 events.send(RoomEvent::Pinned {
                     conversation: conversation.clone(),
-                    messages: convert::messages(&items, &own, &HashMap::new()),
+                    messages: convert::messages(&items, &own, &HashMap::new(), &mut converted),
                 })
             };
             send(&items);
@@ -1773,9 +1803,10 @@ impl Session {
         let task = anemo_core::rt::spawn(async move {
             let mut items: Vector<Arc<TimelineItem>> = items;
             let mut fetched = HashSet::new();
-            let send = |items: &Vector<Arc<TimelineItem>>, retention: &retention::Retention| {
+            let mut converted = convert::Converted::default();
+            let mut send = |items: &Vector<Arc<TimelineItem>>, retention: &retention::Retention| {
                 let items: Vec<Arc<TimelineItem>> = items.iter().cloned().collect();
-                let mut messages = convert::messages(&items, &own, &HashMap::new());
+                let mut messages = convert::messages(&items, &own, &HashMap::new(), &mut converted);
                 retention.keep_current(&mut messages);
                 events.send(TimelineEvent::ThreadReset {
                     conversation: id.clone(),
@@ -2214,10 +2245,11 @@ fn send_timeline(
     items: &Vector<Arc<TimelineItem>>,
     own: &UserId,
     readers: &HashMap<OwnedUserId, Reader>,
+    converted: &mut convert::Converted,
     retention: &retention::Retention,
 ) -> bool {
     let items: Vec<Arc<TimelineItem>> = items.iter().cloned().collect();
-    let mut messages = convert::messages(&items, own, readers);
+    let mut messages = convert::messages(&items, own, readers, converted);
     retention.keep_current(&mut messages);
     events.send(TimelineEvent::TimelineReset {
         conversation: conversation.clone(),

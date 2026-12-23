@@ -283,6 +283,38 @@ fn summary(name: String, event: &TimelineItemContent) -> Option<Preview> {
     }
 }
 
+/// The messages a timeline's items were converted to, kept so that a change
+/// to one item does not convert the others again, their HTML above all.
+#[derive(Default)]
+pub struct Converted(HashMap<usize, (Arc<TimelineItem>, Option<Message>)>);
+
+impl Converted {
+    /// Items never change, only get replaced, and one that is kept here
+    /// shares its address with no other.
+    fn key(item: &Arc<TimelineItem>) -> usize {
+        Arc::as_ptr(item) as usize
+    }
+
+    /// Converts the items that are new, and forgets those that are gone.
+    fn update(&mut self, items: &[Arc<TimelineItem>], own: &UserId) {
+        let mut before = std::mem::take(&mut self.0);
+        self.0 = items
+            .iter()
+            .map(|item| {
+                let key = Self::key(item);
+                let kept = before
+                    .remove(&key)
+                    .unwrap_or_else(|| (item.clone(), message(item, own)));
+                (key, kept)
+            })
+            .collect();
+    }
+
+    fn get(&self, item: &Arc<TimelineItem>) -> Option<&Message> {
+        self.0.get(&Self::key(item))?.1.as_ref()
+    }
+}
+
 /// Converts a timeline to messages. An own message counts as read once
 /// another member's read receipt points at it or at a later event.
 ///
@@ -294,7 +326,9 @@ pub fn messages(
     items: &[Arc<TimelineItem>],
     own: &UserId,
     members: &HashMap<OwnedUserId, Reader>,
+    converted: &mut Converted,
 ) -> Vec<Message> {
+    converted.update(items, own);
     let mut messages: Vec<Message> = Vec::new();
     let mut read_up_to = None;
     // Readers by the profiles the timeline has for senders.
@@ -315,8 +349,8 @@ pub fn messages(
         let Some(event) = item.as_event() else {
             continue;
         };
-        if let Some(message) = message(item, own) {
-            messages.push(message);
+        if let Some(message) = converted.get(item) {
+            messages.push(message.clone());
         }
         let count = messages.len();
         let Some(last) = messages.last_mut() else {

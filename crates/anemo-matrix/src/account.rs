@@ -86,12 +86,16 @@ pub(crate) async fn fetch_presence(
     }
 }
 
+/// How long availability is gathered before it is handed on: each time, the
+/// whole conversation list is sent again.
+const PRESENCE_GATHER: web_time::Duration = web_time::Duration::from_secs(1);
+
 /// Fetches the availability of direct chat peers, a few at a time, and
-/// hands it to the session.
+/// hands it to the session, together where it comes at about the same time.
 pub(crate) fn poll_presence(
     client: Client,
     users: Vec<OwnedUserId>,
-    found: tokio::sync::mpsc::UnboundedSender<crate::PresenceFound>,
+    found: tokio::sync::mpsc::UnboundedSender<Vec<crate::PresenceFound>>,
 ) {
     anemo_core::rt::spawn(async move {
         use futures_util::StreamExt as _;
@@ -104,10 +108,19 @@ pub(crate) fn poll_presence(
                 }
             })
             .buffer_unordered(4);
+        let mut gathered = Vec::new();
+        let mut handed = web_time::Instant::now();
         while let Some(result) = fetches.next().await {
-            if found.send(result).is_err() {
-                return;
+            gathered.push(result);
+            if handed.elapsed() >= PRESENCE_GATHER {
+                if found.send(std::mem::take(&mut gathered)).is_err() {
+                    return;
+                }
+                handed = web_time::Instant::now();
             }
+        }
+        if !gathered.is_empty() {
+            let _ = found.send(gathered);
         }
     });
 }
