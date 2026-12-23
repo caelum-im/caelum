@@ -25,7 +25,7 @@ use tokio_xmpp::jid::{BareJid, Jid};
 use tokio_xmpp::minidom::Element;
 use tokio_xmpp::minidom::rxml::xml_ncname;
 use tokio_xmpp::parsers::iq::Iq;
-use tokio_xmpp::parsers::message::{Lang, Message as XmppMessage};
+use tokio_xmpp::parsers::message::{Lang, Message as XmppMessage, Thread};
 use tokio_xmpp::parsers::ns;
 use tokio_xmpp::parsers::stanza_error::{DefinedCondition, StanzaError};
 
@@ -306,6 +306,7 @@ fn sce_envelope(stanza: &XmppMessage, body: &str, from: &BareJid, to: &BareJid) 
                 .filter(|p| is_content_element(p))
                 .cloned(),
         )
+        .append_all(stanza.thread.clone().map(Element::from))
         .build();
     let envelope = Element::builder("envelope", NS_SCE)
         .append(content)
@@ -361,6 +362,8 @@ fn open_envelope(
     for child in content.children() {
         if child.is("body", "jabber:client") {
             message.bodies.insert(Lang(String::new()), child.text());
+        } else if child.is("thread", "jabber:client") {
+            message.thread = Thread::try_from(child.clone()).ok();
         } else if !SERVER_NAMESPACES.contains(&child.ns().as_str()) {
             // What the envelope says wins over the same thing in the clear.
             message
@@ -809,9 +812,10 @@ impl Session {
         };
         let legacy = elements.iter().any(|e| e.version == Version::Legacy);
         if !legacy {
-            // The envelope carries corrections and replies; without legacy
-            // recipients they need not go in the clear.
+            // The envelope carries corrections, replies and the thread;
+            // without legacy recipients they need not go in the clear.
             stanza.payloads.retain(|p| !is_content_element(p));
+            stanza.thread = None;
         } else {
             // Legacy recipients learn that the text is hidden, but the
             // server does not learn from the hint what it is about, nor
@@ -1419,6 +1423,10 @@ mod tests {
             .attr(xml_ncname!("id").into(), "m1")
             .build();
         outgoing.payloads.push(correction.clone());
+        outgoing.thread = Some(Thread {
+            parent: None,
+            id: "t1".into(),
+        });
         outgoing
             .payloads
             .push(Element::builder("markable", "urn:xmpp:chat-markers:0").build());
@@ -1442,6 +1450,7 @@ mod tests {
                 .build(),
         );
         open_envelope(&mut incoming, &envelope, Some(&bare("romeo@montague.lit"))).unwrap();
+        assert_eq!(incoming.thread, outgoing.thread);
         assert_eq!(
             incoming.bodies.values().next().unwrap(),
             "fixed <text> & all"

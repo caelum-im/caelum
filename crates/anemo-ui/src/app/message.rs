@@ -66,7 +66,12 @@ impl AnemoApp {
         };
         let previous = ix.checked_sub(1).and_then(|i| self.messages.shown.get(i));
         let marker = self.messages.unread_marker.as_ref() == Some(&message.id);
-        let place = Place::of(message, previous, marker);
+        let mut place = Place::of(message, previous, marker);
+        // The first of a run of messages in a thread says so.
+        let in_thread = message.in_thread.is_some()
+            && self.chat.read(cx).thread.is_none()
+            && previous.is_none_or(|p| p.in_thread != message.in_thread);
+        place.first |= in_thread;
         let (gutter, gap) = self.message_columns();
         let row = div()
             .flex()
@@ -91,6 +96,20 @@ impl AnemoApp {
                         .child(reply_line(reply, message_order(ix), &palette)),
                 )
             })
+            .when_some(
+                message.in_thread.clone().filter(|_| in_thread),
+                |d, root| {
+                    d.child(
+                        div()
+                            .flex()
+                            // As the line of a reply.
+                            .pl(px(16. + gutter + gap - 18.))
+                            .pr_4()
+                            .pb(px(2.))
+                            .child(self.render_thread_line(message, root, &palette, cx)),
+                    )
+                },
+            )
             .child(self.render_message_row(ix, message, place.first, &palette, cx));
         let arriving = self.messages.arrived.get(&message.id).is_some_and(|at| {
             cx.background_executor()
@@ -282,9 +301,8 @@ impl AnemoApp {
             .thread
             .as_ref()
             .filter(|_| features.threads && !in_thread)
-            .zip(message.event_id.as_ref())
-            .map(|(summary, root)| {
-                self.render_thread_summary(message, root.clone(), summary, palette, cx)
+            .map(|summary| {
+                self.render_thread_summary(message, thread_root(message), summary, palette, cx)
             });
         let poll = message
             .poll
@@ -855,6 +873,33 @@ impl AnemoApp {
             .into_any_element()
     }
 
+    /// Above a message that is in a thread: opens it.
+    fn render_thread_line(
+        &self,
+        message: &Message,
+        root: String,
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = format!("in-thread-{}", message.id);
+        Button::new(gpui::ElementId::Name(id.into()))
+            .accessibility_label("Open the thread this message is in")
+            .flex()
+            .items_center()
+            .gap_1()
+            .t_small()
+            .text_color(palette.muted_foreground)
+            .cursor_pointer()
+            .hover_fade(palette.background, palette.fill_selected)
+            .rounded(px(4.))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_thread(root.clone(), window, cx);
+            }))
+            .child(icon(Icon::MessagesSquare, 14., palette.faint))
+            .child("In a thread")
+            .into_any_element()
+    }
+
     /// An attachment inside a bubble: the image itself, or a file line.
     pub(super) fn render_attachment(
         &self,
@@ -1257,6 +1302,13 @@ fn stands_out_in_clear(message: &Message) -> bool {
             message.kind,
             MessageKind::Redacted | MessageKind::Undecryptable
         )
+}
+
+/// What opens the thread that a message is in, or starts: itself, unless it
+/// says which.
+pub(super) fn thread_root(message: &Message) -> String {
+    let root = message.in_thread.as_ref().or(message.event_id.as_ref());
+    root.unwrap_or(&message.id).clone()
 }
 
 /// The sender's name and the time.

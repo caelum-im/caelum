@@ -32,6 +32,8 @@ impl Session {
             ConversationCommand::CloseConversation(id) => {
                 if let Ok(jid) = BareJid::new(&id.0) {
                     self.open.remove(&jid);
+                    self.close_thread(&jid);
+                    self.close_thread_list(&jid);
                 }
             }
             ConversationCommand::LoadOlder(id) => {
@@ -62,7 +64,8 @@ impl Session {
                 self.answer_notification(BareJid::new(&conversation.0)?, None)
                     .await?;
             }
-            // XMPP has no threads: the reply goes to the conversation.
+            // Notifications are of conversations, whichever thread a
+            // message is in: the reply goes to the conversation.
             ConversationCommand::ReplyToNotification {
                 conversation,
                 thread: _,

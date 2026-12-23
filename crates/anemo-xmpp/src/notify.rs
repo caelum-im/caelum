@@ -113,7 +113,7 @@ impl Session {
                 !target.encrypted || self.encryption_enabled(&jid),
                 "Cannot reply until encryption is available."
             );
-            self.send_text(jid.clone(), body, None, &[]).await?;
+            self.send_text(jid.clone(), body, None, None, &[]).await?;
         }
         self.mark_read(jid).await
     }

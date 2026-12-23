@@ -4,6 +4,7 @@ use std::rc::Rc;
 
 use super::conversation::typing_line;
 use super::*;
+use anemo_core::MessageState;
 use anemo_core::{
     AccountId, Attachment, AttachmentKind, BackendCommand, BackendEvent, Conversation,
     ConversationCommand, ConversationId, ConversationKind, JoinRule, Location, MediaCommand,
@@ -1458,6 +1459,90 @@ fn a_place_is_shared_from_coordinates_or_the_device(cx: &mut TestAppContext) {
             ("geo:48.2,16.37;u=12".to_owned(), true)
         ]
     );
+}
+
+/// XMPP messages in a thread show in the conversation as well.
+#[gpui::test]
+fn a_message_opens_the_thread_it_is_in(cx: &mut TestAppContext) {
+    let (mut cx, app, chat, rx, _dir, id) = chat_fixture(cx);
+    let conversation = ConversationId("!a:example.org".into());
+    let own = |message: &str, at| Message {
+        own: true,
+        ..Message::text(message, "@me:example.org", message, at)
+    };
+    let root = Message {
+        thread: Some(anemo_core::ThreadSummary {
+            replies: 1,
+            latest: Some(("Me".into(), "sure".into())),
+        }),
+        ..own("question", 1)
+    };
+    let reply = Message {
+        in_thread: Some("question".into()),
+        ..own("sure", 2)
+    };
+    let show = |cx: &mut VisualTestContext, event| {
+        chat.update(cx, |chat, cx| {
+            chat.apply_test_event(id.clone(), BackendEvent::Timeline(event), cx)
+        });
+        cx.run_until_parked();
+    };
+    show(
+        &mut cx,
+        TimelineEvent::TimelineReset {
+            conversation: conversation.clone(),
+            messages: vec![root.clone(), reply.clone(), own("later", 3)],
+        },
+    );
+    draw(&mut cx);
+    app.update_in(&mut cx, |app, window, cx| {
+        assert_eq!(super::message::thread_root(&reply), "question");
+        assert_eq!(super::message::thread_root(&root), "question");
+        app.open_thread("question".into(), window, cx);
+    });
+    let opened = std::iter::from_fn(|| rx.try_recv().ok()).any(|command| {
+        matches!(command, BackendCommand::Thread(ThreadCommand::OpenThread { root, .. })
+            if root == "question")
+    });
+    assert!(opened);
+    // Receipts come for the conversation, and show in the thread too.
+    show(
+        &mut cx,
+        TimelineEvent::ThreadReset {
+            conversation: conversation.clone(),
+            root: "question".into(),
+            messages: vec![root.clone(), reply.clone()],
+        },
+    );
+    show(
+        &mut cx,
+        TimelineEvent::Receipt {
+            conversation: conversation.clone(),
+            message_id: "later".into(),
+            state: MessageState::Read,
+        },
+    );
+    draw(&mut cx);
+    let states = |cx: &VisualTestContext| {
+        chat.read_with(cx, |chat, _| {
+            let timeline = chat.active_timeline().unwrap();
+            timeline
+                .messages()
+                .iter()
+                .map(|m| m.state)
+                .collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(states(&cx), [MessageState::Read; 2]);
+    show(
+        &mut cx,
+        TimelineEvent::ThreadReset {
+            conversation,
+            root: "question".into(),
+            messages: vec![root, reply],
+        },
+    );
+    assert_eq!(states(&cx), [MessageState::Read; 2]);
 }
 
 #[gpui::test]

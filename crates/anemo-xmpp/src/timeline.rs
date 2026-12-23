@@ -8,6 +8,10 @@
 //! by. An action may arrive before its message, as when history is paged
 //! backwards, so actions on unknown messages wait until the message shows
 //! up.
+//!
+//! Threads (XEP-0201) are in `threads`.
+
+mod threads;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -41,6 +45,11 @@ struct Conversation {
     sources: HashMap<String, Vec<Parsed>>,
     /// How far the others in a group chat read.
     read: Vec<Read>,
+    group: bool,
+    /// The threads (XEP-0201) of its messages, by their ids.
+    threads: HashMap<String, threads::Thread>,
+    /// The thread each message starts, by the message's id.
+    roots: HashMap<String, String>,
 }
 
 /// Someone who writes, reacts or reads in a conversation.
@@ -90,6 +99,11 @@ struct Record {
     /// The sender's id in the room (XEP-0421), where the room sets it.
     occupant_id: Option<String>,
     reply: Option<ReplyRef>,
+    /// The message it answers, kept when it is deleted: a thread may start
+    /// there.
+    answers: Option<String>,
+    /// The thread it is in.
+    thread: Option<String>,
     /// Where the attachment can be downloaded.
     media: Option<Remote>,
     /// What the message said of its file.
@@ -489,6 +503,8 @@ impl Conversation {
                 .or_default()
                 .push(id.clone());
         }
+        let (thread, at) = (parsed.thread.clone(), parsed.message.timestamp_ms);
+        self.group = parsed.group;
         self.records.insert(
             id.clone(),
             Record {
@@ -497,7 +513,9 @@ impl Conversation {
                 room_id: parsed.room_id,
                 archive_id: parsed.archive_id,
                 occupant_id: parsed.occupant_id,
+                answers: parsed.reply.as_ref().map(|reply| reply.id.clone()),
                 reply: parsed.reply,
+                thread: parsed.thread,
                 media: parsed.media,
                 file: parsed.file,
                 more: parsed.more,
@@ -510,10 +528,16 @@ impl Conversation {
         for i in &ids {
             self.ids.entry(i.clone()).or_insert_with(|| id.clone());
         }
+        let mut around = match &thread {
+            Some(thread) => self.join_thread(&id, thread, at),
+            None => Vec::new(),
+        };
         // Whoever writes has read what came before.
         let read = wrote.map(|(author, reader, at)| self.read_up_to(author, reader, None, at));
         let mut out = self.resolve(&ids, &id);
         out.extend(read.into_iter().flatten().filter(|m| m.id != id));
+        around.retain(|other| !out.iter().any(|m| m.id == *other));
+        out.extend(around.iter().map(|other| self.render(other)));
         out
     }
 
@@ -562,13 +586,26 @@ impl Conversation {
         for action in waiting {
             self.act(id, action);
         }
-        let mut out = vec![self.render(id)];
-        let replies: Vec<String> = ids
+        let mut shown: Vec<String> = ids
             .iter()
             .filter_map(|i| self.unresolved_replies.remove(i))
             .flatten()
             .collect();
-        out.extend(replies.iter().map(|reply| self.render(reply)));
+        // Threads that turn out to start with this message.
+        let threads: Vec<String> = shown
+            .iter()
+            .filter_map(|reply| self.records.get(reply)?.thread.clone())
+            .collect();
+        for thread in threads {
+            for other in self.settle_thread(&thread) {
+                if !shown.contains(&other) {
+                    shown.push(other);
+                }
+            }
+        }
+        shown.retain(|other| other != id);
+        let mut out = vec![self.render(id)];
+        out.extend(shown.iter().map(|other| self.render(other)));
         let sources: Vec<Parsed> = ids
             .iter()
             .filter_map(|i| self.sources.remove(i))
@@ -729,9 +766,11 @@ impl Conversation {
         true
     }
 
-    /// Message `id` and the replies that quote it.
+    /// Message `id`, the replies that quote it, and the one that starts its
+    /// thread, which shows the latest there.
     fn render_with_replies(&self, id: &str) -> Vec<Message> {
         let mut out = vec![self.render(id)];
+        out.extend(self.start_of_thread(id).map(|root| self.render(root)));
         out.extend(
             self.records
                 .iter()
@@ -778,6 +817,7 @@ impl Conversation {
             .into_iter()
             .map(|read| read.reader.clone())
             .collect();
+        self.show_thread(id, record, &mut message);
         message.reply_to = record.reply.as_ref().map(|reply| {
             let original = self.ids.get(&reply.id).and_then(|id| self.records.get(id));
             match (original, &reply.quote) {

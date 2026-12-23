@@ -11,7 +11,8 @@
 //! Some messages change an earlier one instead of adding to the timeline:
 //! corrections (XEP-0308), retractions (XEP-0424) and reactions (XEP-0444).
 //! Replies (XEP-0461) refer to their original and carry a quote as
-//! fallback (XEP-0428), which is cut from the body.
+//! fallback (XEP-0428), which is cut from the body. Messages may name the
+//! thread they are in (XEP-0201).
 
 use anemo_core::{Attachment, AttachmentKind, Message, MessageKind, MessageState, now_ms};
 use tokio_xmpp::jid::BareJid;
@@ -141,6 +142,8 @@ pub struct Parsed {
     /// (XEP-0421). Only to be trusted where the room says it sets it.
     pub occupant_id: Option<String>,
     pub reply: Option<ReplyRef>,
+    /// The id of the thread it is in (XEP-0201).
+    pub thread: Option<String>,
     /// Where the attachment can be downloaded.
     pub media: Option<Remote>,
     /// What the message says of the file it shares, for an address that
@@ -168,6 +171,7 @@ impl Parsed {
             archive_id: None,
             occupant_id: None,
             reply: None,
+            thread: None,
             media: None,
             file: None,
             more: Vec::new(),
@@ -304,6 +308,11 @@ pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
         text.body.insert_str(0, "/me ");
     }
     let mentions = crate::mention::targets(&message.payloads);
+    let thread = message
+        .thread
+        .take()
+        .map(|thread| thread.id.trim().to_owned())
+        .filter(|id| !id.is_empty());
     let from = message.from.clone();
     let to = message.to.clone();
 
@@ -418,6 +427,7 @@ pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
         archive_id,
         occupant_id,
         reply,
+        thread,
         media,
         file,
         more: more
@@ -443,6 +453,7 @@ pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
             attachment,
             more_files,
             thread: None,
+            in_thread: None,
             sender_avatar: None,
             poll: None,
             location: None,

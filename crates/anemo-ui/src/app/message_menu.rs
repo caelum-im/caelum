@@ -204,12 +204,16 @@ impl AnemoApp {
         if features.threads
             && sent
             && self.chat.read(cx).thread.is_none()
-            && let Some(root) = message.event_id.clone()
+            && message.kind != MessageKind::Redacted
         {
+            let root = super::message::thread_root(&message);
             items.push(MenuItem::action(
                 format!("reply-in-thread-{}", message.id),
                 Icon::MessagesSquare,
-                "Reply in a thread",
+                match message.in_thread {
+                    Some(_) => "Open thread",
+                    None => "Reply in a thread",
+                },
                 self.menu_action(cx, move |this, window, cx| {
                     this.open_thread(root.clone(), window, cx);
                     this.composer

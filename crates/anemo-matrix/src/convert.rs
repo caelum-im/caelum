@@ -463,6 +463,7 @@ pub fn message(item: &TimelineItem, own: &UserId) -> Option<Message> {
         attachment,
         more_files: Vec::new(),
         thread: thread_summary(event),
+        in_thread: None,
         sender_avatar: match event.sender_profile() {
             TimelineDetails::Ready(profile) => profile.avatar_url.as_ref().map(|u| u.to_string()),
             _ => None,

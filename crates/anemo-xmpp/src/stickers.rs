@@ -1082,6 +1082,7 @@ impl Session {
         to: BareJid,
         pack: &str,
         shortcode: &str,
+        thread: Option<String>,
     ) -> Result<()> {
         self.require_encryption_state()?;
         let sticker = self
@@ -1103,6 +1104,17 @@ impl Session {
             .payloads
             .push(sharing_element(&sticker.file, &sticker.sources));
 
+        let in_thread = thread.map(|root| self.in_thread(&to, &root)).transpose()?;
+        let mut reply = None;
+        if let Some(in_thread) = in_thread {
+            stanza.thread = Some(in_thread.thread);
+            if let Some(original) = in_thread.answers {
+                let (element, answered) = self.reply_to(&to, &original)?;
+                stanza.payloads.push(element);
+                reply = Some(answered);
+            }
+        }
+
         let group = self.rooms.contains_key(&to);
         let encrypted = self.encryption_enabled(&to);
         let mut echo = Message::text(id.clone(), self.own_sender(&to), "", now_ms());
@@ -1120,6 +1132,8 @@ impl Session {
         self.apply(Parsed {
             stanza_id: Some(id.clone()),
             media: Some(sticker.remote),
+            reply,
+            thread: stanza.thread.as_ref().map(|t| t.id.clone()),
             ..Parsed::own(to.clone(), group, echo, Action::New)
         });
         self.dispatch(to, id, stanza, sticker.text, encrypted, None)

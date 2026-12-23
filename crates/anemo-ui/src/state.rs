@@ -949,6 +949,23 @@ impl ChatState {
         cx.notify();
     }
 
+    /// Has the open thread, in this conversation, show the receipts of its
+    /// messages, which come for those of the conversation.
+    pub(super) fn show_receipts_in_thread(
+        &mut self,
+        account: &AccountId,
+        conversation: &ConversationId,
+    ) {
+        let known = self
+            .accounts
+            .iter()
+            .find(|a| a.id == *account)
+            .and_then(|a| a.timelines.get(conversation));
+        if let Some((thread, known)) = self.thread.as_mut().zip(known) {
+            thread.timeline.copy_receipts(known);
+        }
+    }
+
     /// Back from the open thread to its conversation.
     pub fn close_thread(&mut self, cx: &mut Context<Self>) {
         let list_open = self.thread_list.take().is_some();

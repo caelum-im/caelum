@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anemo_core::{AccountEvent, ConversationId, MediaEvent, RoomEvent, TimelineEvent};
+use anemo_core::{AccountEvent, MediaEvent, RoomEvent};
 use anyhow::Result;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -312,12 +312,7 @@ impl Session {
             } else {
                 continue;
             };
-            if !messages.is_empty() {
-                self.ctx.events.send(TimelineEvent::MessagesUpserted {
-                    conversation: ConversationId(conversation.to_string()),
-                    messages,
-                });
-            }
+            self.show_messages(&conversation, messages);
         }
     }
 

@@ -118,6 +118,9 @@ impl ChatState {
             } => {
                 let timeline = account.timelines.entry(conversation.clone());
                 if timeline.apply_receipt(&message_id, state) {
+                    if is_active && active_conversation.as_ref() == Some(&conversation) {
+                        self.show_receipts_in_thread(&id, &conversation);
+                    }
                     cx.emit(ChatEvent::TimelineChanged(id, conversation));
                 }
             }
@@ -152,6 +155,7 @@ impl ChatState {
                 account.request_pictures(&messages);
                 if let Some(thread) = self.thread.as_mut().filter(|t| open && t.root == root) {
                     thread.timeline.reset(messages);
+                    self.show_receipts_in_thread(&id, &conversation);
                     self.mark_new_messages_read(&id, &conversation);
                     self.request_previews(&id, &conversation);
                     cx.emit(ChatEvent::TimelineChanged(id, conversation));

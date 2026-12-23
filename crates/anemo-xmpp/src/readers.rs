@@ -7,7 +7,7 @@
 //! user is there, and every message would bring as many markers as there
 //! are people.
 
-use anemo_core::{ConversationId, Reader, TimelineEvent, now_ms};
+use anemo_core::{Reader, now_ms};
 use anyhow::Result;
 use tokio_xmpp::jid::{BareJid, Jid};
 use tokio_xmpp::parsers::delay::Delay;
@@ -104,11 +104,6 @@ impl Session {
         let messages = self
             .timelines
             .read_up_to(&conversation, author, reader, target, at);
-        if !messages.is_empty() {
-            self.ctx.events.send(TimelineEvent::MessagesUpserted {
-                conversation: ConversationId(conversation.to_string()),
-                messages,
-            });
-        }
+        self.show_messages(&conversation, messages);
     }
 }

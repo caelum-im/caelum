@@ -35,7 +35,8 @@ use anemo_core::{
     ConversationSecurity, EncryptionCommand, EncryptionEvent, ImagePack, KeyTrust, LoginRequest,
     MediaCommand, MediaEvent, Message, MessageCommand, MessageKind, MessageState, Notification,
     NotifyLevel, PackChange, Presence, Protocol, PushEndpoint, PushKeys, RoomCommand, RoomEvent,
-    SettingsForm, SettingsInput, StartMode, Storage, TimelineEvent, account_channels,
+    SettingsForm, SettingsInput, StartMode, Storage, ThreadCommand, TimelineEvent,
+    account_channels,
 };
 use async_channel::Receiver;
 
@@ -4206,4 +4207,129 @@ async fn a_contacts_notification_level_follows_the_user() {
     there.expect("missed", is(NotifyLevel::Mentions)).await;
     let new = Anemo::sign_in(&server, &alice_jid);
     new.expect("the level", is(NotifyLevel::Mentions)).await;
+}
+
+/// Answering messages in threads, in a direct chat and in a room, both
+/// encrypted.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a test XMPP server; see the module docs"]
+async fn threads_start_at_a_message_and_stay_together() {
+    let server = server();
+    let alice_jid = server.register("alice").await;
+    let bob_jid = server.register("bob").await;
+    server.befriend(&alice_jid, &bob_jid).await;
+    let room = server
+        .private_room("Threads", &alice_jid, &[&bob_jid])
+        .await;
+    let alice = Anemo::sign_in(&server, &alice_jid);
+    let bob = Anemo::sign_in(&server, &bob_jid);
+    alice.online().await;
+    bob.online().await;
+    alice.open(&bob_jid);
+    bob.open(&alice_jid);
+    for (who, other) in [(&alice, &bob_jid), (&bob, &alice_jid)] {
+        who.security("encryption", other, |s| s.available && s.enabled)
+            .await;
+        who.send(RoomCommand::Join(room.clone()));
+        who.expect("the room joined", ready(&room)).await;
+        who.open(&room);
+        who.security("the room's encryption", &room, |s| {
+            s.enabled && !Anemo::devices(s, other).is_empty()
+        })
+        .await;
+    }
+    let open_thread = |who: &Anemo, chat: &str, root: &str| {
+        who.send(ThreadCommand::OpenThread {
+            conversation: conversation(chat),
+            root: root.into(),
+        });
+        who.send(ThreadCommand::LoadOlderInThread(conversation(chat)));
+    };
+    let answer = |who: &Anemo, chat: &str, root: &str, body: &str| {
+        who.send(MessageCommand::SendText {
+            conversation: conversation(chat),
+            body: body.into(),
+            reply_to: None,
+            mentions: Vec::new(),
+            thread: Some(root.into()),
+        });
+    };
+    let thread = async |who: &Anemo, chat: &str, last: &str| {
+        who.expect("the thread", |e| match e {
+            BackendEvent::Timeline(TimelineEvent::ThreadReset {
+                conversation: c,
+                messages,
+                ..
+            }) if c.0 == chat && messages.last().is_some_and(|m| m.body == last) => {
+                Some(messages.iter().map(|m| m.body.clone()).collect::<Vec<_>>())
+            }
+            _ => None,
+        })
+        .await
+    };
+    let whole = ["Lunch?", "Where?", "Here", "Good"];
+    for (to_alice, to_bob) in [(&bob_jid, &alice_jid), (&room, &room)] {
+        alice.say(to_alice, "Lunch?");
+        alice.say(to_alice, "And the weather?");
+        let question = bob
+            .message("the question", to_bob, |m| m.body == "Lunch?")
+            .await;
+        bob.message("the other one", to_bob, |m| m.body == "And the weather?")
+            .await;
+        open_thread(&bob, to_bob, &question.id);
+        assert_eq!(thread(&bob, to_bob, "Lunch?").await, ["Lunch?"]);
+        answer(&bob, to_bob, &question.id, "Where?");
+        let sent = alice
+            .message("the question's thread", to_alice, |m| m.thread.is_some())
+            .await;
+        assert_eq!((sent.body.as_str(), sent.own), ("Lunch?", true));
+        assert_eq!(sent.thread.as_ref().unwrap().replies, 1);
+        assert_eq!(thread(&bob, to_bob, "Where?").await, whole[..2]);
+
+        open_thread(&alice, to_alice, &sent.id);
+        assert_eq!(thread(&alice, to_alice, "Where?").await, whole[..2]);
+        answer(&alice, to_alice, &sent.id, "Here");
+        assert_eq!(thread(&bob, to_bob, "Here").await, whole[..3]);
+        answer(&bob, to_bob, &question.id, "Good");
+        assert_eq!(thread(&alice, to_alice, "Good").await, whole);
+    }
+
+    // From the archive, the threads are as they were.
+    let bob = bob.restart().await;
+    bob.expect("the room", |e| match e {
+        BackendEvent::Room(RoomEvent::ConversationUpserted(c)) => {
+            (c.id.0 == room && c.encrypted).then_some(())
+        }
+        _ => None,
+    })
+    .await;
+    for chat in [&alice_jid, &room] {
+        bob.open(chat);
+        bob.send(ThreadCommand::ListThreads {
+            conversation: conversation(chat),
+            more: false,
+        });
+        let entries = bob
+            .expect("the threads", |e| match e {
+                BackendEvent::Timeline(TimelineEvent::ThreadList {
+                    conversation: c,
+                    entries,
+                    ..
+                }) if c.0 == *chat && !entries.is_empty() => Some(entries.clone()),
+                _ => None,
+            })
+            .await;
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].body, "Lunch?");
+        assert_eq!(entries[0].summary.replies, 3);
+        open_thread(&bob, chat, &entries[0].root);
+        assert_eq!(thread(&bob, chat, "Good").await, whole);
+        bob.expect("all of the thread", |e| match e {
+            BackendEvent::Timeline(TimelineEvent::ThreadExhausted {
+                conversation: c, ..
+            }) => (c.0 == *chat).then_some(()),
+            _ => None,
+        })
+        .await;
+    }
 }

@@ -62,6 +62,25 @@ impl Timeline {
         self.loading_older = false;
     }
 
+    /// Takes over what `other` knows of the receipts of messages in both, as
+    /// those of a conversation and one of its threads.
+    pub fn copy_receipts(&mut self, other: &Timeline) {
+        let known: HashMap<&str, MessageState> = other
+            .messages
+            .iter()
+            .filter(|m| m.own && m.state.is_receipt())
+            .map(|m| (m.id.as_str(), m.state))
+            .collect();
+        for message in &mut self.messages {
+            let state = known.get(message.id.as_str()).copied();
+            if let Some(state) = state
+                .filter(|_| matches!(message.state, MessageState::Sent | MessageState::Delivered))
+            {
+                message.state = state;
+            }
+        }
+    }
+
     pub fn remove(&mut self, id: &str) {
         self.messages.retain(|m| m.id != id);
     }
@@ -203,6 +222,23 @@ mod tests {
         let mut t = Timeline::default();
         t.upsert([msg("b", 20), msg("a", 10), msg("c", 30)]);
         assert_eq!(ids(&t), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn a_thread_shows_the_receipts_of_its_conversation() {
+        let own = |id: &str, ts| Message {
+            own: true,
+            ..msg(id, ts)
+        };
+        let mut conversation = Timeline::default();
+        conversation.upsert([own("a", 1), msg("b", 2), own("c", 3)]);
+        let mut thread = Timeline::default();
+        thread.reset(vec![own("a", 1), own("c", 3)]);
+        // Of a message that is not in the thread.
+        conversation.apply_receipt("b", MessageState::Read);
+        thread.copy_receipts(&conversation);
+        let states: Vec<_> = thread.messages().iter().map(|m| m.state).collect();
+        assert_eq!(states, [MessageState::Read, MessageState::Sent]);
     }
 
     #[test]

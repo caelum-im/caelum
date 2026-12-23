@@ -237,7 +237,9 @@ pub enum ThreadCommand {
     /// commands about one of its messages also find them there.
     OpenThread {
         conversation: ConversationId,
-        /// The Matrix event ID of the thread root, even outside the loaded timeline.
+        /// The Matrix event ID of the thread root, even outside the loaded
+        /// timeline; the message id of an XMPP message in the thread, or of
+        /// the one it answers.
         root: String,
     },
     CloseThread(ConversationId),

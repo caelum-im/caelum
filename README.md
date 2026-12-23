@@ -199,6 +199,11 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     `@room` for everyone (XEP-0513, and XEP-0372 for older clients).
   - Reactions (XEP-0444), replies (XEP-0461), corrections (XEP-0308) and
     retractions (XEP-0424), from a message's actions.
+  - Threads (XEP-0201): **Reply in a thread** starts one at a message,
+    which then shows how many replies it has and the latest. The replies
+    show in the conversation as well, marked as in a thread, as not every
+    client keeps threads apart. The threads button in the header lists
+    them.
   - Shared images in the timeline, and sending files through HTTP File
     Upload (XEP-0363), with their name, size and hash (XEP-0447), which
     received files are checked against. Large pictures go with a small copy
@@ -750,7 +755,8 @@ that expects a refusal there.
   keeps the uploads, and the order you put their packs in stays on this
   device. A search finds only the encrypted messages that this device has
   read, and those read before Anemo kept them for searching once they load
-  again.
+  again. Threads are known only as far as the conversation's history is
+  loaded, and cannot be followed or marked read apart from it.
 - **Notifications:** without a UnifiedPush distributor there is no push:
   on Android, Anemo then offers to stay connected while it is closed, which
   uses more battery; otherwise notifications come only while it runs, and

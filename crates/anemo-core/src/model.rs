@@ -24,11 +24,7 @@ impl Protocol {
     pub fn features(self) -> Features {
         match self {
             Protocol::Matrix => Features::ALL,
-            // XMPP's threads (XEP-0201) are not shown as such.
-            Protocol::Xmpp => Features {
-                threads: false,
-                ..Features::ALL
-            },
+            Protocol::Xmpp => Features::ALL,
         }
     }
 
@@ -232,7 +228,7 @@ pub struct Features {
     /// retraction (XEP-0424).
     pub deletes: bool,
     /// Threads of replies to a message, read and answered apart from the
-    /// conversation (Matrix, MSC3440).
+    /// conversation (Matrix, MSC3440; XMPP, XEP-0201).
     pub threads: bool,
 }
 
@@ -1012,6 +1008,9 @@ pub struct Message {
     pub more_files: Vec<Attachment>,
     /// The thread of replies this message starts, if it has any.
     pub thread: Option<ThreadSummary>,
+    /// A message that opens the thread this one is in, where a thread's
+    /// messages show in the conversation too (XMPP).
+    pub in_thread: Option<String>,
     /// The sender's picture, as for [`Conversation::avatar`], where the
     /// protocol gives one.
     pub sender_avatar: Option<String>,
@@ -1303,6 +1302,7 @@ impl Message {
             attachment: None,
             more_files: Vec::new(),
             thread: None,
+            in_thread: None,
             sender_avatar: None,
             poll: None,
             location: None,

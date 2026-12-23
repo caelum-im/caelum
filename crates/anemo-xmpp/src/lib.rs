@@ -44,6 +44,7 @@ mod search;
 mod sharing;
 mod spoiler;
 mod stickers;
+mod threads;
 mod timeline;
 mod voice;
 mod websocket;
@@ -204,6 +205,8 @@ struct Outgoing {
     path: PathBuf,
     caption: String,
     reply_to: Option<String>,
+    /// The thread to send it in, by a message in it, or that starts it.
+    thread: Option<String>,
     mentions: Vec<Member>,
     voice: Option<Recording>,
 }
@@ -215,6 +218,7 @@ impl Outgoing {
             path,
             caption,
             reply_to: None,
+            thread: None,
             mentions: Vec::new(),
             voice: None,
         }
@@ -359,6 +363,7 @@ struct Session {
     contact_notify: contact_notify::ContactNotifySession,
     catch_up: CatchUp,
     moderation: moderation::ModerationSession,
+    threads: threads::ThreadSession,
     /// Searches of the archive.
     search: search::SearchSession,
     stickers: stickers::StickerSession,
@@ -476,6 +481,7 @@ impl Session {
             catch_up,
             moderation: moderation::ModerationSession::default(),
             directory: directory::DirectorySession::default(),
+            threads: threads::ThreadSession::default(),
             search: search::SearchSession::default(),
             stickers: stickers::StickerSession::default(),
             blocking: blocking::BlockSession::default(),
@@ -685,6 +691,7 @@ impl Session {
         }
         self.sent_states.clear();
         self.stickers.stream_started();
+        self.forget_pages();
     }
 
     fn on_first_login(&mut self) -> Result<()> {
@@ -1058,12 +1065,7 @@ impl Session {
                 self.touch_conversation(&conversation, group, message, false, false);
             }
         }
-        if !messages.is_empty() {
-            self.ctx.events.send(TimelineEvent::MessagesUpserted {
-                conversation: ConversationId(conversation.to_string()),
-                messages,
-            });
-        }
+        self.show_messages(&conversation, messages);
     }
 
     /// The picture of who sent a message: ours, a contact's, or a room
@@ -1614,7 +1616,7 @@ impl Session {
                 } else if let Some(upload) = self.slots.remove(&id) {
                     self.on_slot(upload, payload);
                 } else if let Some(query_id) = self.mam_iqs.remove(&id) {
-                    self.on_mam_fin(&query_id, payload, from);
+                    self.on_mam_fin(&query_id, payload, from).await?;
                 }
             }
             Iq::Error { id, error, .. } => {
@@ -1679,6 +1681,7 @@ impl Session {
                             .send(TimelineEvent::HistoryExhausted(ConversationId(
                                 query.conversation.to_string(),
                             )));
+                        self.page_finished(&query.conversation).await?;
                     }
                 } else if id == "carbons" {
                     log::info!("server refused carbons: {error:?}");
@@ -1919,6 +1922,7 @@ impl Session {
         } else {
             stanza.payloads.push(share.captioned());
             let (link_id, mut second) = self.stanza_to(&to);
+            second.thread = stanza.thread.clone();
             second.payloads.extend(oob);
             second.payloads.extend(share.link(&id));
             if !group {
@@ -1997,10 +2001,7 @@ impl Session {
     fn show_state(&mut self, conversation: &BareJid, id: &str, state: MessageState) {
         if let Some(message) = self.timelines.set_state(conversation, id, state) {
             self.index_messages(conversation, std::slice::from_ref(&message));
-            self.ctx.events.send(TimelineEvent::MessagesUpserted {
-                conversation: ConversationId(conversation.to_string()),
-                messages: vec![message],
-            });
+            self.show_messages(conversation, vec![message]);
         }
     }
 
@@ -2017,6 +2018,7 @@ impl Session {
             path,
             caption,
             reply_to,
+            thread,
             mentions,
             voice,
         } = outgoing;
@@ -2040,7 +2042,7 @@ impl Session {
         }
         let group = self.rooms.contains_key(&to);
         let id = self.next_id("msg");
-        let (draft, shown, reply) = self.compose(&to, &id, caption, reply_to, &mentions)?;
+        let (draft, shown, reply) = self.compose(&to, &id, caption, reply_to, thread, &mentions)?;
         let own_sender = self.own_sender(&to);
         let mut echo = Message::text(id.clone(), own_sender, shown.body, now_ms());
         echo.kind = shown.kind;
@@ -2070,6 +2072,7 @@ impl Session {
         self.apply(Parsed {
             stanza_id: Some(id.clone()),
             reply,
+            thread: draft.stanza.thread.as_ref().map(|t| t.id.clone()),
             ..Parsed::own(to.clone(), group, echo, Action::New)
         });
         self.uploads.insert(id.clone(), path);
@@ -2318,7 +2321,7 @@ impl Session {
             _ => message.body,
         };
         let Some(attachment) = message.attachment else {
-            return self.send_text(to, body, None, &[]).await;
+            return self.send_text(to, body, None, None, &[]).await;
         };
         let remote = match self.media_source(&from, &message_id)? {
             MediaSource::Local(path) => {
@@ -2629,6 +2632,7 @@ impl Session {
         id: &str,
         text: String,
         reply_to: Option<String>,
+        thread: Option<String>,
         mentions: &[Member],
     ) -> Result<(Draft, Text, Option<ReplyRef>)> {
         let mut stanza = self.stanza_with_id(to, id);
@@ -2638,26 +2642,23 @@ impl Session {
             shown,
         } = Written::new(text);
         let mut body = wire;
+        let in_thread = thread.map(|root| self.in_thread(to, &root)).transpose()?;
+        let answers = in_thread.as_ref().and_then(|t| t.answers.clone());
+        stanza.thread = in_thread.map(|t| t.thread);
+        // A place has to be its address only, and what it answers in a new
+        // thread is right above it.
+        let quotes = !body.is_empty() && anemo_core::Location::from_uri(&body).is_none();
         // The length of the quote in front, in characters.
         let mut quote_length = 0;
         // A reply names its original and quotes it for clients without
         // XEP-0461, marking the quote as fallback (XEP-0428).
-        let reply = match reply_to {
+        let reply = match reply_to.or(answers) {
             Some(original) => {
-                let target = self.reference(to, &original)?;
-                let quoted = self
-                    .timelines
-                    .get(to, &original)
-                    .ok_or_else(|| anyhow!("that message is no longer loaded"))?;
-                stanza.payloads.push(
-                    Element::builder("reply", NS_REPLY)
-                        .attr(xml_ncname!("to").into(), quoted.sender_id.as_str())
-                        .attr(xml_ncname!("id").into(), target.as_str())
-                        .build(),
-                );
+                let (element, reply) = self.reply_to(to, &original)?;
+                stanza.payloads.push(element);
                 // The body of a file alone has to be its link only.
-                if !body.is_empty() {
-                    let quote = quote_fallback(&quoted.preview());
+                if quotes {
+                    let quote = quote_fallback(reply.quote.as_deref().unwrap_or_default());
                     quote_length = quote.chars().count();
                     body.insert_str(0, &quote);
                     stanza.payloads.push(
@@ -2672,10 +2673,7 @@ impl Session {
                             .build(),
                     );
                 }
-                Some(ReplyRef {
-                    id: target,
-                    quote: Some(quoted.preview()),
-                })
+                Some(reply)
             }
             None => None,
         };
@@ -2693,12 +2691,13 @@ impl Session {
         to: BareJid,
         body: String,
         reply_to: Option<String>,
+        thread: Option<String>,
         mentions: &[Member],
     ) -> Result<()> {
         self.require_encryption_state()?;
         let group = self.rooms.contains_key(&to);
         let id = self.next_id("msg");
-        let (draft, shown, reply) = self.compose(&to, &id, body, reply_to, mentions)?;
+        let (draft, shown, reply) = self.compose(&to, &id, body, reply_to, thread, mentions)?;
         let Draft {
             mut stanza,
             body: wire_body,
@@ -2727,6 +2726,7 @@ impl Session {
         self.apply(Parsed {
             stanza_id: Some(id.clone()),
             reply,
+            thread: stanza.thread.as_ref().map(|t| t.id.clone()),
             ..Parsed::own(to.clone(), group, echo, Action::New)
         });
         self.dispatch(to, id, stanza, wire_body, encrypted, None)
@@ -2813,16 +2813,21 @@ impl Session {
         self.send(iq.into()).await
     }
 
-    fn on_mam_fin(&mut self, query_id: &str, payload: Option<Element>, from: Option<Jid>) {
+    async fn on_mam_fin(
+        &mut self,
+        query_id: &str,
+        payload: Option<Element>,
+        from: Option<Jid>,
+    ) -> Result<()> {
         let Some(query) = self.mam_queries.remove(query_id) else {
-            return;
+            return Ok(());
         };
         self.save_omemo_history();
         let from_archive = from
             .map(|f| f.to_bare())
             .unwrap_or_else(|| self.own.clone());
         if from_archive != query.archive {
-            return;
+            return Ok(());
         }
         let fin = payload.and_then(|p| mam::Fin::try_from(p).ok());
         let history = self.history.entry(query.conversation.clone()).or_default();
@@ -2845,6 +2850,7 @@ impl Session {
                     query.conversation.to_string(),
                 )));
         }
+        self.page_finished(&query.conversation).await
     }
 
     async fn logout(self) {

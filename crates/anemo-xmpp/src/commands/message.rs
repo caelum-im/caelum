@@ -14,9 +14,10 @@ impl Session {
                 body,
                 reply_to,
                 mentions,
-                thread: _,
+                thread,
             } => {
-                self.send_text(BareJid::new(&conversation.0)?, body, reply_to, &mentions)
+                let to = BareJid::new(&conversation.0)?;
+                self.send_text(to, body, reply_to, thread, &mentions)
                     .await?;
             }
             // Its `geo:` address as text, as Conversations and others send
@@ -24,10 +25,12 @@ impl Session {
             MessageCommand::SendLocation {
                 conversation,
                 location,
+                thread,
                 ..
             } => {
                 let to = BareJid::new(&conversation.0)?;
-                self.send_text(to, location.uri(), None, &[]).await?;
+                self.send_text(to, location.uri(), None, thread, &[])
+                    .await?;
             }
             MessageCommand::ToggleReaction {
                 conversation,
@@ -43,12 +46,13 @@ impl Session {
                 caption,
                 reply_to,
                 mentions,
-                thread: _,
+                thread,
             } => {
                 let file = Outgoing {
                     path,
                     caption,
                     reply_to,
+                    thread,
                     mentions,
                     voice: None,
                 };
@@ -62,9 +66,10 @@ impl Session {
                 path,
                 duration_ms,
                 waveform,
-                ..
+                thread,
             } => {
                 let file = Outgoing {
+                    thread,
                     voice: Some((duration_ms, waveform)),
                     ..Outgoing::new(path, String::new())
                 };
@@ -101,9 +106,9 @@ impl Session {
                 conversation,
                 pack,
                 shortcode,
-                thread: _,
+                thread,
             } => {
-                self.send_sticker(BareJid::new(&conversation.0)?, &pack, &shortcode)
+                self.send_sticker(BareJid::new(&conversation.0)?, &pack, &shortcode, thread)
                     .await?
             }
         }
