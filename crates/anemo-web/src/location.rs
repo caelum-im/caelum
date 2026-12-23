@@ -45,7 +45,7 @@ fn ask(
     let on_refused = Closure::once_into_js(move |error: PositionError| {
         let problem = match error.code() {
             PositionError::PERMISSION_DENIED => {
-                "Anemo may not know where you are. You can allow that in the browser's settings \
+                "Anemo is not allowed to see where you are. You can allow that in the browser's settings \
                  for this page."
             }
             PositionError::TIMEOUT => "The browser took too long to find out.",

@@ -50,7 +50,7 @@ public final class Whereabouts {
     /** The user answered whether Anemo may know. */
     static void answered(AnemoActivity activity) {
         if (allowed(activity)) start(activity);
-        else failed("Anemo may not know where this device is. "
+        else failed("Anemo is not allowed to see where this device is. "
                 + "You can allow that in Android's settings for the app.");
     }
 
