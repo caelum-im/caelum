@@ -30,6 +30,7 @@ serde_json.workspace = true
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 anemo-audio.workspace = true
+anemo-call.workspace = true
 anemo-camera.workspace = true
 # Reads QR codes, and on Linux the pictures of notifications.
 anemo-image.workspace = true

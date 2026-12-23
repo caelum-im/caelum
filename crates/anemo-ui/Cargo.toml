@@ -9,6 +9,7 @@ rust-version.workspace = true
 [dependencies]
 # Lucide icons. 0.11.0 is the release built on gpui 0.3.0; see the pins.
 gpui-icons = "=0.11.0"
+anemo-call.workspace = true
 anemo-core.workspace = true
 anemo-image.workspace = true
 anemo-matrix.workspace = true
@@ -41,6 +42,7 @@ fontconfig = "0.10"
 demo = []
 
 [dev-dependencies]
+anemo-call = { workspace = true, features = ["testing"] }
 gpui = { workspace = true, features = ["test-support"] }
 gpui_platform = { workspace = true, features = ["test-support"] }
 gpui_wgpu = { package = "gpui_renderer_wgpu", version = "=0.3.0", features = ["test-support"] }

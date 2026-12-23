@@ -16,6 +16,7 @@ anemo-omemo = { path = "crates/anemo-omemo" }
 anemo-xmpp = { path = "crates/anemo-xmpp" }
 anemo-ui = { path = "crates/anemo-ui" }
 anemo-audio = { path = "crates/anemo-audio" }
+anemo-call = { path = "crates/anemo-call" }
 anemo-camera = { path = "crates/anemo-camera" }
 anemo-image = { path = "crates/anemo-image" }
 anemo-video = { path = "crates/anemo-video" }
@@ -69,6 +70,22 @@ overflow-checks = false
 overflow-checks = false
 [profile.release.package.yuv]
 overflow-checks = false
+[profile.release.package.vp8-encoder]
+overflow-checks = false
+[profile.release.package.sonora]
+overflow-checks = false
+[profile.release.package.sonora-aec3]
+overflow-checks = false
+[profile.release.package.sonora-agc2]
+overflow-checks = false
+[profile.release.package.sonora-common-audio]
+overflow-checks = false
+[profile.release.package.sonora-fft]
+overflow-checks = false
+[profile.release.package.sonora-ns]
+overflow-checks = false
+[profile.release.package.sonora-simd]
+overflow-checks = false
 [profile.release.package.symphonia-core]
 overflow-checks = false
 [profile.release.package.symphonia-codec-aac]
@@ -95,6 +112,25 @@ debug-assertions = false
 [profile.dev.package.rqrr]
 opt-level = 3
 [profile.dev.package.anemo-camera]
+opt-level = 3
+# Nor would a call sound right in a debug build.
+[profile.dev.package.anemo-call]
+opt-level = 3
+[profile.dev.package.sonora]
+opt-level = 3
+[profile.dev.package.sonora-aec3]
+opt-level = 3
+[profile.dev.package.sonora-agc2]
+opt-level = 3
+[profile.dev.package.sonora-common-audio]
+opt-level = 3
+[profile.dev.package.sonora-fft]
+opt-level = 3
+[profile.dev.package.sonora-ns]
+opt-level = 3
+[profile.dev.package.sonora-simd]
+opt-level = 3
+[profile.dev.package.vp8-encoder]
 opt-level = 3
 # Unoptimized, a short animated GIF or WebP takes many seconds to decode,
 # and the browser build does that on its only thread.

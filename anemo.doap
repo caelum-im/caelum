@@ -466,13 +466,76 @@
     <implements>
       <xmpp:SupportedXep>
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0166.html"/>
-        <xmpp:status>planned</xmpp:status>
+        <xmpp:status>partial</xmpp:status>
+        <xmpp:since>0.1.0</xmpp:since>
+        <xmpp:note xml:lang="en">Only for calls between two people</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>
       <xmpp:SupportedXep>
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0167.html"/>
-        <xmpp:status>planned</xmpp:status>
+        <xmpp:status>partial</xmpp:status>
+        <xmpp:since>0.1.0</xmpp:since>
+        <xmpp:note xml:lang="en">Voice and video with Opus and VP8; no keypad tones</xmpp:note>
+      </xmpp:SupportedXep>
+    </implements>
+    <implements>
+      <xmpp:SupportedXep>
+        <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0176.html"/>
+        <xmpp:status>partial</xmpp:status>
+        <xmpp:since>0.1.0</xmpp:since>
+        <xmpp:note xml:lang="en">ICE does not restart when the network changes</xmpp:note>
+      </xmpp:SupportedXep>
+    </implements>
+    <implements>
+      <xmpp:SupportedXep>
+        <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0215.html"/>
+        <xmpp:status>partial</xmpp:status>
+        <xmpp:since>0.1.0</xmpp:since>
+        <xmpp:note xml:lang="en">STUN and TURN servers for calls; passwords are not asked for one service at a time</xmpp:note>
+      </xmpp:SupportedXep>
+    </implements>
+    <implements>
+      <xmpp:SupportedXep>
+        <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0293.html"/>
+        <xmpp:status>complete</xmpp:status>
+        <xmpp:since>0.1.0</xmpp:since>
+      </xmpp:SupportedXep>
+    </implements>
+    <implements>
+      <xmpp:SupportedXep>
+        <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0294.html"/>
+        <xmpp:status>complete</xmpp:status>
+        <xmpp:since>0.1.0</xmpp:since>
+      </xmpp:SupportedXep>
+    </implements>
+    <implements>
+      <xmpp:SupportedXep>
+        <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0320.html"/>
+        <xmpp:status>complete</xmpp:status>
+        <xmpp:since>0.1.0</xmpp:since>
+      </xmpp:SupportedXep>
+    </implements>
+    <implements>
+      <xmpp:SupportedXep>
+        <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0338.html"/>
+        <xmpp:status>complete</xmpp:status>
+        <xmpp:since>0.1.0</xmpp:since>
+      </xmpp:SupportedXep>
+    </implements>
+    <implements>
+      <xmpp:SupportedXep>
+        <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0339.html"/>
+        <xmpp:status>complete</xmpp:status>
+        <xmpp:since>0.1.0</xmpp:since>
+      </xmpp:SupportedXep>
+    </implements>
+    <implements>
+      <xmpp:SupportedXep>
+        <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0353.html"/>
+        <xmpp:status>complete</xmpp:status>
+        <xmpp:since>0.1.0</xmpp:since>
+        <xmpp:note xml:lang="en">Only people in the roster ring</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>

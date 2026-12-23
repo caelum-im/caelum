@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package im.anemo.app;
 
+import android.Manifest;
 import android.app.Notification;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
@@ -26,6 +27,9 @@ import android.util.Log;
  * UI, notifies what the push was about and stops the service again. A
  * notification's Mark as read and Reply buttons start it the same way, or hand
  * the answer to the UI when it runs.
+ *
+ * <p>In a call it says so, and lets the app use the microphone and the
+ * camera while in the background.
  */
 public class ConnectionService extends Service {
     private static final int ID = 2;
@@ -127,6 +131,33 @@ public class ConnectionService extends Service {
         }
     }
 
+    /** A call began or ended, or its camera was turned on or off. */
+    static void callChanged(Context context) {
+        if (instance != null) {
+            instance.runInForeground(R.string.connected, R.string.connected_detail);
+            return;
+        }
+        if (Calls.with() == null) return;
+        try {
+            context.startForegroundService(new Intent(context, ConnectionService.class));
+        } catch (RuntimeException e) {
+            Log.w("anemo", "a call cannot go on in the background", e);
+        }
+    }
+
+    /** Declines the call whose notification has the tag. */
+    static void decline(Context context, String tag) {
+        Intent intent = new Intent(context, ConnectionService.class)
+                .setAction(ACTION_ANSWER)
+                .putExtra(Notifications.EXTRA_TAG, tag)
+                .putExtra(Notifications.EXTRA_ANSWER, Notifications.ANSWER_DECLINE);
+        try {
+            context.startForegroundService(intent);
+        } catch (RuntimeException e) {
+            Log.w("anemo", "cannot decline a call", e);
+        }
+    }
+
     /** The service while it runs. */
     private static ConnectionService instance;
 
@@ -182,20 +213,27 @@ public class ConnectionService extends Service {
         PendingIntent open = PendingIntent.getActivity(this, 0,
                 new Intent(this, AnemoActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                 PendingIntent.FLAG_IMMUTABLE);
-        Notification notification = new Notification.Builder(this, Notifications.CONNECTION)
+        String with = Calls.with();
+        String tag = Calls.notificationTag();
+        boolean inCall = with != null && tag != null;
+        Notification.Builder builder = new Notification.Builder(
+                this, inCall ? Notifications.IN_CALL : Notifications.CONNECTION)
                 .setSmallIcon(R.drawable.ic_notification)
-                .setContentTitle(getString(title))
-                .setContentText(getString(following ? R.string.following_detail : detail))
-                .setCategory(Notification.CATEGORY_SERVICE)
                 .setOngoing(true)
-                .setContentIntent(open)
-                .build();
+                .setContentIntent(open);
+        if (inCall) {
+            Notifications.inCall(this, builder, with, tag);
+        } else {
+            builder.setContentTitle(getString(title))
+                    .setContentText(getString(following ? R.string.following_detail : detail))
+                    .setCategory(Notification.CATEGORY_SERVICE);
+        }
         try {
-            startForeground(ID, notification, following);
+            startForeground(ID, builder, uses(inCall));
         } catch (SecurityException e) {
-            // The user took the permission back, or the app is not in front.
-            Log.w("anemo", "cannot follow the device in the background", e);
-            startForeground(ID, notification, false);
+            // The user took a permission back, or the app is not in front.
+            Log.w("anemo", "cannot use the device in the background", e);
+            startForeground(ID, builder, 0);
         } catch (IllegalStateException e) {
             // Android 12+ may refuse this to a service it started again
             // while battery limits apply. Go on as long as it lets us.
@@ -203,21 +241,35 @@ public class ConnectionService extends Service {
         }
     }
 
-    private void startForeground(int id, Notification notification, boolean location) {
+    /** What of the device the service uses now, as Android wants to know. */
+    private int uses(boolean inCall) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return 0;
+        int uses = following ? ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION : 0;
+        if (!inCall || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return uses;
+        if (Calls.allowed(Manifest.permission.RECORD_AUDIO)) {
+            uses |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+        }
+        if (Calls.films() && Calls.allowed(Manifest.permission.CAMERA)) {
+            uses |= ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA;
+        }
+        return uses;
+    }
+
+    private void startForeground(int id, Notification.Builder builder, int uses) {
+        Notification notification = builder.build();
         // Before Android 14 nothing asks what else the service is for.
         int type = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
                 ? ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE : 0;
-        if (location) type |= ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(id, notification, type);
+            startForeground(id, notification, type | uses);
         } else {
             startForeground(id, notification);
         }
     }
 
     /**
-     * Passes a notification's Mark as read or Reply on to the Rust library,
-     * and removes the notification: a reply leaves it waiting otherwise.
+     * Passes a notification's button on to the Rust library, and removes the
+     * notification: a reply leaves it waiting otherwise.
      */
     private void answer(Intent intent) {
         String tag = intent.getStringExtra(Notifications.EXTRA_TAG);

@@ -138,6 +138,7 @@ enum Detail {
 }
 
 mod add;
+mod call;
 mod camera;
 mod composer;
 mod content;
@@ -225,6 +226,8 @@ pub struct AnemoApp {
     media: media::MediaState,
     /// The picture shown over the window, or fading away.
     viewer: Option<viewer::Viewer>,
+    /// The call the user is in.
+    call: Entity<call::CallView>,
     /// The camera while it looks for a QR code.
     camera: Option<camera::CameraLayer>,
     /// The member list beside a group chat is showing, on wide windows.
@@ -524,6 +527,7 @@ impl AnemoApp {
         }
         self.showed_chat = showing_chat;
 
+        let call = self.place_call(narrow, cx);
         let signing_in = !has_accounts || self.adding_account;
         // On a phone the conversation list runs under the status and
         // navigation bars; there they continue the rail, its darkest part.
@@ -576,6 +580,17 @@ impl AnemoApp {
                 .child(self.panes.side(false))
                 .child(self.render_chat(&palette, false, window, cx))
                 .into_any_element()
+        };
+
+        let content = match call {
+            Some(call::Place::Bar) => div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .child(self.render_call_bar())
+                .child(div().flex_1().min_h_0().child(content))
+                .into_any_element(),
+            _ => content,
         };
 
         let menu_shown = crate::motion::presence(
@@ -662,6 +677,10 @@ impl AnemoApp {
             .children(menu)
             .children(switcher)
             .children(self.render_camera(&palette, cx))
+            .when(call == Some(call::Place::Full), |d| {
+                d.child(self.render_call_full())
+            })
+            .children(self.render_ringing(&palette, insets, cx))
             .children(self.render_error(&palette, insets, cx))
             .into_any_element()
     }

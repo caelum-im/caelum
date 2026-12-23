@@ -22,6 +22,7 @@ impl ChatState {
             BackendEvent::Media(event) => self.apply_media(id, event, cx),
             BackendEvent::Encryption(event) => self.apply_encryption(id, event),
             BackendEvent::Account(event) => self.apply_account(id, event, cx),
+            BackendEvent::Call(event) => self.apply_call(id, event, cx),
             BackendEvent::Status(status) => {
                 // An empty status means connected and up to date.
                 if status.is_empty() && matches!(account.connection, Connection::Offline(_)) {

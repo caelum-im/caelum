@@ -443,6 +443,8 @@ impl AnemoApp {
                     }))
             })
             .child(self.render_header(conversation, details, palette, narrow, window, cx))
+            .children(self.render_call_stage(cx))
+            .children(self.render_ongoing_call(palette, cx))
             .children(self.render_contact_banner(conversation, own_verified, palette, cx))
             .children(self.render_identity_changes(conversation, own_verified, palette, cx))
             .children(self.render_live_share(palette, cx))

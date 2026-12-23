@@ -16,7 +16,7 @@ log.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
-matrix-sdk = { workspace = true, features = ["e2e-encryption", "qrcode", "automatic-room-key-forwarding", "markdown"] }
+matrix-sdk = { workspace = true, features = ["e2e-encryption", "qrcode", "automatic-room-key-forwarding", "markdown", "experimental-send-custom-to-device"] }
 matrix-sdk-ui.workspace = true
 # For `IdentityState`, which matrix-sdk does not re-export.
 matrix-sdk-common = { version = "0.21", default-features = false }
@@ -27,6 +27,7 @@ matrix-sdk-base = { version = "0.21", default-features = false }
 ruma-html = "0.10"
 eyeball-im = "0.9.1"
 getrandom = "0.3"
+sha2 = "0.11"
 mime = "0.3"
 qrcode = { version = "0.15", default-features = false }
 web-time.workspace = true
@@ -50,6 +51,8 @@ js-sys.workspace = true
 web-sys = { workspace = true, features = ["Window", "Location", "BroadcastChannel", "MessageEvent", "IdbFactory", "IdbOpenDbRequest", "IdbRequest"] }
 
 [dev-dependencies]
+# Both ends of a call.
+anemo-call = { workspace = true, features = ["testing"] }
 async-channel.workspace = true
 # The test push gateway.
 tokio = { workspace = true, features = ["net", "io-util"] }

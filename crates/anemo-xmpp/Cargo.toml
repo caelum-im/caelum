@@ -58,6 +58,7 @@ js-sys.workspace = true
 web-sys = { workspace = true, features = ["WebSocket", "MessageEvent", "CloseEvent", "Event", "BinaryType"] }
 
 [dev-dependencies]
+anemo-call = { workspace = true, features = ["testing"] }
 # Parses stream elements as tokio-xmpp does, in tests of its patches.
 xso = "0.4"
 env_logger = "0.11"

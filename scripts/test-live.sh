@@ -2,7 +2,7 @@
 # Runs the tests that need real servers: starts throwaway ones in containers,
 # on loopback only, and stops them afterwards.
 #
-#   scripts/test-live.sh [matrix] [oauth] [xmpp] [omemo] [-- TEST_ARGS...]
+#   scripts/test-live.sh [matrix] [oauth] [xmpp] [omemo] [livekit] [-- TEST_ARGS...]
 #
 # Without names, all of them run. What follows `--` goes to the test programs,
 # such as part of a test's name. Needs Podman (or Docker, or whatever PODMAN
@@ -20,18 +20,21 @@ SYNAPSE=docker.io/matrixdotorg/synapse:v1.167.0
 MAS=ghcr.io/element-hq/matrix-authentication-service:1.31.0
 POSTGRES=docker.io/library/postgres:17-alpine
 EJABBERD=docker.io/ejabberd/ecs:26.09
+COTURN=docker.io/coturn/coturn:4.7-alpine
+LIVEKIT=docker.io/livekit/livekit-server:v1.14.1
+LK_JWT=ghcr.io/element-hq/lk-jwt-service:0.11.0
 PASSWORD=anemo-test-password
 
 suites=()
 while [ $# -gt 0 ]; do
   case $1 in
-    matrix | oauth | xmpp | omemo) suites+=("$1") ;;
+    matrix | oauth | xmpp | omemo | livekit) suites+=("$1") ;;
     --) shift; break ;;
     *) sed -n '2,17s/^# \{0,1\}//p' "$0" >&2; exit 2 ;;
   esac
   shift
 done
-[ ${#suites[@]} -gt 0 ] || suites=(matrix oauth xmpp omemo)
+[ ${#suites[@]} -gt 0 ] || suites=(matrix oauth xmpp omemo livekit)
 wanted() { [[ " ${suites[*]} " == *" $1 "* ]]; }
 
 if [ -z "${PODMAN:-}" ]; then
@@ -145,8 +148,44 @@ subprocess.run(run + ["--generate-keys"], check=True)
 sys.exit(subprocess.run(run).returncode)'
 }
 
+# Passes the packets of calls on, for those who know TURN_SECRET.
+TURN_SECRET=$(secret)
+start_turn() {
+  [[ " ${started[*]} " == *" anemo-live-coturn "* ]] && return
+  free 3478
+  start coturn "$COTURN" -n --log-file=stdout --realm=localhost \
+    --listening-ip=127.0.0.1 --relay-ip=127.0.0.1 --allow-loopback-peers \
+    --use-auth-secret --static-auth-secret="$TURN_SECRET" --no-tls --no-dtls --no-cli
+  wait_for coturn bash -c 'exec 3<>/dev/tcp/127.0.0.1/3478'
+}
+
+# The media server of group calls.
+LIVEKIT_KEY=anemo-test
+LIVEKIT_SECRET=$(secret)
+start_livekit() {
+  [[ " ${started[*]} " == *" anemo-live-livekit "* ]] && return
+  free 7880 7881 7882
+  cat >"$dir/livekit.yaml" <<YAML
+port: 7880
+bind_addresses: ["127.0.0.1"]
+rtc:
+  tcp_port: 7881
+  udp_port: 7882
+  node_ip: 127.0.0.1
+  enable_loopback_candidate: true
+  interfaces: {includes: [lo]}
+keys: {$LIVEKIT_KEY: $LIVEKIT_SECRET}
+YAML
+  chmod 644 "$dir/livekit.yaml"
+  start livekit -v "$dir/livekit.yaml:/livekit.yaml:ro,z" "$LIVEKIT" --config /livekit.yaml
+  wait_for livekit curl -fsS http://127.0.0.1:7880
+  export ANEMO_TEST_LIVEKIT=ws://127.0.0.1:7880
+  export ANEMO_TEST_LIVEKIT_KEY=$LIVEKIT_KEY ANEMO_TEST_LIVEKIT_SECRET=$LIVEKIT_SECRET
+}
+
 start_matrix() {
   free 8008
+  start_turn
   synapse synapse 8008 <<YAML
 enable_registration: true
 enable_registration_without_verification: true
@@ -154,9 +193,83 @@ enable_registration_without_verification: true
 experimental_features: {msc4306_enabled: true}
 # The test that links an email address takes its mail.
 email: {smtp_host: 127.0.0.1, smtp_port: 8025, notif_from: "Synapse <synapse@example.org>"}
+turn_uris: ["turn:127.0.0.1:3478?transport=udp", "turn:127.0.0.1:3478?transport=tcp"]
+turn_shared_secret: $TURN_SECRET
 YAML
   wait_for synapse curl -fsS http://localhost:8008/_matrix/client/versions
   export ANEMO_TEST_HOMESERVER=http://localhost:8008
+}
+
+# A Synapse at http://localhost:PORT whose calls go through the media server.
+# HOW is who gives out tokens for it: the homeserver ("url"), or a service of
+# its own as older setups have ("service").
+rtc_synapse() {
+  local how=$1 port=$2 service=$3 name=synapse-rtc-$1 transport listeners=
+  local home=$dir/$name
+  mkdir -p "$home"
+  cat >"$home/service.yaml" <<YAML
+id: lk-jwt-service
+as_token: $(secret)
+hs_token: $(secret)
+sender_localpart: _lk_jwt_service
+namespaces: {users: [{exclusive: false, regex: ".*"}]}
+url: null
+io.element.msc4502.scopes: ["urn:matrix:client:io.element.msc4502:rooms:is_joined"]
+io.element.msc4512.proxy_prefix: rtc/livekit
+io.element.msc4512.proxy_url: http://127.0.0.1:$service
+YAML
+  chmod 644 "$home/service.yaml"
+  if [ "$how" = url ]; then
+    transport="{type: m.livekit, url: $ANEMO_TEST_LIVEKIT}"
+  else
+    transport="{type: livekit, livekit_service_url: \"http://127.0.0.1:$service\"}"
+    # The service asks the homeserver who someone is as other homeservers do.
+    openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=localhost \
+      -keyout "$home/tls.key" -out "$home/tls.crt" 2>/dev/null
+    chmod 644 "$home/tls.key"
+    listeners="
+listeners:
+  - port: $port
+    type: http
+    bind_addresses: [\"127.0.0.1\", \"::1\"]
+    resources: [{names: [client]}]
+  - port: 8448
+    type: http
+    tls: true
+    bind_addresses: [\"127.0.0.1\", \"::1\"]
+    resources: [{names: [federation]}]
+tls_certificate_path: /data/tls.crt
+tls_private_key_path: /data/tls.key"
+  fi
+  synapse "$name" "$port" <<YAML
+enable_registration: true
+enable_registration_without_verification: true
+app_service_config_files: [/data/service.yaml]
+experimental_features: {msc4143_enabled: true, msc4502_enabled: true, msc4512_enabled: true}
+matrix_rtc:
+  transports: [$transport]
+  advertise_msc4195_stable: true
+max_event_delay_duration: 24h
+# Signs of life of calls.
+rc_delayed_event_mgmt: {per_second: 1000, burst_count: 1000}$listeners
+YAML
+  wait_for "$name" curl -fsS "http://localhost:$port/_matrix/client/versions"
+  start "lk-jwt-$how" -v "$home/service.yaml:/service.yaml:ro,z" \
+    -e LIVEKIT_URL="$ANEMO_TEST_LIVEKIT" -e LIVEKIT_KEY="$LIVEKIT_KEY" \
+    -e LIVEKIT_SECRET="$LIVEKIT_SECRET" -e LIVEKIT_HS_SERVER_NAME=localhost \
+    -e LIVEKIT_AS_REGISTRATION_FILE=/service.yaml \
+    -e LIVEKIT_CS_API_URL_OVERRIDES="localhost=http://localhost:$port" \
+    -e LIVEKIT_JWT_BIND="127.0.0.1:$service" \
+    -e LIVEKIT_INSECURE_SKIP_VERIFY_TLS=YES_I_KNOW_WHAT_I_AM_DOING "$LK_JWT"
+  wait_for "lk-jwt-$how" curl -fsS "http://127.0.0.1:$service/healthz"
+}
+
+start_rtc() {
+  free 8028 8029 8090 8091 8448
+  start_livekit
+  rtc_synapse url 8028 8090
+  rtc_synapse service 8029 8091
+  export ANEMO_TEST_RTC_HOMESERVERS="http://localhost:8028 http://localhost:8029"
 }
 
 start_oauth() {
@@ -226,6 +339,7 @@ YAML
 }
 
 start_xmpp() {
+  start_turn
   free 5222 5223 5443 5347
   # A certificate authority for one server. Python's ssl wants the key usage
   # and identifiers.
@@ -245,7 +359,7 @@ authorityKeyIdentifier=keyid'
     # Read by the container's user, which is not ours.
     chmod 644 server.pem
   ) >/dev/null 2>&1
-  start ejabberd \
+  start ejabberd -e EJABBERD_MACRO_TURN_SECRET="$TURN_SECRET" \
     -v "$PWD/crates/anemo-xmpp/tests/ejabberd.yml:/home/ejabberd/conf/ejabberd.yml:ro,z" \
     -v "$dir/server.pem:/home/ejabberd/conf/server.pem:ro,z" "$EJABBERD"
   wait_for ejabberd curl -fsS --cacert "$dir/ca.pem" https://localhost:5443/.well-known/host-meta
@@ -269,7 +383,9 @@ prepare_python() {
 cargo fetch --locked
 if wanted xmpp || wanted omemo; then prepare_python; fi
 if wanted matrix || wanted oauth; then start_matrix; fi
+if wanted matrix; then start_rtc; fi
 if wanted oauth; then start_oauth; fi
+if wanted livekit; then start_livekit; fi
 if wanted xmpp; then start_xmpp; fi
 
 failed=()
@@ -282,8 +398,11 @@ run() {
 if wanted omemo; then
   run omemo -p anemo-omemo --test interop -- --ignored "$@"
 fi
+if wanted livekit; then
+  run livekit -p anemo-call --features testing --test livekit -- --ignored "$@"
+fi
 if wanted matrix; then
-  run matrix -p anemo-matrix --test e2ee -- --ignored "$@"
+  run matrix -p anemo-matrix --test e2ee --test calls -- --ignored "$@"
 fi
 if wanted oauth; then
   run oauth -p anemo-matrix --test oauth -- --ignored "$@"

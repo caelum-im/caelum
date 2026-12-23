@@ -64,6 +64,87 @@ impl AnemoApp {
         self.camera_shows(crate::CameraShows::Picture(frame), window, cx);
     }
 
+    /// Has the open chat in a call, with pictures if `pictures`.
+    pub fn demo_call(&mut self, pictures: bool, cx: &mut Context<Self>) {
+        self.chat
+            .update(cx, |chat, cx| chat.demo_call(pictures, cx));
+        let id = self.chat.read(cx).active_conversation.clone();
+        if let Some(id) = id.filter(|_| pictures) {
+            let frame = |width: u32, height: u32, tint: u8| crate::VideoFrame {
+                width,
+                height,
+                bgra: (0..width * height)
+                    .flat_map(|ix| {
+                        let (x, y) = (ix % width, ix / width);
+                        [
+                            tint,
+                            90 + (y * 90 / height) as u8,
+                            60 + (x * 120 / width) as u8,
+                            255,
+                        ]
+                    })
+                    .collect(),
+            };
+            self.call.update(cx, |view, _| {
+                view.demo(frame(640, 360, 150), frame(320, 180, 60), &id.0)
+            });
+        }
+        cx.notify();
+    }
+
+    /// Has people of the open group in a call, with the user if `joined`.
+    pub fn demo_group_call(&mut self, joined: bool, cx: &mut Context<Self>) {
+        let Some(id) = self.chat.read(cx).active_conversation.clone() else {
+            return;
+        };
+        let names = ["Ana", "Bruno Costa", "Chidi", "Dana"];
+        self.chat.update(cx, |chat, cx| {
+            let ongoing = anemo_core::CallEvent::Ongoing {
+                conversation: id,
+                names: names.map(ToOwned::to_owned).to_vec(),
+            };
+            chat.demo_call_device();
+            chat.demo_event(Protocol::Matrix, ongoing.into(), cx);
+            if !joined {
+                return;
+            }
+            chat.demo_call(false, cx);
+            let Some(call) = chat.calls.current.as_ref().map(|call| call.id.clone()) else {
+                return;
+            };
+            let members = names.map(|name| anemo_core::CallMember {
+                identities: vec![name.to_owned()],
+                address: format!("@{}:example.org", name.to_lowercase()),
+                name: name.to_owned(),
+                avatar: None,
+                own: false,
+            });
+            let members = members.to_vec();
+            let members = anemo_core::CallEvent::Members { call, members };
+            chat.demo_event(Protocol::Matrix, members.into(), cx);
+        });
+        cx.notify();
+    }
+
+    /// Has someone call.
+    pub fn demo_ring(&mut self, video: bool, cx: &mut Context<Self>) {
+        let Some(id) = self.chat.read(cx).active_conversation.clone() else {
+            return;
+        };
+        self.chat.update(cx, |chat, cx| {
+            chat.demo_call_device();
+            let call = anemo_core::CallEvent::Incoming(anemo_core::IncomingCall {
+                call: anemo_core::CallId("demo".into()),
+                conversation: id,
+                from: "Ana".into(),
+                video,
+                group: false,
+                replaces: None,
+            });
+            chat.demo_event(Protocol::Matrix, call.into(), cx);
+        });
+    }
+
     /// Shows the emoji picker for the composer.
     pub fn demo_emoji(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.toggle_emoji(emoji::EmojiTarget::Composer, window, cx);

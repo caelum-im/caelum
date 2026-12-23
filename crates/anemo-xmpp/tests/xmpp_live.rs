@@ -29,6 +29,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 use std::time::Duration;
 
+use anemo_call::testing::{Phone, call_each_other};
 use anemo_core::{
     AccountCommand, AccountEvent, AccountHandle, AccountId, BackendCommand, BackendEvent,
     ContactStatus, Conversation, ConversationCommand, ConversationDetails, ConversationId,
@@ -4621,4 +4622,31 @@ async fn messages_encrypted_in_another_way_say_so() {
         message.body,
         "Encrypted with OpenPGP, which Anemo cannot read."
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs an XMPP server"]
+async fn two_people_call_each_other() {
+    let server = server();
+    let (ann, bob) = (server.register("ann").await, server.register("bob").await);
+    server.befriend(&ann, &bob).await;
+    // Bob's other device rings as well.
+    let devices = [&ann, &bob, &bob].map(|jid| Anemo::sign_in(&server, jid));
+    for device in &devices {
+        device
+            .expect("the contact", |e| match e {
+                BackendEvent::Room(RoomEvent::ConversationsReset(list)) if !list.is_empty() => {
+                    Some(())
+                }
+                _ => None,
+            })
+            .await;
+    }
+    let mut phones = devices
+        .each_ref()
+        .map(|d| Phone::new(d.handle.clone(), d.events.clone()));
+    call_each_other(&mut phones, conversation(&bob), conversation(&ann)).await;
+    for device in devices {
+        device.shutdown().await;
+    }
 }

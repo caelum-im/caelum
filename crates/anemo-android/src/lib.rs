@@ -7,6 +7,8 @@
 #[cfg(target_os = "android")]
 mod audio;
 #[cfg(target_os = "android")]
+mod calls;
+#[cfg(target_os = "android")]
 mod ime;
 #[cfg(target_os = "android")]
 mod keystore;
@@ -269,12 +271,14 @@ mod android {
     static OPENED: Mutex<Opened> = Mutex::new(Opened::Waiting(Vec::new()));
 
     /// Called by `im.anemo.app.AnemoActivity` on the UI thread when a
-    /// notification opened it, perhaps before the library's window exists.
+    /// notification opened it, perhaps before the library's window exists;
+    /// `takes` if the user takes the call that the notification is about.
     #[unsafe(no_mangle)]
     extern "system" fn Java_im_anemo_app_AnemoActivity_nativeNotificationOpened(
         _env: *mut std::ffi::c_void,
         _class: *mut std::ffi::c_void,
         tag: *mut std::ffi::c_void,
+        takes: ::jni::sys::jboolean,
     ) {
         let tag = tag as ::jni::sys::jobject;
         let tag = jni::with_env(|env| {
@@ -284,11 +288,15 @@ mod android {
             Ok(jni::get_string(env, &tag))
         });
         let Ok(tag) = tag else { return };
-        notification_answered(tag, NotificationAction::Open);
+        let action = match takes {
+            true => NotificationAction::Answer,
+            false => NotificationAction::Open,
+        };
+        notification_answered(tag, action);
     }
 
-    /// Shows a message notification through
-    /// `im.anemo.app.Notifications`, replacing the one under `tag`.
+    /// Shows a notification through `im.anemo.app.Notifications`, replacing
+    /// the one under `tag`.
     pub(crate) fn show_notification(tag: &str, notification: &Notification) {
         let result = jni::with_env(|env| {
             let class = jni::find_app_class(env, "im.anemo.app.Notifications")?;
@@ -304,6 +312,27 @@ mod android {
                 None => None,
             };
             let none = JObject::null();
+            if notification.call {
+                env.call_static_method(
+                    &class,
+                    ::jni::jni_str!("ring"),
+                    ::jni::jni_sig!("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;[B)V"),
+                    &[
+                        JValue::Object(&tag),
+                        JValue::Object(&title),
+                        JValue::Object(&body),
+                        picture
+                            .as_ref()
+                            .map_or(JValue::Object(&none), |picture| JValue::Object(picture)),
+                    ],
+                )
+                .map_err(|e| {
+                    env.exception_describe();
+                    env.exception_clear();
+                    e.to_string()
+                })?;
+                return Ok(());
+            }
             env.call_static_method(
                 &class,
                 ::jni::jni_str!("show"),
@@ -518,6 +547,7 @@ mod android {
             save_download: Some(Arc::new(save_download)),
             push: Some(push_hooks()),
             audio: Some(Rc::new(crate::audio::AndroidAudio)),
+            calls: Some(Rc::new(crate::calls::AndroidCalls)),
             video: Some(Rc::new(crate::video::AndroidVideo)),
             open_file: Some(Arc::new(crate::audio::open_file)),
             qr_scanner: Some(crate::qr::scanner()),
@@ -742,8 +772,8 @@ mod android {
 
     /// Called by `im.anemo.app.ConnectionService` when the user pressed
     /// Mark as read (`kind` "read") or Reply ("reply", with the text) on a
-    /// message notification, with the service as the context for calls into
-    /// Java. The UI takes it when it runs; otherwise the account starts in
+    /// message notification, or Decline or Hang up ("decline") on a call's,
+    /// with the service as the context for calls into Java. The UI takes it when it runs; otherwise the account starts in
     /// the background for it, as for a push.
     #[unsafe(no_mangle)]
     extern "system" fn Java_im_anemo_app_ConnectionService_nativeAnswer<'local>(
@@ -779,6 +809,7 @@ mod android {
         let action = match (kind.as_str(), reply) {
             ("read", _) => NotificationAction::MarkRead,
             ("reply", Some(text)) => NotificationAction::Reply(text),
+            ("decline", _) => NotificationAction::Decline,
             _ => {
                 log::warn!("unknown notification answer {kind}");
                 return;

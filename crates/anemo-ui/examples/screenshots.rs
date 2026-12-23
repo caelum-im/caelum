@@ -82,6 +82,16 @@ enum Security {
     /// Approving the sign-in of another device.
     Grant,
     Camera,
+    /// Not a prompt: a voice call in a direct chat.
+    Call,
+    /// Not a prompt: a call with pictures.
+    VideoCall,
+    /// Not a prompt: the user is in a group's call.
+    GroupCall,
+    /// Not a prompt: others are in a group's call.
+    Ongoing,
+    /// Not a prompt: someone calls.
+    Ringing,
 }
 
 const SHOTS: &[Shot] = &[
@@ -508,6 +518,96 @@ const SHOTS: &[Shot] = &[
         open: true,
         security: Security::Camera,
     },
+    Shot {
+        name: "call",
+        width: 1100.,
+        height: 700.,
+        dark: false,
+        demo: true,
+        open: false,
+        security: Security::Call,
+    },
+    Shot {
+        name: "phone-call",
+        width: 390.,
+        height: 800.,
+        dark: true,
+        demo: true,
+        open: false,
+        security: Security::Call,
+    },
+    Shot {
+        name: "video-call",
+        width: 1100.,
+        height: 700.,
+        dark: false,
+        demo: true,
+        open: false,
+        security: Security::VideoCall,
+    },
+    Shot {
+        name: "phone-video-call",
+        width: 390.,
+        height: 800.,
+        dark: true,
+        demo: true,
+        open: false,
+        security: Security::VideoCall,
+    },
+    Shot {
+        name: "group-call",
+        width: 1100.,
+        height: 700.,
+        dark: true,
+        demo: true,
+        open: true,
+        security: Security::GroupCall,
+    },
+    Shot {
+        name: "phone-group-call",
+        width: 390.,
+        height: 800.,
+        dark: false,
+        demo: true,
+        open: true,
+        security: Security::GroupCall,
+    },
+    Shot {
+        name: "ongoing-call",
+        width: 1100.,
+        height: 700.,
+        dark: false,
+        demo: true,
+        open: true,
+        security: Security::Ongoing,
+    },
+    Shot {
+        name: "phone-ongoing-call",
+        width: 390.,
+        height: 800.,
+        dark: true,
+        demo: true,
+        open: true,
+        security: Security::Ongoing,
+    },
+    Shot {
+        name: "ringing",
+        width: 1100.,
+        height: 700.,
+        dark: false,
+        demo: true,
+        open: false,
+        security: Security::Ringing,
+    },
+    Shot {
+        name: "phone-ringing",
+        width: 390.,
+        height: 800.,
+        dark: true,
+        demo: true,
+        open: false,
+        security: Security::Ringing,
+    },
 ];
 
 /// Canned events for a shot's encryption prompt.
@@ -537,7 +637,12 @@ fn security_events(security: Security) -> Vec<BackendEvent> {
         | Security::Threads
         | Security::Reply
         | Security::Grant
-        | Security::Camera => vec![],
+        | Security::Camera
+        | Security::Call
+        | Security::VideoCall
+        | Security::GroupCall
+        | Security::Ongoing
+        | Security::Ringing => vec![],
         // The member list shows beside the room on wide windows.
         Security::None
         | Security::RoomInfo
@@ -793,6 +898,22 @@ fn main() -> anyhow::Result<()> {
             }
             if shot.security == Security::Camera {
                 view.update(cx, |view, cx| view.demo_camera(window, cx));
+            }
+            if matches!(
+                shot.security,
+                Security::Call | Security::VideoCall | Security::Ringing
+            ) {
+                view.update(cx, |view, cx| {
+                    view.demo_open(anemo_ui::demo::ana().id, cx);
+                    match shot.security {
+                        Security::Ringing => view.demo_ring(true, cx),
+                        with => view.demo_call(with == Security::VideoCall, cx),
+                    }
+                });
+            }
+            if matches!(shot.security, Security::GroupCall | Security::Ongoing) {
+                let joined = shot.security == Security::GroupCall;
+                view.update(cx, |view, cx| view.demo_group_call(joined, cx));
             }
             if shot.security == Security::Threads {
                 chat.update(cx, |chat, cx| {

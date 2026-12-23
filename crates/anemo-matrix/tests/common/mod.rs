@@ -100,6 +100,7 @@ impl Anemo {
 }
 
 /// Reads a QR code from its modules, as a camera would from the screen.
+#[allow(dead_code)] // Not every test program scans codes.
 pub fn read_qr(width: usize, modules: &[bool]) -> Vec<u8> {
     const SCALE: usize = 4;
     const QUIET: usize = 4;

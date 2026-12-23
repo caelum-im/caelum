@@ -22,6 +22,7 @@ use gpui::{Context, EventEmitter, Task};
 
 use crate::images::Picture;
 
+pub mod calls;
 mod events;
 #[cfg(test)]
 mod tests;
@@ -568,6 +569,7 @@ pub struct ChatState {
     /// Recent emojis and the skin tone, kept on this device.
     emoji_prefs: EmojiPrefs,
     display: DisplayPrefs,
+    pub calls: calls::Calls,
     _pump: Task<()>,
 }
 
@@ -669,6 +671,7 @@ impl ChatState {
             background: None,
             link_previews: HashMap::new(),
             emoji_prefs,
+            calls: Default::default(),
             _pump: pump,
         };
         for stored in state.storage.load_accounts() {
@@ -1475,6 +1478,8 @@ impl ChatState {
         if self.active_account.as_ref() != Some(&account) {
             self.select_account(account.clone(), cx);
         }
+        // That of a call names no thread.
+        let thread = thread.filter(|t| anemo_core::called(t).is_none());
         self.open_when_listed = Some((account, conversation, thread));
         self.open_ready_conversation(cx);
     }
@@ -1537,9 +1542,17 @@ impl ChatState {
             && self.active_conversation.as_ref() == Some(&notification.conversation)
             && self.thread_list.is_none()
             && self.thread_root() == notification.thread;
-        if in_front {
-            return;
+        if !in_front {
+            self.show_notification(account, notification, cx);
         }
+    }
+
+    fn show_notification(
+        &mut self,
+        account: AccountId,
+        notification: Notification,
+        cx: &mut Context<Self>,
+    ) {
         self.notified.insert((
             account.clone(),
             notification.conversation.clone(),
@@ -2998,6 +3011,7 @@ impl ChatState {
     }
 
     fn remove_account(&mut self, id: &AccountId, cx: &mut Context<Self>) {
+        self.forget_calls(id, cx);
         self.notified.retain(|(account, conversation, thread)| {
             if account == id {
                 cx.emit(ChatEvent::DismissNotification(

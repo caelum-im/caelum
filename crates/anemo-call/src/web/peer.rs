@@ -1,0 +1,582 @@
+//! One WebRTC connection of the browser's.
+
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+use anyhow::{Result, anyhow, bail};
+use js_sys::{Array, Reflect};
+use tokio::sync::mpsc;
+use wasm_bindgen::prelude::*;
+use wasm_bindgen_futures::{JsFuture, spawn_local};
+use web_sys::{
+    MediaStream, MediaStreamTrack, RtcBundlePolicy, RtcConfiguration, RtcIceCandidateInit,
+    RtcIceServer, RtcPeerConnection, RtcPeerConnectionIceEvent, RtcPeerConnectionState,
+    RtcRtpReceiver, RtcRtpSender, RtcRtpTransceiver, RtcRtpTransceiverDirection,
+    RtcRtpTransceiverInit, RtcSdpType, RtcSessionDescriptionInit, RtcSignalingState, RtcTrackEvent,
+};
+use web_time::{Duration, Instant};
+
+use super::frames::{self, Frames};
+use super::media::kind_of;
+use super::{describe, error};
+use crate::{IceCandidate, IceServer, Kind, SdpKind};
+
+/// How long the two sides may look for a way to each other, and how long a
+/// lost one may take to come back.
+const CONNECT_WITHIN: Duration = Duration::from_secs(30);
+const RETURN_WITHIN: Duration = Duration::from_secs(25);
+
+/// What to do with a connection.
+pub enum Input {
+    /// Offers to send these, and to receive them if it is a call between
+    /// two.
+    Offer(&'static [Kind]),
+    /// How the other side is to know the track that is offered next.
+    Name(Kind, String),
+    Remote {
+        kind: SdpKind,
+        sdp: String,
+    },
+    Candidate(IceCandidate),
+    /// Sends this from now on where the two sides agreed to send, or
+    /// nothing.
+    Send(Kind, Option<MediaStreamTrack>),
+}
+
+/// What a connection tells.
+pub enum Event {
+    /// For the other side.
+    Description {
+        kind: SdpKind,
+        sdp: String,
+    },
+    Candidate(IceCandidate),
+    AllCandidates,
+    /// Both sides agreed.
+    Agreed {
+        /// There is a line for pictures, and this side may send in it.
+        pictures: bool,
+        sends_pictures: bool,
+    },
+    /// Something is received in this line from now on.
+    Arrives {
+        line: String,
+        kind: Kind,
+        receiver: RtcRtpReceiver,
+    },
+    Connected,
+    /// Nothing arrives; it may come back.
+    Interrupted,
+    /// It is over, with why.
+    Ended(String),
+}
+
+/// How to connect.
+#[derive(Clone, Default)]
+pub struct Config {
+    pub servers: Vec<IceServer>,
+    /// Sends in the lines the other side offers too: a call between two.
+    pub both_ways: bool,
+    /// Encrypts the frames. What comes in a line goes by the prefix and the
+    /// line's name there.
+    pub frames: Option<(Rc<Frames>, String)>,
+}
+
+/// A connection, which closes when this is dropped.
+pub struct Peer(mpsc::UnboundedSender<Input>);
+
+impl Peer {
+    pub fn start(config: Config) -> (Self, mpsc::UnboundedReceiver<Event>) {
+        let (input, todo) = mpsc::unbounded_channel();
+        let (events, output) = mpsc::unbounded_channel();
+        spawn_local(async move {
+            if let Err(e) = run(config, todo, &events).await {
+                let _ = events.send(Event::Ended(format!("{e:#}")));
+            }
+        });
+        (Self(input), output)
+    }
+
+    pub fn send(&self, input: Input) {
+        // The task says itself when it ends.
+        let _ = self.0.send(input);
+    }
+}
+
+/// What the browser's connection has to say.
+enum Happened {
+    Candidate(Option<IceCandidate>),
+    State,
+    Arrives(Kind, RtcTrackEvent),
+}
+
+struct Connection {
+    browser: RtcPeerConnection,
+    config: Config,
+    events: mpsc::UnboundedSender<Event>,
+    /// What says that this side's tracks belong together.
+    stream: MediaStream,
+    /// What this side sends in, once it does.
+    sound: Option<RtcRtpTransceiver>,
+    pictures: Option<RtcRtpTransceiver>,
+    wanted: HashMap<Kind, MediaStreamTrack>,
+    /// How the other side is to know the tracks this side offers.
+    names: HashMap<Kind, String>,
+    /// The other side's addresses, until it is known what it wants.
+    early: Vec<IceCandidate>,
+    known: bool,
+    /// Until when it has to connect, or to come back.
+    until: Option<Instant>,
+    connected: bool,
+    /// The browser calls them for as long as there is the connection.
+    _on_candidate: Closure<dyn FnMut(RtcPeerConnectionIceEvent)>,
+    _on_state: Closure<dyn FnMut()>,
+    _on_track: Closure<dyn FnMut(RtcTrackEvent)>,
+}
+
+async fn run(
+    config: Config,
+    mut todo: mpsc::UnboundedReceiver<Input>,
+    events: &mpsc::UnboundedSender<Event>,
+) -> Result<()> {
+    let (sender, mut happens) = mpsc::unbounded_channel();
+    let mut connection = Connection::new(config, events.clone(), sender).map_err(error)?;
+    loop {
+        let until = connection.until;
+        tokio::select! {
+            input = todo.recv() => match input {
+                Some(input) => connection.carry_out(input).await?,
+                None => return Ok(()),
+            },
+            Some(happened) = happens.recv() => connection.happened(happened)?,
+            () = async {
+                match until {
+                    Some(at) => {
+                        let left = at.saturating_duration_since(Instant::now());
+                        anemo_core::rt::time::sleep(left).await;
+                    }
+                    None => std::future::pending().await,
+                }
+            } => connection.give_up()?,
+        }
+    }
+}
+
+/// What the browser takes. One address it does not know would have it refuse
+/// them all.
+fn servers(servers: &[IceServer]) -> Array {
+    let taken = Array::new();
+    for server in servers {
+        let urls = Array::new();
+        for url in &server.urls {
+            // Only TURN addresses say how to get there.
+            let stun = url.starts_with("stun:") || url.starts_with("stuns:");
+            let turn = url.starts_with("turn:") || url.starts_with("turns:");
+            if stun {
+                urls.push(&url.split('?').next().unwrap_or_default().into());
+            } else if turn && !server.username.is_empty() {
+                urls.push(&url.as_str().into());
+            }
+        }
+        if urls.length() == 0 {
+            continue;
+        }
+        let one = RtcIceServer::new();
+        one.set_urls(&urls);
+        if !server.username.is_empty() {
+            one.set_username(&server.username);
+            one.set_credential(&server.credential);
+        }
+        taken.push(&one);
+    }
+    taken
+}
+
+fn sends(transceiver: &RtcRtpTransceiver) -> bool {
+    use RtcRtpTransceiverDirection as Direction;
+    matches!(
+        transceiver.current_direction(),
+        Some(Direction::Sendrecv | Direction::Sendonly)
+    )
+}
+
+impl Connection {
+    fn new(
+        config: Config,
+        events: mpsc::UnboundedSender<Event>,
+        happens: mpsc::UnboundedSender<Happened>,
+    ) -> Result<Self, JsValue> {
+        let configuration = RtcConfiguration::new();
+        configuration.set_bundle_policy(RtcBundlePolicy::MaxBundle);
+        if config.frames.is_some() {
+            frames::prepare(&configuration);
+        }
+        configuration.set_ice_servers(&servers(&config.servers));
+        let browser = RtcPeerConnection::new_with_configuration(&configuration).or_else(|e| {
+            log::warn!(
+                "call: the browser takes none of the servers: {}",
+                describe(&e)
+            );
+            configuration.set_ice_servers(&Array::new());
+            RtcPeerConnection::new_with_configuration(&configuration)
+        })?;
+        let on_candidate = {
+            let happens = happens.clone();
+            Closure::<dyn FnMut(_)>::new(move |event: RtcPeerConnectionIceEvent| {
+                let candidate = event.candidate().map(|candidate| IceCandidate {
+                    candidate: candidate.candidate(),
+                    mid: candidate.sdp_mid(),
+                    line: candidate.sdp_m_line_index().map(u32::from),
+                });
+                // An empty one ends those for one line.
+                if candidate.as_ref().is_none_or(|c| !c.candidate.is_empty()) {
+                    let _ = happens.send(Happened::Candidate(candidate));
+                }
+            })
+        };
+        browser.set_onicecandidate(Some(on_candidate.as_ref().unchecked_ref()));
+        let on_state = {
+            let happens = happens.clone();
+            Closure::<dyn FnMut()>::new(move || {
+                let _ = happens.send(Happened::State);
+            })
+        };
+        browser.set_onconnectionstatechange(Some(on_state.as_ref().unchecked_ref()));
+        let on_track = {
+            let frames = config.frames.clone();
+            let mut locked = HashSet::new();
+            Closure::<dyn FnMut(_)>::new(move |event: RtcTrackEvent| {
+                let kind = kind_of(&event.track());
+                // Before its first frame, which is now for some browsers.
+                if let Some((frames, prefix)) = &frames
+                    && let Some(line) = event.transceiver().mid()
+                    && locked.insert(line.clone())
+                {
+                    let id = format!("{prefix}{line}");
+                    if let Err(e) = frames.unlock(&event.receiver(), kind, &id) {
+                        log::error!("call: cannot decrypt: {}", describe(&e));
+                    }
+                }
+                let _ = happens.send(Happened::Arrives(kind, event));
+            })
+        };
+        browser.set_ontrack(Some(on_track.as_ref().unchecked_ref()));
+        Ok(Self {
+            browser,
+            config,
+            events,
+            stream: MediaStream::new()?,
+            sound: None,
+            pictures: None,
+            wanted: HashMap::new(),
+            names: HashMap::new(),
+            early: Vec::new(),
+            known: false,
+            until: None,
+            connected: false,
+            _on_candidate: on_candidate,
+            _on_state: on_state,
+            _on_track: on_track,
+        })
+    }
+
+    fn emit(&self, event: Event) {
+        let _ = self.events.send(event);
+    }
+
+    fn line(&mut self, kind: Kind) -> &mut Option<RtcRtpTransceiver> {
+        match kind {
+            Kind::Audio => &mut self.sound,
+            Kind::Video => &mut self.pictures,
+        }
+    }
+
+    async fn carry_out(&mut self, input: Input) -> Result<()> {
+        match input {
+            Input::Offer(kinds) => self.offer(kinds).await.map_err(error),
+            Input::Name(kind, name) => {
+                self.names.insert(kind, name);
+                Ok(())
+            }
+            Input::Remote { kind, sdp } => self.remote(kind, &sdp).await,
+            Input::Candidate(candidate) => {
+                if self.known {
+                    self.add(candidate).await;
+                } else {
+                    self.early.push(candidate);
+                }
+                Ok(())
+            }
+            Input::Send(kind, track) => {
+                match track {
+                    Some(track) => self.wanted.insert(kind, track),
+                    None => self.wanted.remove(&kind),
+                };
+                self.supply(kind).await;
+                Ok(())
+            }
+        }
+    }
+
+    /// Sends what is to be sent of this kind, if there is where.
+    async fn supply(&mut self, kind: Kind) {
+        let Some(line) = self.line(kind).clone() else {
+            return;
+        };
+        let replaced = line.sender().replace_track(self.wanted.get(&kind));
+        if let Err(e) = JsFuture::from(replaced).await {
+            log::warn!("call: cannot send {kind:?}: {}", describe(&e));
+        }
+    }
+
+    async fn offer(&mut self, kinds: &[Kind]) -> Result<(), JsValue> {
+        for kind in kinds {
+            self.open(*kind).await?;
+        }
+        let offer = JsFuture::from(self.browser.create_offer()).await?;
+        self.describe(SdpKind::Offer, &offer).await
+    }
+
+    /// Has a line to send this in.
+    async fn open(&mut self, kind: Kind) -> Result<(), JsValue> {
+        use RtcRtpTransceiverDirection as Direction;
+        if let Some(line) = self.line(kind) {
+            line.set_direction(Direction::Sendrecv);
+            return Ok(());
+        }
+        let init = RtcRtpTransceiverInit::new();
+        init.set_direction(match self.config.both_ways {
+            true => Direction::Sendrecv,
+            false => Direction::Sendonly,
+        });
+        init.set_streams(&Array::of1(&self.stream));
+        let name = match kind {
+            Kind::Audio => "audio",
+            Kind::Video => "video",
+        };
+        let line = self.browser.add_transceiver_with_str_and_init(name, &init);
+        if let Some((frames, _)) = &self.config.frames {
+            frames.lock(&line.sender(), kind)?;
+            // The one of which the encryption knows what a frame starts
+            // with.
+            if kind == Kind::Video
+                && let Err(e) = only_vp8(&line)
+            {
+                log::warn!("call: cannot choose a codec: {}", describe(&e));
+            }
+        }
+        *self.line(kind) = Some(line);
+        self.supply(kind).await;
+        Ok(())
+    }
+
+    /// Makes this the browser's own side, and tells the other.
+    async fn describe(&mut self, kind: SdpKind, description: &JsValue) -> Result<(), JsValue> {
+        let sdp = Reflect::get(description, &"sdp".into())?
+            .as_string()
+            .unwrap_or_default();
+        JsFuture::from(
+            self.browser
+                .set_local_description(description.unchecked_ref::<RtcSessionDescriptionInit>()),
+        )
+        .await?;
+        let mut told = sdp;
+        for (kind, name) in &self.names {
+            let line = match kind {
+                Kind::Audio => &self.sound,
+                Kind::Video => &self.pictures,
+            };
+            if let Some(line) = line.as_ref().and_then(|line| line.mid()) {
+                told = renamed(&told, &line, name);
+            }
+        }
+        self.emit(Event::Description { kind, sdp: told });
+        Ok(())
+    }
+
+    async fn remote(&mut self, kind: SdpKind, sdp: &str) -> Result<()> {
+        let description = RtcSessionDescriptionInit::new(match kind {
+            SdpKind::Offer => RtcSdpType::Offer,
+            SdpKind::Answer => RtcSdpType::Answer,
+        });
+        description.set_sdp(sdp);
+        // Both offered: this side's gives way, which the browser does.
+        let gives_way = kind == SdpKind::Offer
+            && self.browser.signaling_state() == RtcSignalingState::HaveLocalOffer;
+        if let Err(e) = JsFuture::from(self.browser.set_remote_description(&description)).await {
+            let what = match kind {
+                SdpKind::Offer => "offer",
+                SdpKind::Answer => "answer",
+            };
+            bail!("the other side's {what} makes no sense: {}", describe(&e));
+        }
+        if gives_way {
+            for kind in [Kind::Audio, Kind::Video] {
+                if let Some(line) = self.line(kind).take_if(|line| line.mid().is_none()) {
+                    line.stop();
+                }
+            }
+        }
+        if kind == SdpKind::Offer {
+            if self.config.both_ways {
+                self.adopt().await;
+            }
+            let answer = JsFuture::from(self.browser.create_answer())
+                .await
+                .map_err(error)?;
+            self.describe(SdpKind::Answer, &answer)
+                .await
+                .map_err(error)?;
+        }
+        if !self.known {
+            self.known = true;
+            self.until = Some(Instant::now() + CONNECT_WITHIN);
+        }
+        for candidate in std::mem::take(&mut self.early) {
+            self.add(candidate).await;
+        }
+        self.emit(Event::Agreed {
+            pictures: self.pictures.is_some(),
+            sends_pictures: self.pictures.as_ref().is_some_and(sends),
+        });
+        Ok(())
+    }
+
+    /// Sends in the lines the other side offered, the first of each kind.
+    async fn adopt(&mut self) {
+        for line in self.browser.get_transceivers().iter() {
+            let line: RtcRtpTransceiver = line.unchecked_into();
+            let kind = kind_of(&line.receiver().track());
+            if line.mid().is_none() || line.stopped() || self.line(kind).is_some() {
+                continue;
+            }
+            line.set_direction(RtcRtpTransceiverDirection::Sendrecv);
+            belongs(&line.sender(), &self.stream);
+            *self.line(kind) = Some(line);
+            self.supply(kind).await;
+        }
+    }
+
+    async fn add(&self, candidate: IceCandidate) {
+        let init = RtcIceCandidateInit::new(&candidate.candidate);
+        init.set_sdp_mid(candidate.mid.as_deref());
+        let line = candidate.line.and_then(|line| u16::try_from(line).ok());
+        // Everything goes one way, which the first line's is.
+        let line = line.or(candidate.mid.is_none().then_some(0));
+        init.set_sdp_m_line_index(line);
+        let added = self
+            .browser
+            .add_ice_candidate_with_opt_rtc_ice_candidate_init(Some(&init));
+        if let Err(e) = JsFuture::from(added).await {
+            log::debug!("call: an address of no use: {}", describe(&e));
+        }
+    }
+
+    fn happened(&mut self, happened: Happened) -> Result<()> {
+        match happened {
+            Happened::Candidate(Some(candidate)) => self.emit(Event::Candidate(candidate)),
+            Happened::Candidate(None) => self.emit(Event::AllCandidates),
+            Happened::Arrives(kind, event) => {
+                if let Some(line) = event.transceiver().mid() {
+                    self.emit(Event::Arrives {
+                        line,
+                        kind,
+                        receiver: event.receiver(),
+                    });
+                }
+            }
+            Happened::State => match self.browser.connection_state() {
+                RtcPeerConnectionState::Connected => {
+                    self.connected = true;
+                    self.until = None;
+                    self.emit(Event::Connected);
+                }
+                RtcPeerConnectionState::Disconnected if self.connected => {
+                    self.until = Some(Instant::now() + RETURN_WITHIN);
+                    self.emit(Event::Interrupted);
+                }
+                RtcPeerConnectionState::Failed => return self.give_up(),
+                _ => {}
+            },
+        }
+        Ok(())
+    }
+
+    fn give_up(&self) -> Result<()> {
+        Err(match self.connected {
+            true => anyhow!("the connection was lost"),
+            false => anyhow!("no way to reach the other side was found"),
+        })
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.browser.set_onicecandidate(None);
+        self.browser.set_onconnectionstatechange(None);
+        self.browser.set_ontrack(None);
+        self.browser.close();
+    }
+}
+
+/// Says that what this sends belongs to the stream, for those who look for
+/// that. Where the browser cannot, it is a track of its own to them.
+fn belongs(sender: &RtcRtpSender, stream: &MediaStream) {
+    let set = Reflect::get(sender, &"setStreams".into())
+        .ok()
+        .and_then(|set| set.dyn_into::<js_sys::Function>().ok());
+    if let Some(set) = set
+        && let Err(e) = set.call1(sender, stream)
+    {
+        log::debug!("call: {}", describe(&e));
+    }
+}
+
+fn only_vp8(line: &RtcRtpTransceiver) -> Result<(), JsValue> {
+    let Some(known) = RtcRtpSender::get_capabilities("video") else {
+        return Ok(());
+    };
+    let codecs: Array = Reflect::get(&known, &"codecs".into())?.dyn_into()?;
+    let codecs = codecs.filter(&mut |codec: JsValue, _, _| {
+        let name = Reflect::get(&codec, &"mimeType".into())
+            .ok()
+            .and_then(|name| name.as_string())
+            .unwrap_or_default();
+        ["video/vp8", "video/rtx"].contains(&name.to_lowercase().as_str())
+    });
+    // Not there in every browser.
+    let set = Reflect::get(line, &"setCodecPreferences".into())?;
+    if let Some(set) = set.dyn_ref::<js_sys::Function>() {
+        set.call1(line, &codecs)?;
+    }
+    Ok(())
+}
+
+/// The description with another name for the track in one line. Browsers
+/// name tracks themselves, and media servers go by that.
+fn renamed(sdp: &str, line: &str, name: &str) -> String {
+    let track = sdp.split("\nm=").skip(1).find_map(|section| {
+        let value = |name: &str| {
+            let mut lines = section.lines();
+            lines.find_map(|line| line.trim_end().strip_prefix(name))
+        };
+        value("a=mid:").filter(|mid| *mid == line)?;
+        value("a=msid:")?.split(' ').nth(1)
+    });
+    match track {
+        Some(track) => sdp.replace(track, name),
+        None => sdp.to_owned(),
+    }
+}
+
+thread_local! {
+    /// Numbers the connections, for the lines of each.
+    static COUNT: Cell<u32> = const { Cell::new(0) };
+}
+
+/// What tells the lines of one connection from those of others.
+pub fn prefix() -> String {
+    COUNT.set(COUNT.get() + 1);
+    format!("{}/", COUNT.get())
+}

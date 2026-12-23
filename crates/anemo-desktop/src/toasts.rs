@@ -11,7 +11,8 @@ use std::rc::Rc;
 
 use anemo_core::Notification;
 use anemo_ui::{
-    MARK_READ_ACTION, NotificationAction, NotificationResponse, Notifier, REPLY_ACTION,
+    ANSWER_ACTION, DECLINE_ACTION, MARK_READ_ACTION, NotificationAction, NotificationResponse,
+    Notifier, REPLY_ACTION,
 };
 use async_channel::{Receiver, Sender};
 use gpui::App;
@@ -63,6 +64,7 @@ impl Notifier for WindowsNotifier {
                     title: notification.title.clone(),
                     body: notification.body(),
                     actionable: notification.actionable,
+                    call: notification.call,
                     sound: notification.sound,
                 },
             })
@@ -140,6 +142,8 @@ fn show(
             let action = match pressed.as_str() {
                 MARK_READ_ACTION => NotificationAction::MarkRead,
                 REPLY_ACTION => NotificationAction::Compose,
+                ANSWER_ACTION => NotificationAction::Answer,
+                DECLINE_ACTION => NotificationAction::Decline,
                 _ => NotificationAction::Open,
             };
             actions.try_send((tag.clone(), action)).ok();

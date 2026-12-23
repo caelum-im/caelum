@@ -375,6 +375,14 @@ impl AnemoApp {
                 }
             }),
         ));
+        if narrow && self.offers_calls(cx) {
+            items.push(MenuItem::action(
+                "menu-video-call",
+                Icon::Video,
+                "Video call",
+                self.menu_action(cx, |this, _, cx| this.call(true, cx)),
+            ));
+        }
         if narrow && account.protocol.features().threads && chat.thread.is_none() {
             items.push(MenuItem::action(
                 "menu-threads",
@@ -973,6 +981,10 @@ impl AnemoApp {
         }
         if self.viewing() {
             self.close_viewer(cx);
+            return;
+        }
+        if self.call_fills(cx) {
+            self.call.update(cx, |call, cx| call.set_full(false, cx));
             return;
         }
         let bare_chat = {

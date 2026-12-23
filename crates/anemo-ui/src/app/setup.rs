@@ -213,6 +213,7 @@ impl AnemoApp {
         cx.on_release(Self::window_closed).detach();
 
         let messages = MessageList::new(Self::new_message_list(&chat, cx));
+        let call = cx.new(|cx| super::call::CallView::new(chat.clone(), cx));
         Self {
             chat,
             panes: super::panes::Panes::new(cx),
@@ -240,6 +241,7 @@ impl AnemoApp {
             downloads: HashMap::new(),
             media: Default::default(),
             viewer: None,
+            call,
             camera: None,
             pushing: HashSet::new(),
             show_members: true,
@@ -320,11 +322,17 @@ impl AnemoApp {
             return;
         };
         match action {
-            NotificationAction::Open | NotificationAction::Compose => {
+            NotificationAction::Decline => self
+                .chat
+                .update(cx, |chat, cx| chat.notification_declined(thread, cx)),
+            NotificationAction::Open | NotificationAction::Compose | NotificationAction::Answer => {
                 self.leave_timeline(window, cx);
                 self.open = Default::default();
-                self.chat.update(cx, |chat, cx| {
-                    chat.notification_opened(account, conversation, thread, cx)
+                self.chat.update(cx, |chat, cx| match action {
+                    NotificationAction::Answer => {
+                        chat.notification_answered(account, conversation, thread, cx)
+                    }
+                    _ => chat.notification_opened(account, conversation, thread, cx),
                 });
                 self.sync_timeline(cx);
                 window.activate_window();

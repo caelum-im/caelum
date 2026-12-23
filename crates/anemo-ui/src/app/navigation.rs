@@ -9,6 +9,8 @@ use super::AnemoApp;
 pub(super) enum BackTarget {
     /// The picture shown over the window.
     Viewer,
+    /// The call over the window.
+    Call,
     Security,
     Settings,
     Report,
@@ -98,6 +100,8 @@ impl AnemoApp {
         let signed_in = chat.signed_in().next().is_some();
         if self.viewing() {
             Some(BackTarget::Viewer)
+        } else if self.call_fills(cx) {
+            Some(BackTarget::Call)
         } else if signed_in && self.security.read(cx).dialog_account(chat).is_some() {
             Some(BackTarget::Security)
         } else if signed_in && self.settings.read(cx).is_open() {
@@ -134,6 +138,7 @@ impl AnemoApp {
         window.blur(cx);
         match target {
             BackTarget::Viewer => self.close_viewer(cx),
+            BackTarget::Call => self.call.update(cx, |call, cx| call.set_full(false, cx)),
             BackTarget::Security => self.security.update(cx, |panel, cx| panel.back(cx)),
             BackTarget::Settings => self.settings.update(cx, |panel, cx| panel.back(cx)),
             BackTarget::Report => self.rooms.report = None,

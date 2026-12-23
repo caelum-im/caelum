@@ -1,0 +1,1200 @@
+//! One WebRTC connection: str0m with sockets, the addresses others reach
+//! this device at, and time. It carries encoded sound and pictures, and
+//! knows nothing of what they hold.
+
+use std::collections::HashMap;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result, anyhow, bail};
+use str0m::bwe::{Bitrate, BweKind};
+use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
+use str0m::format::Codec;
+use str0m::media::{Direction, Frequency, KeyframeRequestKind, MediaKind, MediaTime, Mid};
+use str0m::net::{Protocol, Receive};
+use str0m::rtp::VideoOrientation;
+use str0m::{
+    Candidate, CandidateKind, Event as RtcEvent, IceConnectionState, Input as RtcInput, Output, Rtc,
+};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
+
+use crate::stun::{self, Builder, Class, Message, Transaction};
+use crate::turn::{self, Splitter, Turn};
+use crate::{IceCandidate, IceServer, Kind, SdpKind, tls};
+
+/// Longer than any packet of a call.
+const DATAGRAM: usize = 2048;
+/// How long the two sides may look for a way to each other, and how long a
+/// lost one may take to come back.
+const CONNECT_WITHIN: Duration = Duration::from_secs(30);
+const RETURN_WITHIN: Duration = Duration::from_secs(25);
+/// What a video starts at, until it is known how much gets through.
+const FIRST_BITRATE: u64 = 600_000;
+/// Sound louder than this, in decibels below the loudest there can be,
+/// counts as speech.
+const SPEECH: i8 = -50;
+const STUN_AGAIN: Duration = Duration::from_millis(500);
+const STUN_TRIES: u32 = 5;
+
+/// A track to offer.
+#[derive(Clone, Debug)]
+pub struct NewTrack {
+    pub kind: Kind,
+    /// The other side sends one back in its place.
+    pub both_ways: bool,
+    /// The names of the stream and the track, which the other side sees.
+    pub stream: String,
+    pub track: String,
+}
+
+/// What to do with a connection.
+#[derive(Debug)]
+pub enum Input {
+    /// Offer these tracks, besides the ones there are; answered by
+    /// [`Event::Description`].
+    Offer(Vec<NewTrack>),
+    /// What the other side offers, answered by [`Event::Description`], or
+    /// its answer.
+    Remote {
+        kind: SdpKind,
+        sdp: String,
+    },
+    /// Where the other side can be reached, too.
+    Candidate(String),
+    /// Send an encoded frame. `time` counts 48000ths of a second for sound,
+    /// and 90000ths for pictures. `loudness` is the sound's.
+    Write {
+        track: Mid,
+        time: u64,
+        loudness: Option<i8>,
+        data: Vec<u8>,
+    },
+    /// Ask for a picture that needs none before it.
+    WantKeyframe(Mid),
+    /// The bitrate pictures would use if they could.
+    Desire(u64),
+    Close,
+}
+
+/// How a picture is turned from upright.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Turned {
+    #[default]
+    Upright,
+    Quarter,
+    Half,
+    ThreeQuarters,
+}
+
+/// An encoded frame that arrived.
+#[derive(Debug)]
+pub struct Frame {
+    pub track: Mid,
+    pub kind: Kind,
+    pub time: u64,
+    pub data: Arc<[u8]>,
+    /// Nothing is missing between it and the one before.
+    pub follows: bool,
+    pub turned: Turned,
+}
+
+#[derive(Debug)]
+pub enum Event {
+    /// What to tell the other side of this one.
+    Description {
+        kind: SdpKind,
+        sdp: String,
+    },
+    /// Another address of this device to tell the other side.
+    Candidate(IceCandidate),
+    /// There are no more addresses.
+    AllCandidates,
+    /// Tracks both sides know now, with whether this side may send in them.
+    Track {
+        id: Mid,
+        kind: Kind,
+        sends: bool,
+        /// The other side's name for the stream and the track.
+        stream: String,
+        name: String,
+    },
+    Connected,
+    /// Nothing arrives; it may come back.
+    Interrupted,
+    Frame(Frame),
+    /// The other side wants a picture that needs none before it.
+    KeyframeWanted(Mid),
+    /// About how many bits a second get through.
+    Bitrate(u64),
+    /// It is over, with why unless one side closed it.
+    Ended(Option<String>),
+}
+
+/// How to connect.
+#[derive(Clone, Default)]
+pub struct Config {
+    pub servers: Vec<IceServer>,
+    /// Only this device: for tests.
+    pub loopback: bool,
+    /// Only through a TURN server.
+    pub relayed: bool,
+}
+
+/// A connection, which ends when this is dropped.
+#[derive(Clone)]
+pub struct Peer(mpsc::UnboundedSender<Input>);
+
+impl Peer {
+    /// Starts one on the tokio runtime this is called in.
+    pub fn start(config: Config) -> (Self, mpsc::UnboundedReceiver<Event>) {
+        let (input, inputs) = mpsc::unbounded_channel();
+        let (events, output) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let ended = match Task::new(config, events.clone()).await {
+                Ok(task) => task.run(inputs).await,
+                Err(e) => Err(e),
+            };
+            let why = ended.err().map(|e| format!("{e:#}"));
+            let _ = events.send(Event::Ended(why));
+        });
+        (Self(input), output)
+    }
+
+    pub fn send(&self, input: Input) {
+        // The task says itself when it ends.
+        let _ = self.0.send(input);
+    }
+}
+
+/// What the sockets and the look-ups of names bring.
+enum Arrived {
+    Packet {
+        socket: usize,
+        from: SocketAddr,
+        data: Vec<u8>,
+    },
+    /// A message from the TURN server `relay`.
+    Relayed {
+        relay: usize,
+        data: Vec<u8>,
+    },
+    RelayLost {
+        relay: usize,
+        why: String,
+    },
+    /// A STUN server's name was looked up.
+    StunServer(SocketAddr),
+    /// A TURN server is reached this way.
+    TurnServer {
+        username: String,
+        password: String,
+        route: Route,
+        relay: usize,
+    },
+    /// A look-up came to nothing.
+    NoServer(String),
+}
+
+/// How a TURN server is reached.
+enum Route {
+    /// From one of the sockets there are.
+    Udp { socket: usize, server: SocketAddr },
+    /// Over a stream of its own, by this device's address.
+    Stream {
+        local: SocketAddr,
+        messages: mpsc::UnboundedSender<Vec<u8>>,
+    },
+}
+
+struct Relay {
+    turn: Turn,
+    route: Route,
+}
+
+struct Socket {
+    socket: Arc<UdpSocket>,
+    address: SocketAddr,
+}
+
+/// A question to a STUN server for the address it sees.
+struct Asked {
+    socket: usize,
+    server: SocketAddr,
+    again: Instant,
+    tries: u32,
+    bytes: Vec<u8>,
+}
+
+struct Task {
+    rtc: Rtc,
+    events: mpsc::UnboundedSender<Event>,
+    sockets: Vec<Socket>,
+    arrived: mpsc::UnboundedReceiver<Arrived>,
+    arrive: mpsc::UnboundedSender<Arrived>,
+    asked: HashMap<Transaction, Asked>,
+    relays: HashMap<usize, Relay>,
+    /// Look-ups on their way.
+    looking: usize,
+    gathered: bool,
+    relayed: bool,
+    pending: Option<SdpPendingOffer>,
+    /// What this side offered, which str0m does not announce.
+    offered: Vec<Mid>,
+    /// The other side was told of this one, so that further addresses go by
+    /// themselves.
+    described: bool,
+    waiting: Vec<IceCandidate>,
+    tracks: HashMap<Mid, bool>,
+    /// The other side is known, so the two look for each other.
+    looking_since: Option<Instant>,
+    lost_since: Option<Instant>,
+    connected: bool,
+}
+
+impl Task {
+    async fn new(config: Config, events: mpsc::UnboundedSender<Event>) -> Result<Self> {
+        let mut rtc = Rtc::builder()
+            .clear_codecs()
+            .enable_opus(true, false)
+            .enable_vp8(true)
+            .enable_bwe(Some(Bitrate::bps(FIRST_BITRATE)))
+            // A lost packet of sound is not worth waiting long for.
+            .set_reordering_size_audio(5)
+            .build(Instant::now());
+        let (arrive, arrived) = mpsc::unbounded_channel();
+        let mut sockets = Vec::new();
+        for address in addresses(config.loopback) {
+            let socket = match UdpSocket::bind(SocketAddr::new(address, 0)).await {
+                Ok(socket) => Arc::new(socket),
+                Err(e) => {
+                    log::debug!("call: cannot use one of the device's addresses: {e}");
+                    continue;
+                }
+            };
+            let address = socket.local_addr()?;
+            if !config.relayed {
+                rtc.add_local_candidate(Candidate::host(address, "udp")?);
+            }
+            let ix = sockets.len();
+            tokio::spawn(read(socket.clone(), ix, arrive.clone()));
+            sockets.push(Socket { socket, address });
+        }
+        if sockets.is_empty() {
+            bail!("this device is not connected to a network");
+        }
+        let mut task = Self {
+            rtc,
+            events,
+            sockets,
+            arrived,
+            arrive,
+            asked: HashMap::new(),
+            relays: HashMap::new(),
+            looking: 0,
+            gathered: false,
+            relayed: config.relayed,
+            pending: None,
+            offered: Vec::new(),
+            described: false,
+            waiting: Vec::new(),
+            tracks: HashMap::new(),
+            looking_since: None,
+            lost_since: None,
+            connected: false,
+        };
+        task.gather(config);
+        Ok(task)
+    }
+
+    /// Looks the servers up, each on its own, as one may be slow.
+    fn gather(&mut self, config: Config) {
+        let local: Vec<SocketAddr> = self.sockets.iter().map(|s| s.address).collect();
+        let mut relay = 0;
+        for server in config.servers {
+            for url in &server.urls {
+                let Some(url) = ServerUrl::parse(url) else {
+                    log::debug!("call: a server address Anemo does not know");
+                    continue;
+                };
+                self.looking += 1;
+                relay += 1;
+                let (arrive, local) = (self.arrive.clone(), local.clone());
+                let server = server.clone();
+                tokio::spawn(async move {
+                    let found = find(url, server, &local, relay, &arrive).await;
+                    let _ =
+                        arrive.send(found.unwrap_or_else(|e| Arrived::NoServer(format!("{e:#}"))));
+                });
+            }
+        }
+    }
+
+    async fn run(mut self, mut inputs: mpsc::UnboundedReceiver<Input>) -> Result<()> {
+        loop {
+            let deadline = self.drain()?;
+            self.flush_relays();
+            // The other side closed it, which str0m tells no other way.
+            if !self.rtc.is_alive() {
+                self.close();
+                return Ok(());
+            }
+            self.check_gathered();
+            let now = Instant::now();
+            let deadline = self.deadlines().fold(deadline, Instant::min);
+            tokio::select! {
+                // Closing and signalling come before the media.
+                biased;
+                input = inputs.recv() => match input {
+                    None | Some(Input::Close) => {
+                        self.close();
+                        return Ok(());
+                    }
+                    Some(input) => self.input(input)?,
+                },
+                Some(arrived) = self.arrived.recv() => self.arrived(arrived)?,
+                () = tokio::time::sleep_until(deadline.max(now).into()) => self.on_time()?,
+            }
+        }
+    }
+
+    fn emit(&self, event: Event) {
+        let _ = self.events.send(event);
+    }
+
+    /// Lets str0m do all it has to do, and says when it wants to go on.
+    fn drain(&mut self) -> Result<Instant> {
+        loop {
+            match self.rtc.poll_output()? {
+                Output::Timeout(at) => return Ok(at),
+                Output::Transmit(packet) => {
+                    self.transmit(packet.source, packet.destination, &packet.contents);
+                }
+                Output::Event(event) => self.event(event),
+            }
+        }
+    }
+
+    fn transmit(&mut self, from: SocketAddr, to: SocketAddr, data: &[u8]) {
+        if let Some(socket) = self.sockets.iter().find(|s| s.address == from) {
+            send_to(&socket.socket, data, to);
+        } else if let Some(relay) = self
+            .relays
+            .values_mut()
+            .find(|r| r.turn.relayed() == Some(from))
+        {
+            relay.turn.send(to, data, Instant::now());
+        }
+    }
+
+    fn flush_relays(&mut self) {
+        for relay in self.relays.values_mut() {
+            while let Some(message) = relay.turn.transmit() {
+                match &relay.route {
+                    Route::Udp { socket, server } => {
+                        send_to(&self.sockets[*socket].socket, &message, *server);
+                    }
+                    Route::Stream { messages, .. } => {
+                        let _ = messages.send(message);
+                    }
+                }
+            }
+        }
+    }
+
+    fn event(&mut self, event: RtcEvent) {
+        match event {
+            RtcEvent::Connected => {
+                self.connected = true;
+                self.lost_since = None;
+                self.emit(Event::Connected);
+            }
+            RtcEvent::IceConnectionStateChange(state) => match state {
+                IceConnectionState::Disconnected if self.connected => {
+                    self.lost_since.get_or_insert_with(Instant::now);
+                    self.emit(Event::Interrupted);
+                }
+                IceConnectionState::Connected | IceConnectionState::Completed
+                    if self.lost_since.take().is_some() =>
+                {
+                    self.emit(Event::Connected);
+                }
+                _ => {}
+            },
+            RtcEvent::MediaAdded(added) => self.note_track(added.mid),
+            RtcEvent::MediaChanged(changed) => {
+                self.tracks.remove(&changed.mid);
+                self.note_track(changed.mid);
+            }
+            RtcEvent::MediaData(data) => {
+                let kind = match data.params.spec().codec {
+                    Codec::Opus => Kind::Audio,
+                    Codec::Vp8 => Kind::Video,
+                    _ => return,
+                };
+                self.emit(Event::Frame(Frame {
+                    track: data.mid,
+                    kind,
+                    time: data.time.numer(),
+                    follows: data.contiguous,
+                    turned: match data.ext_vals.video_orientation {
+                        Some(VideoOrientation::Deg90) => Turned::Quarter,
+                        Some(VideoOrientation::Deg180) => Turned::Half,
+                        Some(VideoOrientation::Deg270) => Turned::ThreeQuarters,
+                        _ => Turned::Upright,
+                    },
+                    data: data.data,
+                }));
+            }
+            RtcEvent::KeyframeRequest(request) => {
+                self.emit(Event::KeyframeWanted(request.mid));
+            }
+            RtcEvent::EgressBitrateEstimate(
+                BweKind::Twcc { estimate: rate, .. } | BweKind::Remb { estimate: rate, .. },
+            ) => {
+                self.emit(Event::Bitrate(rate.as_u64()));
+            }
+            _ => {}
+        }
+    }
+
+    /// Tells of a track once per direction.
+    fn note_track(&mut self, id: Mid) {
+        let Some(media) = self.rtc.media(id) else {
+            return;
+        };
+        let sends = media.direction().is_sending();
+        if self.tracks.insert(id, sends) == Some(sends) {
+            return;
+        }
+        let kind = match media.kind() {
+            MediaKind::Audio => Kind::Audio,
+            MediaKind::Video => Kind::Video,
+        };
+        let event = Event::Track {
+            id,
+            kind,
+            sends,
+            stream: media.stream_id().to_owned(),
+            name: media.track_id().to_owned(),
+        };
+        self.emit(event);
+    }
+
+    fn input(&mut self, input: Input) -> Result<()> {
+        match input {
+            Input::Offer(tracks) => {
+                let mut change = self.rtc.sdp_api();
+                for track in tracks {
+                    let id = change.add_media(
+                        match track.kind {
+                            Kind::Audio => MediaKind::Audio,
+                            Kind::Video => MediaKind::Video,
+                        },
+                        if track.both_ways {
+                            Direction::SendRecv
+                        } else {
+                            Direction::SendOnly
+                        },
+                        Some(track.stream),
+                        Some(track.track),
+                        None,
+                    );
+                    self.offered.push(id);
+                }
+                let Some((offer, pending)) = change.apply() else {
+                    return Ok(());
+                };
+                self.pending = Some(pending);
+                self.describe(SdpKind::Offer, offer.to_sdp_string());
+            }
+            Input::Remote {
+                kind: SdpKind::Offer,
+                sdp,
+            } => {
+                let offer = SdpOffer::from_sdp_string(&sdp)
+                    .map_err(|e| anyhow!("the other side's offer makes no sense: {e}"))?;
+                // Theirs stands where both offer at once.
+                self.pending = None;
+                let answer = self.rtc.sdp_api().accept_offer(offer)?;
+                self.looking_since.get_or_insert_with(Instant::now);
+                let answer = answer.to_sdp_string();
+                // str0m tells of them one by one, and only after it is
+                // connected. Who listens would offer a track that is
+                // there already.
+                for id in answer.lines().filter_map(|l| l.strip_prefix("a=mid:")) {
+                    self.note_track(id.into());
+                }
+                self.describe(SdpKind::Answer, answer);
+            }
+            Input::Remote {
+                kind: SdpKind::Answer,
+                sdp,
+            } => {
+                let Some(pending) = self.pending.take() else {
+                    log::debug!("call: an answer to nothing");
+                    return Ok(());
+                };
+                let answer = SdpAnswer::from_sdp_string(&sdp)
+                    .map_err(|e| anyhow!("the other side's answer makes no sense: {e}"))?;
+                self.rtc.sdp_api().accept_answer(pending, answer)?;
+                self.looking_since.get_or_insert_with(Instant::now);
+                for id in std::mem::take(&mut self.offered) {
+                    self.note_track(id);
+                }
+            }
+            // Browsers hide some addresses behind names of the local
+            // network, and TCP is not used: neither parses or helps.
+            Input::Candidate(line) => {
+                let line = line.trim().trim_start_matches("a=");
+                match Candidate::from_sdp_string(line) {
+                    Ok(candidate) if candidate.proto() == Protocol::Udp => {
+                        self.rtc.add_remote_candidate(candidate);
+                    }
+                    Ok(_) => {}
+                    Err(e) => log::debug!("call: an address of no use: {e}"),
+                }
+            }
+            Input::Write {
+                track,
+                time,
+                loudness,
+                data,
+            } => {
+                let Some(kind) = self.rtc.media(track).map(|m| m.kind()) else {
+                    return Ok(());
+                };
+                let (codec, time) = match kind {
+                    MediaKind::Audio => (
+                        Codec::Opus,
+                        MediaTime::new(time, Frequency::FORTY_EIGHT_KHZ),
+                    ),
+                    MediaKind::Video => (Codec::Vp8, MediaTime::from_90khz(time)),
+                };
+                let Some(writer) = self.rtc.writer(track) else {
+                    return Ok(());
+                };
+                let payload = writer
+                    .payload_params()
+                    .find(|p| p.spec().codec == codec)
+                    .map(|p| p.pt());
+                let Some(payload) = payload else {
+                    return Ok(());
+                };
+                // Browsers and media servers find out by this who speaks.
+                let writer = match loudness {
+                    Some(loudness) => writer.audio_level(loudness, loudness > SPEECH),
+                    None => writer,
+                };
+                if let Err(e) = writer.write(payload, Instant::now(), time, data) {
+                    log::debug!("call: a frame did not go: {e}");
+                }
+            }
+            Input::WantKeyframe(track) => {
+                if let Some(mut writer) = self.rtc.writer(track) {
+                    for kind in [KeyframeRequestKind::Pli, KeyframeRequestKind::Fir] {
+                        if writer.is_request_keyframe_possible(kind) {
+                            if let Err(e) = writer.request_keyframe(None, kind) {
+                                log::debug!("call: cannot ask for a picture: {e}");
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            Input::Desire(rate) => {
+                self.rtc
+                    .bwe()
+                    .set_bitrate(Bitrate::ZERO, Bitrate::bps(rate));
+            }
+            Input::Close => {}
+        }
+        Ok(())
+    }
+
+    fn describe(&mut self, kind: SdpKind, sdp: String) {
+        self.emit(Event::Description { kind, sdp });
+        self.described = true;
+        // What was found before is in the description.
+        self.waiting.clear();
+    }
+
+    /// Adds an address of this device, and tells the other side.
+    fn found(&mut self, candidate: Candidate) {
+        if self.relayed && candidate.kind() != CandidateKind::Relayed {
+            return;
+        }
+        let line = candidate.to_sdp_string();
+        if self.rtc.add_local_candidate(candidate).is_none() {
+            return;
+        }
+        if self.described {
+            self.emit(Event::Candidate(IceCandidate {
+                candidate: line,
+                // All tracks share the first one's connection.
+                mid: self.first_track(),
+                line: Some(0),
+            }));
+        }
+    }
+
+    fn first_track(&self) -> Option<String> {
+        // str0m bundles everything; peers take any line of the bundle.
+        self.tracks.keys().map(ToString::to_string).min()
+    }
+
+    fn arrived(&mut self, arrived: Arrived) -> Result<()> {
+        match arrived {
+            Arrived::Packet { socket, from, data } => self.packet(socket, from, &data)?,
+            Arrived::Relayed { relay, data } => self.relayed(relay, &data)?,
+            Arrived::RelayLost { relay, why } => {
+                log::debug!("call: the connection to a TURN server is gone: {why}");
+                self.relays.remove(&relay);
+            }
+            Arrived::StunServer(server) => {
+                self.looking -= 1;
+                for (ix, socket) in self.sockets.iter().enumerate() {
+                    if socket.address.is_ipv4() != server.is_ipv4() {
+                        continue;
+                    }
+                    let id = stun::transaction();
+                    let bytes = Builder::new(stun::BINDING, Class::Request, &id).build(None);
+                    send_to(&socket.socket, &bytes, server);
+                    self.asked.insert(
+                        id,
+                        Asked {
+                            socket: ix,
+                            server,
+                            again: Instant::now() + STUN_AGAIN,
+                            tries: 1,
+                            bytes,
+                        },
+                    );
+                }
+            }
+            Arrived::TurnServer {
+                username,
+                password,
+                route,
+                relay,
+            } => {
+                self.looking -= 1;
+                let turn = Turn::new(username, password, Instant::now());
+                self.relays.insert(relay, Relay { turn, route });
+            }
+            Arrived::NoServer(why) => {
+                self.looking -= 1;
+                log::debug!("call: a server cannot be used: {why}");
+            }
+        }
+        Ok(())
+    }
+
+    fn packet(&mut self, socket: usize, from: SocketAddr, data: &[u8]) -> Result<()> {
+        let relay = self.relays.iter().find_map(|(ix, r)| match &r.route {
+            Route::Udp { socket: s, server } if *s == socket && *server == from => Some(*ix),
+            _ => None,
+        });
+        if let Some(relay) = relay {
+            let is_binding = Message::parse(data).is_some_and(|m| m.method == stun::BINDING);
+            if !is_binding {
+                return self.relayed(relay, data);
+            }
+        }
+        if stun::is_stun(data)
+            && let Some(message) = Message::parse(data)
+            && let Some(asked) = self.asked.remove(&message.transaction)
+        {
+            let base = self.sockets[asked.socket].address;
+            let seen = message
+                .address(stun::XOR_MAPPED_ADDRESS)
+                .or_else(|| message.address(stun::MAPPED_ADDRESS));
+            // Without a router in between it is the address there is.
+            if let Some(seen) = seen.filter(|seen| *seen != base)
+                && let Ok(candidate) = Candidate::server_reflexive(seen, base, "udp")
+            {
+                self.found(candidate);
+            }
+            return Ok(());
+        }
+        let to = self.sockets[socket].address;
+        self.feed(from, to, data)
+    }
+
+    /// Hands str0m a packet, if it is one of the call's.
+    fn feed(&mut self, from: SocketAddr, to: SocketAddr, data: &[u8]) -> Result<()> {
+        // Anyone may send anything to the port.
+        let Ok(contents) = data.try_into() else {
+            return Ok(());
+        };
+        let input = RtcInput::Receive(
+            Instant::now(),
+            Receive {
+                proto: Protocol::Udp,
+                source: from,
+                destination: to,
+                contents,
+            },
+        );
+        if self.rtc.accepts(&input) {
+            self.rtc.handle_input(input)?;
+        }
+        Ok(())
+    }
+
+    fn relayed(&mut self, ix: usize, data: &[u8]) -> Result<()> {
+        let Some(relay) = self.relays.get_mut(&ix) else {
+            return Ok(());
+        };
+        let local = match &relay.route {
+            Route::Udp { socket, .. } => self.sockets[*socket].address,
+            Route::Stream { local, .. } => *local,
+        };
+        let relayed = relay.turn.relayed();
+        match relay.turn.receive(data, Instant::now()) {
+            Ok(Some(turn::Event::Ready { relayed, mapped })) => {
+                if let Ok(candidate) = Candidate::relayed(relayed, local, "udp") {
+                    self.found(candidate);
+                }
+                if matches!(self.relays[&ix].route, Route::Udp { .. })
+                    && let Some(mapped) = mapped.filter(|m| *m != local)
+                    && let Ok(candidate) = Candidate::server_reflexive(mapped, local, "udp")
+                {
+                    self.found(candidate);
+                }
+            }
+            Ok(Some(turn::Event::Data { from, data })) => {
+                if let Some(relayed) = relayed {
+                    self.feed(from, relayed, &data)?;
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                log::warn!("call: {e:#}");
+                self.relays.remove(&ix);
+            }
+        }
+        Ok(())
+    }
+
+    fn check_gathered(&mut self) {
+        let relays_ready = self.relays.values().all(|r| r.turn.relayed().is_some());
+        if !self.gathered
+            && self.described
+            && self.looking == 0
+            && self.asked.is_empty()
+            && relays_ready
+        {
+            self.gathered = true;
+            self.emit(Event::AllCandidates);
+        }
+    }
+
+    fn deadlines(&self) -> impl Iterator<Item = Instant> {
+        let connect = self
+            .looking_since
+            .filter(|_| !self.connected)
+            .map(|at| at + CONNECT_WITHIN);
+        let lost = self.lost_since.map(|at| at + RETURN_WITHIN);
+        self.asked
+            .values()
+            .map(|a| a.again)
+            .chain(self.relays.values().filter_map(|r| r.turn.deadline()))
+            .chain(connect)
+            .chain(lost)
+    }
+
+    fn on_time(&mut self) -> Result<()> {
+        let now = Instant::now();
+        let late = |since: Option<Instant>, within| since.is_some_and(|at| now >= at + within);
+        if !self.connected && late(self.looking_since, CONNECT_WITHIN) {
+            bail!("no way to reach the other side was found");
+        }
+        if late(self.lost_since, RETURN_WITHIN) {
+            bail!("the connection was lost");
+        }
+        self.asked.retain(|_, asked| {
+            if asked.again > now {
+                return true;
+            }
+            asked.tries += 1;
+            asked.again = now + STUN_AGAIN;
+            if asked.tries > STUN_TRIES {
+                return false;
+            }
+            send_to(
+                &self.sockets[asked.socket].socket,
+                &asked.bytes,
+                asked.server,
+            );
+            true
+        });
+        self.relays.retain(|_, relay| {
+            let on = relay.turn.on_time(now);
+            on.inspect_err(|e| log::warn!("call: {e:#}")).is_ok()
+        });
+        self.rtc.handle_input(RtcInput::Timeout(now))?;
+        Ok(())
+    }
+
+    /// Tells the other side and the servers goodbye.
+    fn close(&mut self) {
+        if self.rtc.close().is_ok() {
+            // What it says last; whether it arrives does not matter.
+            let _ = self.drain();
+        }
+        for relay in self.relays.values_mut() {
+            relay.turn.close();
+        }
+        self.flush_relays();
+    }
+}
+
+impl Drop for Task {
+    fn drop(&mut self) {
+        // The readers hold the sockets; their channel closing ends them at
+        // the next packet, and this wakes them now.
+        self.arrived.close();
+        for socket in &self.sockets {
+            send_to(&socket.socket, &[], socket.address);
+        }
+    }
+}
+
+/// Sends a packet, or loses it as the network might: waiting would only make
+/// it late.
+fn send_to(socket: &UdpSocket, data: &[u8], to: SocketAddr) {
+    match socket.try_send_to(data, to) {
+        Ok(_) => {}
+        // Not known to be ready yet, which only waiting on it would tell.
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+        Err(e) => log::trace!("call: a packet did not go: {e}"),
+    }
+}
+
+async fn read(socket: Arc<UdpSocket>, ix: usize, arrive: mpsc::UnboundedSender<Arrived>) {
+    let mut buffer = [0; DATAGRAM];
+    while !arrive.is_closed() {
+        match socket.recv_from(&mut buffer).await {
+            Ok((length, from)) => {
+                let packet = Arrived::Packet {
+                    socket: ix,
+                    from,
+                    data: buffer[..length].to_vec(),
+                };
+                if arrive.send(packet).is_err() {
+                    break;
+                }
+            }
+            // Windows reports that an earlier packet reached nobody here.
+            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
+            Err(e) => {
+                log::debug!("call: a socket broke: {e}");
+                break;
+            }
+        }
+    }
+}
+
+/// The device's addresses that others may reach.
+fn addresses(loopback: bool) -> Vec<IpAddr> {
+    if loopback {
+        return vec![IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)];
+    }
+    let interfaces = match if_addrs::get_if_addrs() {
+        Ok(interfaces) => interfaces,
+        Err(e) => {
+            log::warn!("call: cannot list the network's addresses: {e}");
+            return Vec::new();
+        }
+    };
+    let mut addresses: Vec<IpAddr> = interfaces
+        .into_iter()
+        .map(|i| i.ip())
+        .filter(|ip| match ip {
+            IpAddr::V4(ip) => !ip.is_loopback() && !ip.is_link_local(),
+            // Link-local ones need a zone, which candidates cannot say.
+            IpAddr::V6(ip) => !ip.is_loopback() && !ip.is_unicast_link_local(),
+        })
+        .collect();
+    addresses.sort();
+    addresses.dedup();
+    addresses
+}
+
+/// A server's address as `stun:`, `turn:` and `turns:` give it (RFC 7064,
+/// RFC 7065).
+#[derive(Debug, PartialEq, Eq)]
+struct ServerUrl {
+    relays: bool,
+    tls: bool,
+    tcp: bool,
+    host: String,
+    port: u16,
+}
+
+impl ServerUrl {
+    fn parse(url: &str) -> Option<Self> {
+        let (scheme, rest) = url.split_once(':')?;
+        let (relays, tls) = match scheme.to_ascii_lowercase().as_str() {
+            "stun" => (false, false),
+            "turn" => (true, false),
+            "turns" => (true, true),
+            _ => return None,
+        };
+        let (address, query) = rest.split_once('?').unwrap_or((rest, ""));
+        let tcp = match query.strip_prefix("transport=") {
+            Some("tcp") => true,
+            Some("udp") | None => tls,
+            Some(_) => return None,
+        };
+        let default = if tls { 5349 } else { 3478 };
+        let (host, port) = match address.strip_prefix('[') {
+            Some(rest) => {
+                let (host, port) = rest.split_once(']')?;
+                (host, port.strip_prefix(':'))
+            }
+            None => match address.split_once(':') {
+                Some((host, port)) => (host, Some(port)),
+                None => (address, None),
+            },
+        };
+        let port = port.map_or(Some(default), |p| p.parse().ok())?;
+        (!host.is_empty()).then(|| Self {
+            relays,
+            tls,
+            tcp,
+            host: host.to_owned(),
+            port,
+        })
+    }
+}
+
+/// Looks a server up and, where it takes one, opens a stream to it.
+async fn find(
+    url: ServerUrl,
+    server: IceServer,
+    local: &[SocketAddr],
+    relay: usize,
+    arrive: &mpsc::UnboundedSender<Arrived>,
+) -> Result<Arrived> {
+    let addresses: Vec<SocketAddr> = tokio::net::lookup_host((url.host.as_str(), url.port))
+        .await
+        .context("its name is not known")?
+        .collect();
+    let (username, password) = (server.username, server.credential);
+    if !url.tcp {
+        // From a socket that speaks the same kind of address.
+        let (socket, server) = addresses
+            .iter()
+            .find_map(|to| {
+                let socket = local.iter().position(|l| l.is_ipv4() == to.is_ipv4())?;
+                Some((socket, *to))
+            })
+            .context("this device does not reach its address")?;
+        return Ok(if url.relays {
+            Arrived::TurnServer {
+                username,
+                password,
+                route: Route::Udp { socket, server },
+                relay,
+            }
+        } else {
+            Arrived::StunServer(server)
+        });
+    }
+    if !url.relays {
+        bail!("STUN over TCP says nothing of use");
+    }
+    let stream = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::net::TcpStream::connect(&addresses[..]),
+    )
+    .await
+    .context("it does not answer")??;
+    stream.set_nodelay(true)?;
+    let local = stream.local_addr()?;
+    let (messages, outgoing) = mpsc::unbounded_channel();
+    if url.tls {
+        let stream = tls::connect(&url.host, stream).await?;
+        tokio::spawn(carry(stream, outgoing, relay, arrive.clone()));
+    } else {
+        tokio::spawn(carry(stream, outgoing, relay, arrive.clone()));
+    }
+    Ok(Arrived::TurnServer {
+        username,
+        password,
+        route: Route::Stream { local, messages },
+        relay,
+    })
+}
+
+/// Carries messages to and from a TURN server over a stream.
+async fn carry(
+    stream: impl AsyncRead + AsyncWrite + Unpin,
+    mut outgoing: mpsc::UnboundedReceiver<Vec<u8>>,
+    relay: usize,
+    arrive: mpsc::UnboundedSender<Arrived>,
+) {
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let mut splitter = Splitter::default();
+    let mut buffer = [0; 8192];
+    let why = loop {
+        tokio::select! {
+            message = outgoing.recv() => match message {
+                Some(message) => {
+                    if let Err(e) = writer.write_all(&turn::pad(message)).await {
+                        break e.to_string();
+                    }
+                    if outgoing.is_empty() && let Err(e) = writer.flush().await {
+                        break e.to_string();
+                    }
+                }
+                None => {
+                    let _ = writer.shutdown().await;
+                    return;
+                }
+            },
+            read = reader.read(&mut buffer) => match read {
+                Ok(0) => break "the server closed it".into(),
+                Ok(length) => {
+                    splitter.push(&buffer[..length]);
+                    while let Some(data) = splitter.next_message() {
+                        if arrive.send(Arrived::Relayed { relay, data }).is_err() {
+                            return;
+                        }
+                    }
+                }
+                Err(e) => break e.to_string(),
+            },
+        }
+    };
+    let _ = arrive.send(Arrived::RelayLost { relay, why });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_addresses_read_as_the_rfcs_write_them() {
+        let read = |url| ServerUrl::parse(url).map(|u| (u.relays, u.tls, u.tcp, u.host, u.port));
+        let expect =
+            |relays, tls, tcp, host: &str, port| Some((relays, tls, tcp, host.to_owned(), port));
+        assert_eq!(
+            read("stun:stun.example.org"),
+            expect(false, false, false, "stun.example.org", 3478)
+        );
+        assert_eq!(
+            read("turn:turn.example.org:3479?transport=udp"),
+            expect(true, false, false, "turn.example.org", 3479)
+        );
+        assert_eq!(
+            read("turns:turn.example.org?transport=tcp"),
+            expect(true, true, true, "turn.example.org", 5349)
+        );
+        assert_eq!(
+            read("turn:[2001:db8::1]:80?transport=tcp"),
+            expect(true, false, true, "2001:db8::1", 80)
+        );
+        for wrong in [
+            "https://example.org",
+            "turn:",
+            "turn:a:b",
+            "stun:a?transport=x",
+        ] {
+            assert_eq!(read(wrong), None, "{wrong}");
+        }
+    }
+
+    fn track(kind: Kind) -> NewTrack {
+        NewTrack {
+            kind,
+            both_ways: true,
+            stream: "stream".into(),
+            track: format!("{kind:?}"),
+        }
+    }
+
+    /// Two connections of this device find each other, and frames of both
+    /// kinds go both ways whole.
+    #[tokio::test]
+    async fn two_sides_connect_and_carry_frames() {
+        let config = Config {
+            loopback: true,
+            ..Config::default()
+        };
+        let (caller, mut from_caller) = Peer::start(config.clone());
+        let (callee, mut from_callee) = Peer::start(config);
+        caller.send(Input::Offer(vec![track(Kind::Audio), track(Kind::Video)]));
+
+        let mut tracks: [HashMap<Kind, Mid>; 2] = Default::default();
+        let mut got: [HashMap<Kind, Vec<u8>>; 2] = Default::default();
+        let mut connected = [false; 2];
+        // A picture larger than a packet.
+        let mut picture = vec![0x10, 0, 0, 0x9d, 0x01, 0x2a, 64, 0, 64, 0];
+        picture.extend((0..5000u32).map(|i| i as u8));
+        let mut tick = tokio::time::interval(Duration::from_millis(20));
+        let mut time = 0;
+        let test = async {
+            while got.iter().any(|g| g.len() < 2) {
+                let (from, event) = tokio::select! {
+                    Some(event) = from_caller.recv() => (0, event),
+                    Some(event) = from_callee.recv() => (1, event),
+                    _ = tick.tick() => {
+                        time += 1;
+                        for (side, peer) in [&caller, &callee].into_iter().enumerate() {
+                            if !connected[side] { continue }
+                            for (kind, id) in &tracks[side] {
+                                let (time, data) = match kind {
+                                    Kind::Audio => (time * 960, vec![0xf8, 0xff, 0xfe, side as u8]),
+                                    Kind::Video => (time * 1800, picture.clone()),
+                                };
+                                peer.send(Input::Write { track: *id, time, loudness: None, data });
+                            }
+                        }
+                        continue;
+                    }
+                };
+                let other = [&callee, &caller][from];
+                match event {
+                    Event::Description { kind, sdp } => other.send(Input::Remote { kind, sdp }),
+                    Event::Candidate(c) => other.send(Input::Candidate(c.candidate)),
+                    Event::Track {
+                        id, kind, sends, ..
+                    } => {
+                        assert!(sends);
+                        tracks[from].insert(kind, id);
+                    }
+                    Event::Connected => connected[from] = true,
+                    Event::Frame(frame) => {
+                        got[from].insert(frame.kind, frame.data.to_vec());
+                    }
+                    Event::Ended(why) => panic!("side {from} ended: {why:?}"),
+                    _ => {}
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), test)
+            .await
+            .expect("frames within 20 seconds");
+        assert_eq!(got[0][&Kind::Audio], [0xf8, 0xff, 0xfe, 1]);
+        assert_eq!(got[1][&Kind::Audio], [0xf8, 0xff, 0xfe, 0]);
+        assert_eq!(got[0][&Kind::Video], picture);
+        assert_eq!(got[1][&Kind::Video], picture);
+
+        caller.send(Input::Close);
+        let ended = async {
+            loop {
+                if let Some(Event::Ended(why)) = from_caller.recv().await {
+                    return why;
+                }
+            }
+        };
+        let why = tokio::time::timeout(Duration::from_secs(2), ended).await;
+        assert_eq!(why, Ok(None));
+    }
+}

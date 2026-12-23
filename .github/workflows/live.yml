@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [matrix, oauth, xmpp, omemo]
+        suite: [matrix, oauth, xmpp, omemo, livekit]
     steps:
       - name: Free disk space
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
@@ -33,7 +33,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake pkg-config libdbus-1-dev
+            build-essential cmake pkg-config libdbus-1-dev libasound2-dev
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - name: Run

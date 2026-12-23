@@ -1,7 +1,7 @@
 //! The tags of system notifications, which name the conversation each is
 //! about.
 
-use crate::{AccountId, Conversation, ConversationId};
+use crate::{AccountId, CallId, Conversation, ConversationId};
 
 /// Keep two-part tags compatible with existing room notifications. A third
 /// field carries the thread through Android process death as well as live taps.
@@ -40,6 +40,19 @@ pub fn parse_notification_tag(tag: &str) -> Option<(AccountId, ConversationId, O
     let account = AccountId(fields.next()?.to_owned());
     let conversation = ConversationId(fields.next()?.to_owned());
     Some((account, conversation, fields.next().map(str::to_owned)))
+}
+
+/// What the notification about a call has in place of a thread.
+const CALL: &str = "call/";
+
+/// The part of a tag that says it is about a call.
+pub fn call_thread(call: &CallId) -> String {
+    format!("{CALL}{}", call.0)
+}
+
+/// The call that a tag with this for a thread is about.
+pub fn called(thread: &str) -> Option<CallId> {
+    thread.strip_prefix(CALL).map(|id| CallId(id.to_owned()))
 }
 
 #[cfg(test)]

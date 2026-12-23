@@ -11,4 +11,13 @@
         <item name="android:windowLightStatusBar">@bool/light_background</item>
         <item name="android:windowLightNavigationBar" tools:targetApi="o_mr1">@bool/light_background</item>
     </style>
+    <!-- Dark in both modes, as calls over the lock screen are. -->
+    <style name="IncomingCallTheme" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/call_background</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+    </style>
+    <color name="call_background">#0B2F2C</color>
+    <color name="call_answer">#1D7A70</color>
+    <color name="call_decline">#B3372B</color>
 </resources>

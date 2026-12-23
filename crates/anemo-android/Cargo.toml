@@ -14,6 +14,7 @@ crate-type = ["cdylib", "rlib"]
 [target.'cfg(target_os = "android")'.dependencies]
 anemo-ui.workspace = true
 anemo-core.workspace = true
+anemo-call.workspace = true
 anemo-matrix.workspace = true
 anemo-xmpp.workspace = true
 tokio.workspace = true

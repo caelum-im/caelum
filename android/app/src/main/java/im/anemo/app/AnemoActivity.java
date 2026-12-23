@@ -148,6 +148,7 @@ public class AnemoActivity extends GpuiInputActivity {
             int request, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(request, permissions, results);
         if (request == Whereabouts.PERMISSION_REQUEST) Whereabouts.answered(this);
+        if (request == Calls.PERMISSION_REQUEST) Calls.answered();
     }
 
     @Override protected void onNewIntent(Intent intent) {
@@ -161,11 +162,14 @@ public class AnemoActivity extends GpuiInputActivity {
         if (tag != null) {
             // Only once, though the activity may see this intent again.
             intent.removeExtra(Notifications.EXTRA_TAG);
-            nativeNotificationOpened(tag);
+            boolean takes = Notifications.ANSWER_TAKE.equals(
+                    intent.getStringExtra(Notifications.EXTRA_ANSWER));
+            nativeNotificationOpened(tag, takes);
         }
     }
 
     private static native void nativeBottomInsets(float safe, float keyboard);
 
-    private static native void nativeNotificationOpened(String tag);
+    /** Opened from a notification, taking the call it is about if so. */
+    private static native void nativeNotificationOpened(String tag, boolean takes);
 }

@@ -68,6 +68,7 @@ impl Protocol {
                 linked_addresses: true,
                 searches_further: true,
                 loads_history: true,
+                group_calls: true,
             },
             Protocol::Xmpp => Capabilities {
                 user_directory: true,
@@ -102,6 +103,7 @@ impl Protocol {
                 linked_addresses: false,
                 searches_further: false,
                 loads_history: false,
+                group_calls: false,
             },
         }
     }
@@ -179,6 +181,8 @@ pub struct Capabilities {
     /// The whole history of all rooms can load in the background to be
     /// searched (`SetLoadsHistory`).
     pub loads_history: bool,
+    /// More than two can call each other.
+    pub group_calls: bool,
 }
 
 impl Capabilities {
@@ -216,6 +220,7 @@ impl Capabilities {
         linked_addresses: false,
         searches_further: false,
         loads_history: false,
+        group_calls: false,
     };
 }
 
@@ -539,6 +544,8 @@ pub struct Notification {
     pub sound: bool,
     /// Invitations and contact requests must be reviewed in the app.
     pub actionable: bool,
+    /// Someone calls: its buttons answer and decline.
+    pub call: bool,
     /// The picture of who it is from, or else of the conversation, as for
     /// [`Conversation::avatar`].
     pub avatar: Option<String>,
@@ -573,6 +580,7 @@ impl Notification {
             mention,
             sound: true,
             actionable: true,
+            call: false,
             avatar: None,
             picture: None,
         }

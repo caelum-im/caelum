@@ -4,9 +4,11 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <!-- Voice messages; asked for the first time the user records one. -->
+    <!-- Voice messages and calls; asked for the first time the user records
+         one or is in one. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
-    <!-- Scans the QR code another device shows, to verify it. -->
+    <!-- Scans the QR code another device shows, to verify it; and video
+         calls. -->
     <uses-permission android:name="android.permission.CAMERA" />
     <!-- Sharing where the user is; asked for the first time they do. -->
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
@@ -16,6 +18,17 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <!-- The same service, while the user shares their live location. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+    <!-- The same service, in a call. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+
+    <!-- Calls (Calls.java): ringing, also over the lock screen, and where the
+         sound goes. Bluetooth headsets need the last one before Android 12. -->
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
 
     <!-- Staying connected while the app is closed, if the user chose so
          (StayConnected.java): starting with the device, and asking to run
@@ -31,6 +44,8 @@
     <uses-feature android:name="android.hardware.location.gps" android:required="false" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
+    <uses-feature android:name="android.hardware.bluetooth" android:required="false" />
 
     <application
         android:allowBackup="false"
@@ -63,7 +78,7 @@
         <service
             android:name=".ConnectionService"
             android:exported="false"
-            android:foregroundServiceType="specialUse|location">
+            android:foregroundServiceType="specialUse|location|microphone|camera">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Keeps Matrix and XMPP connections open to receive chat messages" />
@@ -109,6 +124,16 @@
             android:name=".QrScanActivity"
             android:exported="false"
             android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
+
+        <!-- Who calls, over the lock screen (IncomingCallActivity.java). -->
+        <activity
+            android:name=".IncomingCallActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:launchMode="singleInstance"
+            android:taskAffinity=""
+            android:theme="@style/IncomingCallTheme" />
+
         <!-- gpui-mobile's file picker for GPUI's prompt_for_paths: opens the
              system document picker and copies the chosen files into the
              app's cache. -->

@@ -29,6 +29,7 @@ impl Session {
                 Box::pin(self.encryption_command(command)).await?
             }
             BackendCommand::Account(command) => Box::pin(self.account_command(command)).await?,
+            BackendCommand::Call(command) => Box::pin(self.call_command(command)).await?,
             BackendCommand::SetPush(endpoint) => self.set_push(endpoint).await,
             BackendCommand::SetInForeground(foreground) => {
                 self.in_background = !foreground;

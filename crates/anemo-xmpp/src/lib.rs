@@ -11,6 +11,7 @@ mod account;
 mod avatar;
 mod blocking;
 mod bosh;
+mod calls;
 mod catch_up;
 mod commands;
 mod connection;
@@ -375,6 +376,7 @@ struct Session {
     account: account::AccountSession,
     /// The public rooms the user is browsing.
     directory: directory::DirectorySession,
+    calls: calls::CallSession,
 }
 
 impl Session {
@@ -411,6 +413,7 @@ impl Session {
         let resource = hibernate::resource(&ctx.account);
         let saved_stream = saved_session.as_ref().map(|s| s.stream.clone());
         let catch_up = CatchUp::load(&ctx.storage, &ctx.account);
+        let calls = calls::CallSession::load(&ctx.storage, &ctx.account);
         let (client, attempts) = connect(
             &own,
             &resource,
@@ -488,6 +491,7 @@ impl Session {
             stickers: stickers::StickerSession::default(),
             blocking: blocking::BlockSession::default(),
             account: account::AccountSession::default(),
+            calls,
         })
     }
 
@@ -508,6 +512,9 @@ impl Session {
                 _ = tick.tick() => {
                     self.expire_typing();
                     if let Err(e) = self.pump_queue().await {
+                        log::warn!("xmpp: {e:#}");
+                    }
+                    if let Err(e) = self.calls_on_time().await {
                         log::warn!("xmpp: {e:#}");
                     }
                     self.save_omemo_history();
@@ -540,6 +547,7 @@ impl Session {
                     let Ok(command) = command else { break };
                     match command {
                         BackendCommand::Logout => {
+                            self.finish_calls().await;
                             self.logout().await;
                             return;
                         }
@@ -553,6 +561,7 @@ impl Session {
                 }
             }
         }
+        self.finish_calls().await;
         self.save_omemo_history();
         self.save_seen();
         if self.should_hibernate() {
@@ -832,7 +841,9 @@ impl Session {
 
     async fn on_message(&mut self, message: XmppMessage) -> Result<()> {
         if message.type_ == MessageType::Error {
-            self.on_message_error(&message);
+            if !self.on_call_message_error(&message).await? {
+                self.on_message_error(&message);
+            }
             return Ok(());
         }
         if self.on_avatar_event(&message)
@@ -896,6 +907,9 @@ impl Session {
                 return Ok(());
             }
             archive_query = Some(query.conversation.clone());
+        }
+        if archive_query.is_none() && self.on_call_message(&unwrapped).await? {
+            return Ok(());
         }
         let live =
             missed.unwrap_or(unwrapped.envelope != Envelope::CarbonSent && archive_query.is_none());
@@ -1604,12 +1618,15 @@ impl Session {
                     self.on_block_iq(kind, Ok(payload));
                 } else if let Some(kind) = self.account.iqs.remove(&id) {
                     self.on_account_iq(kind, Ok(payload)).await?;
+                } else if let Some(kind) = self.calls.iqs.remove(&id) {
+                    self.on_call_iq(kind, Ok(payload)).await?;
                 } else if id == "roster" {
                     if let Some(payload) = payload {
                         self.set_roster(Roster::try_from(payload)?, true);
                     }
                     self.answers.roster_ready = true;
                     self.flush_answers().await;
+                    self.hear_waiting_calls().await?;
                 } else if id == UPLOAD_ITEMS {
                     self.awaiting_items = false;
                     if let Some(items) = payload.and_then(|p| DiscoItemsResult::try_from(p).ok()) {
@@ -1667,6 +1684,9 @@ impl Session {
                     self.subscriptions.clear();
                     self.answers.roster_ready = true;
                     self.flush_answers().await;
+                    self.hear_waiting_calls().await?;
+                } else if let Some(kind) = self.calls.iqs.remove(&id) {
+                    self.on_call_iq(kind, Err(error)).await?;
                 } else if let Some(kind) = self.push.iqs.remove(&id) {
                     self.on_push_iq(kind, Err(error)).await?;
                 } else if let Some(kind) = self.blocking.iqs.remove(&id) {
@@ -1710,6 +1730,10 @@ impl Session {
                 } else if from_server && self.on_block_push(&payload) {
                     // Blocks made by any client of the account (XEP-0191 §3.3).
                     self.send(result_to(from, id)).await?;
+                } else if payload.is("jingle", calls::NS_JINGLE)
+                    && let Some(from) = from
+                {
+                    self.on_jingle(from, id, payload).await?;
                 } else {
                     self.send(error_reply(from, id)).await?;
                 }
@@ -3132,6 +3156,7 @@ fn disco_info(node: Option<String>) -> DiscoInfoResult {
             nick::NOTIFY,
         ]
         .into_iter()
+        .chain(calls::FEATURES)
         .map(String::from)
         .collect(),
         extensions: vec![],

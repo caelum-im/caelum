@@ -3,7 +3,8 @@
 //! pushed account starts without the UI, notifies what the push was about
 //! and stops again a little later. A new push endpoint starts the account
 //! the same way, to tell its server, and so does a notification's Mark as
-//! read or Reply. An account's stores take one user at a
+//! read, Reply or Decline. A call rings here too; to take it, the app opens.
+//! An account's stores take one user at a
 //! time, so when the activity opens meanwhile, the background run stops
 //! before the UI starts its accounts.
 //!
@@ -17,15 +18,17 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anemo_core::{
-    AccountEvent, AccountHandle, AccountId, BackendCommand, BackendEvent, BackendTask,
-    Conversation, ConversationCommand, ConversationId, Protocol, PushEndpoint, RoomEvent, Runtime,
-    StartMode, Storage, account_channels,
+    AccountEvent, AccountHandle, AccountId, BackendCommand, BackendEvent, BackendTask, CallCommand,
+    CallEnd, CallEvent, CallId, Conversation, ConversationCommand, ConversationId, IncomingCall,
+    Protocol, PushEndpoint, RoomEvent, Runtime, StartMode, Storage, account_channels,
 };
 use anemo_ui::NotificationAction;
 
 /// How long accounts run after the latest push: time to restore the session,
 /// catch up and fetch what the push named, waiting for its key if need be.
 const LINGER: Duration = Duration::from_secs(30);
+/// How long they run at least once a call rings, to hear that it is over.
+const RINGS: Duration = Duration::from_secs(100);
 /// How long stopping waits for the accounts to finish.
 const STOPPING: Duration = Duration::from_secs(10);
 /// When staying connected, how long after a Matrix account failed to start,
@@ -60,6 +63,54 @@ static STATE: Mutex<State> = Mutex::new(State {
 
 fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The calls that ring in the background run.
+static RINGING: Mutex<Vec<(AccountId, IncomingCall)>> = Mutex::new(Vec::new());
+
+fn ringing() -> std::sync::MutexGuard<'static, Vec<(AccountId, IncomingCall)>> {
+    RINGING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Tells of someone who calls, or that they no longer do.
+fn call_event(account: AccountId, event: CallEvent) {
+    match event {
+        CallEvent::Incoming(call) => {
+            let told = call.notification(None);
+            let tag =
+                anemo_core::notification_tag(&account, &told.conversation, told.thread.as_deref());
+            ringing().push((account, call));
+            crate::calls::ring(true);
+            crate::android::show_notification(&tag, &told);
+        }
+        CallEvent::Ended { call, reason } => {
+            if let Some((account, call)) = rings_no_more(&call)
+                && reason == CallEnd::Missed
+            {
+                let told = call.missed(None);
+                let tag = anemo_core::notification_tag(
+                    &account,
+                    &told.conversation,
+                    told.thread.as_deref(),
+                );
+                crate::android::show_notification(&tag, &told);
+            }
+        }
+        // The rest is for those in a call.
+        _ => {}
+    }
+}
+
+/// Stops ringing for a call, if it does, and gives it back.
+fn rings_no_more(id: &CallId) -> Option<(AccountId, IncomingCall)> {
+    let mut ringing = ringing();
+    let at = ringing.iter().position(|(_, call)| call.call == *id)?;
+    let (account, call) = ringing.remove(at);
+    let thread = anemo_core::call_thread(id);
+    let tag = anemo_core::notification_tag(&account, &call.conversation, Some(&thread));
+    crate::android::dismiss_notification(&tag);
+    crate::calls::ring(!ringing.is_empty());
+    Some((account, call))
 }
 
 struct Background {
@@ -163,7 +214,8 @@ pub fn endpoint(files_dir: PathBuf, instance: String, endpoint: Option<PushEndpo
     run_for(files_dir, &instance, BackendCommand::SetPush(endpoint));
 }
 
-/// The user pressed Mark as read or Reply on the notification under `tag`.
+/// The user pressed Mark as read, Reply, Decline or Hang up on the
+/// notification under `tag`.
 /// When the UI runs, it has the accounts and takes the answer; otherwise
 /// the account starts in the background for it. Runs on a thread of its
 /// own, as [`push`] does.
@@ -185,6 +237,13 @@ pub fn answer(files_dir: PathBuf, tag: String, action: NotificationAction) {
                 thread,
                 body: body.trim().to_owned(),
             })
+        }
+        NotificationAction::Decline => {
+            let Some(call) = thread.as_deref().and_then(anemo_core::called) else {
+                return;
+            };
+            rings_no_more(&call);
+            BackendCommand::Call(CallCommand::Decline(call))
         }
         _ => return,
     };
@@ -244,7 +303,8 @@ fn in_background(files_dir: PathBuf, f: impl FnOnce(&mut Background)) -> bool {
         return true;
     };
     if let Some(until) = &background.until {
-        *until.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now() + LINGER;
+        let mut until = until.lock().unwrap_or_else(|e| e.into_inner());
+        *until = (*until).max(Instant::now() + LINGER);
     }
     f(background);
     true
@@ -331,6 +391,13 @@ fn run(
                                 anemo_core::notification_tag(&account, &notification.conversation, notification.thread.as_deref());
                             crate::android::show_notification(&tag, &notification);
                         }
+                        Ok((account, BackendEvent::Call(event))) => {
+                            if let (Some(until), CallEvent::Incoming(_)) = (&until, &event) {
+                                let mut until = until.lock().unwrap_or_else(|e| e.into_inner());
+                                *until = (*until).max(Instant::now() + RINGS);
+                            }
+                            call_event(account, event);
+                        }
                         Ok((account, BackendEvent::LoginFailed(e))) => {
                             log::warn!("in the background: {e}");
                             if until.is_none() {
@@ -388,6 +455,7 @@ fn run(
     };
     if let Some(background) = background {
         background.shut_down();
+        stop_ringing();
         // Nothing runs now, unless the UI or another push started meanwhile.
         let state = state();
         if !state.ui && state.background.is_none() {
@@ -429,5 +497,14 @@ pub fn ui_started() {
     }
     if let Some(background) = background {
         background.shut_down();
+    }
+    // The accounts tell the UI of the calls that still ring.
+    stop_ringing();
+}
+
+fn stop_ringing() {
+    let ids: Vec<CallId> = ringing().iter().map(|(_, c)| c.call.clone()).collect();
+    for id in ids {
+        rings_no_more(&id);
     }
 }

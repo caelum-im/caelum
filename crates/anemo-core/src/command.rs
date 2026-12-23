@@ -1,5 +1,6 @@
 //! What the UI asks backends to do.
 
+use crate::call::{CallDescription, CallId, IceCandidate};
 use crate::model::*;
 
 /// Something the UI asks a backend to do.
@@ -19,6 +20,8 @@ pub enum BackendCommand {
     Encryption(EncryptionCommand),
     /// The user's account, its sessions and the people it knows.
     Account(AccountCommand),
+    /// Voice and video calls.
+    Call(CallCommand),
     /// Log out on the server and delete local data and secrets.
     Logout,
     /// Stop the task but keep the session for the next start.
@@ -46,7 +49,49 @@ crate::backend::groups!(BackendCommand {
     Room(RoomCommand),
     Encryption(EncryptionCommand),
     Account(AccountCommand),
+    Call(CallCommand),
 });
+
+/// Voice and video calls. The backend answers what it can with
+/// [`crate::CallEvent`]s, and says with `Ended` that a call is over, unless
+/// the UI ended it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CallCommand {
+    /// Call the people of a conversation, or join the call that goes on
+    /// there.
+    Start {
+        call: CallId,
+        conversation: ConversationId,
+        video: bool,
+    },
+    /// Take an incoming call.
+    Accept(CallId),
+    Decline(CallId),
+    /// What this side offers, or answers to the other's offer.
+    Describe {
+        call: CallId,
+        description: CallDescription,
+    },
+    /// More addresses of this device.
+    Candidates {
+        call: CallId,
+        candidates: Vec<IceCandidate>,
+        /// There are no more.
+        last: bool,
+    },
+    /// Whether the microphone and the camera are on now.
+    SetSending {
+        call: CallId,
+        sound: bool,
+        pictures: bool,
+    },
+    /// Leave a call, or stop calling. `failed` says that no connection came
+    /// about, or that it broke.
+    HangUp {
+        call: CallId,
+        failed: bool,
+    },
+}
 
 /// Opening, reading and filing conversations.
 #[derive(Debug, Clone)]

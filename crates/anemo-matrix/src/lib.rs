@@ -11,6 +11,7 @@
 
 mod account;
 mod addresses;
+mod calls;
 mod code_login;
 mod commands;
 mod convert;
@@ -649,6 +650,7 @@ struct Session {
     uploads: uploads::Uploads,
     /// The rooms that are told where the user goes.
     live_locations: live_location::LiveLocations,
+    calls: calls::Calls,
     /// Looks for expired messages again.
     retention_check: Arc<tokio::sync::Notify>,
     /// How far back a search goes, and what extends that.
@@ -813,6 +815,8 @@ impl Session {
         let (tags_tx, tags_changed) = mpsc::unbounded_channel();
         let uploads = uploads::Uploads::resume(client.clone(), ctx.events.clone()).await;
         let live_locations = live_location::LiveLocations::resume(client.clone(), &ctx);
+        let (ringing, rang) = anemo_core::RingingCalls::load(&ctx.storage, &ctx.account);
+        let calls = calls::Calls::start(client.clone(), ctx.events.clone(), ringing, rang)?;
         let client_for_retention = client.clone();
         let retention_check = Arc::new(tokio::sync::Notify::new());
         let tags_handler = client.add_event_handler(
@@ -854,6 +858,7 @@ impl Session {
             tags_handler,
             uploads,
             live_locations,
+            calls,
             retention: retention::follow(client_for_retention, retention_check.clone()),
             retention_check,
             index_reach: tokio::sync::watch::channel(search::Reach::default()).1,
@@ -1173,6 +1178,7 @@ impl Session {
                     events.send(EncryptionEvent::Encryption(self.encryption));
                 }
                 Some(request) = self.incoming.recv() => self.follow(request).await,
+                Ok(()) = self.calls.rooms.changed() => self.update_subscriptions().await,
                 Some(room_id) = self.tags_changed.recv() => {
                     if let Some(room) = self.client.get_room(&room_id) {
                         tags.insert(room_id, convert::user_tags(&room).await);
@@ -1280,8 +1286,8 @@ impl Session {
         self.update_subscriptions().await;
     }
 
-    /// Syncs every event of the open rooms and of the room a verification
-    /// runs in. The room list alone syncs only each room's latest event,
+    /// Syncs every event of the open rooms and of those a verification or a
+    /// call runs in. The room list alone syncs only each room's latest event,
     /// which would skip messages and verification steps that arrive together.
     async fn update_subscriptions(&self) {
         let mut rooms: Vec<OwnedRoomId> = self
@@ -1294,6 +1300,7 @@ impl Session {
         if let Some(room) = self.verification.as_ref().and_then(|f| f.request.room_id()) {
             rooms.push(room.to_owned());
         }
+        rooms.extend(self.calls.rooms.borrow().iter().cloned());
         let rooms: Vec<&RoomId> = rooms.iter().map(|r| r.as_ref()).collect();
         self.sync
             .room_list_service()
@@ -1662,6 +1669,7 @@ impl Session {
 
     async fn logout(mut self) {
         self.live_locations.finish().await;
+        self.calls.finish().await;
         self.uploads.stop();
         self.grant = None;
         self.cancel_verification("Verification cancelled.").await;
@@ -1693,6 +1701,7 @@ impl Session {
     async fn shutdown(mut self) {
         self.missed.save(true);
         self.live_locations.pause();
+        self.calls.finish().await;
         self.uploads.stop();
         self.grant = None;
         self.stop_searching();

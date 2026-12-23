@@ -7,6 +7,7 @@ use anemo_core::Storage;
 use anyhow::Context as _;
 
 mod audio;
+mod calls;
 mod camera;
 mod instance;
 #[cfg(target_os = "linux")]
@@ -21,7 +22,7 @@ mod video;
 
 fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(
-        "warn,tracing::span=error,anemo_core=info,anemo_matrix=info,anemo_xmpp=info,anemo_ui=info",
+        "warn,tracing::span=error,anemo_core=info,anemo_matrix=info,anemo_xmpp=info,anemo_ui=info,anemo_call=info",
     ))
     .init();
 
@@ -134,6 +135,7 @@ fn hooks(running: anemo_ui::RunningHooks) -> anemo_ui::PlatformHooks {
         audio: Some(std::rc::Rc::new(audio::DesktopAudio(audio.clone()))),
         video: Some(std::rc::Rc::new(video::DesktopVideo(audio))),
         qr_scanner: Some(camera::scanner()),
+        calls: Some(std::rc::Rc::new(calls::DesktopCalls::default())),
         running: Some(running),
         ..Default::default()
     };

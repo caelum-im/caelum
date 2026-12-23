@@ -12,6 +12,7 @@ crate-type = ["cdylib", "rlib"]
 
 # Everything is wasm-only; on other targets this crate is empty.
 [target.'cfg(target_family = "wasm")'.dependencies]
+anemo-call.workspace = true
 anemo-ui.workspace = true
 anemo-core.workspace = true
 anemo-image.workspace = true
@@ -29,6 +30,12 @@ wasm-bindgen-futures.workspace = true
 js-sys.workspace = true
 web-sys = { workspace = true, features = [
     "console",
+    "AudioBuffer",
+    "AudioBufferSourceNode",
+    "AudioContext",
+    "AudioDestinationNode",
+    "AudioNode",
+    "BeforeUnloadEvent",
     "BroadcastChannel",
     "Blob",
     "BlobPropertyBag",
@@ -61,6 +68,7 @@ web-sys = { workspace = true, features = [
     "MessageEvent",
     "MessagePort",
     "Notification",
+    "NotificationAction",
     "NotificationOptions",
     "Navigator",
     "NotificationPermission",

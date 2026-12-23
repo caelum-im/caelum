@@ -1,5 +1,9 @@
 //! What backends report to the UI.
 
+use crate::call::{
+    CallDescription, CallEnd, CallId, CallKey, CallMember, IceCandidate, IceServer, IncomingCall,
+    MediaRoom,
+};
 use crate::model::*;
 
 /// Something a backend reports to the UI.
@@ -15,6 +19,8 @@ pub enum BackendEvent {
     Encryption(EncryptionEvent),
     /// The user's account, its sessions and the people it knows.
     Account(AccountEvent),
+    /// Voice and video calls.
+    Call(CallEvent),
     /// Connecting or syncing; `status` is a short human-readable line.
     Status(String),
     /// Logged in. `user_id` is the protocol-level id (MXID or bare JID).
@@ -48,7 +54,83 @@ crate::backend::groups!(BackendEvent {
     Media(MediaEvent),
     Encryption(EncryptionEvent),
     Account(AccountEvent),
+    Call(CallEvent),
 });
+
+/// Voice and video calls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallEvent {
+    /// Someone calls. It rings until `Ended`.
+    Incoming(IncomingCall),
+    /// The other side rings.
+    Ringing(CallId),
+    /// A call between two that this side started or accepted is to connect,
+    /// with the help of these servers. The one who started it offers.
+    Connect {
+        call: CallId,
+        servers: Vec<IceServer>,
+    },
+    /// What the other side offers or answers.
+    Described {
+        call: CallId,
+        description: CallDescription,
+    },
+    /// More addresses of the other side.
+    Candidates {
+        call: CallId,
+        candidates: Vec<IceCandidate>,
+    },
+    /// Whether the other side's microphone and camera are on.
+    Sending {
+        call: CallId,
+        sound: bool,
+        pictures: bool,
+    },
+    /// A group call this side started or accepted goes through this server.
+    Join {
+        call: CallId,
+        room: MediaRoom,
+    },
+    /// A key for a group call's media.
+    Key {
+        call: CallId,
+        key: CallKey,
+    },
+    /// Who is in a group call the user is in.
+    Members {
+        call: CallId,
+        members: Vec<CallMember>,
+    },
+    /// Who is in the call that goes on in a conversation, by name; nobody
+    /// once it is over.
+    Ongoing {
+        conversation: ConversationId,
+        names: Vec<String>,
+    },
+    Ended {
+        call: CallId,
+        reason: CallEnd,
+    },
+}
+
+impl CallEvent {
+    /// The call it is about, unless it is about a conversation.
+    pub fn call(&self) -> Option<&CallId> {
+        match self {
+            Self::Incoming(call) => Some(&call.call),
+            Self::Ringing(call)
+            | Self::Connect { call, .. }
+            | Self::Described { call, .. }
+            | Self::Candidates { call, .. }
+            | Self::Sending { call, .. }
+            | Self::Join { call, .. }
+            | Self::Key { call, .. }
+            | Self::Members { call, .. }
+            | Self::Ended { call, .. } => Some(call),
+            Self::Ongoing { .. } => None,
+        }
+    }
+}
 
 /// The messages of conversations and threads.
 #[derive(Debug, Clone)]

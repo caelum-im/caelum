@@ -29,10 +29,13 @@ use matrix_sdk::ruma::events::space::child::SpaceChildEventContent;
 use matrix_sdk::ruma::events::space::parent::SpaceParentEventContent;
 use matrix_sdk::ruma::events::tag::{TagInfo, TagName, UserTagName};
 use matrix_sdk::ruma::events::{InitialStateEvent, StateEventType};
+use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{
     Int, OwnedEventId, OwnedRoomAliasId, OwnedRoomId, OwnedServerName, OwnedUserId, RoomAliasId,
     UInt, UserId,
 };
+
+use serde_json::json;
 
 use crate::Session;
 
@@ -40,6 +43,24 @@ use crate::Session;
 pub(crate) fn user_id(address: &str) -> Result<OwnedUserId> {
     UserId::parse(address.trim())
         .map_err(|_| anyhow!("enter a user ID like @friend:example.org, not {address:?}"))
+}
+
+/// The levels of a new group: what homeservers choose, as they replace all of
+/// it or nothing, and everybody may join calls.
+fn levels() -> serde_json::Value {
+    json!({
+        "events": {
+            "m.room.name": 50,
+            "m.room.avatar": 50,
+            "m.room.canonical_alias": 50,
+            "m.room.power_levels": 100,
+            "m.room.history_visibility": 100,
+            "m.room.tombstone": 100,
+            "m.room.server_acl": 100,
+            "m.room.encryption": 100,
+            "org.matrix.msc3401.call.member": 0,
+        },
+    })
 }
 
 impl Session {
@@ -86,6 +107,8 @@ impl Session {
             true => create_room::v3::RoomPreset::PrivateChat,
             false => create_room::v3::RoomPreset::PublicChat,
         });
+        // Who is in a call says so in the room's state.
+        request.power_level_content_override = Some(Raw::new(&levels())?.cast_unchecked());
         if private {
             request.initial_state.push(
                 InitialStateEvent::with_empty_state_key(

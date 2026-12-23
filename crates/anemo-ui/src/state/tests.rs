@@ -1389,3 +1389,440 @@ fn a_camera_plugged_in_later_is_noticed(cx: &mut TestAppContext) {
         assert_eq!(chat.read_with(cx, |chat, _| chat.can_scan_qr()), plugged);
     }
 }
+
+/// Notes what it is asked for.
+#[derive(Default)]
+struct Bell(RefCell<Vec<String>>);
+
+impl crate::CallDevice for Bell {
+    fn devices(&self) -> anemo_call::Devices {
+        anemo_call::testing::devices(Default::default())
+    }
+
+    fn ring(&self, on: bool) {
+        let mut told = self.0.borrow_mut();
+        let now = if on { "ring" } else { "quiet" };
+        if told.last().map(String::as_str) != Some(now) {
+            told.push(now.into());
+        }
+    }
+}
+
+#[gpui::test]
+fn calls_ring_are_answered_and_replace_each_other(cx: &mut TestAppContext) {
+    use anemo_core::{CallCommand, CallEnd, CallEvent, CallId, IncomingCall};
+
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::new(dir.path(), false).unwrap();
+    let chat = cx.new(|cx| ChatState::new(storage, cx));
+    let bell = Rc::new(Bell::default());
+    let told = Rc::new(RefCell::new(Vec::<String>::new()));
+    let record = told.clone();
+    cx.update(|cx| {
+        cx.subscribe(&chat, move |_, event: &ChatEvent, _| match event {
+            ChatEvent::Notify(_, n) => record
+                .borrow_mut()
+                .push(format!("{} {} {}", n.title, n.text, n.call)),
+            ChatEvent::DismissNotification(..) => record.borrow_mut().push("gone".into()),
+            _ => {}
+        })
+        .detach()
+    });
+    let juliet = ConversationId("juliet@example.net".into());
+    chat.update(cx, |chat, cx| {
+        let (id, commands) = chat.add_offline_account(
+            Protocol::Xmpp,
+            "me@example.net",
+            vec![listed(&juliet.0)],
+            cx,
+        );
+        let sent = || {
+            let calls = std::iter::from_fn(|| commands.try_recv().ok());
+            calls
+                .filter_map(|c| match c {
+                    BackendCommand::Call(c) => Some(c),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let call = |name: &str| CallId(name.into());
+        let comes = |chat: &mut ChatState, name: &str, replaces: Option<&str>, cx: &mut _| {
+            let event = CallEvent::Incoming(IncomingCall {
+                call: call(name),
+                conversation: juliet.clone(),
+                from: "Juliet".into(),
+                video: false,
+                group: false,
+                replaces: replaces.map(call),
+            });
+            chat.apply(id.clone(), BackendEvent::Call(event), cx);
+        };
+        chat.open_conversation(juliet.clone(), cx);
+        assert!(!chat.can_call(&id, &juliet), "nothing to call with");
+        chat.set_call_device(Some(bell.clone()));
+        assert!(chat.can_call(&id, &juliet));
+
+        // One that nobody answers.
+        chat.set_window_active(false, cx);
+        comes(chat, "a", None, cx);
+        assert_eq!(chat.calls.ringing.len(), 1);
+        assert_eq!(bell.0.borrow().last().unwrap(), "ring");
+        let missed = CallEvent::Ended {
+            call: call("a"),
+            reason: CallEnd::Missed,
+        };
+        chat.apply(id.clone(), BackendEvent::Call(missed), cx);
+        assert_eq!(bell.0.borrow().last().unwrap(), "quiet");
+        assert!(chat.calls.ringing.is_empty());
+
+        // One that the user takes.
+        comes(chat, "b", None, cx);
+        let filming = CallEvent::Sending {
+            call: call("b"),
+            sound: true,
+            pictures: true,
+        };
+        chat.apply(id.clone(), BackendEvent::Call(filming), cx);
+        chat.answer_call(&call("b"), true, cx);
+        assert_eq!(bell.0.borrow().last().unwrap(), "quiet");
+        assert_eq!(
+            sent(),
+            [
+                CallCommand::Accept(call("b")),
+                CallCommand::SetSending {
+                    call: call("b"),
+                    sound: true,
+                    pictures: false
+                }
+            ],
+            "the camera is not on yet"
+        );
+        assert_eq!(chat.in_call()[0].name, "juliet@example.net");
+        assert!(chat.in_call()[0].pictures, "said while it rang");
+        // Another shows, without a ring.
+        comes(chat, "c", None, cx);
+        assert_eq!(bell.0.borrow().last().unwrap(), "quiet");
+        chat.decline_call(&call("c"), cx);
+        chat.start_call(false, cx);
+        assert_eq!(sent(), [CallCommand::Decline(call("c"))], "one at a time");
+        chat.hang_up(cx);
+        assert!(chat.calls.current.is_none());
+        assert_eq!(sent().len(), 1);
+
+        // Both call each other at once.
+        chat.start_call(false, cx);
+        let own = chat.calls.current.as_ref().unwrap().id.0.clone();
+        chat.set_muted(true, cx);
+        sent();
+        comes(chat, "d", Some(&own), cx);
+        assert_eq!(sent()[0], CallCommand::Accept(call("d")));
+        assert!(chat.calls.ringing.is_empty());
+        assert!(chat.calls.current.as_ref().unwrap().muted);
+        let declined = CallEvent::Ended {
+            call: call("d"),
+            reason: CallEnd::Declined,
+        };
+        chat.apply(id.clone(), BackendEvent::Call(declined), cx);
+        assert!(chat.calls.current.is_none());
+        assert_eq!(
+            chat.notice.as_deref(),
+            Some("juliet@example.net declined the call.")
+        );
+
+        // Taken from a notification of before the app started.
+        sent();
+        let thread = Some(anemo_core::call_thread(&call("early")));
+        chat.notification_answered(id.clone(), juliet.clone(), thread, cx);
+        assert!(chat.calls.current.is_none());
+        comes(chat, "early", None, cx);
+        assert!(chat.calls.ringing.is_empty());
+        assert!(sent().contains(&CallCommand::Accept(call("early"))));
+        // Hung up from the notification of the call.
+        let thread = Some(anemo_core::call_thread(&call("early")));
+        chat.notification_declined(thread, cx);
+        assert!(chat.calls.current.is_none());
+
+        // Signing out ends all of it.
+        comes(chat, "e", None, cx);
+        chat.start_call(false, cx);
+        chat.remove_account(&id, cx);
+        assert!(chat.calls.current.is_none() && chat.calls.ringing.is_empty());
+        assert_eq!(bell.0.borrow().last().unwrap(), "quiet");
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        told.borrow()[..4],
+        [
+            "Juliet Voice call true",
+            "gone",
+            "juliet@example.net Missed call false",
+            "Juliet Voice call true"
+        ]
+    );
+}
+
+#[gpui::test]
+fn a_group_call_is_joined_and_goes_on_alone(cx: &mut TestAppContext) {
+    use anemo_core::{CallCommand, CallEvent, CallKey, CallMember};
+    use calls::Phase;
+
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::new(dir.path(), false).unwrap();
+    let chat = cx.new(|cx| ChatState::new(storage, cx));
+    let friends = ConversationId("!friends:example.org".into());
+    let ann = ConversationId("!ann:example.org".into());
+    let member = |name: &str, own| CallMember {
+        identities: vec![format!("hash of {name}"), name.to_owned()],
+        address: format!("@{name}:example.org"),
+        name: name.to_owned(),
+        avatar: None,
+        own,
+    };
+    let names = |chat: &ChatState| -> Vec<String> {
+        chat.in_call().iter().map(|p| p.name.clone()).collect()
+    };
+    chat.update(cx, |chat, cx| {
+        let group = BackendEvent::Room(RoomEvent::ConversationUpserted(
+            anemo_core::Conversation::new(
+                friends.0.clone(),
+                "Friends",
+                anemo_core::ConversationKind::Group,
+            ),
+        ));
+        let (id, commands) = chat.add_offline_account(
+            Protocol::Matrix,
+            "@me:example.org",
+            vec![group, listed(&ann.0)],
+            cx,
+        );
+        chat.set_call_device(Some(Rc::new(Bell::default())));
+        let ongoing = |names: &[&str]| CallEvent::Ongoing {
+            conversation: friends.clone(),
+            names: names.iter().map(|name| (*name).to_owned()).collect(),
+        };
+        let say = |chat: &mut ChatState, event, cx: &mut _| {
+            chat.apply(id.clone(), BackendEvent::Call(event), cx);
+        };
+        say(chat, ongoing(&["ann"]), cx);
+        chat.open_conversation(ann.clone(), cx);
+        assert!(chat.ongoing_call().is_empty());
+        chat.open_conversation(friends.clone(), cx);
+        assert_eq!(chat.ongoing_call(), ["ann"]);
+
+        // Joined, it is offered no more.
+        chat.start_call(false, cx);
+        assert!(chat.ongoing_call().is_empty());
+        let call = std::iter::from_fn(|| commands.try_recv().ok())
+            .find_map(|command| match command {
+                BackendCommand::Call(CallCommand::Start { call, .. }) => Some(call),
+                _ => None,
+            })
+            .expect("no call was started");
+        let phase = |chat: &ChatState| chat.calls.current.as_ref().unwrap().phase;
+        assert_eq!(phase(chat), Phase::Connecting);
+        assert_eq!(names(chat), Vec::<String>::new());
+        let members = |others: &[&str]| CallEvent::Members {
+            call: call.clone(),
+            members: std::iter::once(member("me", true))
+                .chain(others.iter().map(|name| member(name, false)))
+                .collect(),
+        };
+        say(chat, members(&["ann", "bo"]), cx);
+        assert_eq!(names(chat), ["ann", "bo"]);
+        let key = CallKey {
+            identity: "me".into(),
+            own: true,
+            index: 0,
+            key: vec![1; 32],
+        };
+        let call_id = call.clone();
+        say(chat, CallEvent::Key { call: call_id, key }, cx);
+        chat.engine_says(&call, anemo_call::Event::Connected, cx);
+        assert_eq!(phase(chat), Phase::On);
+        // The others leave, and the call is still there for who comes.
+        say(chat, members(&[]), cx);
+        assert_eq!(phase(chat), Phase::On);
+        assert_eq!(names(chat), Vec::<String>::new());
+        chat.hang_up(cx);
+        assert_eq!(chat.ongoing_call(), ["ann"]);
+        say(chat, ongoing(&[]), cx);
+        assert!(chat.ongoing_call().is_empty());
+
+        // Between two it only starts once the other one is there.
+        chat.open_conversation(ann.clone(), cx);
+        chat.start_call(false, cx);
+        let call = chat.calls.current.as_ref().unwrap().id.clone();
+        say(
+            chat,
+            CallEvent::Members {
+                call: call.clone(),
+                members: vec![member("me", true)],
+            },
+            cx,
+        );
+        let key = CallKey {
+            identity: "me".into(),
+            own: true,
+            index: 0,
+            key: vec![1; 32],
+        };
+        let call_id = call.clone();
+        say(chat, CallEvent::Key { call: call_id, key }, cx);
+        say(chat, CallEvent::Ringing(call.clone()), cx);
+        chat.engine_says(&call, anemo_call::Event::Connected, cx);
+        assert_eq!(phase(chat), Phase::Ringing);
+        assert_eq!(names(chat), [ann.0.as_str()]);
+        let members = vec![member("me", true), member("ann", false)];
+        let call = call.clone();
+        say(chat, CallEvent::Members { call, members }, cx);
+        assert_eq!(phase(chat), Phase::On);
+        assert_eq!(names(chat), ["ann"]);
+        chat.hang_up(cx);
+    });
+}
+
+/// Two accounts whose server is this test: what one says about a call, the
+/// other hears.
+#[gpui::test]
+async fn two_people_talk_and_see_each_other(cx: &mut TestAppContext) {
+    use anemo_core::{CallCommand, CallEnd, CallEvent, IncomingCall};
+    use calls::{CameraState, Phase};
+
+    // The connection is a real one, on this machine.
+    cx.executor().allow_parking();
+    let dir = tempfile::tempdir().unwrap();
+    let mut sides = Vec::new();
+    for (n, other) in ["bo@example.net", "ann@example.net"].iter().enumerate() {
+        let storage = Storage::new(dir.path().join(n.to_string()), false).unwrap();
+        let chat = cx.new(|cx| ChatState::new(storage, cx));
+        let (id, commands) = chat.update(cx, |chat, cx| {
+            chat.set_call_device(Some(Rc::new(Bell::default())));
+            let listed = vec![listed(other)];
+            let account = chat.add_offline_account(Protocol::Xmpp, "me@example.net", listed, cx);
+            chat.active_account = Some(account.0.clone());
+            chat.open_conversation(ConversationId((*other).into()), cx);
+            account
+        });
+        sides.push((chat, id, commands));
+    }
+    let deliver = |cx: &mut TestAppContext| {
+        for side in 0..2 {
+            while let Ok(command) = sides[side].2.try_recv() {
+                let BackendCommand::Call(command) = command else {
+                    continue;
+                };
+                let connect = |call| CallEvent::Connect {
+                    call,
+                    servers: Vec::new(),
+                };
+                let (here, there) = match command {
+                    CallCommand::Start { .. } => panic!("a second call"),
+                    CallCommand::Accept(call) => (Some(connect(call)), None),
+                    CallCommand::Describe { call, description } => {
+                        (None, Some(CallEvent::Described { call, description }))
+                    }
+                    CallCommand::Candidates {
+                        call, candidates, ..
+                    } => (None, Some(CallEvent::Candidates { call, candidates })),
+                    CallCommand::SetSending {
+                        call,
+                        sound,
+                        pictures,
+                    } => (
+                        None,
+                        Some(CallEvent::Sending {
+                            call,
+                            sound,
+                            pictures,
+                        }),
+                    ),
+                    CallCommand::HangUp { call, .. } | CallCommand::Decline(call) => (
+                        None,
+                        Some(CallEvent::Ended {
+                            call,
+                            reason: CallEnd::HungUp,
+                        }),
+                    ),
+                };
+                for (at, event) in [(side, here), (1 - side, there)] {
+                    let Some(event) = event else { continue };
+                    let (chat, id, _) = &sides[at];
+                    chat.update(cx, |chat, cx| {
+                        chat.apply(id.clone(), BackendEvent::Call(event), cx)
+                    });
+                }
+            }
+        }
+    };
+    let until = |what: &str, cx: &mut TestAppContext, done: &dyn Fn(&[&ChatState]) -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            cx.run_until_parked();
+            deliver(cx);
+            let ready = cx.read(|cx| done(&[sides[0].0.read(cx), sides[1].0.read(cx)]));
+            if ready {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "no {what}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+    let phase = |chat: &ChatState| chat.calls.current.as_ref().map(|c| c.phase);
+
+    // Bo answers before the offer comes, which backends wait for.
+    sides[0].0.update(cx, |chat, cx| chat.start_call(false, cx));
+    let call = std::iter::from_fn(|| sides[0].2.try_recv().ok())
+        .find_map(|command| match command {
+            BackendCommand::Call(CallCommand::Start { call, .. }) => Some(call),
+            _ => None,
+        })
+        .expect("no call was started");
+    let (ann, bo) = (&sides[0], &sides[1]);
+    let say = |side: &(gpui::Entity<ChatState>, AccountId, _), event, cx: &mut TestAppContext| {
+        let _: &async_channel::Receiver<BackendCommand> = &side.2;
+        side.0.update(cx, |chat, cx| {
+            chat.apply(side.1.clone(), BackendEvent::Call(event), cx)
+        });
+    };
+    let incoming = CallEvent::Incoming(IncomingCall {
+        call: call.clone(),
+        conversation: ConversationId("ann@example.net".into()),
+        from: "Ann".into(),
+        video: false,
+        group: false,
+        replaces: None,
+    });
+    let connect = CallEvent::Connect {
+        call: call.clone(),
+        servers: Vec::new(),
+    };
+    say(bo, incoming, cx);
+    say(ann, connect, cx);
+    bo.0.update(cx, |chat, cx| chat.answer_call(&call, false, cx));
+    until("connection", cx, &|chats| {
+        chats.iter().all(|chat| phase(chat) == Some(Phase::On))
+    });
+    until("voice", cx, &|chats| {
+        chats.iter().all(|chat| chat.in_call()[0].level > 0.05)
+    });
+
+    bo.0.update(cx, |chat, cx| {
+        chat.set_camera(true, cx);
+        chat.set_muted(true, cx);
+    });
+    until("picture", cx, &|chats| {
+        let bo = &chats[0].in_call()[0];
+        let picture = bo.view.as_ref().and_then(|view| view.take());
+        bo.pictures && bo.muted && picture.is_some_and(|p| p.width > 0)
+    });
+    cx.read(|cx| {
+        let chat = bo.0.read(cx);
+        let own = chat.calls.current.as_ref().unwrap();
+        assert_eq!(own.camera, CameraState::On);
+        assert!(own.own_view().is_some());
+    });
+    ann.0.update(cx, |chat, cx| chat.hang_up(cx));
+    until("end", cx, &|chats| {
+        chats.iter().all(|chat| chat.calls.current.is_none())
+    });
+}

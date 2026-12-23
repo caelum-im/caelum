@@ -21,9 +21,9 @@ use std::time::Duration;
 
 use anemo_core::rt::time::{Instant, sleep, timeout};
 use anemo_core::{
-    AccountHandle, AccountId, BackendCommand, BackendEvent, Conversation, ConversationId,
-    Notification, Protocol, RoomEvent, StartMode, Storage, account_channels, notification_tag,
-    read_between,
+    AccountHandle, AccountId, BackendCommand, BackendEvent, CallEnd, CallEvent, CallId,
+    Conversation, ConversationId, IncomingCall, Notification, Protocol, RoomEvent, StartMode,
+    Storage, account_channels, notification_tag, read_between,
 };
 use wasm_bindgen::JsCast as _;
 use wasm_bindgen::prelude::*;
@@ -139,7 +139,8 @@ async fn run(
         stop,
     }));
 
-    let mut rooms = HashMap::new();
+    let mut rooms: HashMap<ConversationId, Conversation> = HashMap::new();
+    let mut ringing: HashMap<CallId, IncomingCall> = HashMap::new();
     loop {
         let left = until.get().saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -155,12 +156,33 @@ async fn run(
                 if notify(show, &account, &notification).await {
                     shown.set(true);
                 }
-                until.set(until.get().min(Instant::now() + QUIET));
+                if ringing.is_empty() {
+                    until.set(until.get().min(Instant::now() + QUIET));
+                }
             }
             // Read elsewhere since.
             Ok((_, BackendEvent::Room(RoomEvent::ConversationsReset(list)))) => {
                 for room in list {
                     dismiss_read(show, &account, &mut rooms, room).await;
+                }
+            }
+            Ok((_, BackendEvent::Call(CallEvent::Incoming(call)))) => {
+                if notify(show, &account, &call.notification(None)).await {
+                    shown.set(true);
+                }
+                // It rings for as long as there is time.
+                ringing.insert(call.call.clone(), call);
+            }
+            Ok((_, BackendEvent::Call(CallEvent::Ended { call, reason }))) => {
+                if let Some(call) = ringing.remove(&call) {
+                    let rang = call.notification(None);
+                    let tag =
+                        notification_tag(&account, &rang.conversation, rang.thread.as_deref());
+                    self::call(show, &tag, None).await;
+                    if reason == CallEnd::Missed {
+                        let name = rooms.get(&call.conversation).map(|room| room.name.clone());
+                        notify(show, &account, &call.missed(name)).await;
+                    }
                 }
             }
             Ok((_, BackendEvent::Room(RoomEvent::ConversationUpserted(room)))) => {
@@ -215,7 +237,9 @@ async fn call(show: &js_sys::Function, tag: &str, content: Option<&Notification>
     let title = text(content.map(|n| n.title.clone()));
     let body = text(content.map(Notification::body));
     let picture = text(content.and_then(Notification::picture_url));
-    let answer = match show.call4(&JsValue::NULL, &tag.into(), &title, &body, &picture) {
+    let rings = content.is_some_and(|n| n.call);
+    let told = js_sys::Array::of5(&tag.into(), &title, &body, &picture, &rings.into());
+    let answer = match show.apply(&JsValue::NULL, &told) {
         Ok(answer) => answer,
         Err(e) => {
             log::warn!("cannot notify: {e:?}");

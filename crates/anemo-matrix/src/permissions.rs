@@ -53,6 +53,7 @@ fn rights() -> Vec<(&'static str, &'static str, Right)> {
             "Share a live location",
             Right::State(S::BeaconInfo),
         ),
+        ("calls", "Join calls", Right::State(S::CallMember)),
         (
             "addresses",
             "Change the addresses",

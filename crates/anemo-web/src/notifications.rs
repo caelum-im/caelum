@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use anemo_core::Notification;
-use anemo_ui::{NotificationAction, NotificationResponse, Notifier};
+use anemo_ui::{ANSWER_ACTION, DECLINE_ACTION, NotificationAction, NotificationResponse, Notifier};
 use wasm_bindgen::JsCast as _;
 use wasm_bindgen::prelude::*;
 
@@ -123,7 +123,17 @@ impl Notifier for WebNotifier {
         if let Some(picture) = notification.picture_url() {
             options.set_icon(&picture);
         }
+        if notification.call {
+            // It stays until it is answered.
+            options.set_require_interaction(true);
+        }
         if let Some(worker) = self.worker(tag) {
+            if notification.call {
+                let buttons = [(ANSWER_ACTION, "Answer"), (DECLINE_ACTION, "Decline")];
+                let buttons =
+                    buttons.map(|(id, title)| web_sys::NotificationAction::new(id, title));
+                options.set_actions(&buttons.iter().collect::<js_sys::Array>());
+            }
             match worker.show_notification_with_options(&notification.title, &options) {
                 Ok(shown) => wasm_bindgen_futures::spawn_local(async move {
                     if let Err(e) = wasm_bindgen_futures::JsFuture::from(shown).await {

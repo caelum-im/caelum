@@ -16,6 +16,7 @@ use matrix_sdk::notification_settings::{
 use matrix_sdk::ruma::api::client::push::set_pushrule_actions;
 use matrix_sdk::ruma::events::room::member::MembershipState;
 use matrix_sdk::ruma::events::room::message::Relation;
+use matrix_sdk::ruma::events::rtc::notification::NotificationType;
 use matrix_sdk::ruma::events::{
     AnyStrippedStateEvent, AnySyncMessageLikeEvent, AnySyncTimelineEvent,
 };
@@ -445,7 +446,8 @@ pub async fn describe_event(
     Some(notification)
 }
 
-/// What a notifying event says, or `None` to stay quiet about it.
+/// What a notifying event says, or `None` to stay quiet about it. Calls ring
+/// by themselves (see `calls`).
 fn event_text(event: &AnySyncTimelineEvent) -> Option<String> {
     let AnySyncTimelineEvent::MessageLike(event) = event else {
         return None;
@@ -467,9 +469,15 @@ fn event_text(event: &AnySyncTimelineEvent) -> Option<String> {
         }
         AnySyncMessageLikeEvent::RoomEncrypted(_) => "Encrypted message".to_owned(),
         AnySyncMessageLikeEvent::Sticker(_) => "Sticker".to_owned(),
-        AnySyncMessageLikeEvent::CallInvite(_) => "Calling".to_owned(),
         AnySyncMessageLikeEvent::PollStart(_) | AnySyncMessageLikeEvent::UnstablePollStart(_) => {
             "Poll".to_owned()
+        }
+        AnySyncMessageLikeEvent::RtcNotification(call) => {
+            let call = call.as_original()?;
+            if call.content.notification_type != NotificationType::Notification {
+                return None;
+            }
+            "Started a call".to_owned()
         }
         _ => return None,
     })

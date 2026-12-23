@@ -17,8 +17,9 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
 
 > **Status: early MVP.** Text chat and media work on both networks, with
 > end-to-end encryption: on Matrix with verification of devices and people
-> and with recovery, on XMPP with OMEMO. Calls are not there yet. See the
-> compatibility lists below.
+> and with recovery, on XMPP with OMEMO. Voice and video calls are new, and
+> have been tried between Anemo's own apps only. See the compatibility lists
+> below.
 
 ## Features
 
@@ -44,6 +45,25 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
 - Spoilers: write `||like this||` to hide text until readers tap it. XMPP
   hides a message as a whole, with what you write before the marks as the
   hint.
+- **Voice and video calls**, from the handset and the camera in a
+  conversation's header (on a phone, the video call is in its menu).
+  Whoever calls rings on all of your devices until you answer or decline on
+  one. The call shows over its conversation, or as a bar over the others
+  while you read elsewhere, and can fill the window. Mute yourself, turn
+  your camera on or off, and on a phone change between its cameras and turn
+  the loudspeaker on. The devices take out echo and noise, and send
+  smaller pictures where the connection is slow.
+  - Two people's devices connect to each other where they can, through the
+    server's STUN and TURN servers where they cannot, encrypted from one to
+    the other.
+  - On Matrix, rooms have group calls too (MatrixRTC, as in Element Call),
+    where your homeserver has a media server. A bar over the conversation
+    says who is in one, with a button to join. What you say and show is
+    encrypted for the others in the call, and the media server cannot
+    hear it in an encrypted room.
+  - On Android, a call rings over the lock screen, goes on in the
+    background with a notification to hang up from, and rings while Anemo
+    is closed if it stays connected or is woken by a push.
 - Link previews: a message's first link shows the page's title,
   description and picture under it. Where loading the preview would tell
   someone about you, it waits until you tap **Preview**.
@@ -590,6 +610,7 @@ crates/
   anemo-matrix/   Matrix backend (matrix-sdk + matrix-sdk-ui)
   anemo-xmpp/     XMPP backend (tokio-xmpp + xmpp-parsers)
   anemo-omemo/    OMEMO encryption for the XMPP backend, legacy and OMEMO 2
+  anemo-call/     voice and video calls: WebRTC, LiveKit, their sound and pictures
   anemo-audio/    playing audio and recording voice messages on the desktop
   anemo-camera/   pictures from the camera on the desktop, to scan QR codes
   anemo-image/    decoding pictures, sized for the screen
@@ -622,6 +643,13 @@ In `anemo-ui`, `state.rs` holds the accounts and conversations, and
 open conversation goes in `OpenConversation` (`app/open.rs`), which is
 forgotten as a whole when another one opens.
 
+Calls are split in two. A backend does the signalling of its protocol and
+tells the UI how to connect (`CallCommand` and `CallEvent`). The UI's state
+(`state/calls.rs`) then runs the call with `anemo-call`: on
+[str0m](https://github.com/algesten/str0m) with Opus and VP8 on the desktop
+and Android, on the browser's own WebRTC on the web, and with the
+microphone, speakers and camera the platform gives it as a `CallDevice`.
+
 ### Vendored crates
 
 `patches/NAME/` is what Cargo builds: the upstream release named in
@@ -646,13 +674,13 @@ show a single version.
 cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy --target wasm32-unknown-unknown -p anemo-web -p anemo-web-wake -p anemo-ui \
-  -p anemo-matrix -p anemo-xmpp -p anemo-core -p anemo-omemo -- -D warnings
+  -p anemo-call -p anemo-matrix -p anemo-xmpp -p anemo-core -p anemo-omemo -- -D warnings
 cargo test --workspace
 # For Android (needs the NDK and cargo-ndk):
 cargo ndk -t arm64-v8a -P 26 clippy -p anemo-android --profile android-dev -- -D warnings
 scripts/check-android-java.py   # Java and Rust agree on the native methods
 # The tests against real servers, which it starts in Podman or Docker:
-scripts/test-live.sh            # or some of: matrix oauth xmpp omemo
+scripts/test-live.sh            # or some of: matrix oauth xmpp omemo livekit
 # By hand, Matrix tests against a server need one with open registration, such as a
 # local Synapse with enable_registration_without_verification (and, for the
 # push test's gateway on this machine, ip_range_whitelist: ["127.0.0.0/8"],
@@ -756,6 +784,19 @@ ANEMO_TEST_OAUTH_HOMESERVER=http://localhost:8018 \
 `ANEMO_TEST_HOMESERVER` (a server without MAS) is only needed by the test
 that expects a refusal there.
 
+#### Calls
+
+`crates/anemo-matrix/tests/calls.rs` has two accounts call each other with
+made-up sound and pictures, through a [coturn](https://github.com/coturn/coturn)
+relay that Synapse names (`turn_uris` and `turn_shared_secret`), and three
+people meet in a room through [LiveKit](https://github.com/livekit/livekit)
+with [lk-jwt-service](https://github.com/element-hq/lk-jwt-service), which
+gives Matrix users their tokens. `xmpp_live.rs` does the same for two over
+Jingle, where ejabberd names the relay (`mod_stun_disco`).
+`crates/anemo-call/tests/livekit.rs` needs LiveKit alone. These servers take
+some setting up: `scripts/test-live.sh` with `matrix`, `xmpp` or `livekit`
+starts them and says where they are.
+
 #### Cameras through PipeWire
 
 One test of `anemo-camera` needs a PipeWire server with a camera. Where
@@ -772,6 +813,29 @@ cargo test -p anemo-camera -- --ignored
 - **Matrix encryption:** in the browser, scanning a QR code needs a page
   served over HTTPS or from localhost. On Linux, the cameras of some newer
   laptops, made for libcamera, need PipeWire with its libcamera plugin.
+- **Calls:** so far they have been tried between Anemo in the browser and on
+  Android, and in tests against real servers, but not with other clients. A
+  call does not move to another network: where a phone changes from Wi-Fi to
+  mobile data, it ends unless the way it took still works.
+  Anemo cannot share its screen, though it shows one that others share as
+  their picture. Calls leave no trace in the conversation, besides the
+  notification of a missed one, and one that rang and ended while Anemo was
+  not connected gives no notice if that was more than a minute and a half
+  ago.
+  - **Matrix:** where your homeserver has a media server, calls between two
+    go through it as well, as in Element X, so someone whose client has only
+    the older calls (`m.call.invite`) does not ring. Without one, there are
+    only calls between two. People who are in a call by a sticky event alone
+    (MSC4354) are not seen.
+  - **XMPP:** there are no group calls. Only people on your contact list can
+    ring you, as a call tells the other side your network address. TURN
+    servers that give out their passwords only when asked for one service at
+    a time are not used.
+  - **Web:** a call can be declined from its notification only while a tab
+    of Anemo is open; otherwise the notification opens Anemo. Group calls
+    in encrypted rooms need a browser that lets pages encrypt what they send
+    (`RTCRtpScriptTransform` or `createEncodedStreams`), as current ones do.
+  - **Android:** answering on a locked phone asks to unlock it first.
 - **Live locations:** sharing yours goes on only while Anemo runs. Closed
   before the time is up, it leaves others with the last place, and goes on
   when it opens again; staying connected on Android does not share where you

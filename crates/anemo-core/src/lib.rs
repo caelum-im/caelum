@@ -10,6 +10,7 @@ use {getrandom as _, getrandom02 as _, getrandom04 as _, uuid as _};
 
 mod arriving;
 pub mod backend;
+mod call;
 pub mod command;
 pub mod event;
 pub mod fs;
@@ -20,6 +21,7 @@ pub mod media;
 pub mod model;
 mod notifications;
 mod passphrase;
+mod ringing;
 pub mod rt;
 pub mod storage;
 pub mod store;
@@ -32,17 +34,22 @@ pub use backend::{
     AccountHandle, BackendContext, BackendTask, EventSink, Runtime, StartMode, account_channels,
     unsupported,
 };
+pub use call::{
+    CallDescription, CallEnd, CallId, CallKey, CallMember, IceCandidate, IceServer, IncomingCall,
+    MediaRoom, SdpKind,
+};
 pub use command::{
-    AccountCommand, BackendCommand, ConversationCommand, EncryptionCommand, MediaCommand,
-    MessageCommand, RoomCommand, ThreadCommand,
+    AccountCommand, BackendCommand, CallCommand, ConversationCommand, EncryptionCommand,
+    MediaCommand, MessageCommand, RoomCommand, ThreadCommand,
 };
 pub use event::{
-    AccountEvent, BackendEvent, EncryptionEvent, MediaEvent, RoomEvent, TimelineEvent,
+    AccountEvent, BackendEvent, CallEvent, EncryptionEvent, MediaEvent, RoomEvent, TimelineEvent,
 };
 pub use geo::{Following, LiveShare, Location, LocationFollower};
 pub use media::LocalFile;
 pub use model::*;
 pub use notifications::NotificationQueue;
+pub use ringing::RingingCalls;
 pub use storage::{SecretSealer, Storage, StoredAccount, secret_keys};
 pub use store::{ConversationList, Timeline, Timelines};
-pub use tags::{notification_tag, parse_notification_tag, read_between};
+pub use tags::{call_thread, called, notification_tag, parse_notification_tag, read_between};

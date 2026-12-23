@@ -17,7 +17,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anemo_core::{PushEndpoint, PushKeys};
-use anemo_ui::{NotificationAction, NotificationResponse, PushHooks};
+use anemo_ui::{
+    ANSWER_ACTION, DECLINE_ACTION, NotificationAction, NotificationResponse, PushHooks,
+};
 use wasm_bindgen::JsCast as _;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::{JsFuture, spawn_local};
@@ -115,7 +117,8 @@ impl WebPush {
                 }
                 Some("open") => {
                     if let Some(tag) = text("conversation") {
-                        let _ = actions.try_send((tag, NotificationAction::Open));
+                        let action = action(text("action").as_deref());
+                        let _ = actions.try_send((tag, action));
                     }
                 }
                 _ => {}
@@ -424,18 +427,31 @@ pub async fn close(registration: ServiceWorkerRegistration, tag: Option<String>)
     }
 }
 
-/// The conversation whose notification opened this page, which the service
-/// worker puts in the address.
-pub fn opened_with() -> Option<String> {
+/// What a press on a notification asks for, by its button.
+fn action(button: Option<&str>) -> NotificationAction {
+    match button {
+        Some(ANSWER_ACTION) => NotificationAction::Answer,
+        Some(DECLINE_ACTION) => NotificationAction::Decline,
+        _ => NotificationAction::Open,
+    }
+}
+
+/// The notification that opened this page, and what the user did with it,
+/// which the service worker puts in the address.
+pub fn opened_with() -> Option<NotificationResponse> {
     let window = web_sys::window()?;
     let location = window.location();
     let hash = location.hash().ok()?;
-    let conversation = js_sys::decode_uri_component(hash.strip_prefix("#open=")?).ok()?;
+    let (button, conversation) = hash.strip_prefix('#')?.split_once('=')?;
+    if !["open", ANSWER_ACTION].contains(&button) {
+        return None;
+    }
+    let conversation = js_sys::decode_uri_component(conversation).ok()?;
     let search = location.search().unwrap_or_default();
     let address = format!("{}{search}", location.pathname().ok()?);
     // So that loading the page again does not open it again.
     let _ = window
         .history()
         .and_then(|h| h.replace_state_with_url(&JsValue::NULL, "", Some(&address)));
-    Some(conversation.into())
+    Some((conversation.into(), action(Some(button))))
 }

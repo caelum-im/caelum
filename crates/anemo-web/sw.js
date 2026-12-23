@@ -46,7 +46,7 @@ self.addEventListener('push', (event) => event.waitUntil(pushed(event.data)));
 
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
-  event.waitUntil(open(event.notification));
+  event.waitUntil(open(event.notification, event.action));
 });
 
 async function tabs() {
@@ -81,13 +81,16 @@ async function loadModule() {
 }
 
 // Shows what the account notifies, with the sender's picture if there is
-// one, or takes back what was read elsewhere.
-async function show(tag, title, body, picture) {
+// one, or takes back what was read elsewhere. Someone who calls stays until
+// the user answers; to decline takes a tab.
+async function show(tag, title, body, picture, call) {
   if (title !== undefined) {
     await self.registration.showNotification(title, {
       body,
       tag,
       icon: picture ?? `${HOME}icons/icon-192.png`,
+      requireInteraction: call,
+      actions: call ? [{ action: 'answer', title: 'Answer' }] : [],
     });
     return;
   }
@@ -187,7 +190,7 @@ async function pushed(data) {
   });
 }
 
-async function open(notification) {
+async function open(notification, action) {
   const conversation = notification.data?.waiting ? notification.data.conversation : notification.tag;
   const open = await tabs();
   const tab = open.find((t) => t.visibilityState === 'visible') ?? open[0];
@@ -197,9 +200,9 @@ async function open(notification) {
     } catch {
       // The browser may want the click to be more recent.
     }
-    if (conversation) tab.postMessage({ anemo: 'open', conversation });
+    if (conversation) tab.postMessage({ anemo: 'open', conversation, action });
     return;
   }
   await self.clients.openWindow(
-    HOME + (conversation ? `#open=${encodeURIComponent(conversation)}` : ''));
+    HOME + (conversation ? `#${action || 'open'}=${encodeURIComponent(conversation)}` : ''));
 }

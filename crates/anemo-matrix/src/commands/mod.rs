@@ -29,6 +29,7 @@ impl Session {
                 Box::pin(self.encryption_command(command)).await?
             }
             BackendCommand::Account(command) => Box::pin(self.account_command(command)).await?,
+            BackendCommand::Call(command) => self.calls.command(command),
             BackendCommand::SetPush(endpoint) => {
                 let dir = self.ctx.storage.account_dir(&self.ctx.account)?;
                 push::set_pusher(&self.client, &dir, endpoint).await?;

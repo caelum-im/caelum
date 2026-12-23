@@ -68,6 +68,9 @@ pub enum NotificationAction {
     MarkRead,
     /// Replied with this text from the notification itself.
     Reply(String),
+    /// Took the call that it is about.
+    Answer,
+    Decline,
 }
 
 /// A notification's tag and what the user did with it.
@@ -76,6 +79,8 @@ pub type NotificationResponse = (String, NotificationAction);
 /// The ids of a notification's buttons, where the platform gives them ids.
 pub const MARK_READ_ACTION: &str = "mark-read";
 pub const REPLY_ACTION: &str = "reply";
+pub const ANSWER_ACTION: &str = "answer";
+pub const DECLINE_ACTION: &str = "decline";
 
 /// Shows and removes system notifications. Each conversation or thread has at most
 /// one, under its `tag`. It offers Mark as read and Reply; what the user does
@@ -99,7 +104,14 @@ impl Notifier for GpuiNotifier {
             title: notification.title.clone().into(),
             body: notification.body().into(),
             // Toasts through GPUI take no text: Reply opens the chat.
-            actions: if notification.actionable {
+            actions: if notification.call {
+                [(DECLINE_ACTION, "Decline"), (ANSWER_ACTION, "Answer")]
+                    .map(|(id, label)| gpui::SystemNotificationAction {
+                        id: id.into(),
+                        label: label.into(),
+                    })
+                    .into()
+            } else if notification.actionable {
                 vec![
                     gpui::SystemNotificationAction {
                         id: MARK_READ_ACTION.into(),
@@ -170,6 +182,42 @@ pub struct PlatformHooks {
     /// Lets the user pick a file to send, where GPUI's `prompt_for_paths`
     /// cannot (the browser).
     pub pick_file: Option<FilePicker>,
+    /// Takes part in calls. Without it, the user cannot call, and nobody
+    /// who calls rings.
+    pub calls: Option<Rc<dyn CallDevice>>,
+}
+
+/// See [`PlatformHooks::calls`].
+pub trait CallDevice {
+    /// What a call that starts now is to use.
+    fn devices(&self) -> anemo_call::Devices;
+    /// Rings, or stops ringing. It is told the same again.
+    fn ring(&self, on: bool);
+    /// A call goes on, or none anymore.
+    fn in_call(&self, _call: Option<InCall>) {}
+    /// Whether the others are heard through the loudspeaker, where the user
+    /// can choose between that and holding the device to the ear.
+    fn loudspeaker(&self) -> Option<bool> {
+        None
+    }
+    fn set_loudspeaker(&self, _on: bool) {}
+    /// Whether [`Self::switch_camera`] turns to another camera.
+    fn has_other_camera(&self) -> bool {
+        false
+    }
+    fn switch_camera(&self) {}
+}
+
+/// The call that goes on, as the platform needs to know it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InCall {
+    /// Who or what it is with.
+    pub name: String,
+    /// The camera is on.
+    pub pictures: bool,
+    /// For a notification about it: [`NotificationAction::Decline`] with this
+    /// tag hangs up.
+    pub tag: String,
 }
 
 /// Where a dialog to save a file starts: the user's downloads, or their

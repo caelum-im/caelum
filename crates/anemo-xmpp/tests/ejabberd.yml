@@ -5,6 +5,9 @@ hosts:
   # storage, ejabberd does not convert bookmarks either.
   - plain.localhost
 loglevel: info
+define_macro:
+  # The script sets EJABBERD_MACRO_TURN_SECRET instead.
+  TURN_SECRET: anemo-test
 # The tests create accounts in-band one after another, which ejabberd
 # otherwise allows once every 10 minutes per address.
 registration_timeout: infinity
@@ -136,6 +139,14 @@ modules:
       - pep
   mod_roster:
     versioning: true
+  # Where calls go through (XEP-0215): the TURN server that the script
+  # starts, which knows the same secret.
+  mod_stun_disco:
+    secret: "@TURN_SECRET@"
+    services:
+      - {host: 127.0.0.1, port: 3478, type: stun, transport: udp, restricted: false}
+      - {host: 127.0.0.1, port: 3478, type: turn, transport: udp, restricted: true}
+      - {host: 127.0.0.1, port: 3478, type: turn, transport: tcp, restricted: true}
   mod_stream_mgmt:
     # Messages a session left to the server held when it timed out are
     # delivered later rather than dropped.

@@ -30,7 +30,7 @@ fn with_audio<T>(
 }
 
 /// A Java string that may be null, as the methods answer.
-fn optional_string(
+pub(crate) fn optional_string(
     env: &mut ::jni::Env<'_>,
     value: JValueOwned<'_>,
 ) -> ::jni::errors::Result<Option<String>> {

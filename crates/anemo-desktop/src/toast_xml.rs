@@ -1,18 +1,24 @@
 //! What a toast says, in the XML that Windows takes. It compiles everywhere,
 //! for its test.
 
-use anemo_ui::{MARK_READ_ACTION, REPLY_ACTION};
+use anemo_ui::{ANSWER_ACTION, DECLINE_ACTION, MARK_READ_ACTION, REPLY_ACTION};
 
 pub struct Toast {
     pub title: String,
     pub body: String,
     pub actionable: bool,
+    /// Someone calls: it stays until it is answered.
+    pub call: bool,
     pub sound: bool,
 }
 
 impl Toast {
     pub fn xml(&self) -> String {
-        let actions = if self.actionable {
+        let actions = if self.call {
+            format!(
+                r#"<actions><action content="Answer" arguments="{ANSWER_ACTION}"/><action content="Decline" arguments="{DECLINE_ACTION}"/></actions>"#
+            )
+        } else if self.actionable {
             // Toasts here take no text: Reply opens the chat.
             format!(
                 r#"<actions><action content="Mark as read" arguments="{MARK_READ_ACTION}"/><action content="Reply" arguments="{REPLY_ACTION}"/></actions>"#
@@ -25,8 +31,13 @@ impl Toast {
         } else {
             r#"<audio silent="true"/>"#
         };
+        let scenario = if self.call {
+            r#" scenario="incomingCall""#
+        } else {
+            ""
+        };
         format!(
-            r#"<toast><visual><binding template="ToastGeneric"><text>{}</text><text>{}</text></binding></visual>{actions}{audio}</toast>"#,
+            r#"<toast{scenario}><visual><binding template="ToastGeneric"><text>{}</text><text>{}</text></binding></visual>{actions}{audio}</toast>"#,
             escape(&self.title),
             escape(&self.body),
         )
@@ -60,6 +71,7 @@ mod tests {
             title: "Ana & Bo".into(),
             body: "1 <3\u{1}".into(),
             actionable: true,
+            call: false,
             sound: true,
         };
         let xml = toast.xml();
@@ -70,5 +82,9 @@ mod tests {
         toast.actionable = false;
         let xml = toast.xml();
         assert!(xml.contains(r#"<audio silent="true"/>"#) && !xml.contains("<actions>"));
+        toast.call = true;
+        let xml = toast.xml();
+        assert!(xml.contains(r#"<toast scenario="incomingCall">"#));
+        assert!(xml.contains(r#"arguments="decline""#));
     }
 }

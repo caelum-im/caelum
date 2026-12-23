@@ -11,6 +11,7 @@
 //! open.
 #![cfg(target_family = "wasm")]
 
+mod calls;
 mod camera;
 mod files;
 mod location;
@@ -151,8 +152,8 @@ async fn load_fonts() -> Result<Vec<std::borrow::Cow<'static, [u8]>>, JsValue> {
 
 fn hooks(root: &std::path::Path, camera: Option<anemo_ui::QrScanner>) -> anemo_ui::PlatformHooks {
     let (act, actions) = async_channel::unbounded();
-    if let Some(tag) = push::opened_with() {
-        let _ = act.try_send((tag, anemo_ui::NotificationAction::Open));
+    if let Some(opened) = push::opened_with() {
+        let _ = act.try_send(opened);
     }
     let (web_push, push_hooks) = push::WebPush::start(act.clone()).unzip();
     let notifier = notifications::WebNotifier::start(web_push, act);
@@ -167,6 +168,7 @@ fn hooks(root: &std::path::Path, camera: Option<anemo_ui::QrScanner>) -> anemo_u
         locate: location::locator(),
         follow_location: location::follower(),
         video: Some(Rc::new(video::WebVideo)),
+        calls: calls::device(),
         passphrase_changed: Some(Rc::new(|| {
             let told = web_sys::BroadcastChannel::new(LOCK_CHANNEL)
                 .and_then(|channel| channel.post_message(&JsValue::TRUE).map(|()| channel));

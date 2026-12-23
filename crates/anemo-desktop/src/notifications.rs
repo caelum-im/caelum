@@ -12,7 +12,8 @@ use std::sync::Arc;
 
 use anemo_core::Notification;
 use anemo_ui::{
-    MARK_READ_ACTION, NotificationAction, NotificationResponse, Notifier, REPLY_ACTION,
+    ANSWER_ACTION, DECLINE_ACTION, MARK_READ_ACTION, NotificationAction, NotificationResponse,
+    Notifier, REPLY_ACTION,
 };
 use async_channel::{Receiver, Sender};
 use futures_util::StreamExt as _;
@@ -66,6 +67,8 @@ enum Command {
         title: String,
         body: String,
         actionable: bool,
+        /// Someone calls.
+        call: bool,
         sound: bool,
         /// The sender's picture, as PNG.
         picture: Option<Arc<Vec<u8>>>,
@@ -110,6 +113,7 @@ impl Notifier for LinuxNotifier {
                 title: notification.title.clone(),
                 body: notification.body(),
                 actionable: notification.actionable,
+                call: notification.call,
                 sound: notification.sound,
                 picture: notification.picture.clone(),
             })
@@ -152,6 +156,14 @@ async fn serve(
         },
         "Reply",
     ];
+    let call_buttons = [
+        DEFAULT_ACTION,
+        "Open",
+        ANSWER_ACTION,
+        "Answer",
+        DECLINE_ACTION,
+        "Decline",
+    ];
     let invoked = proxy
         .receive_action_invoked()
         .await?
@@ -186,10 +198,13 @@ async fn serve(
                 title,
                 body,
                 actionable,
+                call,
                 sound,
                 picture,
             }) => {
-                let buttons = if actionable {
+                let buttons = if call {
+                    &call_buttons[..]
+                } else if actionable {
                     &buttons[..]
                 } else {
                     &buttons[..2]
@@ -198,12 +213,20 @@ async fn serve(
                 let body = if markup { escape(&body) } else { body };
                 let mut hints = HashMap::from([
                     ("desktop-entry", Value::from(anemo_ui::APP_ID)),
-                    ("category", Value::from("im.received")),
+                    (
+                        "category",
+                        Value::from(if call { "call.incoming" } else { "im.received" }),
+                    ),
                     match sound {
                         true => ("sound-name", Value::from("message-new-instant")),
                         false => ("suppress-sound", Value::from(true)),
                     },
                 ]);
+                if call {
+                    // It stays until it is answered, over full screens too.
+                    hints.insert("urgency", Value::from(2u8));
+                    hints.insert("resident", Value::from(true));
+                }
                 if let Some(image) = picture.and_then(|png| image_data(&png)) {
                     hints.insert("image-data", image);
                 }
@@ -241,6 +264,8 @@ async fn serve(
                     DEFAULT_ACTION | "Open" => NotificationAction::Open,
                     MARK_READ_ACTION => NotificationAction::MarkRead,
                     REPLY_ACTION => NotificationAction::Compose,
+                    ANSWER_ACTION => NotificationAction::Answer,
+                    DECLINE_ACTION => NotificationAction::Decline,
                     _ => continue,
                 };
                 if let Some(tag) = tags.get(&id) {
@@ -467,6 +492,7 @@ pub(crate) mod tests {
                         title: title.into(),
                         body: body.into(),
                         actionable,
+                        call: tag == "call",
                         sound: actionable,
                         picture: (tag == "b").then(|| Arc::new(PICTURE.to_vec())),
                     })
@@ -560,6 +586,20 @@ pub(crate) mod tests {
             assert_eq!(*actions.lock().unwrap(), ["default", "Open"]);
             assert_eq!(*picture.lock().unwrap(), None);
             assert!(answered.try_recv().is_err());
+
+            show("call", "Ed", "Voice call", false);
+            calls_until(7).await;
+            assert_eq!(
+                *actions.lock().unwrap(),
+                ["default", "Open", "answer", "Answer", "decline", "Decline"]
+            );
+            Server::action_invoked(emitter.signal_emitter(), 5, ANSWER_ACTION)
+                .await
+                .unwrap();
+            assert_eq!(
+                next_answer().await,
+                ("call".into(), NotificationAction::Answer)
+            );
         });
     }
 }

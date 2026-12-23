@@ -1,0 +1,582 @@
+//! A call between two: the connection with the sound and the pictures that
+//! go through it.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
+
+use async_channel::Sender;
+use str0m::media::Mid;
+use tokio::sync::mpsc;
+
+use crate::peer::{self, Input, NewTrack, Peer};
+use crate::picture::{Arrived, Film, MOST_BITRATE, OpenCamera, Screen};
+use crate::sound::{self, Sound};
+use crate::{CallDescription, Event, IceCandidate, Kind, SdpKind, Setup, View};
+
+/// The other side's voice, of which there is one.
+const THEIRS: sound::Voice = 0;
+/// What the sound needs, of the bits a second that get through.
+const SOUND_BITRATE: u64 = 60_000;
+
+/// What a call uses of this device.
+#[derive(Clone)]
+pub struct Devices {
+    pub sound: Arc<dyn sound::Devices>,
+    /// None where there is no camera to use.
+    pub camera: Option<OpenCamera>,
+    /// Only this device: for tests.
+    pub loopback: bool,
+    /// Only through a TURN server.
+    pub relayed: bool,
+}
+
+enum Do {
+    Describe(CallDescription),
+    Candidates(Vec<IceCandidate>),
+    Sound(bool),
+    Camera(bool),
+}
+
+/// Where the camera's pictures go, once they can.
+#[derive(Default)]
+struct Outlet {
+    track: Mutex<Option<Mid>>,
+    connected: AtomicBool,
+}
+
+struct Shared {
+    sound: Mutex<Option<Sound>>,
+    theirs: Arc<View>,
+    own: Arc<View>,
+}
+
+/// A call between two, which ends when this is dropped.
+pub struct Call {
+    tasks: mpsc::UnboundedSender<Do>,
+    shared: Arc<Shared>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Call {
+    /// The call, and what runs it: on tokio, or in the browser.
+    pub fn new(
+        devices: Devices,
+        setup: Setup,
+        events: Sender<Event>,
+    ) -> (Self, impl Future<Output = ()> + Send + 'static) {
+        let (tasks, todo) = mpsc::unbounded_channel();
+        let shared = Arc::new(Shared {
+            sound: Mutex::default(),
+            theirs: View::new(),
+            own: View::new(),
+        });
+        let running = run(devices, setup, events, shared.clone(), todo);
+        (Self { tasks, shared }, running)
+    }
+
+    /// What the other side offers or answers.
+    pub fn describe(&self, description: CallDescription) {
+        self.send(Do::Describe(description));
+    }
+
+    /// More addresses of the other side.
+    pub fn add_candidates(&self, candidates: Vec<IceCandidate>) {
+        self.send(Do::Candidates(candidates));
+    }
+
+    pub fn set_sound(&self, on: bool) {
+        self.send(Do::Sound(on));
+    }
+
+    /// Turns the camera on or off, answered by [`Event::Camera`].
+    pub fn set_camera(&self, on: bool) {
+        self.send(Do::Camera(on));
+    }
+
+    /// The other side's picture.
+    pub fn theirs(&self) -> &Arc<View> {
+        &self.shared.theirs
+    }
+
+    /// What the user's camera sees.
+    pub fn own(&self) -> &Arc<View> {
+        &self.shared.own
+    }
+
+    /// How loud the other side speaks, from 0 to 1.
+    pub fn level(&self) -> f32 {
+        lock(&self.shared.sound)
+            .as_ref()
+            .map_or(0., |s| s.level(THEIRS))
+    }
+
+    /// What does not work with the microphone or the speakers, for the user.
+    pub fn problem(&self) -> Option<String> {
+        lock(&self.shared.sound).as_ref()?.problem()
+    }
+
+    fn send(&self, task: Do) {
+        // Once it has ended nothing is to do.
+        let _ = self.tasks.send(task);
+    }
+}
+
+struct Session {
+    devices: Devices,
+    peer: Peer,
+    events: Sender<Event>,
+    shared: Arc<Shared>,
+    started: Instant,
+    /// This side offered first. Where both offer at once later, its offer
+    /// stands.
+    first: bool,
+    /// The microphone and the camera are to be on.
+    sound: bool,
+    camera: bool,
+    film: Option<Film>,
+    /// The camera's failures.
+    failed: mpsc::UnboundedSender<String>,
+    outlet: Arc<Outlet>,
+    /// An offer waits for its answer.
+    offered: bool,
+    connected: bool,
+    /// Where the sound goes, and where it is going already.
+    voice: Option<Mid>,
+    speaking: Option<Mid>,
+    screens: HashMap<Mid, Screen>,
+}
+
+async fn run(
+    devices: Devices,
+    setup: Setup,
+    events: Sender<Event>,
+    shared: Arc<Shared>,
+    mut todo: mpsc::UnboundedReceiver<Do>,
+) {
+    let (peer, mut output) = Peer::start(peer::Config {
+        servers: setup.servers,
+        loopback: devices.loopback,
+        relayed: devices.relayed,
+    });
+    let (failed, mut failures) = mpsc::unbounded_channel();
+    let mut session = Session {
+        devices,
+        peer,
+        events,
+        shared,
+        started: Instant::now(),
+        first: setup.offers,
+        sound: setup.sound,
+        camera: false,
+        film: None,
+        failed,
+        outlet: Arc::default(),
+        offered: false,
+        connected: false,
+        voice: None,
+        speaking: None,
+        screens: HashMap::new(),
+    };
+    if setup.pictures {
+        session.set_camera(true);
+    }
+    if setup.offers {
+        let kinds: &[Kind] = if setup.pictures {
+            &[Kind::Audio, Kind::Video]
+        } else {
+            &[Kind::Audio]
+        };
+        session.offer(kinds);
+    }
+    loop {
+        tokio::select! {
+            task = todo.recv() => match task {
+                Some(task) => session.carry_out(task),
+                None => break,
+            },
+            event = output.recv() => {
+                let Some(event) = event else { break };
+                let over = matches!(event, peer::Event::Ended(_));
+                session.event(event);
+                if over { break }
+            }
+            Some(why) = failures.recv() => {
+                session.film = None;
+                session.camera = false;
+                session.emit(Event::Camera(Err(why)));
+            }
+        }
+    }
+    session.peer.send(Input::Close);
+    session.film = None;
+    lock(&session.shared.sound).take();
+}
+
+impl Session {
+    fn emit(&self, event: Event) {
+        // The UI is gone if this fails, and the call ends with it.
+        let _ = self.events.try_send(event);
+    }
+
+    fn offer(&mut self, kinds: &[Kind]) {
+        let tracks = kinds.iter().map(|kind| NewTrack {
+            kind: *kind,
+            both_ways: true,
+            stream: "anemo".into(),
+            track: match kind {
+                Kind::Audio => "anemo-sound".into(),
+                Kind::Video => "anemo-pictures".into(),
+            },
+        });
+        self.offered = true;
+        self.peer.send(Input::Offer(tracks.collect()));
+    }
+
+    /// Offers a track for the camera's pictures where there is none yet.
+    fn offer_pictures(&mut self) {
+        let has_track = lock(&self.outlet.track).is_some();
+        if self.camera && self.connected && !self.offered && !has_track {
+            self.offer(&[Kind::Video]);
+        }
+    }
+
+    fn carry_out(&mut self, task: Do) {
+        match task {
+            Do::Describe(description) => {
+                let offers = description.kind == SdpKind::Offer;
+                if offers && self.offered && self.first {
+                    log::debug!("call: both sides offer at once");
+                    return;
+                }
+                self.offered = false;
+                self.peer.send(Input::Remote {
+                    kind: description.kind,
+                    sdp: description.sdp,
+                });
+            }
+            Do::Candidates(candidates) => {
+                for one in candidates {
+                    self.peer.send(Input::Candidate(one.candidate));
+                }
+            }
+            Do::Sound(on) => {
+                self.sound = on;
+                if let Some(sound) = &*lock(&self.shared.sound) {
+                    sound.set_muted(!on);
+                }
+            }
+            Do::Camera(on) => {
+                self.set_camera(on);
+                self.offer_pictures();
+            }
+        }
+    }
+
+    fn set_camera(&mut self, on: bool) {
+        self.camera = on;
+        if !on {
+            self.film = None;
+            self.peer.send(Input::Desire(0));
+            self.emit(Event::Camera(Ok(false)));
+            return;
+        }
+        if self.film.is_some() {
+            return;
+        }
+        let Some(open) = self.devices.camera.clone() else {
+            self.camera = false;
+            self.emit(Event::Camera(Err("There is no camera to use.".into())));
+            return;
+        };
+        let (peer, outlet, failed) = (self.peer.clone(), self.outlet.clone(), self.failed.clone());
+        let film = Film::start(
+            open,
+            self.started,
+            self.shared.own.clone(),
+            move |encoded| {
+                if outlet.connected.load(Ordering::Relaxed)
+                    && let Some(track) = *lock(&outlet.track)
+                {
+                    peer.send(Input::Write {
+                        track,
+                        time: encoded.time,
+                        loudness: None,
+                        data: encoded.data,
+                    });
+                }
+            },
+            move |why| {
+                let _ = failed.send(why);
+            },
+        );
+        match film {
+            Ok(film) => {
+                self.film = Some(film);
+                self.peer.send(Input::Desire(MOST_BITRATE));
+                self.emit(Event::Camera(Ok(true)));
+            }
+            Err(e) => {
+                self.camera = false;
+                self.emit(Event::Camera(Err(format!("{e:#}"))));
+            }
+        }
+    }
+
+    /// Turns the microphone and the speakers on once there is someone to
+    /// talk to.
+    fn start_sound(&mut self) {
+        let Some(track) = self.voice.filter(|_| self.connected) else {
+            return;
+        };
+        if self.speaking == Some(track) {
+            return;
+        }
+        self.speaking = Some(track);
+        let peer = self.peer.clone();
+        let sound = Sound::start(self.devices.sound.clone(), !self.sound, move |packet| {
+            peer.send(Input::Write {
+                track,
+                time: packet.time,
+                loudness: Some(packet.loudness),
+                data: packet.data,
+            });
+        });
+        match sound {
+            Ok(sound) => *lock(&self.shared.sound) = Some(sound),
+            Err(e) => log::error!("call: no sound: {e:#}"),
+        }
+    }
+
+    fn event(&mut self, event: peer::Event) {
+        match event {
+            peer::Event::Description { kind, sdp } => {
+                self.emit(Event::Description(CallDescription { kind, sdp }));
+            }
+            peer::Event::Candidate(candidate) => self.emit(Event::Candidates {
+                candidates: vec![candidate],
+                last: false,
+            }),
+            peer::Event::AllCandidates => self.emit(Event::Candidates {
+                candidates: Vec::new(),
+                last: true,
+            }),
+            peer::Event::Track {
+                id, kind, sends, ..
+            } => {
+                match kind {
+                    Kind::Audio => {
+                        if sends {
+                            self.voice = Some(id);
+                        }
+                        self.start_sound();
+                    }
+                    Kind::Video => {
+                        let mut track = lock(&self.outlet.track);
+                        if sends {
+                            *track = Some(id);
+                        } else if *track == Some(id) {
+                            *track = None;
+                        }
+                        drop(track);
+                        if let Some(film) = &self.film {
+                            film.want_keyframe();
+                        }
+                    }
+                }
+                // What was offered lost to the other side's offer.
+                self.offer_pictures();
+            }
+            peer::Event::Connected => {
+                self.connected = true;
+                self.outlet.connected.store(true, Ordering::Relaxed);
+                if let Some(film) = &self.film {
+                    film.want_keyframe();
+                }
+                self.start_sound();
+                self.offer_pictures();
+                self.emit(Event::Connected);
+            }
+            peer::Event::Interrupted => self.emit(Event::Interrupted),
+            peer::Event::Frame(frame) => match frame.kind {
+                Kind::Audio => {
+                    if let Some(sound) = &*lock(&self.shared.sound) {
+                        sound.receive(THEIRS, frame.time, frame.data);
+                    }
+                }
+                Kind::Video => self.show(frame),
+            },
+            peer::Event::KeyframeWanted(_) => {
+                if let Some(film) = &self.film {
+                    film.want_keyframe();
+                }
+            }
+            peer::Event::Bitrate(rate) => {
+                if let Some(film) = &self.film {
+                    film.set_bitrate(rate.saturating_sub(SOUND_BITRATE));
+                }
+            }
+            peer::Event::Ended(why) => self.emit(Event::Ended(why)),
+        }
+    }
+
+    fn show(&mut self, frame: peer::Frame) {
+        let id = frame.track;
+        if !self.screens.contains_key(&id) {
+            let peer = self.peer.clone();
+            let ask = move || peer.send(Input::WantKeyframe(id));
+            match Screen::start(self.shared.theirs.clone(), ask) {
+                Ok(screen) => {
+                    self.screens.insert(id, screen);
+                    self.emit(Event::Pictures);
+                }
+                Err(e) => {
+                    log::error!("call: cannot show pictures: {e}");
+                    return;
+                }
+            }
+        }
+        self.screens[&id].receive(Arrived {
+            data: frame.data,
+            follows: frame.follows,
+            turned: frame.turned,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::testing::devices;
+
+    /// Two people talk, then one turns the camera on, and the other sees
+    /// it. Then one hangs up.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_voice_call_becomes_a_video_call() {
+        let _ = env_logger::builder().is_test(true).try_init();
+        let ears: [Arc<Mutex<f32>>; 2] = Default::default();
+        let (events, happened): (Vec<_>, Vec<_>) = (0..2)
+            .map(|_| async_channel::unbounded())
+            .collect::<Vec<(Sender<Event>, async_channel::Receiver<Event>)>>()
+            .into_iter()
+            .unzip();
+        let call = |side: usize| {
+            let setup = Setup {
+                servers: Vec::new(),
+                offers: side == 0,
+                sound: true,
+                pictures: false,
+            };
+            let (call, running) =
+                Call::new(devices(ears[side].clone()), setup, events[side].clone());
+            tokio::spawn(running);
+            call
+        };
+        let calls = [call(0), call(1)];
+        let mut asked = false;
+        let mut seen = None;
+        let mut tick = tokio::time::interval(Duration::from_millis(50));
+        let talk = async {
+            while seen.is_none() {
+                let (from, event) = tokio::select! {
+                    Ok(event) = happened[0].recv() => (0, event),
+                    Ok(event) = happened[1].recv() => (1, event),
+                    _ = tick.tick() => {
+                        if !asked && ears.iter().all(|e| *lock(e) > 0.1) {
+                            asked = true;
+                            // The one who was called.
+                            calls[1].set_camera(true);
+                        }
+                        seen = calls[0].theirs().take();
+                        continue;
+                    }
+                };
+                let other = &calls[1 - from];
+                match event {
+                    Event::Description(description) => other.describe(description),
+                    Event::Candidates { candidates, .. } => other.add_candidates(candidates),
+                    Event::Camera(on) => assert_eq!((from, on), (1, Ok(true))),
+                    Event::Ended(why) => panic!("{from} ended: {why:?}"),
+                    _ => {}
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), talk)
+            .await
+            .expect("a picture within 30 seconds");
+        let picture = seen.unwrap();
+        assert_eq!((picture.width, picture.height), (320, 240));
+        assert!(picture.bgra[2] > 190 && picture.bgra[0] < 60);
+        assert!(calls[1].own().take().is_some());
+        assert_eq!(calls[0].problem(), None);
+
+        let [caller, _callee] = calls;
+        drop(caller);
+        // The other side notices without being told.
+        let ended = async { while !matches!(happened[1].recv().await, Ok(Event::Ended(None))) {} };
+        tokio::time::timeout(Duration::from_secs(3), ended)
+            .await
+            .expect("the end noticed");
+    }
+
+    /// A video call answered with video needs no second offer: the line for
+    /// pictures carries both ways.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_video_call_is_agreed_on_at_once() {
+        let _ = env_logger::builder().is_test(true).try_init();
+        let (events, happened): (Vec<_>, Vec<_>) =
+            [async_channel::unbounded(), async_channel::unbounded()]
+                .into_iter()
+                .unzip();
+        let calls = [true, false].map(|offers| {
+            let setup = Setup {
+                servers: Vec::new(),
+                offers,
+                sound: true,
+                pictures: true,
+            };
+            let events = events[usize::from(!offers)].clone();
+            let (call, running) = Call::new(devices(Default::default()), setup, events);
+            tokio::spawn(running);
+            call
+        });
+        let mut descriptions = Vec::new();
+        let mut seen = [false; 2];
+        let mut tick = tokio::time::interval(Duration::from_millis(50));
+        let talk = async {
+            while seen != [true; 2] {
+                let (from, event) = tokio::select! {
+                    Ok(event) = happened[0].recv() => (0, event),
+                    Ok(event) = happened[1].recv() => (1, event),
+                    _ = tick.tick() => {
+                        for (seen, call) in seen.iter_mut().zip(&calls) {
+                            *seen |= call.theirs().take().is_some();
+                        }
+                        continue;
+                    }
+                };
+                match event {
+                    Event::Description(description) => {
+                        descriptions.push((from, description.kind));
+                        calls[1 - from].describe(description);
+                    }
+                    Event::Candidates { candidates, .. } => {
+                        calls[1 - from].add_candidates(candidates);
+                    }
+                    Event::Ended(why) => panic!("{from} ended: {why:?}"),
+                    _ => {}
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), talk)
+            .await
+            .expect("pictures both ways within 30 seconds");
+        assert_eq!(descriptions, [(0, SdpKind::Offer), (1, SdpKind::Answer)]);
+    }
+}

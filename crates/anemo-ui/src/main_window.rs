@@ -13,8 +13,8 @@ use gpui::{
 
 use crate::state::ChatEvent;
 use crate::{
-    APP_ID, AnemoApp, ChatState, GpuiNotifier, MARK_READ_ACTION, NotificationAction, PlatformHooks,
-    REPLY_ACTION, keys, zoom,
+    ANSWER_ACTION, APP_ID, AnemoApp, ChatState, DECLINE_ACTION, GpuiNotifier, MARK_READ_ACTION,
+    NotificationAction, PlatformHooks, REPLY_ACTION, keys, zoom,
 };
 
 /// The tag of the notification that Anemo runs on. It names no conversation.
@@ -84,6 +84,8 @@ fn start(storage: Storage, mut hooks: PlatformHooks, fullscreen: bool, cx: &mut 
             let action = match response.action_id.as_deref() {
                 Some(MARK_READ_ACTION) => NotificationAction::MarkRead,
                 Some(REPLY_ACTION) => NotificationAction::Compose,
+                Some(ANSWER_ACTION) => NotificationAction::Answer,
+                Some(DECLINE_ACTION) => NotificationAction::Decline,
                 _ => NotificationAction::Open,
             };
             actions_tx.try_send((response.tag.to_string(), action)).ok();
@@ -94,6 +96,8 @@ fn start(storage: Storage, mut hooks: PlatformHooks, fullscreen: bool, cx: &mut 
     let can_scan_qr = matches!(camera, Some(None));
     let follow = hooks.follow_location.clone();
     let chat = cx.new(|cx| ChatState::on_device(storage, can_scan_qr, follow, cx));
+    let calls = hooks.calls.clone();
+    chat.update(cx, |chat, _| chat.set_call_device(calls));
     if let Some(Some(check)) = camera {
         chat.update(cx, |chat, cx| chat.follow_camera(check, cx));
     }
@@ -291,6 +295,11 @@ fn notification_action(
                     chat.notification_opened(account, conversation, thread, cx);
                     return true;
                 }
+                NotificationAction::Answer => {
+                    chat.notification_answered(account, conversation, thread, cx);
+                    return true;
+                }
+                NotificationAction::Decline => chat.notification_declined(thread, cx),
                 NotificationAction::MarkRead => {
                     chat.notification_mark_read(account, conversation, thread, cx)
                 }
