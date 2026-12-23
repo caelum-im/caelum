@@ -17,12 +17,13 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use anemo_core::{
-    AccountCommand, AccountEvent, AccountId, AttachmentKind, BackendCommand, BackendEvent,
+    AccountCommand, AccountEvent, AccountId, Alert, AttachmentKind, BackendCommand, BackendEvent,
     ConversationCommand, ConversationId, DeviceTrust, EncryptionCommand, EncryptionEvent,
     IdentityChange, IdentityTrust, ImagePack, LoginRequest, MediaCommand, MediaEvent, Message,
-    MessageCommand, MessageKind, MessageState, Notification, NotifyDefaults, NotifyLevel,
-    PackChange, Protocol, PushEndpoint, Reaction, RecoveryStatus, ResetAuth, RoomCommand,
-    RoomEvent, StartMode, ThreadCommand, TimelineEvent, VerificationPeer, VerificationStage,
+    MessageCommand, MessageKind, MessageState, Notification, NotifyAbout, NotifyDefaults,
+    NotifyLevel, PackChange, Protocol, PushEndpoint, Reaction, RecoveryStatus, ResetAuth,
+    RoomCommand, RoomEvent, StartMode, ThreadCommand, TimelineEvent, VerificationPeer,
+    VerificationStage,
 };
 use common::{STEP, login, read_qr};
 use futures_util::StreamExt as _;
@@ -2699,6 +2700,23 @@ async fn account_defaults_and_keywords_decide_what_notifies() {
     say("Another sea anemone").await;
     let n = expect_notification(&anemo, "any message", &id, None).await;
     assert_eq!(n.text, "Another sea anemone");
+
+    // How they notify is changed by itself.
+    for on in [true, false] {
+        let alert = Alert {
+            sound: on,
+            highlight: on,
+        };
+        let about = NotifyAbout::Groups;
+        anemo.handle.send(AccountCommand::SetAlert { about, alert });
+        defaults("rooms with or without a sound", &|d| {
+            d.alerts.contains(&(about, alert))
+        })
+        .await;
+        say("And one more").await;
+        let n = expect_notification(&anemo, "a message", &id, None).await;
+        assert_eq!((n.sound, n.mention), (on, on));
+    }
     anemo.stop().await;
 }
 

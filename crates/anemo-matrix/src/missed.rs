@@ -146,9 +146,9 @@ pub async fn notify_missed(
         if !actions.iter().any(|a| a.should_notify()) {
             continue;
         }
-        let mention = actions.iter().any(|a| a.is_highlight());
+        let told = notify::Told::by(&actions);
         if let Some(notification) =
-            notify::describe_event(event.raw(), mention, &room, &own, since_ms).await
+            notify::describe_event(event.raw(), told, &room, &own, since_ms).await
         {
             found.push((id, notification));
             if found.len() == NOTIFIED {

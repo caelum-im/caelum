@@ -39,6 +39,7 @@ impl Session {
             | AccountCommand::SetLoadsHistory(_)
             | AccountCommand::SetNotifyDefault { .. }
             | AccountCommand::SetKeyword { .. }
+            | AccountCommand::SetAlert { .. }
             | AccountCommand::SetAllNotificationsOff(_)
             | AccountCommand::ListAddresses
             | AccountCommand::AddAddress(_)

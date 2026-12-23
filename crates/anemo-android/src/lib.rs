@@ -307,12 +307,13 @@ mod android {
             env.call_static_method(
                 &class,
                 ::jni::jni_str!("show"),
-                ::jni::jni_sig!("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z[B)V"),
+                ::jni::jni_sig!("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZZ[B)V"),
                 &[
                     JValue::Object(&tag),
                     JValue::Object(&title),
                     JValue::Object(&body),
                     JValue::Bool(notification.actionable),
+                    JValue::Bool(notification.sound),
                     picture
                         .as_ref()
                         .map_or(JValue::Object(&none), |picture| JValue::Object(picture)),

@@ -2329,6 +2329,13 @@ fn keywords_and_notification_defaults_are_set_from_the_settings(cx: &mut TestApp
             groups: None,
             keywords: vec!["garden".into()],
             all_off: false,
+            alerts: vec![(
+                anemo_core::NotifyAbout::Mention,
+                anemo_core::Alert {
+                    sound: true,
+                    highlight: true,
+                },
+            )],
         };
         let defaults = BackendEvent::Account(anemo_core::AccountEvent::NotifyDefaults(defaults));
         chat.add_offline_account(Protocol::Matrix, "@me:example.org", vec![defaults], cx)

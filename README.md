@@ -255,7 +255,10 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
   chat's header sets what notifies you there: the default, every message,
   only mentions, or nothing. On Matrix these are the account's push rules,
   which your other clients share, and the account's settings change its
-  defaults and the keywords that notify you, or turn all of them off; on
+  defaults and the keywords that notify you, whether each kind of message
+  makes a sound and is highlighted (servers start with rooms silent), or
+  turn all of them off. macOS and Windows leave the app no say in the
+  sound. On
   XMPP those of group chats are shared
   through their bookmarks (XEP-0492) and those of one-to-one chats with
   your other Anemo devices, and the default is every message in one-to-one chats and

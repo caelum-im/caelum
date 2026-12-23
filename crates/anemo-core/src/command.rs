@@ -635,6 +635,11 @@ pub enum AccountCommand {
         keyword: String,
         on: bool,
     },
+    /// Set how something notifies the user; answered by `NotifyDefaults`.
+    SetAlert {
+        about: crate::NotifyAbout,
+        alert: crate::Alert,
+    },
     /// Have nothing notify the user, or what the settings say again;
     /// answered by `NotifyDefaults`.
     SetAllNotificationsOff(bool),

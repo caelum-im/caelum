@@ -232,8 +232,8 @@ pub async fn notify_pushed(
         if !actions.is_empty() && !actions.iter().any(|a| a.should_notify()) {
             return;
         }
-        let mention = actions.iter().any(|a| a.is_highlight());
-        let described = notify::describe_event(event.raw(), mention, &room, &own, i64::MIN).await;
+        let told = notify::Told::by(actions);
+        let described = notify::describe_event(event.raw(), told, &room, &own, i64::MIN).await;
         if let Some(notification) = described
             && notified.first_time(&event_id)
         {

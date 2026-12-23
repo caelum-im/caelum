@@ -42,6 +42,10 @@ impl Session {
                 notify::set_keyword(&self.notify_settings, &keyword, on).await?;
                 self.send_notify_defaults().await;
             }
+            AccountCommand::SetAlert { about, alert } => {
+                // The sync brings what it became.
+                notify::set_alert(&self.client, &self.notify_settings, about, alert).await?;
+            }
             AccountCommand::SetAllNotificationsOff(off) => {
                 notify::set_all_off(&self.notify_settings, off).await?;
                 self.send_notify_defaults().await;

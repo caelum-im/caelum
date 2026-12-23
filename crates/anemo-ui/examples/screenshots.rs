@@ -733,6 +733,29 @@ fn main() -> anyhow::Result<()> {
                         groups: Some(anemo_core::NotifyLevel::Mentions),
                         keywords: vec!["anemone".into(), "release".into()],
                         all_off: false,
+                        alerts: vec![
+                            (
+                                anemo_core::NotifyAbout::Direct,
+                                anemo_core::Alert {
+                                    sound: true,
+                                    highlight: false,
+                                },
+                            ),
+                            (
+                                anemo_core::NotifyAbout::Mention,
+                                anemo_core::Alert {
+                                    sound: true,
+                                    highlight: true,
+                                },
+                            ),
+                            (
+                                anemo_core::NotifyAbout::Invite,
+                                anemo_core::Alert {
+                                    sound: false,
+                                    highlight: false,
+                                },
+                            ),
+                        ],
                     };
                     let defaults =
                         BackendEvent::Account(anemo_core::AccountEvent::NotifyDefaults(defaults));

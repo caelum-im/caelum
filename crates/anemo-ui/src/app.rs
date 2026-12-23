@@ -662,7 +662,7 @@ impl AnemoApp {
     }
 }
 
-fn action_chip(
+pub(crate) fn action_chip(
     id: String,
     label: impl Into<SharedString>,
     leading: Option<gpui::Svg>,

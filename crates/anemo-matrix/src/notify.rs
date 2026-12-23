@@ -6,22 +6,28 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use anemo_core::{
-    ConversationId, EventSink, Notification, NotificationQueue, NotifyDefaults, NotifyLevel,
+    Alert, ConversationId, EventSink, Notification, NotificationQueue, NotifyAbout, NotifyDefaults,
+    NotifyLevel,
 };
 use matrix_sdk::deserialized_responses::RawAnySyncOrStrippedTimelineEvent;
 use matrix_sdk::notification_settings::{
     IsEncrypted, IsOneToOne, NotificationSettings, RoomNotificationMode,
 };
+use matrix_sdk::ruma::api::client::push::set_pushrule_actions;
 use matrix_sdk::ruma::events::room::member::MembershipState;
 use matrix_sdk::ruma::events::room::message::Relation;
 use matrix_sdk::ruma::events::{
     AnyStrippedStateEvent, AnySyncMessageLikeEvent, AnySyncTimelineEvent,
 };
-use matrix_sdk::ruma::push::{PredefinedOverrideRuleId, RuleKind};
+use matrix_sdk::ruma::push::{
+    Action, HighlightTweakValue, PredefinedOverrideRuleId, RuleKind, Ruleset, SoundTweakValue,
+    Tweak,
+};
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{OwnedEventId, OwnedRoomId, RoomId, UserId};
 use matrix_sdk::{Client, Room, RoomState};
 
+use crate::error::SdkResult as _;
 use crate::{convert, media};
 
 /// Events older than this before the session started notify no one: they
@@ -99,6 +105,129 @@ pub async fn defaults(settings: &NotificationSettings) -> NotifyDefaults {
             .is_push_rule_enabled(RuleKind::Override, PredefinedOverrideRuleId::Master)
             .await
             .unwrap_or(false),
+        alerts: alerts(&settings.ruleset().await),
+    }
+}
+
+/// The push rules that notify about something, by kind and id. Some do so
+/// for older clients, or for encrypted rooms.
+fn rules(about: NotifyAbout, rules: &Ruleset) -> Vec<(RuleKind, String)> {
+    use RuleKind::{Content, Override, Underride};
+    let named: &[(RuleKind, &str)] = match about {
+        NotifyAbout::Direct => &[
+            (Underride, ".m.rule.room_one_to_one"),
+            (Underride, ".m.rule.encrypted_room_one_to_one"),
+        ],
+        NotifyAbout::Groups => &[
+            (Underride, ".m.rule.message"),
+            (Underride, ".m.rule.encrypted"),
+        ],
+        NotifyAbout::Mention => &[
+            (Override, ".m.rule.is_user_mention"),
+            (Override, ".m.rule.contains_display_name"),
+            (Content, ".m.rule.contains_user_name"),
+        ],
+        NotifyAbout::RoomMention => &[
+            (Override, ".m.rule.is_room_mention"),
+            (Override, ".m.rule.roomnotif"),
+        ],
+        NotifyAbout::Invite => &[(Override, ".m.rule.invite_for_me")],
+        NotifyAbout::Call => &[(Underride, ".m.rule.call")],
+        NotifyAbout::Keyword => {
+            let words = rules.content.iter().filter(|rule| !rule.default);
+            return words.map(|rule| (Content, rule.rule_id.clone())).collect();
+        }
+    };
+    named
+        .iter()
+        .map(|(kind, id)| (kind.clone(), (*id).to_owned()))
+        .collect()
+}
+
+/// The actions of those of the rules about something that are in force and
+/// notify.
+fn notifying(about: NotifyAbout, ruleset: &Ruleset) -> Vec<(RuleKind, String, Vec<Action>)> {
+    rules(about, ruleset)
+        .into_iter()
+        .filter_map(|(kind, id)| {
+            let rule = ruleset.get(kind.clone(), &id)?;
+            let actions = rule.actions().to_vec();
+            let notifies = rule.enabled() && actions.iter().any(Action::should_notify);
+            notifies.then_some((kind, id, actions))
+        })
+        .collect()
+}
+
+/// How each kind of message notifies, where all rules about it agree on it:
+/// a sound that only some of them make does not show as one.
+fn alerts(ruleset: &Ruleset) -> Vec<(NotifyAbout, Alert)> {
+    NotifyAbout::ALL
+        .into_iter()
+        .filter_map(|about| {
+            let rules = notifying(about, ruleset);
+            let all = |has: fn(&Action) -> bool| rules.iter().all(|(_, _, a)| a.iter().any(has));
+            (!rules.is_empty()).then(|| {
+                let alert = Alert {
+                    sound: all(|a| a.sound().is_some()),
+                    highlight: all(Action::is_highlight),
+                };
+                (about, alert)
+            })
+        })
+        .collect()
+}
+
+/// The actions of a rule, with its sound and highlight as in `alert`.
+fn with_alert(actions: &[Action], alert: Alert) -> Vec<Action> {
+    // A call may ring.
+    let sound = actions.iter().find_map(|a| a.sound().cloned());
+    let mut changed: Vec<Action> = actions
+        .iter()
+        .filter(|a| !matches!(a, Action::SetTweak(Tweak::Sound(_) | Tweak::Highlight(_))))
+        .cloned()
+        .collect();
+    if alert.sound {
+        let sound = sound.unwrap_or(SoundTweakValue::Default);
+        changed.push(Action::SetTweak(Tweak::Sound(sound)));
+    }
+    if alert.highlight {
+        let highlight = HighlightTweakValue::Yes;
+        changed.push(Action::SetTweak(Tweak::Highlight(highlight)));
+    }
+    changed
+}
+
+/// Sets how something notifies, in the push rules about it.
+pub async fn set_alert(
+    client: &Client,
+    settings: &NotificationSettings,
+    about: NotifyAbout,
+    alert: Alert,
+) -> anyhow::Result<()> {
+    for (kind, id, actions) in notifying(about, &settings.ruleset().await) {
+        let changed = with_alert(&actions, alert);
+        client
+            .send(set_pushrule_actions::v3::Request::new(kind, id, changed))
+            .await
+            .into_anyhow()?;
+    }
+    Ok(())
+}
+
+/// What the push rules say of an event that notifies.
+#[derive(Clone, Copy)]
+pub struct Told {
+    pub mention: bool,
+    pub sound: bool,
+}
+
+impl Told {
+    pub fn by(actions: &[Action]) -> Self {
+        Self {
+            mention: actions.iter().any(Action::is_highlight),
+            // Without the rules at hand, better heard than missed.
+            sound: actions.is_empty() || actions.iter().any(|a| a.sound().is_some()),
+        }
     }
 }
 
@@ -233,10 +362,10 @@ pub async fn thread_replies(
         if !actions.iter().any(|a| a.should_notify()) {
             continue;
         }
-        let mention = actions.iter().any(|a| a.is_highlight());
+        let told = Told::by(&actions);
         let since = started_ms - CATCH_UP_GRACE_MS;
         if let Some(id) = raw.get_field("event_id").ok().flatten()
-            && let Some(notification) = describe_event(raw, mention, room, own, since).await
+            && let Some(notification) = describe_event(raw, told, room, own, since).await
         {
             described.push((id, notification));
         }
@@ -255,11 +384,11 @@ pub async fn describe(
     started_ms: i64,
     known_invites: &HashSet<OwnedRoomId>,
 ) -> Option<Notification> {
-    let mention = notification.actions.iter().any(|a| a.is_highlight());
+    let told = Told::by(&notification.actions);
     let id = ConversationId(room.room_id().to_string());
     match &notification.event {
         RawAnySyncOrStrippedTimelineEvent::Sync(raw) => {
-            describe_event(raw, mention, room, own, started_ms - CATCH_UP_GRACE_MS).await
+            describe_event(raw, told, room, own, started_ms - CATCH_UP_GRACE_MS).await
         }
         RawAnySyncOrStrippedTimelineEvent::Stripped(raw) => {
             let AnyStrippedStateEvent::RoomMember(member) = raw.deserialize().ok()? else {
@@ -274,21 +403,22 @@ pub async fn describe(
             }
             let (inviter, avatar) = member_profile(room, &member.sender).await;
             let title = room_name(room).unwrap_or_else(|| inviter.clone());
-            Some(
-                Notification::new(id, title, None, &format!("{inviter} invited you"), mention)
-                    .with_avatar(avatar)
-                    .open_only(),
-            )
+            let text = format!("{inviter} invited you");
+            let mut notification = Notification::new(id, title, None, &text, told.mention)
+                .with_avatar(avatar)
+                .open_only();
+            notification.sound = told.sound;
+            Some(notification)
         }
     }
 }
 
-/// What the user should be told about a room event that notifies, `mention`
-/// if it mentions them: `None` for their own events, edits, events sent
+/// What the user should be told about a room event that notifies, as `told`
+/// by the push rules: `None` for their own events, edits, events sent
 /// before `since_ms`, and kinds of event with nothing worth saying.
 pub async fn describe_event(
     raw: &Raw<AnySyncTimelineEvent>,
-    mention: bool,
+    told: Told,
     room: &Room,
     own: &UserId,
     since_ms: i64,
@@ -306,9 +436,10 @@ pub async fn describe_event(
         title,
         (!direct).then_some(sender),
         &text,
-        mention,
+        told.mention,
     )
     .with_avatar(avatar);
+    notification.sound = told.sound;
     notification.thread =
         matrix_sdk_common::serde_helpers::extract_thread_root(raw).map(|id| id.to_string());
     Some(notification)
@@ -366,6 +497,42 @@ fn room_name(room: &Room) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rules_about_the_same_change_together() {
+        let user = <&UserId>::try_from("@me:example.org").unwrap();
+        let mut ruleset = Ruleset::server_default(user);
+        let of = |ruleset: &Ruleset, about| {
+            let alerts = alerts(ruleset);
+            alerts
+                .into_iter()
+                .find(|(a, _)| *a == about)
+                .map(|(_, a)| a)
+        };
+        let alert = |sound, highlight| Alert { sound, highlight };
+        assert_eq!(of(&ruleset, NotifyAbout::Groups), Some(alert(false, false)));
+        assert_eq!(of(&ruleset, NotifyAbout::Mention), Some(alert(true, true)));
+        assert_eq!(of(&ruleset, NotifyAbout::Keyword), None);
+        let quiet = alert(false, true);
+        for about in [NotifyAbout::Mention, NotifyAbout::Call] {
+            for (kind, id, actions) in notifying(about, &ruleset) {
+                ruleset
+                    .set_actions(kind, &id, with_alert(&actions, quiet))
+                    .unwrap();
+            }
+            assert_eq!(of(&ruleset, about), Some(quiet));
+        }
+        // What does not notify has no say in how.
+        ruleset
+            .set_actions(RuleKind::Underride, ".m.rule.message", Vec::new())
+            .unwrap();
+        ruleset
+            .set_actions(RuleKind::Underride, ".m.rule.encrypted", Vec::new())
+            .unwrap();
+        assert_eq!(of(&ruleset, NotifyAbout::Groups), None);
+        assert!(Told::by(&[]).sound);
+        assert!(!Told::by(&[Action::Notify]).sound);
+    }
 
     #[test]
     fn levels_and_modes_map_both_ways() {

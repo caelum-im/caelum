@@ -66,6 +66,7 @@ enum Command {
         title: String,
         body: String,
         actionable: bool,
+        sound: bool,
         /// The sender's picture, as PNG.
         picture: Option<Arc<Vec<u8>>>,
     },
@@ -109,6 +110,7 @@ impl Notifier for LinuxNotifier {
                 title: notification.title.clone(),
                 body: notification.body(),
                 actionable: notification.actionable,
+                sound: notification.sound,
                 picture: notification.picture.clone(),
             })
             .ok();
@@ -184,6 +186,7 @@ async fn serve(
                 title,
                 body,
                 actionable,
+                sound,
                 picture,
             }) => {
                 let buttons = if actionable {
@@ -196,7 +199,10 @@ async fn serve(
                 let mut hints = HashMap::from([
                     ("desktop-entry", Value::from(anemo_ui::APP_ID)),
                     ("category", Value::from("im.received")),
-                    ("sound-name", Value::from("message-new-instant")),
+                    match sound {
+                        true => ("sound-name", Value::from("message-new-instant")),
+                        false => ("suppress-sound", Value::from(true)),
+                    },
                 ]);
                 if let Some(image) = picture.and_then(|png| image_data(&png)) {
                     hints.insert("image-data", image);
@@ -461,6 +467,7 @@ mod tests {
                         title: title.into(),
                         body: body.into(),
                         actionable,
+                        sound: actionable,
                         picture: (tag == "b").then(|| Arc::new(PICTURE.to_vec())),
                     })
                     .unwrap()

@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use crate::zoom::px;
 use anemo_core::{
-    AccountCommand, AccountId, BackendCommand, Device, LinkedAddress, NotifyDefaults, NotifyLevel,
-    OwnPresence, Presence, Protocol, ResetAuth,
+    AccountCommand, AccountId, Alert, BackendCommand, Device, LinkedAddress, NotifyAbout,
+    NotifyDefaults, NotifyLevel, OwnPresence, Presence, Protocol, ResetAuth,
 };
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
@@ -1458,6 +1458,20 @@ impl SettingsPanel {
                     .child(list),
             );
         }
+        let alerts = defaults
+            .alerts
+            .iter()
+            .map(|(about, alert)| self.render_alert(*about, *alert, palette, cx));
+        if !defaults.alerts.is_empty() {
+            section = section.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(label("How they notify"))
+                    .children(alerts),
+            );
+        }
         let keywords = defaults.keywords.iter().map(|keyword| {
             let word = keyword.clone();
             crate::widgets::Button::new(gpui::ElementId::Name(format!("keyword-{keyword}").into()))
@@ -1514,6 +1528,71 @@ impl SettingsPanel {
             .when(!defaults.keywords.is_empty(), |d| {
                 d.child(div().flex().flex_wrap().gap_2().children(keywords))
             })
+    }
+
+    /// Whether one kind of notification makes a sound, and counts as a
+    /// mention.
+    fn render_alert(
+        &self,
+        about: NotifyAbout,
+        alert: Alert,
+        palette: &Palette,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let name = match about {
+            NotifyAbout::Direct => "Chats with one person",
+            NotifyAbout::Groups => "Rooms",
+            NotifyAbout::Mention => "Mentions of you",
+            NotifyAbout::RoomMention => "Mentions of everyone",
+            NotifyAbout::Keyword => "Your keywords",
+            NotifyAbout::Invite => "Invitations",
+            NotifyAbout::Call => "Calls",
+        };
+        let choice = |label: &'static str, on: bool, changed: Alert| {
+            crate::app::action_chip(format!("alert-{about:?}-{label}"), label, None, palette)
+                .accessibility_label(format!(
+                    "{name}: {label}, {}",
+                    if on { "on" } else { "off" }
+                ))
+                .when(on, |chip| {
+                    chip.colors(palette.primary, palette.primary_hover)
+                        .press(palette.primary_pressed)
+                        .text_color(palette.primary_foreground)
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let alert = changed;
+                    this.send(AccountCommand::SetAlert { about, alert }, cx);
+                }))
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .t_body()
+                    .text_color(palette.foreground)
+                    .child(name),
+            )
+            .child(choice(
+                "Sound",
+                alert.sound,
+                Alert {
+                    sound: !alert.sound,
+                    ..alert
+                },
+            ))
+            .child(choice(
+                "Highlight",
+                alert.highlight,
+                Alert {
+                    highlight: !alert.highlight,
+                    ..alert
+                },
+            ))
     }
 
     /// Staying connected while the app is closed, for every account on the

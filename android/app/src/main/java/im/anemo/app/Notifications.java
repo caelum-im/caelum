@@ -21,6 +21,8 @@ import android.util.Log;
  */
 public final class Notifications {
     static final String MESSAGES = "messages";
+    /** Messages that the account's settings give no sound. */
+    static final String QUIET_MESSAGES = "quiet-messages";
     static final String CONNECTION = "connection";
     /** The extra naming the tag of the notification that opened the activity. */
     static final String EXTRA_TAG = "im.anemo.app.NOTIFICATION_TAG";
@@ -37,11 +39,11 @@ public final class Notifications {
 
     /**
      * Shows a message notification, replacing the one under the same tag.
-     * An actionable one has the buttons; the picture, of who it is from, is
-     * a PNG or null.
+     * An actionable one has the buttons, and one without sound goes to a
+     * channel of its own; the picture, of who it is from, is a PNG or null.
      */
-    public static void show(
-            String tag, String title, String body, boolean actionable, byte[] picture) {
+    public static void show(String tag, String title, String body, boolean actionable,
+            boolean sound, byte[] picture) {
         Context context = AnemoActivity.appContext();
         if (context == null) {
             Log.w("anemo", "no context to notify from");
@@ -55,7 +57,8 @@ public final class Notifications {
         // One pending intent per conversation or thread, each with its own tag.
         PendingIntent pending = PendingIntent.getActivity(context, tag.hashCode(), open,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-        Notification.Builder builder = new Notification.Builder(context, MESSAGES)
+        Notification.Builder builder = new Notification.Builder(
+                context, sound ? MESSAGES : QUIET_MESSAGES)
                 .setSmallIcon(R.drawable.ic_notification)
                 .setContentTitle(title)
                 .setContentText(body)
@@ -197,6 +200,12 @@ public final class Notifications {
                 context.getString(R.string.channel_messages),
                 NotificationManager.IMPORTANCE_HIGH);
         messages.setDescription(context.getString(R.string.channel_messages_description));
+        NotificationChannel quiet = new NotificationChannel(QUIET_MESSAGES,
+                context.getString(R.string.channel_quiet_messages),
+                NotificationManager.IMPORTANCE_HIGH);
+        quiet.setDescription(context.getString(R.string.channel_quiet_messages_description));
+        quiet.setSound(null, null);
+        quiet.enableVibration(false);
         NotificationChannel connection = new NotificationChannel(CONNECTION,
                 context.getString(R.string.channel_connection),
                 NotificationManager.IMPORTANCE_MIN);
@@ -204,6 +213,7 @@ public final class Notifications {
         connection.setShowBadge(false);
         // Creating a channel that exists only updates its name and description.
         manager.createNotificationChannel(messages);
+        manager.createNotificationChannel(quiet);
         manager.createNotificationChannel(connection);
     }
 }

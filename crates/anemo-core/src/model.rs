@@ -384,6 +384,48 @@ pub struct NotifyDefaults {
     pub keywords: Vec<String>,
     /// Nothing notifies, whatever the rest says.
     pub all_off: bool,
+    /// How each kind of message that notifies does so. Kinds that do not
+    /// notify, or that the server has no rules for, are left out.
+    pub alerts: Vec<(NotifyAbout, Alert)>,
+}
+
+/// What a notification is about, as far as the account's settings tell
+/// them apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NotifyAbout {
+    /// A message in a conversation of two people.
+    Direct,
+    /// A message in a larger room.
+    Groups,
+    /// A message that mentions the user.
+    Mention,
+    /// A message that mentions everyone in the room.
+    RoomMention,
+    /// A message with one of the user's keywords.
+    Keyword,
+    Invite,
+    Call,
+}
+
+impl NotifyAbout {
+    pub const ALL: [Self; 7] = [
+        Self::Direct,
+        Self::Groups,
+        Self::Mention,
+        Self::RoomMention,
+        Self::Keyword,
+        Self::Invite,
+        Self::Call,
+    ];
+}
+
+/// How something notifies the user.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Alert {
+    /// With a sound, where the platform lets the app say.
+    pub sound: bool,
+    /// It counts and shows as a mention.
+    pub highlight: bool,
 }
 
 /// An email address or phone number linked to the account on its server
@@ -488,6 +530,8 @@ pub struct Notification {
     pub text: String,
     /// It mentions the user.
     pub mention: bool,
+    /// It comes with a sound.
+    pub sound: bool,
     /// Invitations and contact requests must be reviewed in the app.
     pub actionable: bool,
     /// The picture of who it is from, or else of the conversation, as for
@@ -522,6 +566,7 @@ impl Notification {
             sender,
             text,
             mention,
+            sound: true,
             actionable: true,
             avatar: None,
             picture: None,

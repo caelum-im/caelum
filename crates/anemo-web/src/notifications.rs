@@ -117,6 +117,9 @@ impl Notifier for WebNotifier {
         let options = web_sys::NotificationOptions::new();
         options.set_body(&notification.body());
         options.set_tag(tag);
+        if !notification.sound {
+            options.set_silent(Some(true));
+        }
         if let Some(picture) = notification.picture_url() {
             options.set_icon(&picture);
         }
