@@ -13,7 +13,7 @@ use matrix_sdk::ruma::{OwnedEventId, UInt};
 use matrix_sdk_ui::timeline::{AttachmentConfig, Timeline};
 
 use crate::error::SdkResult as _;
-use crate::{Session, find_event, mention, packs, poll, send_attachment};
+use crate::{Session, find_event, mention, packs, poll, send_attachment, uploads};
 
 impl Session {
     pub(super) async fn message_command(&mut self, command: MessageCommand) -> Result<()> {
@@ -168,6 +168,13 @@ impl Session {
                     .redact(&event.identifier(), None)
                     .await
                     .into_anyhow()?;
+                if let Some(file) = event
+                    .content()
+                    .as_message()
+                    .and_then(|message| uploads::file_of(message.msgtype()))
+                {
+                    self.uploads.cancel(file).await;
+                }
             }
             MessageCommand::SendSticker {
                 conversation,
@@ -245,7 +252,6 @@ impl Session {
         };
         let mime: mime::Mime = file.mime.parse().unwrap_or(mime::APPLICATION_OCTET_STREAM);
         let size = UInt::try_from(file.size).ok();
-        let image = file.kind == AttachmentKind::Image;
         let config = AttachmentConfig {
             info: Some(match file.kind {
                 AttachmentKind::Image => AttachmentInfo::Image(BaseImageInfo {
@@ -263,10 +269,10 @@ impl Session {
         };
         send_attachment(
             timeline,
+            self.uploads.clone(),
             path,
             mime,
             config,
-            image,
             file.name,
             &self.ctx.events,
         );
@@ -299,10 +305,10 @@ impl Session {
         };
         send_attachment(
             timeline,
+            self.uploads.clone(),
             path,
             mime,
             config,
-            false,
             file.name,
             &self.ctx.events,
         );

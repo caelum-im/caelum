@@ -6172,24 +6172,43 @@ async fn pictures_password_and_closing_the_account() {
 /// The homeserver as one with message retention policies (MSC1763) would
 /// look, which Synapse does not offer: it forwards every request but its
 /// retention configuration, which has no policies or limits of its own,
-/// so rooms' `m.room.retention` events apply as they are. Discovery is
-/// answered here too, so clients keep to this address.
+/// so rooms' `m.room.retention` events apply as they are.
 async fn with_retention_policies(hs: &str) -> String {
+    in_front_of(hs, |_, path| {
+        path.contains("/org.matrix.msc1763/retention/configuration")
+            .then_some((200, r#"{"policies":{},"limits":{}}"#))
+    })
+    .await
+}
+
+/// An address that forwards every request to the homeserver but those
+/// `answers` takes, by method and path, with a status and JSON. Discovery is answered here too, so clients keep to this
+/// address.
+async fn in_front_of(
+    hs: &str,
+    answers: impl Fn(&str, &str) -> Option<(u16, &'static str)> + Send + Sync + 'static,
+) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let hs = hs.trim_end_matches('/').to_owned();
     let http = reqwest::Client::new();
+    let answers = std::sync::Arc::new(answers);
     tokio::spawn(async move {
         loop {
             let (stream, _) = listener.accept().await.unwrap();
-            tokio::spawn(forward(stream, hs.clone(), http.clone()));
+            tokio::spawn(forward(stream, hs.clone(), http.clone(), answers.clone()));
         }
     });
     base
 }
 
-/// Serves one connection of [`with_retention_policies`].
-async fn forward(stream: tokio::net::TcpStream, hs: String, http: reqwest::Client) {
+/// Serves one connection of [`in_front_of`].
+async fn forward(
+    stream: tokio::net::TcpStream,
+    hs: String,
+    http: reqwest::Client,
+    answers: std::sync::Arc<impl Fn(&str, &str) -> Option<(u16, &'static str)>>,
+) {
     use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
     let mut stream = tokio::io::BufReader::new(stream);
     loop {
@@ -6232,13 +6251,8 @@ async fn forward(stream: tokio::net::TcpStream, hs: String, http: reqwest::Clien
         if stream.read_exact(&mut body).await.is_err() {
             return;
         }
-        let (status, kind, answer) = if path.contains("/org.matrix.msc1763/retention/configuration")
-        {
-            (
-                200,
-                "application/json".to_owned(),
-                br#"{"policies":{},"limits":{}}"#.to_vec(),
-            )
+        let (status, kind, answer) = if let Some((status, answer)) = answers(&method, &path) {
+            (status, "application/json".to_owned(), answer.into())
         } else if path.starts_with("/.well-known/") {
             (404, "application/json".to_owned(), b"{}".to_vec())
         } else {
@@ -6346,6 +6360,155 @@ async fn messages_past_the_rooms_lifetime_are_hidden() {
         (messages.iter().any(|m| m.body == "fresh")
             && !messages.iter().any(|m| m.body == "old news"))
         .then_some(())
+    })
+    .await;
+    anemo.stop().await;
+}
+
+/// A large file's message goes out before the file, which uploads after,
+/// however long that takes and even if Anemo restarts.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ANEMO_TEST_HOMESERVER"]
+async fn large_files_follow_their_messages() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU16, Ordering};
+
+    let hs = homeserver();
+    let me = unique("me");
+    let friend = unique("friend");
+    register(&hs, &me).await;
+    register(&hs, &friend).await;
+    let other = OtherDevice::sign_in(&hs, &friend).await;
+    let my_id = format!("@{me}:{}", other.client.user_id().unwrap().server_name());
+    // What uploads to a promised place are answered; 0 lets them through.
+    let status = Arc::new(AtomicU16::new(503));
+    let answered = status.clone();
+    let slow = in_front_of(&hs, move |method, path| {
+        let held = method == "PUT" && path.starts_with("/_matrix/media/v3/upload/");
+        let status = answered.load(Ordering::Relaxed);
+        let answer = r#"{"errcode":"M_FORBIDDEN","error":"not now"}"#;
+        (held && status != 0).then_some((status, answer))
+    })
+    .await;
+    let mut anemo = Anemo::sign_in(&slow, &me);
+    let mut rooms = Vec::new();
+    for name in ["Open", "Sealed"] {
+        let mut create = create_room::v3::Request::new();
+        create.name = Some(name.into());
+        create.invite = vec![my_id.as_str().try_into().unwrap()];
+        let room = other.client.create_room(create).await.unwrap();
+        if name == "Sealed" {
+            room.enable_encryption().await.unwrap();
+        }
+        let id = ConversationId(room.room_id().to_string());
+        anemo.handle.send(RoomCommand::Join(id.0.clone()));
+        assert_eq!(anemo.ready("joined").await, id);
+        rooms.push((room, id));
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("large.bin");
+    let data: Vec<u8> = (0..1_500_000u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&path, &data).unwrap();
+    let send = |anemo: &Anemo, id: &ConversationId| {
+        anemo.handle.send(MessageCommand::SendFile {
+            conversation: id.clone(),
+            path: path.clone(),
+            caption: "all of it".into(),
+            reply_to: None,
+            mentions: Vec::new(),
+            thread: None,
+        });
+    };
+    let file = |message: AnySyncMessageLikeEvent| {
+        let AnySyncMessageLikeEvent::RoomMessage(SyncMessageLikeEvent::Original(message)) = message
+        else {
+            return None;
+        };
+        match message.content.msgtype {
+            MessageType::File(file) => Some(file),
+            _ => None,
+        }
+    };
+    let mut files = Vec::new();
+    for (room, id) in &rooms {
+        anemo
+            .handle
+            .send(ConversationCommand::OpenConversation(id.clone()));
+        send(&anemo, id);
+        // The friend has the message, and what came after it.
+        let found = friend_sees(room, "the file's message", file).await;
+        assert_eq!(
+            (found.filename.as_deref(), found.body.as_str()),
+            (Some("large.bin"), "all of it")
+        );
+        assert_eq!(
+            found.info.as_ref().unwrap().size,
+            Some((data.len() as u32).into())
+        );
+        files.push(found);
+        anemo.handle.send(MessageCommand::SendText {
+            conversation: id.clone(),
+            body: "have a look".into(),
+            reply_to: None,
+            mentions: Vec::new(),
+            thread: None,
+        });
+        expect_timeline(&anemo, "the text sent, the file not", id, |messages| {
+            let state = |body: &str| Some(messages.iter().find(|m| m.body == body)?.state);
+            (state("have a look")? == MessageState::Sent
+                && state("all of it")? == MessageState::Sending)
+                .then_some(())
+        })
+        .await;
+    }
+
+    // It goes on after a restart, once the server takes the files.
+    let (data_dir, account) = anemo.stop_keeping_data().await;
+    anemo = Anemo::restore(data_dir, account);
+    for (_, id) in &rooms {
+        anemo
+            .handle
+            .send(ConversationCommand::OpenConversation(id.clone()));
+        expect_timeline(&anemo, "the file still sending", id, |messages| {
+            let message = messages.iter().find(|m| m.body == "all of it")?;
+            (message.state == MessageState::Sending).then_some(())
+        })
+        .await;
+    }
+    status.store(0, Ordering::Relaxed);
+    for ((_, id), file) in rooms.iter().zip(&files) {
+        // Whoever opens the file meanwhile waits for it.
+        let request = matrix_sdk::media::MediaRequestParameters {
+            source: file.source.clone(),
+            format: matrix_sdk::media::MediaFormat::File,
+        };
+        let media = other.client.media();
+        let received = media.get_media_content(&request, false).await.unwrap();
+        assert!(received == data, "the file came through whole");
+        expect_timeline(&anemo, "the file sent", id, |messages| {
+            let message = messages.iter().find(|m| m.body == "all of it")?;
+            (message.state != MessageState::Sending).then_some(())
+        })
+        .await;
+    }
+
+    // One the server will not have after all is deleted.
+    status.store(403, Ordering::Relaxed);
+    let (_, id) = &rooms[0];
+    send(&anemo, id);
+    anemo
+        .expect("why the file did not go", |e| match e {
+            BackendEvent::Error(e) if e.contains("large.bin") => {
+                assert!(e.contains("is deleted"), "{e}");
+                Some(())
+            }
+            _ => None,
+        })
+        .await;
+    expect_timeline(&anemo, "one file left", id, |messages| {
+        let files = messages.iter().filter(|m| m.attachment.is_some()).count();
+        (files == 1).then_some(())
     })
     .await;
     anemo.stop().await;

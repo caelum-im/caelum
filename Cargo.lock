@@ -434,6 +434,7 @@ dependencies = [
  "js-sys",
  "log",
  "matrix-sdk",
+ "matrix-sdk-base",
  "matrix-sdk-common",
  "matrix-sdk-crypto",
  "matrix-sdk-ui",

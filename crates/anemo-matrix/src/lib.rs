@@ -37,6 +37,7 @@ mod search;
 mod space_order;
 mod spaces;
 mod threads;
+mod uploads;
 #[cfg(target_family = "wasm")]
 mod web;
 
@@ -637,6 +638,8 @@ struct Session {
     tags_handler: EventHandlerHandle,
     /// How long rooms keep messages, and which have expired.
     retention: tokio::sync::watch::Receiver<retention::Retention>,
+    /// Files whose messages went out before them.
+    uploads: uploads::Uploads,
     /// Looks for expired messages again.
     retention_check: Arc<tokio::sync::Notify>,
     /// How far back a search goes, and what extends that.
@@ -799,6 +802,7 @@ impl Session {
         // without being asked; the user's own groups are read when the tags
         // change.
         let (tags_tx, tags_changed) = mpsc::unbounded_channel();
+        let uploads = uploads::Uploads::resume(client.clone(), ctx.events.clone()).await;
         let client_for_retention = client.clone();
         let retention_check = Arc::new(tokio::sync::Notify::new());
         let tags_handler = client.add_event_handler(
@@ -838,6 +842,7 @@ impl Session {
             presence_found: mpsc::unbounded_channel(),
             tags_changed,
             tags_handler,
+            uploads,
             retention: retention::follow(client_for_retention, retention_check.clone()),
             retention_check,
             index_reach: tokio::sync::watch::channel(search::Reach::default()).1,
@@ -1477,6 +1482,7 @@ impl Session {
         let conversation = id.clone();
         let fetcher = timeline.clone();
         let mut retention = self.retention.clone();
+        let mut waiting = self.uploads.waiting();
         let task = anemo_core::rt::spawn(async move {
             // Dropping the guard (when the task ends) stops typing updates.
             let _typing_guard = _typing_guard;
@@ -1491,15 +1497,15 @@ impl Session {
             let mut readers = HashMap::new();
             let mut converted = convert::Converted::default();
             name_readers(&room, &items, &own, &mut readers).await;
-            send_timeline(
-                &events,
+            events.send(timeline_reset(
                 &conversation,
                 &items,
                 &own,
                 &readers,
                 &mut converted,
                 &retention.borrow(),
-            );
+                &waiting.borrow(),
+            ));
             fetch_replies(&fetcher, &items, &mut fetched);
             loop {
                 tokio::select! {
@@ -1509,7 +1515,7 @@ impl Session {
                             diff.apply(&mut items);
                         }
                         name_readers(&room, &items, &own, &mut readers).await;
-                        if !send_timeline(&events, &conversation, &items, &own, &readers, &mut converted, &retention.borrow()) {
+                        if !events.send(timeline_reset(&conversation, &items, &own, &readers, &mut converted, &retention.borrow(), &waiting.borrow())) {
                             break;
                         }
                         fetch_replies(&fetcher, &items, &mut fetched);
@@ -1517,7 +1523,14 @@ impl Session {
                     // Messages expired.
                     Ok(()) = retention.changed() => {
                         let current = retention.borrow_and_update().clone();
-                        if !send_timeline(&events, &conversation, &items, &own, &readers, &mut converted, &current) {
+                        if !events.send(timeline_reset(&conversation, &items, &own, &readers, &mut converted, &current, &waiting.borrow())) {
+                            break;
+                        }
+                    }
+                    // A file is uploaded, or about to be.
+                    Ok(()) = waiting.changed() => {
+                        let current = waiting.borrow_and_update().clone();
+                        if !events.send(timeline_reset(&conversation, &items, &own, &readers, &mut converted, &retention.borrow(), &current)) {
                             break;
                         }
                     }
@@ -1635,6 +1648,7 @@ impl Session {
     }
 
     async fn logout(mut self) {
+        self.uploads.stop();
         self.grant = None;
         self.cancel_verification("Verification cancelled.").await;
         for handler in &self.incoming_handlers {
@@ -1664,6 +1678,7 @@ impl Session {
 
     async fn shutdown(mut self) {
         self.missed.save(true);
+        self.uploads.stop();
         self.grant = None;
         self.stop_searching();
         if let Some(filling) = self.index_filling.take() {
@@ -1846,13 +1861,17 @@ impl Session {
         let fetcher = timeline.clone();
         let (id, first) = (conversation.clone(), root.clone());
         let mut retention = self.retention.clone();
+        let mut waiting = self.uploads.waiting();
         let task = anemo_core::rt::spawn(async move {
             let mut items: Vector<Arc<TimelineItem>> = items;
             let mut fetched = HashSet::new();
             let mut converted = convert::Converted::default();
-            let mut send = |items: &Vector<Arc<TimelineItem>>, retention: &retention::Retention| {
+            let mut send = |items: &Vector<Arc<TimelineItem>>,
+                            retention: &retention::Retention,
+                            waiting: &uploads::Waiting| {
                 let items: Vec<Arc<TimelineItem>> = items.iter().cloned().collect();
                 let mut messages = convert::messages(&items, &own, &HashMap::new(), &mut converted);
+                waiting.mark(&items, &mut messages);
                 retention.keep_current(&mut messages);
                 events.send(TimelineEvent::ThreadReset {
                     conversation: id.clone(),
@@ -1860,7 +1879,7 @@ impl Session {
                     messages,
                 })
             };
-            send(&items, &retention.borrow());
+            send(&items, &retention.borrow(), &waiting.borrow());
             fetch_replies(&fetcher, &items, &mut fetched);
             loop {
                 tokio::select! {
@@ -1869,7 +1888,7 @@ impl Session {
                         for diff in diffs {
                             diff.apply(&mut items);
                         }
-                        if !send(&items, &retention.borrow()) {
+                        if !send(&items, &retention.borrow(), &waiting.borrow()) {
                             break;
                         }
                         fetch_replies(&fetcher, &items, &mut fetched);
@@ -1877,7 +1896,14 @@ impl Session {
                     // Messages expired.
                     Ok(()) = retention.changed() => {
                         let current = retention.borrow_and_update().clone();
-                        if !send(&items, &current) {
+                        if !send(&items, &current, &waiting.borrow()) {
+                            break;
+                        }
+                    }
+                    // A file is uploaded, or about to be.
+                    Ok(()) = waiting.changed() => {
+                        let current = waiting.borrow_and_update().clone();
+                        if !send(&items, &retention.borrow(), &current) {
                             break;
                         }
                     }
@@ -2133,14 +2159,15 @@ impl Session {
 const THUMBNAIL_SIZE: u32 = 800;
 
 /// Uploads the file at `path` and sends it through the send queue, whose
-/// local echo shows meanwhile. A large `image` goes with a thumbnail, which
+/// local echo shows meanwhile. A large one follows its message where the
+/// server allows that (see [`uploads`]). A large picture goes with a thumbnail, which
 /// clients show in the timeline instead of downloading the whole.
 fn send_attachment(
     timeline: Arc<Timeline>,
+    uploads: uploads::Uploads,
     path: PathBuf,
     mime: mime::Mime,
     mut config: AttachmentConfig,
-    image: bool,
     name: String,
     events: &EventSink,
 ) {
@@ -2157,13 +2184,26 @@ fn send_attachment(
                 return;
             }
         };
-        if image {
+        if matches!(
+            config.info,
+            Some(matrix_sdk::attachment::AttachmentInfo::Image(_))
+        ) {
             config.thumbnail = thumbnail(&bytes).await;
         }
         let filename = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| name.clone());
+        let place = uploads
+            .place(timeline.room(), bytes.len(), &mime, &config)
+            .await;
+        if let Some(place) = place {
+            let send = uploads.send(&timeline, place, bytes, filename, &mime, config);
+            if let Err(e) = send.await {
+                events.error(format!("Could not send {name}: {e:#}"));
+            }
+            return;
+        }
         let send = timeline
             .send_attachment(AttachmentSource::Data { bytes, filename }, mime, config)
             .use_send_queue();
@@ -2285,22 +2325,23 @@ async fn name_readers(
     }
 }
 
-fn send_timeline(
-    events: &EventSink,
+fn timeline_reset(
     conversation: &ConversationId,
     items: &Vector<Arc<TimelineItem>>,
     own: &UserId,
     readers: &HashMap<OwnedUserId, Reader>,
     converted: &mut convert::Converted,
     retention: &retention::Retention,
-) -> bool {
+    waiting: &uploads::Waiting,
+) -> TimelineEvent {
     let items: Vec<Arc<TimelineItem>> = items.iter().cloned().collect();
     let mut messages = convert::messages(&items, own, readers, converted);
+    waiting.mark(&items, &mut messages);
     retention.keep_current(&mut messages);
-    events.send(TimelineEvent::TimelineReset {
+    TimelineEvent::TimelineReset {
         conversation: conversation.clone(),
         messages,
-    })
+    }
 }
 
 #[cfg(test)]

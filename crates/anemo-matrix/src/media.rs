@@ -4,19 +4,48 @@
 
 use std::future::IntoFuture as _;
 use std::pin::pin;
+use std::time::Duration;
 
 use anemo_core::Download;
 use matrix_sdk::Client;
 use matrix_sdk::media::{MediaFormat, MediaRequestParameters};
+use matrix_sdk::ruma::api::error::ErrorKind;
+
+/// How long to wait for a file that is not uploaded yet.
+const STILL_UPLOADING: Duration = Duration::from_secs(15 * 60);
+/// How long until the server is asked for it again, which itself waits.
+const ASK_AGAIN: Duration = Duration::from_secs(2);
 
 /// The content `request` asks for. A thumbnail is the whole file where
 /// that is already on this device, as it is once opened or saved, rather
 /// than another request to the server. A `download` reports its progress
 /// while it comes from the server.
+///
+/// A file may still be on its way to the server, whose message went first
+/// (MSC2246): the SDK asks again for a quarter of an hour, but not in the
+/// browser, so that happens here.
 pub(crate) async fn content(
     client: &Client,
     request: &MediaRequestParameters,
-    download: Option<Download>,
+    mut download: Option<Download>,
+) -> matrix_sdk::Result<Vec<u8>> {
+    let started = web_time::Instant::now();
+    loop {
+        match fetch(client, request, download.as_mut()).await {
+            Err(e)
+                if cfg!(target_family = "wasm")
+                    && started.elapsed() < STILL_UPLOADING
+                    && e.client_api_error_kind() == Some(&ErrorKind::NotYetUploaded) => {}
+            result => return result,
+        }
+        anemo_core::rt::time::sleep(ASK_AGAIN).await;
+    }
+}
+
+async fn fetch(
+    client: &Client,
+    request: &MediaRequestParameters,
+    download: Option<&mut Download>,
 ) -> matrix_sdk::Result<Vec<u8>> {
     let media = client.media();
     if matches!(request.format, MediaFormat::Thumbnail(_)) {
@@ -31,7 +60,7 @@ pub(crate) async fn content(
         }
     }
     let mut fetch = media.get_media_content(request, true);
-    let Some(mut download) = download else {
+    let Some(download) = download else {
         return fetch.await;
     };
     let mut progress = fetch.subscribe_to_recv_progress();
