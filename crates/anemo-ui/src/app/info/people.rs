@@ -1,6 +1,8 @@
 //! The people in a group chat, in its details: who they are, what may be
 //! done to them, and inviting more.
 
+use std::ops::Range;
+
 use anemo_core::{Member, Membership, Protocol};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -10,12 +12,15 @@ use gpui::{
 
 use super::{AnemoApp, Detail, Info, action_chip};
 use crate::icons::{Icon, icon};
-use crate::theme::Type as _;
-use crate::widgets::{avatar_or_image, tag};
+use crate::theme::{Palette, Type as _};
+use crate::widgets::{RowsInSight, avatar_or_image, rows_in_sight, tag};
 use crate::zoom::px;
 
 /// Members listed before "Show all".
 const MEMBERS_SHOWN: usize = 30;
+/// The height of a member's row: their picture, or their name and the line
+/// under it, with room around.
+const MEMBER_ROW: f32 = 40.;
 
 impl AnemoApp {
     /// Who is in it.
@@ -45,29 +50,23 @@ impl AnemoApp {
                 } else {
                     MEMBERS_SHOWN
                 };
-                // Requests to join or write come first, then the members, then
-                // those banned, each under its own heading but the
-                // members when nothing comes before them.
-                let mut heading = None;
-                for (ix, member) in all.iter().take(shown).enumerate() {
-                    let group = heading_of(member.membership);
-                    if heading != Some(group) {
-                        if heading.is_some() || group != "Members" {
-                            list = list.child(
-                                div()
-                                    .when(heading.is_some(), |d| d.pt_2())
-                                    .t_meta()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(muted)
-                                    .child(group),
-                            );
-                        }
-                        heading = Some(group);
-                    }
-                    list = list.child(self.render_info_member(info, ix, member, cx));
-                    if self.open.member.as_ref() == Some(&member.id) {
-                        list =
-                            list.child(div().pl(px(40.)).pb_2().child(self.render_member_actions(
+                let actions = info.protocol.capabilities().members_before_joining
+                    // XMPP rooms have actions once joined.
+                    || info.room().is_some();
+                let chosen = self.open.member.as_ref();
+                for run in runs(all, shown, chosen) {
+                    list = list
+                        .children(run.heading.map(|(heading, first)| {
+                            div()
+                                .when(!first, |d| d.pt_2())
+                                .t_meta()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(muted)
+                                .child(heading)
+                        }))
+                        .child(self.render_info_members(run.members, actions, cx))
+                        .children(run.chosen.map(|member| {
+                            div().pl(px(40.)).pb_2().child(self.render_member_actions(
                                 member,
                                 &self.own_id(cx),
                                 info.room(),
@@ -75,8 +74,8 @@ impl AnemoApp {
                                 palette,
                                 window,
                                 cx,
-                            )));
-                    }
+                            ))
+                        }));
                 }
                 if all.len() > MEMBERS_SHOWN && !self.open.all_members {
                     list = list.child(
@@ -103,74 +102,96 @@ impl AnemoApp {
             })
     }
 
+    /// Members one under the other, by their places among all.
+    fn render_info_members(
+        &self,
+        members: Vec<usize>,
+        actions: bool,
+        cx: &Context<Self>,
+    ) -> RowsInSight {
+        let count = members.len();
+        rows_in_sight(
+            count,
+            px(MEMBER_ROW),
+            px(4.),
+            cx.processor(move |this, range: Range<usize>, _, cx| {
+                let palette = Palette::get(cx);
+                members[range]
+                    .iter()
+                    .map(|&ix| {
+                        this.render_info_member(ix, actions, &palette, cx)
+                            .unwrap_or_else(|| div().into_any_element())
+                    })
+                    .collect()
+            }),
+        )
+    }
+
     fn render_info_member(
         &self,
-        info: &Info,
         ix: usize,
-        member: &Member,
+        actions: bool,
+        palette: &Palette,
         cx: &Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
-        let palette = info.palette;
+    ) -> Option<AnyElement> {
         let muted = palette.muted_foreground;
-        let can = info.protocol.capabilities();
-        let room = info.room();
         let chat = self.chat.read(cx);
         let account = chat.active();
+        let member = chat.open_members()?.get(ix)?;
         let detail = member_detail(member);
         let role = member.role();
         let id = member.id.clone();
-        div()
-            .id(("info-member", ix))
-            .flex()
-            .items_center()
-            .gap_2()
-            .py_1()
-            // The pictures on the section's edge, and
-            // the hover fill past it.
-            .mx(px(-8.))
-            .px_2()
-            .rounded(px(8.))
-            // XMPP rooms have actions once joined.
-            .when(can.members_before_joining || room.is_some(), |d| {
-                d.cursor_pointer()
-                    .hover(|s| s.bg(palette.accent))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open.member = if this.open.member.as_ref() == Some(&id) {
-                            None
-                        } else {
-                            Some(id.clone())
-                        };
-                        this.open.confirm = None;
-                        cx.notify();
-                    }))
-            })
-            .child(avatar_or_image(
-                account.and_then(|a| a.avatar_image(member.avatar.as_deref())),
-                &member.id,
-                &member.name,
-                32.,
-                palette,
-            ))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .truncate()
-                            .t_name()
-                            .text_color(palette.foreground)
-                            .child(member.name.clone()),
-                    )
-                    .children(
-                        detail.map(|detail| {
+        let row =
+            div()
+                .id(("info-member", ix))
+                .flex()
+                .items_center()
+                .gap_2()
+                .h(px(MEMBER_ROW))
+                // The pictures on the section's edge, and
+                // the hover fill past it.
+                .mx(px(-8.))
+                .px_2()
+                .rounded(px(8.))
+                .when(actions, |d| {
+                    d.cursor_pointer()
+                        .hover(|s| s.bg(palette.accent))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open.member = if this.open.member.as_ref() == Some(&id) {
+                                None
+                            } else {
+                                Some(id.clone())
+                            };
+                            this.open.confirm = None;
+                            cx.notify();
+                        }))
+                })
+                .child(avatar_or_image(
+                    account.and_then(|a| a.shown_avatar(member.avatar.as_deref())),
+                    &member.id,
+                    &member.name,
+                    32.,
+                    palette,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .truncate()
+                                .t_name()
+                                .text_color(palette.foreground)
+                                .child(member.name.clone()),
+                        )
+                        .children(detail.map(|detail| {
                             div().truncate().t_meta().text_color(muted).child(detail)
-                        }),
-                    ),
-            )
-            .children(role.map(|role| tag(role, palette.muted, palette.muted_foreground)))
+                        })),
+                )
+                .children(role.map(|role| tag(role, palette.muted, palette.muted_foreground)));
+        Some(row.into_any_element())
     }
 
     fn render_invite(&self, info: &Info, window: &Window, cx: &Context<Self>) -> Vec<AnyElement> {
@@ -207,6 +228,48 @@ impl AnemoApp {
             .chain(matches.into_iter().flatten().map(|m| m.into_any_element()))
             .collect()
     }
+}
+
+/// Members listed one right under the other.
+#[derive(Debug, Default, PartialEq)]
+struct Run<'a> {
+    /// The heading over them, and whether it is the list's first.
+    heading: Option<(&'static str, bool)>,
+    /// Their places among all.
+    members: Vec<usize>,
+    /// The last of them, where what may be done to them shows below.
+    chosen: Option<&'a Member>,
+}
+
+/// The first `shown` of `all`, and the `chosen` one wherever they are.
+/// Requests to join or write come first, then the members, then those
+/// banned, each under its own heading but the members when nothing comes
+/// before them.
+fn runs<'a>(all: &'a [Member], shown: usize, chosen: Option<&String>) -> Vec<Run<'a>> {
+    let mut runs: Vec<Run> = Vec::new();
+    let mut group = None;
+    for (ix, member) in all.iter().enumerate() {
+        let is_chosen = chosen == Some(&member.id);
+        if ix >= shown && !is_chosen {
+            continue;
+        }
+        let heading = heading_of(member.membership);
+        if group != Some(heading) {
+            let first = group.is_none();
+            runs.push(Run {
+                heading: (!first || heading != "Members").then_some((heading, first)),
+                ..Run::default()
+            });
+            group = Some(heading);
+        } else if runs.last().is_some_and(|run| run.chosen.is_some()) {
+            runs.push(Run::default());
+        }
+        if let Some(run) = runs.last_mut() {
+            run.members.push(ix);
+            run.chosen = is_chosen.then_some(member);
+        }
+    }
+    runs
 }
 
 /// How many are in it. Those asking to join are not members yet.
@@ -266,6 +329,38 @@ mod tests {
         assert_eq!(people_title(None), "Members");
         assert_eq!(people_title(Some(&[ana.clone(), bo])), "1 member");
         assert_eq!(people_title(Some(&[ana.clone(), ana])), "2 members");
+    }
+
+    #[test]
+    fn members_are_split_by_headings_and_the_chosen_one() {
+        let all: Vec<Member> = [
+            ("k", Membership::Knocking),
+            ("a", Membership::Joined),
+            ("b", Membership::Joined),
+            ("c", Membership::Joined),
+            ("x", Membership::Banned),
+        ]
+        .map(|(id, membership)| member(id, id, membership))
+        .to_vec();
+        let run = |heading, members: &[usize], chosen| Run {
+            heading,
+            members: members.to_vec(),
+            chosen,
+        };
+        assert_eq!(
+            runs(&all, 5, Some(&"b".to_owned())),
+            [
+                run(Some(("Requests to join", true)), &[0], None),
+                run(Some(("Members", false)), &[1, 2], Some(&all[2])),
+                run(None, &[3], None),
+                run(Some(("Banned", false)), &[4], None),
+            ]
+        );
+        // Members alone need no heading; one further down is added.
+        assert_eq!(
+            runs(&all[1..], 1, Some(&"c".to_owned())),
+            [run(None, &[0, 2], Some(&all[3]))]
+        );
     }
 
     #[test]

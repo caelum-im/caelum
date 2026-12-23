@@ -1,6 +1,7 @@
 //! Application state: accounts, their conversations and timelines, fed by
 //! backend events.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -156,6 +157,8 @@ pub struct Account {
     pub display_name: Option<String>,
     /// Pictures of conversations and people, by key.
     pub avatars: HashMap<String, Avatar>,
+    /// Pictures asked for by [`Self::shown_avatar`], still on their way.
+    asked_avatars: RefCell<HashSet<String>>,
     /// The spaces the user joined (Matrix).
     pub spaces: Vec<Space>,
     /// The account's sessions, once listed, or why they could not be.
@@ -229,10 +232,22 @@ impl Account {
         }
     }
 
+    /// The picture known by `key`, as [`Self::avatar_image`], asked for the
+    /// first time it is to show: for long lists of people, of whom few are
+    /// ever in sight.
+    pub fn shown_avatar(&self, key: Option<&str>) -> Option<Picture> {
+        let key = key?;
+        if !self.avatars.contains_key(key) && !self.asked_avatars.borrow().contains(key) {
+            self.asked_avatars.borrow_mut().insert(key.to_owned());
+            self.handle.send(MediaCommand::FetchAvatar(key.to_owned()));
+        }
+        self.avatar_image(Some(key))
+    }
+
     /// Asks for the pictures not asked for yet.
     fn request_avatars<'a>(&mut self, keys: impl IntoIterator<Item = &'a String>) {
         for key in keys {
-            if !self.avatars.contains_key(key) {
+            if !self.avatars.contains_key(key) && !self.asked_avatars.borrow().contains(key) {
                 self.avatars.insert(key.clone(), Avatar::Loading);
                 self.handle.send(MediaCommand::FetchAvatar(key.clone()));
             }
@@ -799,6 +814,7 @@ impl ChatState {
             avatar: None,
             display_name: None,
             avatars: HashMap::new(),
+            asked_avatars: Default::default(),
             spaces: Vec::new(),
             devices: None,
             sign_out_needs: None,
@@ -2772,6 +2788,7 @@ impl ChatState {
             avatar: None,
             display_name: None,
             avatars: HashMap::new(),
+            asked_avatars: Default::default(),
             spaces: Vec::new(),
             devices: None,
             sign_out_needs: None,

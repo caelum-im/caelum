@@ -208,6 +208,7 @@ impl AnemoApp {
         let messages = MessageList::new(Self::new_message_list(&chat, cx));
         Self {
             chat,
+            panes: super::panes::Panes::new(cx),
             hooks,
             back_enabled: false,
             login,

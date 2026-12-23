@@ -207,16 +207,19 @@ impl<E: InteractiveElement + Styled + IntoElement + 'static> Element for HoverFa
         let policy = Transition::new(duration).reduced_motion(ReducedMotion::Continue);
         let bg = color.sample(target, policy, window, cx).value;
 
+        // A hover only shows here, so only the view this is in draws again. A
+        // press is likely to change more than that, and draws the window.
+        let view = window.current_view();
         let mut element = self.element.take().expect("laid out once");
         let interactivity: &mut Interactivity = element.interactivity();
         {
             let (hovered, pressed) = (hovered.clone(), pressed.clone());
-            interactivity.on_hover(move |&over, window, _| {
+            interactivity.on_hover(move |&over, _, cx| {
                 hovered.set(over);
                 if !over {
                     pressed.set(false);
                 }
-                window.refresh();
+                cx.notify(view);
             });
         }
         {

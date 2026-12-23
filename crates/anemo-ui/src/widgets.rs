@@ -1,12 +1,13 @@
 //! Styled wrappers around gpui-base's unstyled controls.
 
+use std::ops::Range;
 use std::rc::Rc;
 
 use crate::zoom::px;
 use gpui::{
     AnyElement, App, ClickEvent, ElementId, Entity, Focusable as _, FontWeight, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement as _, SharedString, Styled as _, Window,
-    div, prelude::FluentBuilder as _,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, SharedString, Styled as _,
+    Window, div, prelude::FluentBuilder as _,
 };
 use gpui_base::InputBase;
 use gpui_base::input::{Input, InputState, Textarea, TextareaState};
@@ -609,6 +610,121 @@ impl KeepInView {
         )
         .w_full()
         .h(gpui::px(0.))
+    }
+}
+
+type BuildRows = Box<dyn Fn(Range<usize>, &mut Window, &mut App) -> Vec<AnyElement>>;
+
+/// Rows of one height that are part of something longer that scrolls: they
+/// take the room of all `count`, but only those in sight are built, with
+/// `build`. A list that scrolls by itself is a `v_virtual_list`.
+pub fn rows_in_sight(
+    count: usize,
+    height: Pixels,
+    gap: Pixels,
+    build: impl Fn(Range<usize>, &mut Window, &mut App) -> Vec<AnyElement> + 'static,
+) -> RowsInSight {
+    RowsInSight {
+        count,
+        height,
+        gap,
+        build: Box::new(build),
+    }
+}
+
+/// See [`rows_in_sight`].
+pub struct RowsInSight {
+    count: usize,
+    height: Pixels,
+    gap: Pixels,
+    build: BuildRows,
+}
+
+impl RowsInSight {
+    /// The rows between `top` and `bottom`, measured from the first one's top.
+    fn between(&self, top: Pixels, bottom: Pixels) -> Range<usize> {
+        let step = self.height + self.gap;
+        if bottom <= top || step <= gpui::px(0.) {
+            return 0..0;
+        }
+        let first = ((top / step).floor().max(0.) as usize).min(self.count);
+        let end = ((bottom / step).ceil().max(0.) as usize).min(self.count);
+        first..end.max(first)
+    }
+}
+
+impl gpui::Element for RowsInSight {
+    type RequestLayoutState = ();
+    type PrepaintState = Vec<AnyElement>;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, ()) {
+        let gaps = self.count.saturating_sub(1) as f32;
+        let mut style = gpui::Style::default();
+        style.size.width = gpui::relative(1.).into();
+        style.size.height = (self.height * self.count as f32 + self.gap * gaps).into();
+        style.flex_shrink = 0.;
+        (window.request_layout(style, None, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        bounds: gpui::Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let sight = window.content_mask().bounds;
+        let range = self.between(sight.top() - bounds.top(), sight.bottom() - bounds.top());
+        let first = range.start;
+        let room = gpui::size(bounds.size.width, self.height).map(gpui::AvailableSpace::Definite);
+        (self.build)(range, window, cx)
+            .into_iter()
+            .enumerate()
+            .map(|(n, row)| {
+                // The row keeps its margins inside something its width.
+                let mut row = div()
+                    .flex()
+                    .flex_col()
+                    .w(bounds.size.width)
+                    .child(row)
+                    .into_any_element();
+                let y = (self.height + self.gap) * (first + n) as f32;
+                row.layout_as_root(room, window, cx);
+                row.prepaint_at(bounds.origin + gpui::point(gpui::px(0.), y), window, cx);
+                row
+            })
+            .collect()
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        _: gpui::Bounds<Pixels>,
+        _: &mut (),
+        rows: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        for row in rows {
+            row.paint(window, cx);
+        }
     }
 }
 

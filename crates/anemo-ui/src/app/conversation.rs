@@ -366,7 +366,7 @@ impl AnemoApp {
         }
         let members = self
             .members_shown(zoom::viewport_width(window), cx)
-            .then(|| self.render_members(palette, window, cx));
+            .then(|| self.panes.members());
         switch_fade(
             &conversation.id,
             div()
@@ -447,7 +447,7 @@ impl AnemoApp {
             .children(self.render_identity_changes(conversation, own_verified, palette, cx))
             .children(self.render_room_banners(room, palette, cx))
             .children(self.render_panels(conversation, own_verified, palette, cx))
-            .child(self.render_timeline(conversation, palette, window, cx))
+            .child(self.panes.timeline())
             .children(typing.map(|typing| self.render_typing(typing, palette, cx)))
             .when(!pending, |d| match voice {
                 Voice::Granted => d.child(self.render_composer(palette, window, cx)),
@@ -535,6 +535,22 @@ impl AnemoApp {
                 security.into_iter().chain(identity).collect()
             }
         }
+    }
+
+    /// The open conversation's messages, for their pane.
+    pub(super) fn render_open_timeline(
+        &self,
+        palette: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let chat = self.chat.read(cx);
+        let open = chat.active_conversation.as_ref()?;
+        let conversation = chat.active()?.conversations.get(open)?.clone();
+        Some(
+            self.render_timeline(&conversation, palette, window, cx)
+                .into_any_element(),
+        )
     }
 
     /// The messages, and what floats over them.

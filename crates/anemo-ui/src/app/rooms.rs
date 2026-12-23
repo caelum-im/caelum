@@ -246,7 +246,7 @@ impl AnemoApp {
                 .cursor_pointer()
                 .hover_fade(gpui::transparent_black(), palette.accent)
                 .child(crate::widgets::avatar_or_image(
-                    account.avatar_image(member.avatar.as_deref()),
+                    account.shown_avatar(member.avatar.as_deref()),
                     &member.id,
                     &member.name,
                     28.,

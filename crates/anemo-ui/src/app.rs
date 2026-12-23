@@ -157,6 +157,7 @@ mod messages;
 mod navigation;
 mod open;
 mod overlays;
+mod panes;
 mod poll;
 mod preview;
 mod room_form;
@@ -176,6 +177,7 @@ use open::{OpenConversation, Panel};
 /// The main window.
 pub struct AnemoApp {
     chat: Entity<ChatState>,
+    panes: panes::Panes,
     hooks: PlatformHooks,
     back_enabled: bool,
     login: Entity<LoginView>,
@@ -463,7 +465,14 @@ impl AnemoApp {
 }
 
 impl Render for AnemoApp {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().child(self.panes.window.clone())
+    }
+}
+
+impl AnemoApp {
+    /// Everything in the window, in the pane that holds the others.
+    fn render_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         zoom::apply_rem(window);
         if let Some(back) = &self.hooks.back {
             let enabled = self.back_target(cx).is_some();
@@ -537,10 +546,7 @@ impl Render for AnemoApp {
                     cx.background_executor().now().saturating_duration_since(at)
                         < Duration::from_millis(220)
                 });
-                let list = div()
-                    .flex()
-                    .size_full()
-                    .child(self.render_side(&palette, true, window, cx));
+                let list = div().flex().size_full().child(self.panes.side(true));
                 use gpui::AnimationExt as _;
                 div()
                     .relative()
@@ -561,7 +567,7 @@ impl Render for AnemoApp {
             div()
                 .flex()
                 .size_full()
-                .child(self.render_side(&palette, false, window, cx))
+                .child(self.panes.side(false))
                 .child(self.render_chat(&palette, false, window, cx))
                 .into_any_element()
         };
@@ -650,6 +656,7 @@ impl Render for AnemoApp {
             .children(menu)
             .children(switcher)
             .children(self.render_error(&palette, insets, cx))
+            .into_any_element()
     }
 }
 

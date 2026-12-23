@@ -2226,3 +2226,167 @@ fn message_keys_are_saved_under_a_passphrase_typed_twice(cx: &mut TestAppContext
         [(path.clone(), "anemo-keys.txt".to_owned())]
     );
 }
+
+/// How often each pane was drawn: the window, the list beside it, the
+/// messages and the members.
+fn drawn(app: &Entity<AnemoApp>, cx: &mut VisualTestContext) -> [usize; 4] {
+    app.read_with(cx, |app, cx| {
+        let panes = &app.panes;
+        [
+            &panes.window,
+            &panes.wide_side,
+            &panes.timeline,
+            &panes.members,
+        ]
+        .map(|pane| pane.read(cx).drawn)
+    })
+}
+
+/// A wide window on a room of `count` members, with one's picture each.
+fn crowded_room(
+    count: usize,
+    chat: &Entity<ChatState>,
+    id: &AccountId,
+    cx: &mut VisualTestContext,
+) {
+    cx.simulate_resize(gpui::size(gpui::px(1400.), gpui::px(800.)));
+    chat.update(cx, |chat, cx| {
+        let members = (0..count)
+            .map(|n| anemo_core::Member {
+                avatar: Some(format!("mxc://example.org/{n}")),
+                ..anemo_core::Member::new(format!("@m{n}:example.org"), format!("Member {n}"))
+            })
+            .collect();
+        let event = BackendEvent::Room(RoomEvent::Members {
+            conversation: ConversationId("!a:example.org".into()),
+            members,
+        });
+        chat.apply_test_event(id.clone(), event, cx);
+    });
+    draw(cx);
+}
+
+/// Lets the fades and slides that opening the room began come to rest, by
+/// the test's clock and the system's.
+fn settle(cx: &mut VisualTestContext) {
+    std::thread::sleep(Duration::from_millis(400));
+    cx.executor().advance_clock(Duration::from_millis(400));
+    cx.update(|window, cx| window.simulate_next_frame(cx));
+    draw(cx);
+    draw(cx);
+}
+
+/// Draws the next frame of what is animating.
+fn frame(cx: &mut VisualTestContext) {
+    std::thread::sleep(Duration::from_millis(5));
+    cx.update(|window, cx| assert!(window.simulate_next_frame(cx) > 0));
+    draw(cx);
+}
+
+#[gpui::test]
+fn what_moves_by_itself_leaves_the_other_panes_alone(cx: &mut TestAppContext) {
+    let (mut cx, app, chat, _rx, _dir, id) = chat_fixture(cx);
+    crowded_room(20, &chat, &id, &mut cx);
+    settle(&mut cx);
+
+    let before = drawn(&app, &mut cx);
+    chat.update(&mut cx, |chat, cx| {
+        let event = BackendEvent::Timeline(TimelineEvent::Typing {
+            conversation: ConversationId("!a:example.org".into()),
+            users: vec!["Ana".into()],
+        });
+        chat.apply_test_event(id.clone(), event, cx);
+    });
+    draw(&mut cx);
+    let changed = drawn(&app, &mut cx);
+    for (before, now) in before.iter().zip(changed) {
+        assert!(now > *before, "a change draws every pane");
+    }
+    for _ in 0..3 {
+        frame(&mut cx);
+    }
+    let after = drawn(&app, &mut cx);
+    assert!(after[0] >= changed[0] + 3, "the dots move");
+    assert_eq!(after[1..], changed[1..]);
+}
+
+#[gpui::test]
+fn a_hovered_row_draws_only_its_pane(cx: &mut TestAppContext) {
+    let (mut cx, app, chat, _rx, _dir, id) = chat_fixture(cx);
+    crowded_room(20, &chat, &id, &mut cx);
+    settle(&mut cx);
+    let before = drawn(&app, &mut cx);
+    // Down the conversation list.
+    for y in (100..260).step_by(10) {
+        cx.simulate_mouse_move(
+            gpui::point(gpui::px(200.), gpui::px(y as f32)),
+            None,
+            gpui::Modifiers::default(),
+        );
+        draw(&mut cx);
+    }
+    let after = drawn(&app, &mut cx);
+    assert!(after[1] > before[1], "the row lights up");
+    assert_eq!(after[2..], before[2..]);
+}
+
+#[gpui::test]
+fn only_members_in_sight_are_built_and_pictured(cx: &mut TestAppContext) {
+    let (mut cx, app, chat, rx, _dir, id) = chat_fixture(cx);
+    crowded_room(5000, &chat, &id, &mut cx);
+    draw(&mut cx);
+    let asked = |rx: &async_channel::Receiver<BackendCommand>| {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|cmd| match cmd {
+                BackendCommand::Media(MediaCommand::FetchAvatar(key)) => Some(key),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let first = asked(&rx);
+    assert!((10..60).contains(&first.len()), "{}", first.len());
+    assert!(first.contains(&"mxc://example.org/0".to_owned()));
+    // Each once.
+    app.update(&mut cx, |_, cx| cx.notify());
+    draw(&mut cx);
+    assert_eq!(asked(&rx), Vec::<String>::new());
+
+    // Someone past the first few shows in the details when chosen, without
+    // the thousands in between.
+    app.update_in(&mut cx, |app, window, cx| {
+        app.show_member("@m4000:example.org".into(), window, cx)
+    });
+    draw(&mut cx);
+    let handle = app.read_with(&cx, |app, _| app.info_keep.handle.clone());
+    let scroll_to = |row: f32, cx: &mut VisualTestContext| {
+        handle.set_offset(gpui::point(gpui::px(0.), gpui::px(-row * 44.)));
+        app.update(cx, |_, cx| cx.notify());
+        draw(cx);
+    };
+    scroll_to(30., &mut cx);
+    let more = asked(&rx);
+    assert!(more.contains(&"mxc://example.org/4000".to_owned()));
+    assert!(more.len() < 60, "{}", more.len());
+
+    // Nor does showing everyone there build them all.
+    app.update_in(&mut cx, |app, _, cx| {
+        app.open.member = None;
+        app.open.all_members = true;
+        cx.notify();
+    });
+    draw(&mut cx);
+    assert!(asked(&rx).len() < 60);
+    let handle = app.read_with(&cx, |app, _| app.info_keep.handle.clone());
+    assert!(
+        handle.max_offset().y > gpui::px(4900. * 44.),
+        "room for all"
+    );
+    scroll_to(3000., &mut cx);
+    let there = asked(&rx);
+    assert!((10..60).contains(&there.len()), "{}", there.len());
+    let near = |key: &String| {
+        let n: usize = key.rsplit('/').next().unwrap().parse().unwrap();
+        (2950..3050).contains(&n)
+    };
+    assert!(there.iter().all(near), "{there:?}");
+}

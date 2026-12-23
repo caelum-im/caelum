@@ -311,7 +311,7 @@ impl ChatState {
                 conversation,
                 members,
             } => {
-                account.request_avatars(members.iter().filter_map(|m| m.avatar.as_ref()));
+                // Their pictures are asked for as they show.
                 account.members.insert(conversation, members);
             }
             RoomEvent::Spaces(spaces) => {
@@ -473,6 +473,7 @@ impl ChatState {
                     Ok(Preview::Ready { image, .. }) => Avatar::Ready(image),
                     _ => Avatar::Failed,
                 };
+                account.asked_avatars.borrow_mut().remove(&key);
                 account.avatars.insert(key, avatar);
             }
             MediaEvent::LinkPreview {
