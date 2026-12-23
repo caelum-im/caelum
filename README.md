@@ -203,6 +203,8 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     show in the conversation as well, marked as in a thread, as not every
     client keeps threads apart. The threads button in the header lists
     them.
+  - Messages encrypted in a way Anemo cannot read, such as with OpenPGP,
+    say which.
   - Shared images in the timeline, and sending files through HTTP File
     Upload (XEP-0363), with their name, size and hash (XEP-0447), which
     received files are checked against. Large pictures go with a small copy

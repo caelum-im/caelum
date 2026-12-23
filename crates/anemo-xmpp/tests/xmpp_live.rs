@@ -4333,3 +4333,116 @@ async fn threads_start_at_a_message_and_stay_together() {
         .await;
     }
 }
+
+/// A client that speaks plain XML over BOSH (XEP-0206), as another client of
+/// the user would, for what Anemo itself never says or shows.
+struct Raw {
+    http: reqwest::Client,
+    url: String,
+    rid: u64,
+    sid: String,
+}
+
+impl Raw {
+    async fn sign_in(server: &Server, jid: &str) -> Self {
+        use base64::Engine as _;
+        let (user, domain) = jid.split_once('@').unwrap();
+        let mut raw = Self {
+            http: reqwest::Client::new(),
+            url: server.api.replace("/api", "/bosh"),
+            rid: 1000,
+            sid: String::new(),
+        };
+        let opened = raw
+            .post(
+                &format!(
+                    "to='{domain}' ver='1.6' wait='5' hold='1' xmpp:version='1.0' \
+                     xmlns:xmpp='urn:xmpp:xbosh'"
+                ),
+                "",
+            )
+            .await;
+        raw.sid = attribute(&opened, "sid").expect("a BOSH session");
+        let plain =
+            base64::engine::general_purpose::STANDARD.encode(format!("\0{user}\0{PASSWORD}"));
+        raw.ask(
+            &format!(
+                "<auth xmlns='urn:ietf:params:xml:ns:xmpp-sasl' mechanism='PLAIN'>{plain}</auth>"
+            ),
+            "<success",
+        )
+        .await;
+        raw.post(
+            &format!("to='{domain}' xmpp:restart='true' xmlns:xmpp='urn:xmpp:xbosh'"),
+            "",
+        )
+        .await;
+        raw.ask(
+            "<iq xmlns='jabber:client' type='set' id='bind'>\
+             <bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'/></iq>",
+            "<jid>",
+        )
+        .await;
+        raw
+    }
+
+    async fn post(&mut self, attributes: &str, content: &str) -> String {
+        self.rid += 1;
+        let sid = match self.sid.as_str() {
+            "" => String::new(),
+            sid => format!("sid='{sid}'"),
+        };
+        let body = format!(
+            "<body xmlns='http://jabber.org/protocol/httpbind' rid='{}' {sid} {attributes}>\
+             {content}</body>",
+            self.rid
+        );
+        let request = self
+            .http
+            .post(&self.url)
+            .header("content-type", "text/xml; charset=utf-8")
+            .body(body);
+        request.send().await.unwrap().text().await.unwrap()
+    }
+
+    /// Sends `stanza` and waits until what came back has `answer` in it.
+    async fn ask(&mut self, stanza: &str, answer: &str) -> String {
+        let mut came = self.post("", stanza).await;
+        for _ in 0..10 {
+            if came.contains(answer) {
+                return came;
+            }
+            assert!(!came.contains("type='terminate'"), "{came}");
+            came += &self.post("", "").await;
+        }
+        panic!("no {answer} in {came}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a test XMPP server"]
+async fn messages_encrypted_in_another_way_say_so() {
+    let server = server();
+    let alice_jid = server.register("alice").await;
+    let bob_jid = server.register("bob").await;
+    server.befriend(&alice_jid, &bob_jid).await;
+    let alice = Anemo::sign_in(&server, &alice_jid);
+    alice.online().await;
+    let mut bob = Raw::sign_in(&server, &bob_jid).await;
+    bob.post(
+        "",
+        &format!(
+            "<message xmlns='jabber:client' type='chat' id='pgp' to='{alice_jid}'>\
+             <body>I sent you an OpenPGP encrypted message.</body>\
+             <encryption xmlns='urn:xmpp:eme:0' namespace='jabber:x:encrypted'/>\
+             <x xmlns='jabber:x:encrypted'>hQEM</x></message>"
+        ),
+    )
+    .await;
+    let message = alice.message("the message", &bob_jid, |m| !m.own).await;
+    assert_eq!(message.kind, anemo_core::MessageKind::Undecryptable);
+    assert_eq!(
+        message.body,
+        "Encrypted with OpenPGP, which Anemo cannot read."
+    );
+}

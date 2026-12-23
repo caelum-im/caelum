@@ -273,6 +273,7 @@
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0380.html"/>
         <xmpp:status>partial</xmpp:status>
         <xmpp:since>0.1.0</xmpp:since>
+        <xmpp:note xml:lang="en">Marks OMEMO messages; names the encryption of messages Anemo cannot read</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>

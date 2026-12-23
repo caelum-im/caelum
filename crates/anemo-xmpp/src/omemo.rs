@@ -110,7 +110,7 @@ pub struct QueuedSend {
 /// What became of an incoming message's encryption.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Incoming {
-    /// Not an OMEMO message.
+    /// Not encrypted.
     Plain,
     /// Decrypted; the body is in the stanza.
     Decrypted,
@@ -1107,9 +1107,10 @@ impl Session {
 
     /// Decrypts an OMEMO message in place: the body (and, for OMEMO 2, the
     /// other encrypted content) becomes the plaintext, or the body becomes
-    /// a note on why it cannot be read. `sender` is the real address of who
-    /// sent it, unknown for room occupants whose address is hidden. After
-    /// messages that are `archived`, [`Self::save_omemo_history`] is due.
+    /// a note on why it cannot be read, as for one encrypted in another way.
+    /// `sender` is the real address of who sent it, unknown for room
+    /// occupants whose address is hidden. After messages that are
+    /// `archived`, [`Self::save_omemo_history`] is due.
     pub(crate) async fn decrypt_incoming(
         &mut self,
         message: &mut XmppMessage,
@@ -1124,14 +1125,18 @@ impl Session {
             .filter(|p| is_encrypted(p))
             .cloned()
             .collect();
-        if elements.is_empty() {
-            return Incoming::Plain;
-        }
-        message.payloads.retain(|p| !is_encrypted(p));
         let set_body = |message: &mut XmppMessage, body: String| {
             message.bodies.clear();
             message.bodies.insert(Lang(String::new()), body);
         };
+        if elements.is_empty() {
+            let Some(note) = crate::unknown_encryption::note(message) else {
+                return Incoming::Plain;
+            };
+            set_body(message, note);
+            return Incoming::Failed;
+        }
+        message.payloads.retain(|p| !is_encrypted(p));
         let mut parsed = Vec::new();
         let mut parse_error = None;
         for element in &elements {

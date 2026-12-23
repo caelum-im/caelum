@@ -46,6 +46,7 @@ mod spoiler;
 mod stickers;
 mod threads;
 mod timeline;
+mod unknown_encryption;
 mod voice;
 mod websocket;
 
