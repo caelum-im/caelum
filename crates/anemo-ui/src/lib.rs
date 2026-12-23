@@ -152,8 +152,8 @@ pub struct PlatformHooks {
     /// Opens a downloaded image, video or audio file in another app, where
     /// GPUI's `open_with_system` cannot (Android).
     pub open_file: Option<FileOpener>,
-    /// Scans Matrix sign-in and device verification codes with the camera, where there is one (Android and the
-    /// browser).
+    /// Scans Matrix sign-in and device verification codes with the camera,
+    /// where there is one.
     pub qr_scanner: Option<QrScanner>,
     /// Lets the user lock the accounts with a passphrase, where nothing else
     /// keeps the secrets (the browser); told when that changed.
@@ -240,6 +240,27 @@ pub struct QrScanner {
     /// What each opening read: the code's bytes, or `None` when the user
     /// closed the camera without scanning one.
     pub scanned: async_channel::Receiver<Option<Vec<u8>>>,
+    /// For the UI to show what the camera sees, where the platform does not
+    /// do that itself (the desktop).
+    pub view: Option<CameraView>,
+}
+
+/// See [`QrScanner::view`].
+#[derive(Clone)]
+pub struct CameraView {
+    pub shows: async_channel::Receiver<CameraShows>,
+    /// The user leaves. `scanned` answers that, if it did not answer yet.
+    pub close: Rc<dyn Fn()>,
+}
+
+/// What to show of the camera.
+pub enum CameraShows {
+    Starting,
+    Picture(VideoFrame),
+    /// Why there is no picture, for the user.
+    Problem(String),
+    /// Nothing more: a code was scanned, or the user left.
+    Closed,
 }
 
 /// See [`PlatformHooks::open_file`]: the file and its MIME type.

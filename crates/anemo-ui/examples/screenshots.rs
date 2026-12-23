@@ -81,6 +81,7 @@ enum Security {
     Leave,
     /// Approving the sign-in of another device.
     Grant,
+    Camera,
 }
 
 const SHOTS: &[Shot] = &[
@@ -489,6 +490,24 @@ const SHOTS: &[Shot] = &[
         open: true,
         security: Security::Grant,
     },
+    Shot {
+        name: "camera",
+        width: 900.,
+        height: 640.,
+        dark: false,
+        demo: true,
+        open: true,
+        security: Security::Camera,
+    },
+    Shot {
+        name: "phone-camera",
+        width: 390.,
+        height: 800.,
+        dark: true,
+        demo: true,
+        open: true,
+        security: Security::Camera,
+    },
 ];
 
 /// Canned events for a shot's encryption prompt.
@@ -517,7 +536,8 @@ fn security_events(security: Security) -> Vec<BackendEvent> {
         | Security::Permissions
         | Security::Threads
         | Security::Reply
-        | Security::Grant => vec![],
+        | Security::Grant
+        | Security::Camera => vec![],
         // The member list shows beside the room on wide windows.
         Security::None
         | Security::RoomInfo
@@ -770,6 +790,9 @@ fn main() -> anyhow::Result<()> {
             }
             if shot.security == Security::Permissions {
                 view.update(cx, |view, cx| view.demo_permissions(window, cx));
+            }
+            if shot.security == Security::Camera {
+                view.update(cx, |view, cx| view.demo_camera(window, cx));
             }
             if shot.security == Security::Threads {
                 chat.update(cx, |chat, cx| {

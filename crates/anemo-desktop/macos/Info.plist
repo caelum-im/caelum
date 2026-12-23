@@ -18,6 +18,8 @@
     <string>@VERSION@</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSCameraUsageDescription</key>
+    <string>Anemo uses the camera to scan QR codes.</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>Anemo uses the microphone to record voice messages.</string>
 </dict>

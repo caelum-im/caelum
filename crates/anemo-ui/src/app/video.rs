@@ -160,7 +160,7 @@ impl Film {
     }
 }
 
-fn render_image(frame: VideoFrame) -> Option<Arc<RenderImage>> {
+pub(super) fn render_image(frame: VideoFrame) -> Option<Arc<RenderImage>> {
     let buffer = image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra)?;
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
 }

@@ -27,6 +27,9 @@ async-channel.workspace = true
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 anemo-audio.workspace = true
+anemo-camera.workspace = true
+# Reads QR codes, and on Linux the pictures of notifications.
+anemo-image.workspace = true
 anemo-video.workspace = true
 gpui_platform.workspace = true
 
@@ -42,7 +45,9 @@ gpui_platform = { workspace = true, features = ["font-kit", "runtime_shaders"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 # Desktop notifications over D-Bus, with the zbus and async-io GPUI's Linux
 # platform already builds.
-anemo-image.workspace = true
 zbus = { version = "5.19", default-features = false, features = ["async-io"] }
 async-io = "2"
 futures-util.workspace = true
+
+[dev-dependencies]
+qrcode = { version = "0.15", default-features = false }

@@ -950,6 +950,10 @@ impl AnemoApp {
     /// Escape: closes what is on top, but on wide windows leaves the
     /// conversation itself open.
     pub(super) fn dismiss(&mut self, narrow: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.camera.is_some() {
+            self.close_camera();
+            return;
+        }
         if self.switcher.shown {
             self.close_switcher(window, cx);
             return;

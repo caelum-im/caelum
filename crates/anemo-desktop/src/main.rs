@@ -7,6 +7,7 @@ use anemo_core::Storage;
 use anyhow::Context as _;
 
 mod audio;
+mod camera;
 mod instance;
 #[cfg(target_os = "linux")]
 mod notifications;
@@ -91,6 +92,7 @@ fn hooks() -> anemo_ui::PlatformHooks {
     let mut hooks = anemo_ui::PlatformHooks {
         audio: Some(std::rc::Rc::new(audio::DesktopAudio(audio.clone()))),
         video: Some(std::rc::Rc::new(video::DesktopVideo(audio))),
+        qr_scanner: camera::scanner(),
         ..Default::default()
     };
     #[cfg(target_os = "linux")]

@@ -165,6 +165,7 @@ impl AnemoApp {
         let active = window.is_window_active();
         chat.update(cx, |chat, cx| chat.set_window_active(active, cx));
         Self::follow_platform(&hooks, window, cx);
+        Self::follow_camera(&hooks, window, cx);
 
         let mut subscriptions = rooms.subscriptions(
             [&fields.contact, &fields.invite, &fields.create_invite],
@@ -233,6 +234,7 @@ impl AnemoApp {
             downloads: HashMap::new(),
             media: Default::default(),
             viewer: None,
+            camera: None,
             pushing: HashSet::new(),
             show_members: true,
             kept_alive: None,

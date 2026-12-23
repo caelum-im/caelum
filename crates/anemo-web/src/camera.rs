@@ -48,6 +48,7 @@ pub async fn scanner() -> Option<QrScanner> {
             })
         }),
         scanned,
+        view: None,
     })
 }
 

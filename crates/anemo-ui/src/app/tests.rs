@@ -2719,3 +2719,62 @@ fn only_members_in_sight_are_built_and_pictured(cx: &mut TestAppContext) {
     };
     assert!(there.iter().all(near), "{there:?}");
 }
+
+/// Where the platform leaves showing the camera to the UI, a layer over
+/// everything has it, until the platform says it closed.
+#[gpui::test]
+fn the_camera_shows_over_the_window_until_it_closes(cx: &mut TestAppContext) {
+    use crate::CameraShows;
+    cx.update(gpui_base::init);
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::new(dir.path(), false).unwrap();
+    let chat = cx.new(|cx| ChatState::new(storage, cx));
+    let (_scanned, scanned) = async_channel::unbounded();
+    let (show, shows) = async_channel::unbounded();
+    let closes = Rc::new(std::cell::Cell::new(0));
+    let counted = closes.clone();
+    let hooks = PlatformHooks {
+        qr_scanner: Some(crate::QrScanner {
+            open: std::sync::Arc::new(|| Ok(())),
+            scanned,
+            view: Some(crate::CameraView {
+                shows,
+                close: Rc::new(move || counted.set(counted.get() + 1)),
+            }),
+        }),
+        ..Default::default()
+    };
+    let mut view = None;
+    let window = cx.add_window(|window, cx| {
+        let app = cx.new(|cx| AnemoApp::new(chat.clone(), hooks, window, cx));
+        view = Some(app.clone());
+        gpui_base::Root::new(app, window, cx)
+    });
+    let app = view.unwrap();
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    let tell = |cx: &mut VisualTestContext, what: CameraShows| {
+        show.try_send(what).unwrap();
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        app.read_with(cx, |app, _| app.camera.is_some())
+    };
+    let picture = || {
+        CameraShows::Picture(crate::VideoFrame {
+            width: 2,
+            height: 1,
+            bgra: vec![255; 8],
+        })
+    };
+    // A late picture opens nothing.
+    assert!(!tell(&mut cx, picture()));
+    assert!(tell(&mut cx, CameraShows::Starting));
+    for _ in 0..3 {
+        assert!(tell(&mut cx, picture()));
+    }
+    cx.dispatch_action(super::Dismiss);
+    assert_eq!(closes.get(), 1);
+    assert!(tell(&mut cx, CameraShows::Problem("It broke.".into())));
+    assert!(!tell(&mut cx, CameraShows::Closed));
+}

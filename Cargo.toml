@@ -16,6 +16,7 @@ anemo-omemo = { path = "crates/anemo-omemo" }
 anemo-xmpp = { path = "crates/anemo-xmpp" }
 anemo-ui = { path = "crates/anemo-ui" }
 anemo-audio = { path = "crates/anemo-audio" }
+anemo-camera = { path = "crates/anemo-camera" }
 anemo-image = { path = "crates/anemo-image" }
 anemo-video = { path = "crates/anemo-video" }
 
@@ -92,6 +93,8 @@ opt-level = 2
 debug-assertions = false
 # Reading a camera frame for a QR code should not take a debug build seconds.
 [profile.dev.package.rqrr]
+opt-level = 3
+[profile.dev.package.anemo-camera]
 opt-level = 3
 # Unoptimized, a short animated GIF or WebP takes many seconds to decode,
 # and the browser build does that on its only thread.

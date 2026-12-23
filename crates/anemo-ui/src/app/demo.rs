@@ -46,6 +46,24 @@ impl AnemoApp {
         self.toggle_menu(MenuKind::Account, at, cx);
     }
 
+    /// Shows the camera's picture while it looks for a QR code.
+    pub fn demo_camera(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (width, height) = (640, 360);
+        let bgra = (0..width * height)
+            .flat_map(|ix| {
+                let (x, y) = (ix % width, ix / width);
+                [120 + (y / 4) as u8, 110, 60 + (x / 5) as u8, 255]
+            })
+            .collect();
+        self.camera_shows(crate::CameraShows::Starting, window, cx);
+        let frame = crate::VideoFrame {
+            width,
+            height,
+            bgra,
+        };
+        self.camera_shows(crate::CameraShows::Picture(frame), window, cx);
+    }
+
     /// Shows the emoji picker for the composer.
     pub fn demo_emoji(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.toggle_emoji(emoji::EmojiTarget::Composer, window, cx);

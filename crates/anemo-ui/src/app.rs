@@ -138,6 +138,7 @@ enum Detail {
 }
 
 mod add;
+mod camera;
 mod composer;
 mod content;
 mod conversation;
@@ -224,6 +225,8 @@ pub struct AnemoApp {
     media: media::MediaState,
     /// The picture shown over the window, or fading away.
     viewer: Option<viewer::Viewer>,
+    /// The camera while it looks for a QR code.
+    camera: Option<camera::CameraLayer>,
     /// The member list beside a group chat is showing, on wide windows.
     show_members: bool,
     /// Whether the platform was last asked to keep the app connected in
@@ -657,6 +660,7 @@ impl AnemoApp {
             .children(viewer)
             .children(menu)
             .children(switcher)
+            .children(self.render_camera(&palette, cx))
             .children(self.render_error(&palette, insets, cx))
             .into_any_element()
     }

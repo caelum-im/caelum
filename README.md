@@ -57,8 +57,7 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
   - QR sign-in (MSC4108) on servers with OAuth device authorization, which
     also passes on your encryption keys. Either device shows the code:
     enter your homeserver and choose **Show a QR code to scan** on the new
-    device, or **Scan a QR code** there where it has a camera Anemo can use
-    (Android and the browser). The device that is signed in needs to be
+    device, or **Scan a QR code** there where it has a camera. The device that is signed in needs to be
     verified, with recovery set up, and offers both in **Encryption and
     recovery** from the key button. Type the two digits one device shows
     on the other, and approve the sign-in in the browser.
@@ -145,8 +144,7 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
   - End-to-end encrypted rooms through matrix-sdk, with an encrypted SQLite
     store.
   - Device verification with another of your devices by QR code, which
-    either side scans (Anemo scans with the camera on Android and in the
-    browser), by comparing emojis, or with your recovery key.
+    either side scans (Anemo does where there is a camera), by comparing emojis, or with your recovery key.
     Recovery setup and server-side key backup, so a new device can read
     your earlier encrypted messages, with a recovery key and, if you like,
     a passphrase of your own. A lost recovery key can be replaced
@@ -574,6 +572,7 @@ crates/
   anemo-xmpp/     XMPP backend (tokio-xmpp + xmpp-parsers)
   anemo-omemo/    OMEMO encryption for the XMPP backend, legacy and OMEMO 2
   anemo-audio/    playing audio and recording voice messages on the desktop
+  anemo-camera/   pictures from the camera on the desktop, to scan QR codes
   anemo-image/    decoding pictures, sized for the screen
   anemo-video/    video decoding and playback for the desktop
   anemo-ui/       GPUI views and app state; `--features demo` adds sample data
@@ -740,10 +739,11 @@ that expects a refusal there.
 
 ## Known limitations
 
-- **Matrix encryption:** Anemo on a computer shows QR codes but does not
-  scan them, so verifying it with another device that has no camera means
-  comparing emojis. In the browser, scanning needs a page served over
-  HTTPS or from localhost.
+- **Matrix encryption:** in the browser, scanning a QR code needs a page
+  served over HTTPS or from localhost. On a computer, Anemo looks for a
+  camera when it starts, so one plugged in later is found after a restart;
+  on Linux it uses those that V4L2 lists with ordinary pictures, which some
+  newer laptops' cameras, made for libcamera, are not among.
 - **Matrix:** search reaches back about three months, less in very busy
   rooms. Further back you start it for one room at a time, or let Anemo load
   the whole history of your rooms in the background, which takes data, space
