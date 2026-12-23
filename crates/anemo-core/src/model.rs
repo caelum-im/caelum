@@ -114,8 +114,8 @@ pub struct Capabilities {
     pub mutual_rooms: bool,
     /// Conversations have custom emoji or stickers.
     pub image_packs: bool,
-    /// The sticker packs are the account's own: it can add pictures and
-    /// packs to them, and remove them.
+    /// The sticker packs are the account's own: it can add those of others
+    /// to them, and put them in order.
     pub own_stickers: bool,
     /// Conversations can be favourites, low priority or marked unread.
     pub organize: bool,
@@ -1334,6 +1334,32 @@ pub struct ImagePack {
     /// The pack's picture, by its key, as for avatars.
     pub avatar: Option<String>,
     pub images: Vec<PackImage>,
+    /// The user may change what is in it.
+    pub can_edit: bool,
+    /// Whether the user can use it in every conversation, or only where it
+    /// belongs; `None` where there is no such choice (XMPP, whose packs are
+    /// the account's).
+    pub everywhere: Option<bool>,
+}
+
+/// A change to an [`ImagePack`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PackChange {
+    Rename(String),
+    AddPictures(Vec<std::path::PathBuf>),
+    /// Take a picture out, by its shortcode. A pack goes with its last one.
+    RemovePicture(String),
+    /// Give a picture another shortcode.
+    RenamePicture {
+        shortcode: String,
+        to: String,
+    },
+    Remove,
+    /// Use it in every conversation, or only where it belongs, where
+    /// [`ImagePack::everywhere`] is known.
+    UseEverywhere(bool),
+    /// List it before the pack it is after now (XMPP).
+    MoveUp,
 }
 
 /// One custom emoji or sticker of an [`ImagePack`].

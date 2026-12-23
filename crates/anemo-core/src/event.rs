@@ -254,7 +254,14 @@ pub enum MediaEvent {
     ImagePacks {
         conversation: ConversationId,
         packs: Vec<ImagePack>,
+        /// The user may make packs here.
+        can_create: bool,
     },
+    /// A change gave a pack another id (XMPP, where it comes from what the
+    /// pack holds). Sent before the `ImagePacks` with it.
+    PackReplaced { from: String, to: String },
+    /// Changing or making a pack did not work.
+    PackFailed(String),
 }
 
 /// End-to-end encryption, verification and recovery.

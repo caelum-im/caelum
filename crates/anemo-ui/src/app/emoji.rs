@@ -6,7 +6,7 @@
 use std::rc::Rc;
 
 use crate::zoom::px;
-use anemo_core::{ImagePack, PackImage};
+use anemo_core::{ImagePack, PackChange, PackImage};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
@@ -16,6 +16,7 @@ use gpui_base::input::{Input, InputBase, InputEvent, InputState};
 use gpui_base::{VirtualListScrollHandle, v_virtual_list};
 
 use super::AnemoApp;
+use super::packs::PackEditor;
 use super::setup::new_field;
 use crate::PlatformHooks;
 use crate::icons::{Icon, icon};
@@ -36,7 +37,7 @@ const STICKER_CELL: f32 = 2. * CELL;
 const STICKER: f32 = 76.;
 /// Height of a group's heading.
 const HEADING: f32 = 28.;
-/// Height of the heading of a pack the user can remove.
+/// Height of the heading of a pack with buttons to change it.
 const OWN_HEADING: f32 = 36.;
 // Two 8px gutters outside, then 8px of padding and a 1px border per side.
 const GRID_INSET: f32 = 18.;
@@ -246,8 +247,8 @@ pub(super) struct EmojiPicker {
     pub packs: Rc<Vec<ImagePack>>,
     /// It shows stickers rather than emoji.
     pub stickers: bool,
-    /// The id of the pack it asks to confirm removing.
-    pub removing: Option<String>,
+    /// The pack being made or changed, in place of the list.
+    pub editor: Option<PackEditor>,
     pub columns: usize,
     /// The list, to jump to a group.
     pub scroll: VirtualListScrollHandle,
@@ -260,7 +261,7 @@ impl EmojiPicker {
             rows: Default::default(),
             packs: Default::default(),
             stickers: false,
-            removing: None,
+            editor: None,
             columns: MAX_COLUMNS,
             scroll: VirtualListScrollHandle::new(),
         }
@@ -288,7 +289,7 @@ impl AnemoApp {
         } else {
             self.open.emoji = Some(target);
             self.picker.stickers = false;
-            self.picker.removing = None;
+            self.picker.editor = None;
             self.chat.update(cx, |chat, _| chat.list_image_packs());
             self.picker.input.update(cx, |input, cx| {
                 input.set_value("", window, cx);
@@ -334,6 +335,7 @@ impl AnemoApp {
             && self.chat.read(cx).image_packs() != self.picker.packs.as_slice()
         {
             self.refresh_emoji(cx);
+            self.follow_edited_pack(cx);
         }
     }
 
@@ -341,7 +343,7 @@ impl AnemoApp {
     /// and a pack of the conversation has some or the user can add some.
     fn offers_stickers(&self, cx: &Context<Self>) -> bool {
         self.open.emoji == Some(EmojiTarget::Composer)
-            && (self.chat.read(cx).capabilities().own_stickers
+            && (self.chat.read(cx).can_create_packs()
                 || self
                     .picker
                     .packs
@@ -349,33 +351,10 @@ impl AnemoApp {
                     .any(|pack| pack.images.iter().any(|image| image.sticker)))
     }
 
-    /// Lets the user pick a picture to add to their stickers.
-    fn pick_sticker(&mut self, cx: &mut Context<Self>) {
-        let account = self.chat.read(cx).active_account.clone();
-        let picked = crate::pick_file(&self.hooks, "Add", cx);
-        cx.spawn(async move |this, cx| {
-            let picked = picked.await;
-            let _ = this.update(cx, |this, cx| {
-                this.chat.update(cx, |chat, cx| match picked {
-                    Ok(Some(path)) if chat.active_account == account => {
-                        chat.add_sticker(path);
-                        chat.set_notice("Adding the sticker…".into(), cx);
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        chat.error = Some(format!("Could not open the file: {e:#}"));
-                        cx.notify();
-                    }
-                });
-            });
-        })
-        .detach();
-    }
-
     /// Switches between emoji and stickers.
     pub(super) fn toggle_stickers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.picker.stickers = !self.picker.stickers;
-        self.picker.removing = None;
+        self.picker.editor = None;
         let placeholder = if self.picker.stickers {
             "Search stickers"
         } else {
@@ -466,14 +445,21 @@ impl AnemoApp {
     ) -> AnyElement {
         use gpui::Focusable as _;
         let grid_width = self.picker.columns as f32 * CELL;
-        let own_stickers = self.picker.stickers && self.chat.read(cx).capabilities().own_stickers;
-        let heading = if own_stickers { OWN_HEADING } else { HEADING };
+        let chat = self.chat.read(cx);
+        let can_create = chat.can_create_packs();
+        let own_stickers = chat.capabilities().own_stickers;
         let sizes = Rc::new(
             self.picker
                 .rows
                 .iter()
                 .map(|row| match row {
-                    EmojiRow::Heading(_) => size(px(grid_width), px(heading)),
+                    EmojiRow::Heading(section) => {
+                        let height = match self.pack_with_buttons(*section) {
+                            Some(_) => OWN_HEADING,
+                            None => HEADING,
+                        };
+                        size(px(grid_width), px(height))
+                    }
                     EmojiRow::Emojis(_) | EmojiRow::Custom(_) => size(px(grid_width), px(CELL)),
                     EmojiRow::Stickers(_) => size(px(grid_width), px(STICKER_CELL)),
                 })
@@ -481,7 +467,9 @@ impl AnemoApp {
         );
         let empty = self.picker.rows.is_empty();
         let listed = self.chat.read(cx).image_packs_listed();
-        let no_stickers = own_stickers && self.picker.input.read(cx).value().trim().is_empty();
+        let no_stickers = self.picker.stickers
+            && can_create
+            && self.picker.input.read(cx).value().trim().is_empty();
         let label = match self.open.emoji {
             _ if self.picker.stickers => "Search stickers",
             Some(EmojiTarget::Reaction(_)) => "Search emoji to react with",
@@ -508,7 +496,7 @@ impl AnemoApp {
             })
             .collect();
         let pictures = self.chat.read(cx).active();
-        let tabs = (!sections.is_empty()).then(|| {
+        let tabs = (!sections.is_empty() && self.picker.editor.is_none()).then(|| {
             // Balance two rows on small phones instead of orphaning the last tab.
             let count = sections.len();
             let per_row = if grid_width >= 34. * count as f32 {
@@ -573,6 +561,107 @@ impl AnemoApp {
                     with_tooltip(tab, name)
                 }))
         });
+        // The editor of a pack has its own.
+        let bar = self.picker.editor.is_none().then(|| {
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .p_2()
+                .child(
+                    InputBase::new("emoji-search")
+                        .accessibility_label(label)
+                        .focused(focused)
+                        .flex()
+                        .flex_1()
+                        .items_center()
+                        .gap_2()
+                        .h(crate::widgets::target_size(36.))
+                        .px_3()
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(palette.muted)
+                        .bg(palette.muted)
+                        .text_color(palette.foreground)
+                        .t_body()
+                        .styles(move |s| s.focused(move |f| f.border_color(ring)))
+                        .child(icon(Icon::Search, 16., palette.muted_foreground))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(&self.picker.input)),
+                        ),
+                )
+                .when(can_create, |d| {
+                    d.child(
+                        icon_button_in(
+                            "pack-new",
+                            Icon::Plus,
+                            18.,
+                            palette.muted_foreground,
+                            "New pack",
+                            palette,
+                            cx.listener(|this, _, window, cx| this.edit_pack(None, window, cx)),
+                        )
+                        .size(crate::widgets::target_size(36.))
+                        .rounded(px(10.)),
+                    )
+                })
+                .when(self.offers_stickers(cx), |d| {
+                    let (glyph, tip) = if self.picker.stickers {
+                        (Icon::FaceSlightlySmiling, "Emoji")
+                    } else {
+                        (Icon::Sticker, "Stickers")
+                    };
+                    d.child(
+                        icon_button_in(
+                            "emoji-stickers",
+                            glyph,
+                            18.,
+                            palette.muted_foreground,
+                            tip,
+                            palette,
+                            cx.listener(|this, _, window, cx| this.toggle_stickers(window, cx)),
+                        )
+                        .size(crate::widgets::target_size(36.))
+                        .rounded(px(10.)),
+                    )
+                })
+                .when(!self.picker.stickers, |d| {
+                    d.child(with_tooltip(
+                        crate::widgets::Button::new("skin-tone")
+                            .accessibility_label("Skin tone")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(crate::widgets::target_size(36.))
+                            .rounded(px(10.))
+                            .text_lg()
+                            .cursor_pointer()
+                            .hover_fade(gpui::transparent_black(), hover)
+                            .on_click(cx.listener(|this, _, _, cx| this.cycle_skin_tone(cx)))
+                            .child(TONES[tone.min(5)]),
+                        "Skin tone",
+                    ))
+                })
+                .child(
+                    icon_button_in(
+                        "emoji-close",
+                        Icon::X,
+                        16.,
+                        palette.muted_foreground,
+                        "Close",
+                        palette,
+                        cx.listener(|this, _, _, cx| {
+                            this.open.emoji = None;
+                            cx.notify();
+                        }),
+                    )
+                    .size(crate::widgets::target_size(36.))
+                    .rounded(px(10.)),
+                )
+        });
         let picker = div()
             .id("emoji-picker")
             .flex()
@@ -585,108 +674,11 @@ impl AnemoApp {
             .bg(palette.elevated)
             .shadow_lg()
             .occlude()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .p_2()
-                    .child(
-                        InputBase::new("emoji-search")
-                            .accessibility_label(label)
-                            .focused(focused)
-                            .flex()
-                            .flex_1()
-                            .items_center()
-                            .gap_2()
-                            .h(crate::widgets::target_size(36.))
-                            .px_3()
-                            .rounded(px(10.))
-                            .border_1()
-                            .border_color(palette.muted)
-                            .bg(palette.muted)
-                            .text_color(palette.foreground)
-                            .t_body()
-                            .styles(move |s| s.focused(move |f| f.border_color(ring)))
-                            .child(icon(Icon::Search, 16., palette.muted_foreground))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(Input::new(&self.picker.input)),
-                            ),
-                    )
-                    .when(own_stickers, |d| {
-                        d.child(
-                            icon_button_in(
-                                "sticker-add",
-                                Icon::Plus,
-                                18.,
-                                palette.muted_foreground,
-                                "Add a picture",
-                                palette,
-                                cx.listener(|this, _, _, cx| this.pick_sticker(cx)),
-                            )
-                            .size(crate::widgets::target_size(36.))
-                            .rounded(px(10.)),
-                        )
-                    })
-                    .when(self.offers_stickers(cx), |d| {
-                        let (glyph, tip) = if self.picker.stickers {
-                            (Icon::FaceSlightlySmiling, "Emoji")
-                        } else {
-                            (Icon::Sticker, "Stickers")
-                        };
-                        d.child(
-                            icon_button_in(
-                                "emoji-stickers",
-                                glyph,
-                                18.,
-                                palette.muted_foreground,
-                                tip,
-                                palette,
-                                cx.listener(|this, _, window, cx| this.toggle_stickers(window, cx)),
-                            )
-                            .size(crate::widgets::target_size(36.))
-                            .rounded(px(10.)),
-                        )
-                    })
-                    .when(!self.picker.stickers, |d| {
-                        d.child(with_tooltip(
-                            crate::widgets::Button::new("skin-tone")
-                                .accessibility_label("Skin tone")
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .size(crate::widgets::target_size(36.))
-                                .rounded(px(10.))
-                                .text_lg()
-                                .cursor_pointer()
-                                .hover_fade(gpui::transparent_black(), hover)
-                                .on_click(cx.listener(|this, _, _, cx| this.cycle_skin_tone(cx)))
-                                .child(TONES[tone.min(5)]),
-                            "Skin tone",
-                        ))
-                    })
-                    .child(
-                        icon_button_in(
-                            "emoji-close",
-                            Icon::X,
-                            16.,
-                            palette.muted_foreground,
-                            "Close",
-                            palette,
-                            cx.listener(|this, _, _, cx| {
-                                this.open.emoji = None;
-                                cx.notify();
-                            }),
-                        )
-                        .size(crate::widgets::target_size(36.))
-                        .rounded(px(10.)),
-                    ),
-            )
+            .children(bar)
             .children(tabs)
-            .child(if empty {
+            .child(if let Some(editor) = &self.picker.editor {
+                self.render_pack_editor(editor, palette, window, cx)
+            } else if empty {
                 div()
                     .flex_1()
                     .flex()
@@ -711,8 +703,11 @@ impl AnemoApp {
                             .text_color(palette.muted_foreground)
                             .child(if no_stickers && !listed {
                                 "Loading your stickers…"
+                            } else if no_stickers && !own_stickers {
+                                "This room has no stickers yet. Make a pack of pictures, for \
+                                 everyone in it to use."
                             } else if no_stickers {
-                                "You have no stickers yet. Add a picture, or the pack of a \
+                                "You have no stickers yet. Make a pack, or add the one of a \
                                  sticker someone sent you from its menu."
                             } else if self.picker.stickers {
                                 "No sticker has that name."
@@ -765,10 +760,10 @@ impl AnemoApp {
     fn render_emoji_row(&self, ix: usize, palette: &Palette, cx: &Context<Self>) -> AnyElement {
         let hover = palette.accent;
         match self.picker.rows.get(ix) {
-            Some(EmojiRow::Heading(Section::Pack(pack)))
-                if self.picker.stickers && self.chat.read(cx).capabilities().own_stickers =>
+            Some(EmojiRow::Heading(section))
+                if let Some(pack) = self.pack_with_buttons(*section) =>
             {
-                self.render_own_pack(ix, *pack, palette, cx)
+                self.render_pack_heading(ix, pack, palette, cx)
             }
             Some(EmojiRow::Heading(section)) => div()
                 .h(px(HEADING))
@@ -811,19 +806,69 @@ impl AnemoApp {
         }
     }
 
-    /// The heading of a pack of the account, with a button to remove it
-    /// that asks first.
-    fn render_own_pack(
+    /// The pack a section lists, when there is something to do with it.
+    fn pack_with_buttons(&self, section: Section) -> Option<&ImagePack> {
+        let Section::Pack(ix) = section else {
+            return None;
+        };
+        self.picker
+            .packs
+            .get(ix)
+            .filter(|pack| pack.can_edit || pack.everywhere.is_some())
+    }
+
+    /// The heading of a pack, with buttons to change it and to use it in
+    /// every conversation.
+    fn render_pack_heading(
         &self,
         ix: usize,
-        pack: usize,
+        pack: &ImagePack,
         palette: &Palette,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let Some(pack) = self.picker.packs.get(pack) else {
-            return div().into_any_element();
-        };
-        let row = div()
+        let everywhere = pack.everywhere.map(|on| {
+            let id = pack.id.clone();
+            let (color, label) = match on {
+                true => (palette.primary, "Stop using in all rooms"),
+                false => (palette.muted_foreground, "Use in all rooms"),
+            };
+            icon_button_in(
+                ("pack-everywhere", ix),
+                Icon::Globe,
+                16.,
+                color,
+                label,
+                palette,
+                cx.listener(move |this, _, _, cx| {
+                    let change = PackChange::UseEverywhere(!on);
+                    this.chat
+                        .update(cx, |chat, _| chat.change_pack(id.clone(), change));
+                }),
+            )
+            .size(px(OWN_HEADING - 4.))
+            .rounded(px(8.))
+        });
+        let edit = pack.can_edit.then(|| {
+            let id = pack.id.clone();
+            icon_button_in(
+                ("pack-edit", ix),
+                Icon::Pencil,
+                16.,
+                palette.muted_foreground,
+                "Change pack",
+                palette,
+                cx.listener(move |this, _, window, cx| {
+                    let packs = this.picker.packs.clone();
+                    let pack = packs.iter().find(|pack| pack.id == id);
+                    if pack.is_some() {
+                        this.edit_pack(pack, window, cx);
+                    }
+                }),
+            )
+            .size(px(OWN_HEADING - 4.))
+            .rounded(px(8.))
+        });
+        div()
             .h(px(OWN_HEADING))
             .w_full()
             .flex()
@@ -831,59 +876,11 @@ impl AnemoApp {
             .gap_1()
             .pl_1()
             .t_meta()
-            .font_weight(FontWeight::MEDIUM);
-        let id = pack.id.clone();
-        let small = |name: &str, glyph, color, label: &'static str| {
-            let id = SharedString::from(format!("{name}-pack-{ix}"));
-            (id, glyph, color, label)
-        };
-        let button = |(name, glyph, color, label): (SharedString, Icon, _, _), act| {
-            icon_button_in(name, glyph, 16., color, label, palette, act)
-                .size(px(OWN_HEADING - 4.))
-                .rounded(px(8.))
-        };
-        if self.picker.removing.as_ref() == Some(&pack.id) {
-            return row
-                .text_color(palette.foreground)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .child(format!("Remove “{}”?", pack.name)),
-                )
-                .child(button(
-                    small("keep", Icon::X, palette.muted_foreground, "Keep"),
-                    Box::new(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
-                        this.picker.removing = None;
-                        cx.notify();
-                    })) as Box<dyn Fn(&_, &mut Window, &mut gpui::App)>,
-                ))
-                .child(button(
-                    small("confirm", Icon::Check, palette.destructive, "Remove"),
-                    Box::new(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
-                        this.picker.removing = None;
-                        this.chat
-                            .update(cx, |chat, _| chat.remove_sticker_pack(id.clone()));
-                        cx.notify();
-                    })),
-                ))
-                .into_any_element();
-        }
-        row.text_color(palette.muted_foreground)
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(palette.muted_foreground)
             .child(div().flex_1().min_w_0().truncate().child(pack.name.clone()))
-            .child(button(
-                small(
-                    "remove",
-                    Icon::Trash2,
-                    palette.muted_foreground,
-                    "Remove pack",
-                ),
-                Box::new(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
-                    this.picker.removing = Some(id.clone());
-                    cx.notify();
-                })),
-            ))
+            .children(everywhere)
+            .children(edit)
             .into_any_element()
     }
 
@@ -997,12 +994,16 @@ mod tests {
                     image("blobcat", true, true),
                     image("blobwave", true, true),
                 ],
+                can_edit: true,
+                everywhere: Some(false),
             },
             ImagePack {
                 id: "!b:example.org/stickers".into(),
                 name: "Cats".into(),
                 avatar: None,
                 images: vec![image("catjam", false, true)],
+                can_edit: false,
+                everywhere: None,
             },
         ]
     }

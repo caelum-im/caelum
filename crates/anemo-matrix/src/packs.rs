@@ -3,25 +3,41 @@
 //!
 //! The packs come from the state of the rooms that define them, which the
 //! room list syncs: the packs the user enabled everywhere, the room's own,
-//! then those of the spaces it is in.
+//! then those of the spaces it is in. Changes go to that state, where the
+//! user's power level lets them, and are read back once they synced.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::Duration;
 
-use anemo_core::{ImagePack, PackImage};
-use anyhow::{Context as _, Result, anyhow};
+use anemo_core::{AttachmentKind, ImagePack, LocalFile, PackChange, PackImage};
+use anyhow::{Context as _, Result, anyhow, bail};
 use matrix_sdk::Room;
+use matrix_sdk::ruma::events::StateEventType;
 use matrix_sdk::ruma::events::room::ImageInfo;
 use matrix_sdk::ruma::events::room::message::{FormattedBody, MessageFormat, MessageType};
 use matrix_sdk::ruma::events::sticker::StickerEventContent;
 use matrix_sdk_ui::Timeline;
 use matrix_sdk_ui::image_packs::{self, ImagePack as RoomPack};
 use matrix_sdk_ui::spaces::SpaceService;
+use serde_json::{Map, Value, json};
 
 use crate::error::SdkResult as _;
 use crate::html::{escape, unescape};
 
 /// The height custom emoji ask to be shown at, as the spec suggests.
 const EMOTICON_HEIGHT: u32 = 32;
+
+/// The state that defines a pack.
+const PACK_EVENT: &str = "m.room.image_pack";
+/// The largest picture to put in a pack.
+const MAX_SIZE: u64 = 4 * 1024 * 1024;
+/// The longest shortcode the spec allows, in bytes.
+const MAX_SHORTCODE: usize = 100;
+/// How often, and how many times, to see whether a change came back with
+/// the sync: for 15 seconds.
+const SYNC_CHECK_EVERY: Duration = Duration::from_millis(200);
+const SYNC_CHECKS: u32 = 75;
 
 /// Custom emoji by shortcode: the address of each one's picture.
 pub type Emoticons = HashMap<String, String>;
@@ -31,11 +47,28 @@ pub async fn list(room: &Room, spaces: &SpaceService) -> Result<Vec<ImagePack>> 
     let packs = image_packs::available_image_packs(room, spaces)
         .await
         .into_anyhow()?;
-    Ok(packs.iter().map(convert).collect())
+    let mut listed = Vec::with_capacity(packs.len());
+    for pack in &packs {
+        let can_edit = match room.client().get_room(&pack.room_id) {
+            Some(home) => can_edit(&home).await,
+            None => false,
+        };
+        listed.push(convert(pack, can_edit));
+    }
+    Ok(listed)
+}
+
+/// Whether the user may define packs in a room.
+pub async fn can_edit(room: &Room) -> bool {
+    let Ok(levels) = room.power_levels().await else {
+        return false;
+    };
+    let event = StateEventType::from(PACK_EVENT);
+    levels.user_can_send_state(room.own_user_id(), event)
 }
 
 /// A pack as the UI shows it.
-fn convert(pack: &RoomPack) -> ImagePack {
+fn convert(pack: &RoomPack, can_edit: bool) -> ImagePack {
     let meta = &pack.content.pack;
     let (emoticon, sticker) = (pack.is_emoticon_pack(), pack.is_sticker_pack());
     ImagePack {
@@ -58,12 +91,279 @@ fn convert(pack: &RoomPack) -> ImagePack {
                 sticker,
             })
             .collect(),
+        can_edit,
+        everywhere: Some(pack.is_enabled_globally),
     }
 }
 
 /// What tells a pack apart: the room that defines it and its state key.
 fn pack_id(pack: &RoomPack) -> String {
     format!("{}/{}", pack.room_id, pack.state_key)
+}
+
+/// What to do to the packs a room can use.
+pub enum Edit {
+    Create {
+        name: String,
+        pictures: Vec<PathBuf>,
+    },
+    Change {
+        /// The pack's id.
+        pack: String,
+        change: PackChange,
+    },
+}
+
+pub async fn edit(room: &Room, spaces: &SpaceService, edit: Edit) -> Result<()> {
+    match edit {
+        Edit::Create { name, pictures } => create(room, &name, pictures).await,
+        Edit::Change { pack, change } => self::change(room, spaces, &pack, change).await,
+    }
+}
+
+/// Makes a pack of these pictures in `room`, for custom emoji and stickers
+/// alike.
+async fn create(room: &Room, name: &str, pictures: Vec<PathBuf>) -> Result<()> {
+    let name = pack_name(name)?;
+    let taken: Vec<String> = image_packs::room_image_packs(room)
+        .await
+        .into_anyhow()?
+        .into_iter()
+        // A pack that was removed leaves its place.
+        .filter(|pack| !pack.content.images.is_empty())
+        .map(|pack| pack.state_key)
+        .collect();
+    let key = unused(&shortcode_from(name), |key| {
+        taken.iter().any(|taken| taken == key)
+    });
+    let mut images = Map::new();
+    add_pictures(room, &mut images, pictures).await?;
+    let content = json!({"images": images, "pack": {"display_name": name}});
+    set_state(room, &key, content).await
+}
+
+/// Changes the pack `pack_id` that `room` can use.
+async fn change(
+    room: &Room,
+    spaces: &SpaceService,
+    pack_id: &str,
+    change: PackChange,
+) -> Result<()> {
+    let client = room.client();
+    let packs = image_packs::available_image_packs(room, spaces)
+        .await
+        .into_anyhow()?;
+    let pack = packs
+        .iter()
+        .find(|pack| self::pack_id(pack) == pack_id)
+        .ok_or_else(|| anyhow!("that pack is no longer available here"))?;
+    if let PackChange::UseEverywhere(on) = change {
+        return use_everywhere(room, pack, on).await;
+    }
+    let home = client
+        .get_room(&pack.room_id)
+        .ok_or_else(|| anyhow!("you are no longer in the room of that pack"))?;
+    // As it was sent: `pack` has the room's name where it has none, and
+    // lacks what Anemo does not know.
+    let mut content = state(&home, &pack.state_key)
+        .await?
+        .ok_or_else(|| anyhow!("that pack is no longer there"))?;
+    if change == PackChange::Remove {
+        content = Map::new();
+    }
+    let images = object(&mut content, "images");
+    match change {
+        PackChange::Rename(name) => {
+            let name = pack_name(&name)?.to_owned();
+            object(&mut content, "pack").insert("display_name".into(), name.into());
+        }
+        PackChange::AddPictures(pictures) => add_pictures(room, images, pictures).await?,
+        PackChange::RemovePicture(shortcode) => {
+            images
+                .remove(&shortcode)
+                .ok_or_else(|| anyhow!("that picture is no longer in the pack"))?;
+        }
+        PackChange::RenamePicture { shortcode, to } => {
+            let to = shortcode_from(&to);
+            if to == shortcode {
+                return Ok(());
+            }
+            if images.contains_key(&to) {
+                bail!("another picture of the pack is called :{to}:");
+            }
+            let image = images
+                .remove(&shortcode)
+                .ok_or_else(|| anyhow!("that picture is no longer in the pack"))?;
+            images.insert(to, image);
+        }
+        // An event cannot be taken back; one without images is no pack.
+        PackChange::Remove => {}
+        // The spec orders packs by where they are from.
+        PackChange::UseEverywhere(_) | PackChange::MoveUp => return Ok(()),
+    }
+    let gone = object(&mut content, "images").is_empty();
+    set_state(&home, &pack.state_key, Value::Object(content)).await?;
+    if gone && pack.is_enabled_globally {
+        use_everywhere(room, pack, false).await?;
+    }
+    Ok(())
+}
+
+async fn use_everywhere(room: &Room, pack: &RoomPack, on: bool) -> Result<()> {
+    use matrix_sdk::ruma::events::image_pack::rooms::ImagePackRoomsEventContent;
+    let account = room.client().account();
+    account
+        .set_image_pack_enabled_globally(&pack.room_id, &pack.state_key, on)
+        .await
+        .into_anyhow()?;
+    for _ in 0..SYNC_CHECKS {
+        let known = account.account_data::<ImagePackRoomsEventContent>().await;
+        let known = known.ok().flatten().and_then(|raw| raw.deserialize().ok());
+        let enabled = known.is_some_and(|content| {
+            content
+                .rooms
+                .get(&pack.room_id)
+                .is_some_and(|packs| packs.contains_key(&pack.state_key))
+        });
+        if enabled == on {
+            break;
+        }
+        anemo_core::rt::time::sleep(SYNC_CHECK_EVERY).await;
+    }
+    Ok(())
+}
+
+/// The content of the pack with this state key, as this device has it.
+async fn state(room: &Room, key: &str) -> Result<Option<Map<String, Value>>> {
+    use matrix_sdk::deserialized_responses::RawAnySyncOrStrippedState as State;
+    let event = room
+        .get_state_event(PACK_EVENT.into(), key)
+        .await
+        .into_anyhow()?;
+    let content = match event {
+        Some(State::Sync(event)) => event.get_field("content")?,
+        Some(State::Stripped(event)) => event.get_field("content")?,
+        None => None,
+    };
+    Ok(content)
+}
+
+/// Defines a pack, and waits until this device knows of it: the next change
+/// starts from that.
+async fn set_state(room: &Room, key: &str, content: Value) -> Result<()> {
+    room.send_state_event_raw(PACK_EVENT, key, content.clone())
+        .await
+        .into_anyhow()
+        .context("changing the pack")?;
+    for _ in 0..SYNC_CHECKS {
+        let known = state(room, key).await?;
+        if known.map(Value::Object).as_ref() == Some(&content) {
+            break;
+        }
+        anemo_core::rt::time::sleep(SYNC_CHECK_EVERY).await;
+    }
+    Ok(())
+}
+
+/// The object `key` of `content`, made if it is not there.
+fn object<'a>(content: &'a mut Map<String, Value>, key: &str) -> &'a mut Map<String, Value> {
+    let value = content
+        .entry(key)
+        .and_modify(|value| {
+            if !value.is_object() {
+                *value = Value::Object(Map::new());
+            }
+        })
+        .or_insert_with(|| Value::Object(Map::new()));
+    value.as_object_mut().expect("just made one")
+}
+
+/// Uploads pictures and puts them with a pack's `images`, called as their
+/// files are.
+async fn add_pictures(
+    room: &Room,
+    images: &mut Map<String, Value>,
+    pictures: Vec<PathBuf>,
+) -> Result<()> {
+    let files = pictures
+        .iter()
+        .map(|path| {
+            let file = LocalFile::read(path)?;
+            if file.kind != AttachmentKind::Image {
+                bail!("{} is not a picture", file.name);
+            }
+            if file.size > MAX_SIZE {
+                bail!("{} is too large for a custom emoji or sticker", file.name);
+            }
+            Ok(file)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if files.is_empty() {
+        bail!("a pack needs a picture");
+    }
+    let client = room.client();
+    for file in files {
+        let bytes = anemo_core::fs::read(&file.path)?;
+        let mime: mime::Mime = file.mime.parse()?;
+        let mut info = json!({"mimetype": file.mime, "size": bytes.len()});
+        if let Some((width, height)) = file.dimensions {
+            info["w"] = width.into();
+            info["h"] = height.into();
+        }
+        let uploaded = client
+            .media()
+            .upload(&mime, bytes, None)
+            .await
+            .into_anyhow()
+            .with_context(|| format!("uploading {}", file.name))?;
+        let stem = file
+            .name
+            .rsplit_once('.')
+            .map_or(file.name.as_str(), |(stem, _)| stem);
+        let code = unused(&shortcode_from(stem), |code| images.contains_key(code));
+        images.insert(code, json!({"url": uploaded.content_uri, "info": info}));
+    }
+    Ok(())
+}
+
+/// A shortcode from a file's name or what the user typed: letters, digits,
+/// `-` and `_`, as colons and spaces would end it.
+fn shortcode_from(name: &str) -> String {
+    let mut code = String::new();
+    for c in name.trim().trim_matches(':').chars() {
+        let c = match c {
+            c if c.is_alphanumeric() || c == '-' => c,
+            _ => '_',
+        };
+        // Leaves room for a number that tells it from others.
+        if code.len() + c.len_utf8() > MAX_SHORTCODE - 4 {
+            break;
+        }
+        code.push(c);
+    }
+    if code.trim_matches('_').is_empty() {
+        return "picture".to_owned();
+    }
+    code
+}
+
+/// `name`, or with a number after it if that is taken.
+fn unused(name: &str, taken: impl Fn(&str) -> bool) -> String {
+    if !taken(name) {
+        return name.to_owned();
+    }
+    (2..)
+        .map(|n| format!("{name}-{n}"))
+        .find(|name| !taken(name))
+        .unwrap_or_default()
+}
+
+/// What the user called a pack.
+fn pack_name(name: &str) -> Result<&str> {
+    match name.trim() {
+        "" => bail!("a pack needs a name"),
+        name => Ok(name),
+    }
 }
 
 /// Sends the sticker `shortcode` of the pack `pack_id` that `room` can use.
@@ -260,6 +560,18 @@ mod tests {
                 picture("cat")
             )
         );
+    }
+
+    #[test]
+    fn shortcodes_can_be_written_between_colons() {
+        assert_eq!(shortcode_from("Cat wave (2)"), "Cat_wave__2_");
+        assert_eq!(shortcode_from(":blob:"), "blob");
+        assert_eq!(shortcode_from("größe-1"), "größe-1");
+        assert_eq!(shortcode_from(" :: "), "picture");
+        assert_eq!(shortcode_from(&"ä".repeat(90)).len(), 96);
+        let taken = ["cat", "cat-2"];
+        assert_eq!(unused("cat", |c| taken.contains(&c)), "cat-3");
+        assert_eq!(unused("dog", |c| taken.contains(&c)), "dog");
     }
 
     #[test]

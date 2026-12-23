@@ -100,6 +100,9 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     sticker button in the picker switches to the stickers, sent with a
     tap. A message of custom emoji alone shows their pictures large;
     among words they show a line tall, and copy as their shortcodes.
+    In rooms where you may, the picker's + makes a pack and the pencil
+    beside one changes it; the globe beside a pack offers it in all your
+    rooms.
   - Search, on the device, of about the last three months of your rooms
     and whatever else it has loaded, encrypted rooms included, and with
     **Search older messages** back to the start of the room.
@@ -199,8 +202,9 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     as its caption; clients without XEP-0447 show it as a message before
     the file.
   - Stickers (XEP-0449): the sticker button in the emoji picker sends
-    them. Its + adds a picture to your own pack, and **Add sticker pack**
-    on a sticker someone sent you adds the pack it is from.
+    them. Its + makes a pack of your pictures, the pencil beside a pack
+    names it, adds and removes stickers or moves it up, and **Add sticker
+    pack** on a sticker someone sent you adds the pack it is from.
   - OMEMO end-to-end encryption in one-to-one chats and private group
     chats (members-only rooms that show members' addresses): OMEMO 2
     with devices that speak it, and legacy OMEMO, as Conversations, Dino,
@@ -725,18 +729,16 @@ that expects a refusal there.
   scan them, so verifying it with another device that has no camera means
   comparing emojis. In the browser, scanning needs a page served over
   HTTPS or from localhost.
-- **Matrix:** image packs cannot be made or changed. Search reaches
-  back about three months, less in very busy rooms; further back you
-  start it for one room at a time, and it takes as long as loading the
-  room's history does.
+- **Matrix:** search reaches back about three months, less in very busy
+  rooms; further back you start it for one room at a time, and it takes as
+  long as loading the room's history does.
 - **XMPP:** public rooms cannot be encrypted, as OMEMO needs to know every
   member. The notification settings of one-to-one chats are shared only
   with your other Anemo devices, as XMPP names no place for them. Searching public rooms reads the
   service's list a page at a time, as XMPP has no search for them, so
   on a service with thousands of rooms a search may stop short.
-  Your stickers are all in one
-  pack, of which single ones cannot be removed, and they show only as long
-  as your server keeps the uploads. A search finds only the
+  Your stickers show only as long as your server keeps the uploads, and
+  the order you put their packs in stays on this device. A search finds only the
   encrypted messages that this device has read, and those read before
   Anemo kept them for searching once they load again.
 - **Notifications:** without a UnifiedPush distributor there is no push:

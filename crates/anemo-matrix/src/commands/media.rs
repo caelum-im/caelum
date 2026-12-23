@@ -37,14 +37,48 @@ impl Session {
                 self.ctx.events.send(MediaEvent::ImagePacks {
                     conversation,
                     packs,
+                    can_create: packs::can_edit(&room).await,
                 });
             }
-            command @ (MediaCommand::AddStickers(_)
-            | MediaCommand::AddStickerPack { .. }
-            | MediaCommand::RemoveStickerPack(_)) => {
+            MediaCommand::CreatePack {
+                conversation,
+                name,
+                pictures,
+            } => self.edit_packs(conversation, packs::Edit::Create { name, pictures })?,
+            MediaCommand::ChangePack {
+                conversation,
+                pack,
+                change,
+            } => self.edit_packs(conversation, packs::Edit::Change { pack, change })?,
+            command @ MediaCommand::AddStickerPack { .. } => {
                 anemo_core::unsupported(Protocol::Matrix, &command)
             }
         }
+        Ok(())
+    }
+
+    /// Changes the packs a conversation can use, one change after the other
+    /// but beside whatever else the user does, and lists them again.
+    fn edit_packs(&self, conversation: ConversationId, edit: packs::Edit) -> Result<()> {
+        let room = self.room(&conversation)?;
+        let (spaces, lock) = (self.spaces.clone(), self.pack_edits.clone());
+        let events = self.ctx.events.clone();
+        anemo_core::rt::spawn(async move {
+            let _one = lock.lock().await;
+            if let Err(e) = packs::edit(&room, &spaces, edit).await {
+                events.send(MediaEvent::PackFailed(format!("{e:#}")));
+            }
+            match packs::list(&room, &spaces).await {
+                Ok(packs) => {
+                    events.send(MediaEvent::ImagePacks {
+                        conversation,
+                        packs,
+                        can_create: packs::can_edit(&room).await,
+                    });
+                }
+                Err(e) => log::warn!("listing the packs again: {e:#}"),
+            }
+        });
         Ok(())
     }
 

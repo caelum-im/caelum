@@ -157,6 +157,7 @@ mod messages;
 mod navigation;
 mod open;
 mod overlays;
+mod packs;
 mod panes;
 mod poll;
 mod preview;

@@ -506,7 +506,13 @@ impl ChatState {
             MediaEvent::ImagePacks {
                 conversation,
                 packs,
+                can_create,
             } => {
+                if can_create {
+                    account.makes_packs.insert(conversation.clone());
+                } else {
+                    account.makes_packs.remove(&conversation);
+                }
                 account.request_images(packs.iter().flat_map(|pack| {
                     pack.avatar
                         .iter()
@@ -522,6 +528,14 @@ impl ChatState {
                     account.adding_pack = None;
                     self.set_notice(format!("Added “{name}” to your stickers."), cx);
                 }
+            }
+            MediaEvent::PackReplaced { from, to } => {
+                // Changed back, it has an id it had before.
+                account.replaced_packs.remove(&to);
+                account.replaced_packs.insert(from, to);
+            }
+            MediaEvent::PackFailed(reason) => {
+                self.error = Some(format!("Could not change the pack: {reason}"));
             }
         }
     }

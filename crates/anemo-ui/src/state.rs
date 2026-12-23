@@ -12,9 +12,9 @@ use anemo_core::{
     ConversationId, ConversationList, ConversationSecurity, Device, EncryptionCommand,
     EncryptionStatus, IdentityChange, ImagePack, KeyTrust, LinkedAddress, LoginRequest,
     MediaCommand, Member, Message, MessageCommand, MessageKind, MessageState, Notification,
-    NotifyLevel, OwnPresence, Protocol, PushEndpoint, ResetAuth, RoomCommand, Runtime, SignInCode,
-    SignInQr, Space, SpaceChild, StartMode, Storage, ThreadCommand, Timeline, Timelines,
-    VerificationPeer, VerificationStage, account_channels,
+    NotifyLevel, OwnPresence, PackChange, Protocol, PushEndpoint, ResetAuth, RoomCommand, Runtime,
+    SignInCode, SignInQr, Space, SpaceChild, StartMode, Storage, ThreadCommand, Timeline,
+    Timelines, VerificationPeer, VerificationStage, account_channels,
 };
 use async_channel::Sender;
 use gpui::{Context, EventEmitter, Task};
@@ -178,6 +178,10 @@ pub struct Account {
     /// The custom emoji and stickers each conversation can use, once
     /// listed.
     pub image_packs: HashMap<ConversationId, Vec<ImagePack>>,
+    /// The conversations in which the user can make packs.
+    pub makes_packs: HashSet<ConversationId>,
+    /// The ids that packs changed since had before, and what they are now.
+    pub replaced_packs: HashMap<String, String>,
     /// The id of the sticker pack being added (XMPP).
     pub adding_pack: Option<String>,
     /// The availability the user set, once known (Matrix).
@@ -823,6 +827,8 @@ impl ChatState {
             ignored: Vec::new(),
             mutual_rooms: HashMap::new(),
             image_packs: HashMap::new(),
+            makes_packs: HashSet::new(),
+            replaced_packs: HashMap::new(),
             adding_pack: None,
             account_page: None,
             open_page: None,
@@ -1687,6 +1693,8 @@ impl ChatState {
             id: name.to_owned(),
             name: name.to_owned(),
             avatar: None,
+            can_edit: true,
+            everywhere: None,
             images: (0..count)
                 .map(|n| anemo_core::PackImage {
                     shortcode: format!("{name} {n}"),
@@ -1701,6 +1709,7 @@ impl ChatState {
         let event = BackendEvent::Media(anemo_core::MediaEvent::ImagePacks {
             conversation,
             packs,
+            can_create: true,
         });
         self.apply(account.clone(), event, cx);
         for n in 0..7 {
@@ -2058,11 +2067,45 @@ impl ChatState {
         }
     }
 
-    /// Adds a picture to the account's own stickers (XMPP).
-    pub fn add_sticker(&mut self, path: PathBuf) {
-        if let Some(account) = self.active() {
-            account.send(MediaCommand::AddStickers(vec![path]));
+    /// Makes a pack of custom emoji or stickers from pictures: in the open
+    /// room (Matrix) or for the account (XMPP).
+    pub fn create_pack(&mut self, name: String, pictures: Vec<PathBuf>) {
+        self.send_to_open(|conversation| MediaCommand::CreatePack {
+            conversation,
+            name,
+            pictures,
+        });
+    }
+
+    /// Changes a pack the open conversation can use.
+    pub fn change_pack(&mut self, pack: String, change: PackChange) {
+        self.send_to_open(|conversation| MediaCommand::ChangePack {
+            conversation,
+            pack,
+            change,
+        });
+    }
+
+    /// Whether the user can make packs in the open conversation.
+    pub fn can_create_packs(&self) -> bool {
+        self.active_conversation
+            .as_ref()
+            .zip(self.active())
+            .is_some_and(|(conversation, account)| {
+                account.protocol.capabilities().own_stickers
+                    || account.makes_packs.contains(conversation)
+            })
+    }
+
+    /// The id the pack `id` has now: where ids are made of what is in the
+    /// pack (XMPP), they change with it.
+    pub fn current_pack<'a>(&'a self, id: &'a str) -> &'a str {
+        let replaced = self.active().map(|account| &account.replaced_packs);
+        let mut now = id;
+        while let Some(next) = replaced.and_then(|replaced| replaced.get(now)) {
+            now = next;
         }
+        now
     }
 
     /// Adds the pack that a sticker of the open conversation is from to
@@ -2076,13 +2119,6 @@ impl ChatState {
             conversation,
             message_id,
         });
-    }
-
-    /// Takes one of the account's sticker packs out of it (XMPP).
-    pub fn remove_sticker_pack(&mut self, pack: String) {
-        if let Some(account) = self.active() {
-            account.send(MediaCommand::RemoveStickerPack(pack));
-        }
     }
 
     /// The custom emoji and stickers the open conversation can use, once
@@ -2797,6 +2833,8 @@ impl ChatState {
             ignored: Vec::new(),
             mutual_rooms: HashMap::new(),
             image_packs: HashMap::new(),
+            makes_packs: HashSet::new(),
+            replaced_packs: HashMap::new(),
             adding_pack: None,
             account_page: None,
             open_page: None,

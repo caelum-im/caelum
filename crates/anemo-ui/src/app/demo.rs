@@ -60,6 +60,12 @@ impl AnemoApp {
         self.toggle_stickers(window, cx);
     }
 
+    /// Opens the second of those packs, to change it.
+    pub fn demo_pack_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let packs = self.picker.packs.clone();
+        self.edit_pack(packs.get(1), window, cx);
+    }
+
     /// Searches the open conversation for `query`, as if the user typed it.
     pub fn demo_search(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.open_search(window, cx);

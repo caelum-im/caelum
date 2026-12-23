@@ -4,17 +4,18 @@
 //! A sticker is a shared file (XEP-0447) marked as one, with a description
 //! as the body for clients that do not show it. A pack is a PEP item that
 //! describes its files and where they are; its id comes from its content,
-//! so a changed pack is a new one. The pictures a user adds go into one
-//! pack of their own, uploaded like any other file.
+//! so a changed pack is a new one, which replaces the one before. The
+//! pictures a user adds are uploaded like any other file. PEP keeps no order
+//! that a client can choose, so that of the packs is kept on this device.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use anemo_core::media::LocalFile;
 use anemo_core::{
     Attachment, AttachmentKind, ConversationId, ImagePack, MediaEvent, Message, MessageState,
-    PackImage,
+    PackChange, PackImage,
 };
 use anyhow::{Context as _, Result, anyhow, bail};
 use base64::Engine as _;
@@ -33,8 +34,6 @@ use crate::sharing::{self, Received, Remote, Share};
 use crate::{Internal, Session, now_ms};
 
 pub const NS_STICKERS: &str = "urn:xmpp:stickers:0";
-/// The pack that holds the pictures the user adds.
-const OWN_PACK: &str = "My stickers";
 /// The largest picture to load or add as a sticker.
 const MAX_SIZE: u64 = 4 * 1024 * 1024;
 
@@ -84,12 +83,28 @@ pub enum StickerIq {
     Remove(String),
 }
 
-/// Pictures on their way into the user's own pack.
-#[derive(Default)]
+/// Where pictures go once they are uploaded.
+#[derive(Debug)]
+enum Destination {
+    /// A new pack of this name.
+    New(String),
+    /// The pack with this id.
+    Pack(String),
+}
+
+/// Pictures on their way into a pack.
 struct Adding {
+    into: Destination,
     /// Not uploaded yet.
     waiting: usize,
     uploaded: Vec<Share>,
+}
+
+/// Something the user asked to do to their packs.
+#[derive(Debug)]
+enum Edit {
+    Create(String, Vec<PathBuf>),
+    Change(String, PackChange),
 }
 
 #[derive(Default)]
@@ -99,19 +114,69 @@ pub struct StickerSession {
     /// The conversations whose packs the UI asked for.
     listed: HashSet<ConversationId>,
     pub iqs: HashMap<String, StickerIq>,
-    /// Pictures to add once the packs are known.
-    to_add: Vec<PathBuf>,
+    /// Changes waiting for the one before them, or for the packs to be
+    /// known: each starts from what the last one left.
+    edits: VecDeque<Edit>,
+    /// The ids packs have now, by those they had before they were changed.
+    replaced: HashMap<String, String>,
+    /// The packs in the order the user put them, by id.
+    order: Vec<String>,
     /// Pictures waiting for their upload slot.
     pub slots: HashMap<String, LocalFile>,
-    adding: Adding,
+    adding: Option<Adding>,
 }
 
 impl StickerSession {
     /// Forgets what was asked on a stream that is gone: no answer comes.
     pub fn stream_started(&mut self) {
         self.iqs.clear();
-        self.adding.waiting -= self.slots.len();
+        let lost = self.slots.len();
         self.slots.clear();
+        if let Some(adding) = &mut self.adding {
+            adding.waiting = adding.waiting.saturating_sub(lost);
+            if adding.waiting == 0 {
+                self.adding = None;
+            }
+        }
+        if self.adding.is_none() {
+            self.edits.clear();
+        }
+    }
+
+    /// A change is on its way to the server.
+    fn busy(&self) -> bool {
+        self.adding.is_some()
+            || self
+                .iqs
+                .values()
+                .any(|iq| matches!(iq, StickerIq::Publish { .. } | StickerIq::Remove(_)))
+    }
+
+    /// The id now of the pack that had this one.
+    fn current(&self, id: &str) -> String {
+        let mut id = id;
+        // As many steps as there are changes: a change taken back leads
+        // round in a circle.
+        for _ in 0..self.replaced.len() {
+            match self.replaced.get(id) {
+                Some(next) => id = next,
+                None => break,
+            }
+        }
+        id.to_owned()
+    }
+
+    /// Puts the packs in the user's order, those it does not name last.
+    fn sort(&mut self) {
+        let order = &self.order;
+        if let Some(packs) = &mut self.packs {
+            packs.sort_by_key(|pack| {
+                order
+                    .iter()
+                    .position(|id| *id == pack.id)
+                    .unwrap_or(usize::MAX)
+            });
+        }
     }
 }
 
@@ -221,6 +286,8 @@ impl Pack {
                     sticker: true,
                 })
                 .collect(),
+            can_edit: true,
+            everywhere: None,
         }
     }
 }
@@ -316,10 +383,93 @@ fn make_pack(name: &str, items: Vec<Element>) -> Option<(String, Element)> {
         .append(Element::builder("summary", NS_STICKERS).append("").build())
         .append_all(items)
         .build();
-    let hash = pack_hash(&pack)?;
+    let id = seal(&mut pack)?;
+    Some((id, pack))
+}
+
+/// Gives a pack the hash of what is in it now, and returns its id, which
+/// comes from that.
+fn seal(pack: &mut Element) -> Option<String> {
+    while pack.remove_child("hash", ns::HASHES).is_some() {}
+    let hash = pack_hash(pack)?;
     let id = BASE64_STANDARD.encode(&hash.hash[..18]);
     pack.append_child(hash.into());
+    Some(id)
+}
+
+/// `pack` with its children as `change` leaves them.
+fn rebuilt(pack: &Element, change: impl FnOnce(&mut Vec<Element>)) -> Option<(String, Element)> {
+    let mut children: Vec<Element> = pack.children().cloned().collect();
+    change(&mut children);
+    let mut pack = Element::builder("pack", NS_STICKERS)
+        .append_all(children)
+        .build();
+    let id = seal(&mut pack)?;
     Some((id, pack))
+}
+
+/// The hash that tells the picture of an `<item/>` from others.
+fn picture_hash(item: &Element) -> Option<String> {
+    item.get_child("file", sharing::NS_METADATA)?
+        .get_child("hash", ns::HASHES)
+        .map(Element::text)
+}
+
+/// `pack` under another name, in no language in particular.
+fn renamed(pack: &Element, name: &str) -> Option<(String, Element)> {
+    rebuilt(pack, |children| {
+        children.retain(|c| !c.is("name", NS_STICKERS));
+        let name = Element::builder("name", NS_STICKERS).append(name).build();
+        children.insert(0, name);
+    })
+}
+
+/// `pack` with these `<item/>`s after its own, but for those with the same
+/// pictures.
+fn with_items(pack: &Element, items: Vec<Element>) -> Option<(String, Element)> {
+    rebuilt(pack, |children| {
+        for item in items {
+            children.retain(|known| {
+                !known.is("item", NS_STICKERS) || picture_hash(known) != picture_hash(&item)
+            });
+            children.push(item);
+        }
+    })
+}
+
+/// `pack` without one of its stickers.
+fn without(pack: &Pack, sticker: &Sticker) -> Option<(String, Element)> {
+    rebuilt(&pack.element, |children| {
+        children.retain(|c| c.get_child("file", sharing::NS_METADATA) != Some(&sticker.file))
+    })
+}
+
+/// `pack` with one of its stickers standing for another text.
+fn redescribed(pack: &Pack, sticker: &Sticker, text: &str) -> Option<(String, Element)> {
+    rebuilt(&pack.element, |children| {
+        for item in children {
+            let Some(file) = item
+                .children_mut()
+                .find(|c| c.is("file", sharing::NS_METADATA) && **c == sticker.file)
+            else {
+                continue;
+            };
+            while file.remove_child("desc", sharing::NS_METADATA).is_some() {}
+            file.append_child(
+                Element::builder("desc", sharing::NS_METADATA)
+                    .append(text)
+                    .build(),
+            );
+        }
+    })
+}
+
+/// What the user called a pack.
+fn pack_name(name: &str) -> Result<String> {
+    match name.trim() {
+        "" => bail!("a sticker pack needs a name"),
+        name => Ok(name.to_owned()),
+    }
 }
 
 /// What a sticker made from a file shows, going by the file's name.
@@ -341,6 +491,7 @@ impl Session {
             self.ctx.events.send(MediaEvent::ImagePacks {
                 conversation,
                 packs: packs.iter().map(Pack::image_pack).collect(),
+                can_create: true,
             });
         }
         self.request_stickers().await
@@ -410,6 +561,7 @@ impl Session {
             self.ctx.events.send(MediaEvent::ImagePacks {
                 conversation: conversation.clone(),
                 packs: packs.clone(),
+                can_create: true,
             });
         }
     }
@@ -434,11 +586,9 @@ impl Session {
                     }
                 };
                 self.stickers.packs = Some(packs);
+                self.stickers.sort();
                 self.stickers_changed();
-                let paths = std::mem::take(&mut self.stickers.to_add);
-                if !paths.is_empty() {
-                    self.add_stickers(paths).await?;
-                }
+                self.next_pack_edit().await;
             }
             StickerIq::Fetch(id) => {
                 let payload = result.map_err(|e| {
@@ -474,29 +624,50 @@ impl Session {
                             None => packs.push(pack),
                         }
                     }
+                    if let Some(old) = &replaces {
+                        self.stickers.replaced.remove(&id);
+                        self.stickers.replaced.insert(old.clone(), id.clone());
+                        self.ctx.events.send(MediaEvent::PackReplaced {
+                            from: old.clone(),
+                            to: id,
+                        });
+                    }
+                    self.save_pack_order();
                     self.stickers_changed();
                     if let Some(old) = replaces {
                         self.remove_sticker_pack(old).await?;
                     }
+                    self.next_pack_edit().await;
                 }
                 // As for OMEMO: not every server knows the options, and a
                 // node may be set up otherwise.
                 Err(_) if with_options => self.publish_pack(pack, id, false, replaces).await?,
-                Err(e) => bail!("the sticker pack could not be saved: {}", crate::reason(&e)),
-            },
-            StickerIq::Remove(id) => match result {
-                Err(e) if e.defined_condition != DefinedCondition::ItemNotFound => bail!(
-                    "the sticker pack could not be removed: {}",
-                    crate::reason(&e)
-                ),
-                _ => {
-                    self.stickers
-                        .packs
-                        .get_or_insert_default()
-                        .retain(|pack| pack.id != id);
-                    self.stickers_changed();
+                Err(e) => {
+                    self.pack_failed(format!(
+                        "the sticker pack could not be saved: {}",
+                        crate::reason(&e)
+                    ));
+                    self.next_pack_edit().await;
                 }
             },
+            StickerIq::Remove(id) => {
+                match result {
+                    Err(e) if e.defined_condition != DefinedCondition::ItemNotFound => self
+                        .pack_failed(format!(
+                            "the sticker pack could not be removed: {}",
+                            crate::reason(&e)
+                        )),
+                    _ => {
+                        self.stickers
+                            .packs
+                            .get_or_insert_default()
+                            .retain(|pack| pack.id != id);
+                        self.save_pack_order();
+                        self.stickers_changed();
+                    }
+                }
+                self.next_pack_edit().await;
+            }
         }
         Ok(())
     }
@@ -520,7 +691,7 @@ impl Session {
     }
 
     /// Takes a pack out of the account.
-    pub(crate) async fn remove_sticker_pack(&mut self, id: String) -> Result<()> {
+    async fn remove_sticker_pack(&mut self, id: String) -> Result<()> {
         let request = Element::builder("pubsub", ns::PUBSUB)
             .append(
                 Element::builder("retract", ns::PUBSUB)
@@ -582,17 +753,138 @@ impl Session {
         .await
     }
 
-    /// Adds pictures to the user's own pack: uploads each, then publishes
-    /// the pack with them.
-    pub(crate) async fn add_stickers(&mut self, paths: Vec<PathBuf>) -> Result<()> {
+    fn order_path(&self) -> Option<PathBuf> {
+        let dir = self.ctx.storage.account_dir(&self.ctx.account).ok()?;
+        Some(dir.join("xmpp-sticker-order.json"))
+    }
+
+    pub(crate) fn load_pack_order(&mut self) {
+        self.stickers.order = self
+            .order_path()
+            .and_then(|p| anemo_core::fs::read(p).ok())
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+    }
+
+    /// Keeps the order the packs are in.
+    fn save_pack_order(&mut self) {
+        let packs = self.stickers.packs.iter().flatten();
+        let order: Vec<String> = packs.map(|pack| pack.id.clone()).collect();
+        if order == self.stickers.order {
+            return;
+        }
+        if let Some(path) = self.order_path()
+            && let Err(e) = serde_json::to_vec(&order)
+                .map_err(anyhow::Error::from)
+                .and_then(|b| anemo_core::fs::write(path, b).map_err(Into::into))
+        {
+            log::error!("saving the order of the sticker packs: {e:#}");
+        }
+        self.stickers.order = order;
+    }
+
+    fn pack_failed(&self, reason: String) {
+        self.ctx.events.send(MediaEvent::PackFailed(reason));
+    }
+
+    /// Makes a pack of pictures, once they are uploaded.
+    pub(crate) async fn create_pack(&mut self, name: String, pictures: Vec<PathBuf>) -> Result<()> {
+        self.edit_packs(Edit::Create(name, pictures)).await
+    }
+
+    pub(crate) async fn change_pack(&mut self, id: String, change: PackChange) -> Result<()> {
+        self.edit_packs(Edit::Change(id, change)).await
+    }
+
+    async fn edit_packs(&mut self, edit: Edit) -> Result<()> {
+        self.stickers.edits.push_back(edit);
         if self.stickers.packs.is_none() {
-            self.stickers.to_add.extend(paths);
             return self.request_stickers().await;
         }
+        self.next_pack_edit().await;
+        Ok(())
+    }
+
+    /// Does the changes that wait, up to one the server has to answer. New
+    /// pictures need the server's upload service, which takes a moment to
+    /// find after connecting.
+    pub(crate) async fn next_pack_edit(&mut self) {
+        while self.stickers.packs.is_some()
+            && (self.upload.is_some() || !self.discovering())
+            && !self.stickers.busy()
+            && let Some(edit) = self.stickers.edits.pop_front()
+        {
+            if let Err(e) = self.edit_pack(edit).await {
+                self.pack_failed(format!("{e:#}"));
+            }
+        }
+    }
+
+    async fn edit_pack(&mut self, edit: Edit) -> Result<()> {
+        let (id, change) = match edit {
+            Edit::Create(name, pictures) => {
+                let name = pack_name(&name)?;
+                return self.add_pictures(Destination::New(name), pictures).await;
+            }
+            Edit::Change(id, change) => (self.stickers.current(&id), change),
+        };
+        let packs = self.stickers.packs.get_or_insert_default();
+        let at = packs
+            .iter()
+            .position(|pack| pack.id == id)
+            .ok_or_else(|| anyhow!("that sticker pack is no longer there"))?;
+        let pack = &packs[at];
+        let sticker = |shortcode: &str| {
+            pack.stickers
+                .iter()
+                .find(|s| s.shortcode == shortcode)
+                .ok_or_else(|| anyhow!("that sticker is no longer in its pack"))
+        };
+        let changed = match change {
+            PackChange::AddPictures(pictures) => {
+                return self.add_pictures(Destination::Pack(id), pictures).await;
+            }
+            PackChange::Remove => return self.remove_sticker_pack(id).await,
+            PackChange::RemovePicture(shortcode) => {
+                let changed = without(pack, sticker(&shortcode)?);
+                if pack.stickers.len() == 1 {
+                    return self.remove_sticker_pack(id).await;
+                }
+                changed
+            }
+            PackChange::MoveUp => {
+                if at > 0 {
+                    packs.swap(at - 1, at);
+                    self.save_pack_order();
+                    self.stickers_changed();
+                }
+                return Ok(());
+            }
+            PackChange::Rename(name) => renamed(&pack.element, &pack_name(&name)?),
+            PackChange::RenamePicture { shortcode, to } => {
+                let to = to.trim().trim_matches(':');
+                if to.is_empty() {
+                    bail!("a sticker needs a name");
+                }
+                redescribed(pack, sticker(&shortcode)?, to)
+            }
+            // They are the account's.
+            PackChange::UseEverywhere(_) => return Ok(()),
+        };
+        let (new, element) = changed.ok_or_else(|| anyhow!("the pack has no hash"))?;
+        if new == id {
+            return Ok(());
+        }
+        self.publish_pack(element, new, true, Some(id)).await
+    }
+
+    /// Uploads pictures, which then go into a pack together.
+    async fn add_pictures(&mut self, into: Destination, paths: Vec<PathBuf>) -> Result<()> {
         let service = self
             .upload
             .clone()
             .ok_or_else(|| anyhow!("your server does not offer file upload (XEP-0363)"))?;
+        let mut files = Vec::new();
         for path in paths {
             let file = LocalFile::read(&path)?;
             if file.kind != AttachmentKind::Image {
@@ -601,6 +893,13 @@ impl Session {
             if file.size > MAX_SIZE.min(service.max_size.unwrap_or(MAX_SIZE)) {
                 bail!("{} is too large for a sticker", file.name);
             }
+            files.push(file);
+        }
+        if files.is_empty() {
+            bail!("a sticker pack needs a picture");
+        }
+        let mut waiting = 0;
+        for file in files {
             let request = SlotRequest {
                 filename: file.name.clone(),
                 size: file.size,
@@ -614,8 +913,13 @@ impl Session {
             )
             .await?;
             self.stickers.slots.insert(id, file);
-            self.stickers.adding.waiting += 1;
+            waiting += 1;
         }
+        self.stickers.adding = Some(Adding {
+            into,
+            waiting,
+            uploaded: Vec::new(),
+        });
         Ok(())
     }
 
@@ -664,50 +968,58 @@ impl Session {
         });
     }
 
-    /// A picture for the user's own pack is uploaded, or is not to be.
-    pub(crate) async fn on_sticker_uploaded(&mut self, result: Result<Box<Share>>) -> Result<()> {
-        let adding = &mut self.stickers.adding;
+    /// A picture for a pack is uploaded, or is not to be.
+    pub(crate) async fn on_sticker_uploaded(&mut self, result: Result<Box<Share>>) {
+        // The stream it was for may be gone.
+        let Some(adding) = &mut self.stickers.adding else {
+            return;
+        };
         adding.waiting = adding.waiting.saturating_sub(1);
+        let mut failed = None;
         match result {
             Ok(share) => adding.uploaded.push(*share),
-            Err(e) => {
-                self.ctx.events.error(format!("{e:#}"));
-            }
+            Err(e) => failed = Some(format!("{e:#}")),
         }
-        if adding.waiting > 0 || adding.uploaded.is_empty() {
-            return Ok(());
+        let done = adding.waiting == 0;
+        if let Some(reason) = failed {
+            self.pack_failed(reason);
         }
-        let uploaded = std::mem::take(&mut adding.uploaded);
-        let own = self
-            .stickers
-            .packs
+        if !done {
+            return;
+        }
+        if let Some(adding) = self.stickers.adding.take()
+            && !adding.uploaded.is_empty()
+            && let Err(e) = self.publish_uploaded(adding).await
+        {
+            self.pack_failed(format!("{e:#}"));
+        }
+        self.next_pack_edit().await;
+    }
+
+    async fn publish_uploaded(&mut self, adding: Adding) -> Result<()> {
+        let items = adding
+            .uploaded
             .iter()
-            .flatten()
-            .find(|pack| pack.name == OWN_PACK);
-        let mut items: Vec<Element> = own
-            .iter()
-            .flat_map(|pack| pack.element.children())
-            .filter(|c| c.is("item", NS_STICKERS))
-            .cloned()
+            .map(|share| {
+                let (file, sources) = share.described(&text_for(&share.name));
+                Element::builder("item", NS_STICKERS)
+                    .append(file)
+                    .append(sources)
+                    .build()
+            })
             .collect();
-        for share in uploaded {
-            let (file, sources) = share.described(&text_for(&share.name));
-            let item = Element::builder("item", NS_STICKERS)
-                .append(file)
-                .append(sources)
-                .build();
-            // Replaces the same picture added before.
-            let hash = |item: &Element| {
-                item.get_child("file", sharing::NS_METADATA)
-                    .and_then(|f| f.get_child("hash", ns::HASHES))
-                    .map(Element::text)
-            };
-            items.retain(|known| hash(known) != hash(&item));
-            items.push(item);
-        }
-        let replaces = own.map(|pack| pack.id.clone());
-        let (id, pack) =
-            make_pack(OWN_PACK, items).ok_or_else(|| anyhow!("the pack has no hash"))?;
+        let (made, replaces) = match adding.into {
+            Destination::New(name) => (make_pack(&name, items), None),
+            Destination::Pack(id) => {
+                let packs = self.stickers.packs.iter().flatten();
+                let pack = packs
+                    .into_iter()
+                    .find(|pack| pack.id == id)
+                    .ok_or_else(|| anyhow!("that sticker pack is no longer there"))?;
+                (with_items(&pack.element, items), Some(id))
+            }
+        };
+        let (id, pack) = made.ok_or_else(|| anyhow!("the pack has no hash"))?;
         self.publish_pack(pack, id, true, replaces).await
     }
 
@@ -858,18 +1170,58 @@ mod tests {
     #[test]
     fn a_pack_reads_back_as_it_was_made() {
         let items = vec![item("cat_wave.png", b"1"), item("cat_wave.webp", b"2")];
-        let (id, element) = make_pack(OWN_PACK, items).unwrap();
+        let (id, element) = make_pack("My stickers", items).unwrap();
         assert_eq!(id.len(), 24);
         let hash = element.get_child("hash", ns::HASHES).unwrap().text();
         assert!(hash.starts_with(&id), "{hash}");
         let pack = Pack::read(&id, &element).unwrap();
         assert!(!pack.restricted());
         let shown = pack.image_pack();
-        assert_eq!(shown.name, OWN_PACK);
+        assert_eq!(shown.name, "My stickers");
         let codes: Vec<&str> = shown.images.iter().map(|i| i.shortcode.as_str()).collect();
         assert_eq!(codes, ["cat wave", "cat wave-2"]);
         assert_ne!(shown.images[0].key, shown.images[1].key);
         assert_eq!(pack.stickers[0].attachment.dimensions, Some((64, 48)));
+    }
+
+    #[test]
+    fn a_changed_pack_keeps_the_rest_and_gets_another_id() {
+        let read = |(id, element): (String, Element)| Pack::read(&id, &element).unwrap();
+        let codes = |pack: &Pack| -> Vec<String> {
+            pack.stickers.iter().map(|s| s.shortcode.clone()).collect()
+        };
+        let items = vec![item("cat.png", b"1"), item("tea.png", b"2")];
+        let pack = read(make_pack("Mine", items).unwrap());
+
+        let other = read(renamed(&pack.element, "Yours").unwrap());
+        assert_eq!(other.name, "Yours");
+        assert_eq!(codes(&other), ["cat", "tea"]);
+        assert_ne!(other.id, pack.id);
+        // The id is of what is in it, however it came to that.
+        let back = read(renamed(&other.element, "Mine").unwrap());
+        assert_eq!(back.id, pack.id);
+
+        let called = read(redescribed(&pack, &pack.stickers[1], "chai").unwrap());
+        assert_eq!(codes(&called), ["cat", "chai"]);
+        assert_eq!(called.stickers[1].key(), pack.stickers[1].key());
+
+        let fewer = read(without(&pack, &pack.stickers[0]).unwrap());
+        assert_eq!(codes(&fewer), ["tea"]);
+
+        // The same picture again takes the place of the one before.
+        let more = vec![item("mug.png", b"2"), item("rain.png", b"3")];
+        let more = read(with_items(&pack.element, more).unwrap());
+        assert_eq!(codes(&more), ["cat", "mug", "rain"]);
+    }
+
+    #[test]
+    fn a_packs_id_is_followed_through_its_changes() {
+        let mut stickers = StickerSession::default();
+        for (from, to) in [("a", "b"), ("b", "c")] {
+            stickers.replaced.insert(from.into(), to.into());
+        }
+        assert_eq!(stickers.current("a"), "c");
+        assert_eq!(stickers.current("x"), "x");
     }
 
     #[test]

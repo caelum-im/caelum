@@ -27,7 +27,10 @@ impl Session {
             } => self.fetch_link_preview(conversation, url, asked).await?,
             MediaCommand::FetchImage(key) => self.fetch_sticker(key),
             MediaCommand::ListImagePacks(conversation) => self.list_stickers(conversation).await?,
-            MediaCommand::AddStickers(paths) => self.add_stickers(paths).await?,
+            MediaCommand::CreatePack { name, pictures, .. } => {
+                self.create_pack(name, pictures).await?
+            }
+            MediaCommand::ChangePack { pack, change, .. } => self.change_pack(pack, change).await?,
             MediaCommand::AddStickerPack {
                 conversation,
                 message_id,
@@ -35,7 +38,6 @@ impl Session {
                 self.add_sticker_pack(BareJid::new(&conversation.0)?, &message_id)
                     .await?
             }
-            MediaCommand::RemoveStickerPack(id) => self.remove_sticker_pack(id).await?,
         }
         Ok(())
     }

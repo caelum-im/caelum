@@ -277,17 +277,26 @@ pub enum MediaCommand {
     /// The custom emoji and stickers that can be used in a conversation;
     /// answered by `ImagePacks`.
     ListImagePacks(ConversationId),
-    /// Add pictures to the user's own sticker pack; answered by
-    /// `ImagePacks`, as are the next two. Only where
+    /// Make a pack of these pictures; answered by `ImagePacks`, as are the
+    /// next two. On Matrix the pack belongs to the conversation, on XMPP to
+    /// the account.
+    CreatePack {
+        conversation: ConversationId,
+        name: String,
+        pictures: Vec<std::path::PathBuf>,
+    },
+    /// Change a pack of the conversation, by its id.
+    ChangePack {
+        conversation: ConversationId,
+        pack: String,
+        change: PackChange,
+    },
+    /// Add the pack that a sticker is from to the account's. Only where
     /// [`Capabilities::own_stickers`](crate::Capabilities::own_stickers).
-    AddStickers(Vec<std::path::PathBuf>),
-    /// Add the pack that a sticker is from to the account's.
     AddStickerPack {
         conversation: ConversationId,
         message_id: String,
     },
-    /// Take a pack, by its id, out of the account.
-    RemoveStickerPack(String),
 }
 
 /// Finding, making and managing group conversations.

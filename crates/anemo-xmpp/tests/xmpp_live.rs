@@ -34,8 +34,8 @@ use anemo_core::{
     ContactStatus, Conversation, ConversationCommand, ConversationDetails, ConversationId,
     ConversationSecurity, EncryptionCommand, EncryptionEvent, ImagePack, KeyTrust, LoginRequest,
     MediaCommand, MediaEvent, Message, MessageCommand, MessageKind, MessageState, Notification,
-    NotifyLevel, Presence, Protocol, PushEndpoint, PushKeys, RoomCommand, RoomEvent, SettingsForm,
-    SettingsInput, StartMode, Storage, TimelineEvent, account_channels,
+    NotifyLevel, PackChange, Presence, Protocol, PushEndpoint, PushKeys, RoomCommand, RoomEvent,
+    SettingsForm, SettingsInput, StartMode, Storage, TimelineEvent, account_channels,
 };
 use async_channel::Receiver;
 
@@ -1266,26 +1266,42 @@ async fn sticker_packs_are_made_sent_and_passed_on() {
 
     alice.send(MediaCommand::ListImagePacks(conversation(&bob_jid)));
     sticker_packs(&alice, "no packs yet", |p| p.is_empty()).await;
+    let pictures = tempfile::tempdir().unwrap();
     let picture = |name: &str, extra: &[u8]| {
-        let path = alice.dir.path().join(name);
+        let path = pictures.path().join(name);
         std::fs::write(&path, [&pixel_png(), extra].concat()).unwrap();
         path
     };
-    alice.send(MediaCommand::AddStickers(vec![
-        picture("cat_wave.png", b""),
-        picture("tea.png", b"2"),
-    ]));
+    let change = |pack: &str, change| MediaCommand::ChangePack {
+        conversation: conversation(&bob_jid),
+        pack: pack.to_owned(),
+        change,
+    };
+    alice.send(MediaCommand::CreatePack {
+        conversation: conversation(&bob_jid),
+        name: "Drawn".into(),
+        pictures: vec![picture("cat_wave.png", b""), picture("tea.png", b"2")],
+    });
     let first = sticker_packs(&alice, "two stickers", |p| {
         p.iter().any(|p| p.images.len() == 2)
     })
     .await;
-    alice.send(MediaCommand::AddStickers(vec![picture("rain.png", b"3")]));
+    // Three changes at once: each starts from what the last one left,
+    // though all name the pack as it was.
+    let first = first[0].id.clone();
+    for change_to in [
+        PackChange::AddPictures(vec![picture("rain.png", b"3"), picture("x.png", b"4")]),
+        PackChange::Rename("Mine".into()),
+        PackChange::RemovePicture("x".into()),
+    ] {
+        alice.send(change(&first, change_to));
+    }
     let packs = sticker_packs(&alice, "the changed pack alone", |p| {
-        p.len() == 1 && p[0].images.len() == 3
+        p.len() == 1 && p[0].images.len() == 3 && p[0].name == "Mine"
     })
     .await;
     let pack = packs[0].clone();
-    assert_ne!(pack.id, first[0].id);
+    assert_ne!(pack.id, first);
     assert!(pack.images.iter().all(|i| i.sticker && !i.emoticon));
 
     for (encrypted, shortcode) in [(true, "cat wave"), (false, "rain")] {
@@ -1363,7 +1379,38 @@ async fn sticker_packs_are_made_sent_and_passed_on() {
     alice.send(MediaCommand::ListImagePacks(conversation(&bob_jid)));
     let kept = sticker_packs(&alice, "the pack kept", |_| true).await;
     assert_eq!(kept, packs);
-    alice.send(MediaCommand::RemoveStickerPack(pack.id.clone()));
+    // A second pack goes before the first, also after a restart.
+    alice.send(MediaCommand::CreatePack {
+        conversation: conversation(&bob_jid),
+        name: "Later".into(),
+        pictures: vec![picture("sun.png", b"5")],
+    });
+    let two = sticker_packs(&alice, "two packs", |p| p.len() == 2).await;
+    assert_eq!(two[1].name, "Later");
+    alice.send(change(&two[1].id, PackChange::MoveUp));
+    sticker_packs(&alice, "the other order", |p| p[0].name == "Later").await;
+    let alice = alice.restart().await;
+    alice.open(&bob_jid);
+    alice.send(MediaCommand::ListImagePacks(conversation(&bob_jid)));
+    sticker_packs(&alice, "the order kept", |p| {
+        assert_eq!((p.len(), p[0].name.as_str()), (2, "Later"));
+        true
+    })
+    .await;
+    // The pack goes with its last sticker.
+    alice.send(change(
+        &two[1].id,
+        PackChange::RenamePicture {
+            shortcode: "sun".into(),
+            to: "dawn".into(),
+        },
+    ));
+    alice.send(change(&two[1].id, PackChange::RemovePicture("dawn".into())));
+    sticker_packs(&alice, "the first pack", |p| {
+        p.len() == 1 && p[0].name == "Mine"
+    })
+    .await;
+    alice.send(change(&pack.id, PackChange::Remove));
     sticker_packs(&alice, "the pack removed", |p| p.is_empty()).await;
     alice.send(MediaCommand::ListImagePacks(conversation(&bob_jid)));
     for _ in 0..2 {

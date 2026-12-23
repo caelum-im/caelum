@@ -47,6 +47,8 @@ enum Security {
     EmojiPicker,
     /// Not a prompt: the sticker packs of an XMPP account.
     Stickers,
+    /// Not a prompt: one of those packs, to change it.
+    PackEditor,
     /// Not a prompt: a search of that room.
     Search,
     /// Not a prompt: the rooms of a space, to join.
@@ -270,6 +272,15 @@ const SHOTS: &[Shot] = &[
         demo: true,
         open: false,
         security: Security::Stickers,
+    },
+    Shot {
+        name: "phone-pack-editor",
+        width: 390.,
+        height: 800.,
+        dark: false,
+        demo: true,
+        open: false,
+        security: Security::PackEditor,
     },
     Shot {
         name: "search",
@@ -498,6 +509,7 @@ fn security_events(security: Security) -> Vec<BackendEvent> {
         | Security::Room
         | Security::EmojiPicker
         | Security::Stickers
+        | Security::PackEditor
         | Security::Search
         | Security::EmptySearch
         | Security::SpaceRooms
@@ -645,10 +657,13 @@ fn main() -> anyhow::Result<()> {
                     view.demo_xmpp("juliet@example.net", false, cx)
                 });
             }
-            if shot.security == Security::Stickers {
+            if matches!(shot.security, Security::Stickers | Security::PackEditor) {
                 view.update(cx, |view, cx| {
                     view.demo_xmpp("juliet@example.net", false, cx);
                     view.demo_stickers(window, cx);
+                    if shot.security == Security::PackEditor {
+                        view.demo_pack_editor(window, cx);
+                    }
                 });
             }
             if shot.security == Security::ContactRequest {

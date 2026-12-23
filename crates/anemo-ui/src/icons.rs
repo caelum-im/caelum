@@ -101,6 +101,7 @@ mod tests {
             Icon::ShieldX,
             Icon::SquarePen,
             Icon::Trash,
+            Icon::Trash2,
             Icon::UserMinus,
             Icon::UserPlus,
             Icon::Users,

@@ -610,6 +610,8 @@ struct Session {
     missed: missed::Missed,
     /// The spaces the user joined, and the rooms in them.
     spaces: Arc<SpaceService>,
+    /// Held while a change to an image pack is on its way (see `packs`).
+    pack_edits: Arc<tokio::sync::Mutex<()>>,
     /// The rooms of the space the user browses.
     space_listing: Option<spaces::Listing>,
     /// Limits how many pictures download at once.
@@ -818,6 +820,7 @@ impl Session {
             notifier,
             missed,
             spaces,
+            pack_edits: Arc::default(),
             space_listing: None,
             avatar_fetches: Arc::new(tokio::sync::Semaphore::new(AVATAR_FETCHES)),
             settings,

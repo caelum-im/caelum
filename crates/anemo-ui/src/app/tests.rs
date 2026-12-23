@@ -7,9 +7,9 @@ use super::*;
 use anemo_core::{
     AccountId, Attachment, AttachmentKind, BackendCommand, BackendEvent, Conversation,
     ConversationCommand, ConversationId, ConversationKind, JoinRule, MediaCommand, MediaEvent,
-    Message, MessageCommand, Protocol, RoomCommand, RoomEvent, RoomPreview, SettingsField,
-    SettingsForm, SettingsInput, SettingsOption, Space, SpaceChild, Storage, ThreadCommand,
-    TimelineEvent,
+    Message, MessageCommand, PackChange, Protocol, RoomCommand, RoomEvent, RoomPreview,
+    SettingsField, SettingsForm, SettingsInput, SettingsOption, Space, SpaceChild, Storage,
+    ThreadCommand, TimelineEvent,
 };
 use gpui::{AppContext as _, TestAppContext, VisualTestContext};
 
@@ -1891,6 +1891,7 @@ fn own_sticker_packs_are_added_sent_and_removed(cx: &mut TestAppContext) {
         BackendEvent::Media(MediaEvent::ImagePacks {
             conversation: conversation.clone(),
             packs,
+            can_create: true,
         })
     };
     let pack = anemo_core::ImagePack {
@@ -1904,7 +1905,12 @@ fn own_sticker_packs_are_added_sent_and_removed(cx: &mut TestAppContext) {
             emoticon: false,
             sticker: true,
         }],
+        can_edit: true,
+        everywhere: None,
     };
+    let mut renamed = pack.clone();
+    renamed.id = "p2".into();
+    renamed.name = "Dogs".into();
     chat.update(&mut cx, |chat, cx| {
         chat.apply_test_event(account.clone(), packs(vec![pack]), cx);
         assert_eq!(
@@ -1919,12 +1925,39 @@ fn own_sticker_packs_are_added_sent_and_removed(cx: &mut TestAppContext) {
         app.toggle_emoji(super::emoji::EmojiTarget::Composer, window, cx);
         app.toggle_stickers(window, cx);
         assert_eq!(app.picker.rows.len(), 2);
-        app.picker.removing = Some("p1".into());
+        let packs = app.picker.packs.clone();
+        app.edit_pack(packs.first(), window, cx);
     });
+    draw(&mut cx);
+    // The editor stays with the pack as its id changes with its name.
+    chat.update(&mut cx, |chat, cx| {
+        let replaced = MediaEvent::PackReplaced {
+            from: "p1".into(),
+            to: "p2".into(),
+        };
+        chat.apply_test_event(account.clone(), BackendEvent::Media(replaced), cx);
+        chat.apply_test_event(account.clone(), packs(vec![renamed]), cx);
+    });
+    draw(&mut cx);
+    app.update_in(&mut cx, |app, window, cx| {
+        let editor = app.picker.editor.as_ref().expect("still open");
+        assert_eq!(editor.pack.as_deref(), Some("p2"));
+        app.start_renaming_picture("👋".into(), window, cx);
+        let (_, field) = app
+            .picker
+            .editor
+            .as_ref()
+            .unwrap()
+            .renaming
+            .clone()
+            .unwrap();
+        field.update(cx, |field, cx| field.set_value("wave", window, cx));
+    });
+    draw(&mut cx);
+    app.update(&mut cx, |app, cx| app.rename_picture(cx));
     draw(&mut cx);
     chat.update(&mut cx, |chat, _| {
         chat.send_sticker("p1".into(), "👋".into());
-        chat.remove_sticker_pack("p1".into());
     });
     let media: Vec<BackendCommand> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
     assert!(media.iter().any(|c| matches!(
@@ -1937,7 +1970,11 @@ fn own_sticker_packs_are_added_sent_and_removed(cx: &mut TestAppContext) {
     )));
     assert!(media.iter().any(|c| matches!(
         c,
-        BackendCommand::Media(MediaCommand::RemoveStickerPack(pack)) if pack == "p1"
+        BackendCommand::Media(MediaCommand::ChangePack {
+            pack,
+            change: PackChange::RenamePicture { shortcode, to },
+            ..
+        }) if pack == "p2" && shortcode == "👋" && to == "wave"
     )));
     // Without packs the tab stays, to add some.
     chat.update(&mut cx, |chat, cx| {
@@ -1945,8 +1982,11 @@ fn own_sticker_packs_are_added_sent_and_removed(cx: &mut TestAppContext) {
     });
     draw(&mut cx);
     app.update(&mut cx, |app, _| {
-        assert!(app.picker.stickers && app.picker.rows.is_empty())
+        assert!(app.picker.stickers && app.picker.rows.is_empty());
+        assert!(app.picker.editor.is_none(), "its pack is gone");
     });
+    app.update_in(&mut cx, |app, window, cx| app.edit_pack(None, window, cx));
+    draw(&mut cx);
 }
 
 #[gpui::test]

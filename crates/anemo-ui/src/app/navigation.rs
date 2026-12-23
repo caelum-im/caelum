@@ -146,7 +146,9 @@ impl AnemoApp {
             BackTarget::AddBox => self.add_box = None,
             BackTarget::SpaceRooms => self.chat.update(cx, |chat, cx| chat.close_space_rooms(cx)),
             BackTarget::Chat => {
-                if self.open.emoji.is_some() {
+                if self.open.emoji.is_some() && self.picker.editor.is_some() {
+                    self.picker.editor = None;
+                } else if self.open.emoji.is_some() {
                     self.open.emoji = None;
                 } else if self.chat.read(cx).search.is_some() {
                     self.close_search(cx);

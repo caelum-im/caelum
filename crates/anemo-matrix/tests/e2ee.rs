@@ -19,10 +19,10 @@ use std::time::Duration;
 use anemo_core::{
     AccountCommand, AccountEvent, AccountId, AttachmentKind, BackendCommand, BackendEvent,
     ConversationCommand, ConversationId, DeviceTrust, EncryptionCommand, EncryptionEvent,
-    IdentityChange, IdentityTrust, LoginRequest, MediaCommand, MediaEvent, Message, MessageCommand,
-    MessageKind, MessageState, Notification, NotifyDefaults, NotifyLevel, Protocol, PushEndpoint,
-    Reaction, RecoveryStatus, ResetAuth, RoomCommand, RoomEvent, StartMode, ThreadCommand,
-    TimelineEvent, VerificationPeer, VerificationStage,
+    IdentityChange, IdentityTrust, ImagePack, LoginRequest, MediaCommand, MediaEvent, Message,
+    MessageCommand, MessageKind, MessageState, Notification, NotifyDefaults, NotifyLevel,
+    PackChange, Protocol, PushEndpoint, Reaction, RecoveryStatus, ResetAuth, RoomCommand,
+    RoomEvent, StartMode, ThreadCommand, TimelineEvent, VerificationPeer, VerificationStage,
 };
 use common::{STEP, login, read_qr};
 use futures_util::StreamExt as _;
@@ -1376,6 +1376,7 @@ async fn custom_emoji_and_stickers_from_the_rooms_pack() {
                 BackendEvent::Media(MediaEvent::ImagePacks {
                     conversation,
                     packs,
+                    can_create: false,
                 }) if *conversation == id => Some(packs.clone()),
                 _ => None,
             })
@@ -1389,6 +1390,8 @@ async fn custom_emoji_and_stickers_from_the_rooms_pack() {
         panic!("one pack: {packs:?}");
     };
     assert_eq!(pack.name, "Blobs");
+    // The room is the friend's.
+    assert_eq!((pack.can_edit, pack.everywhere), (false, Some(false)));
     assert_eq!(
         pack.images,
         [anemo_core::PackImage {
@@ -1505,6 +1508,132 @@ async fn custom_emoji_and_stickers_from_the_rooms_pack() {
             .map(|_| ())
     })
     .await;
+    anemo.stop().await;
+}
+
+/// Packs are made and changed in the user's room, used in another once
+/// enabled everywhere, and removed.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ANEMO_TEST_HOMESERVER"]
+async fn image_packs_are_made_changed_and_removed() {
+    let hs = homeserver();
+    let me = unique("me");
+    register(&hs, &me).await;
+    let other = OtherDevice::sign_in(&hs, &me).await;
+    let mut rooms = Vec::new();
+    for name in ["Studio", "Elsewhere"] {
+        let mut request = create_room::v3::Request::new();
+        request.name = Some(name.to_owned());
+        let room = other.client.create_room(request).await.unwrap();
+        rooms.push(ConversationId(room.room_id().to_string()));
+    }
+    let [studio, elsewhere] = rooms.as_slice() else {
+        unreachable!()
+    };
+    let anemo = Anemo::sign_in(&hs, &me);
+    let mut missing = rooms.clone();
+    anemo
+        .expect("the rooms", |e| {
+            match e {
+                BackendEvent::Room(RoomEvent::ConversationsReset(list)) => {
+                    missing.retain(|id| list.iter().all(|c| c.id != *id));
+                }
+                BackendEvent::Room(RoomEvent::ConversationUpserted(c)) => {
+                    missing.retain(|id| *id != c.id);
+                }
+                _ => {}
+            }
+            missing.is_empty().then_some(())
+        })
+        .await;
+    let pictures = tempfile::tempdir().unwrap();
+    let picture = |name: &str| {
+        let path = pictures.path().join(name);
+        std::fs::write(&path, PNG).unwrap();
+        path
+    };
+    // The packs a room can use after a change to them, and whether the user
+    // can make some there.
+    let listed = async |id: &ConversationId| {
+        anemo
+            .expect("the packs", |e| match e {
+                BackendEvent::Media(MediaEvent::ImagePacks {
+                    conversation,
+                    packs,
+                    can_create,
+                }) if conversation == id => Some((packs.clone(), *can_create)),
+                BackendEvent::Media(MediaEvent::PackFailed(e)) => panic!("{e}"),
+                _ => None,
+            })
+            .await
+    };
+    let codes = |pack: &ImagePack| -> Vec<String> {
+        pack.images.iter().map(|i| i.shortcode.clone()).collect()
+    };
+    // The room may take a moment to come with the sync.
+    for _ in 0..40 {
+        anemo
+            .handle
+            .send(MediaCommand::ListImagePacks(studio.clone()));
+        if listed(studio).await == (Vec::new(), true) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+
+    anemo.handle.send(MediaCommand::CreatePack {
+        conversation: studio.clone(),
+        name: "Our cats".into(),
+        pictures: vec![picture("cat wave.png"), picture("tea.png")],
+    });
+    let (packs, can_create) = listed(studio).await;
+    assert!(can_create);
+    assert_eq!(packs.len(), 1);
+    assert_eq!(packs[0].name, "Our cats");
+    assert_eq!(codes(&packs[0]), ["cat_wave", "tea"]);
+    assert_eq!(
+        (packs[0].can_edit, packs[0].everywhere),
+        (true, Some(false))
+    );
+    let pack = packs[0].id.clone();
+
+    // Sent at once, each change starts from the one before.
+    let change = |change| MediaCommand::ChangePack {
+        conversation: studio.clone(),
+        pack: pack.clone(),
+        change,
+    };
+    for next in [
+        PackChange::Rename("Cats".into()),
+        PackChange::AddPictures(vec![picture("tea.png")]),
+        PackChange::RemovePicture("tea".into()),
+        PackChange::RenamePicture {
+            shortcode: "tea-2".into(),
+            to: ":green tea:".into(),
+        },
+        PackChange::UseEverywhere(true),
+    ] {
+        anemo.handle.send(change(next));
+    }
+    let mut packs = Vec::new();
+    for _ in 0..5 {
+        packs = listed(studio).await.0;
+    }
+    assert_eq!(packs.len(), 1, "{packs:?}");
+    assert_eq!(packs[0].name, "Cats");
+    assert_eq!(codes(&packs[0]), ["cat_wave", "green_tea"]);
+    assert_eq!(packs[0].everywhere, Some(true));
+
+    // The other room has it now, until it is removed.
+    let list = MediaCommand::ListImagePacks(elsewhere.clone());
+    anemo.handle.send(list.clone());
+    let (there, _) = listed(elsewhere).await;
+    assert_eq!(there.len(), 1);
+    assert_eq!(there[0].id, pack);
+    anemo.handle.send(change(PackChange::Remove));
+    assert_eq!(listed(studio).await.0, []);
+    anemo.handle.send(list);
+    assert_eq!(listed(elsewhere).await.0, []);
     anemo.stop().await;
 }
 

@@ -491,6 +491,7 @@ impl Session {
         self.load_rooms();
         self.load_avatars();
         self.load_nicknames();
+        self.load_pack_order();
         let mut tick = anemo_core::rt::time::interval(Duration::from_secs(5));
         loop {
             tokio::select! {
@@ -1724,6 +1725,7 @@ impl Session {
                     self.ctx.events.error(format!("{e:#}"));
                 }
             }
+            self.next_pack_edit().await;
         }
         Ok(())
     }
@@ -1852,7 +1854,7 @@ impl Session {
             Internal::Forward { to, path, caption } => {
                 self.send_file(to, Outgoing::new(path, caption)).await?
             }
-            Internal::StickerUploaded(result) => self.on_sticker_uploaded(result).await?,
+            Internal::StickerUploaded(result) => self.on_sticker_uploaded(result).await,
             Internal::Uploaded {
                 conversation,
                 id,

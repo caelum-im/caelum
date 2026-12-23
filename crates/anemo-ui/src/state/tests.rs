@@ -814,12 +814,15 @@ fn custom_emoji_are_fetched_for_the_picker_messages_and_reactions(cx: &mut TestA
                 emoticon: true,
                 sticker: true,
             }],
+            can_edit: false,
+            everywhere: Some(false),
         };
         chat.apply(
             id.clone(),
             BackendEvent::Media(MediaEvent::ImagePacks {
                 conversation: room.clone(),
                 packs: vec![pack.clone()],
+                can_create: false,
             }),
             cx,
         );
