@@ -18,7 +18,8 @@ impl Session {
                 conversation,
                 message_id,
                 path,
-            } => self.save_media(conversation, message_id, path),
+                early,
+            } => self.save_media(conversation, message_id, path, early),
             MediaCommand::FetchAvatar(key) => self.fetch_avatar(key).await?,
             MediaCommand::FetchLinkPreview {
                 conversation,

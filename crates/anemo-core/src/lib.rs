@@ -8,6 +8,7 @@
 #[cfg(target_family = "wasm")]
 use {getrandom as _, getrandom02 as _, getrandom04 as _, uuid as _};
 
+mod arriving;
 pub mod backend;
 pub mod command;
 pub mod event;
@@ -25,6 +26,7 @@ pub mod store;
 mod tags;
 pub mod tls;
 
+pub use arriving::{Arriving, Download, Part};
 pub use backend::{
     AccountHandle, BackendContext, BackendTask, EventSink, Runtime, StartMode, account_channels,
     unsupported,

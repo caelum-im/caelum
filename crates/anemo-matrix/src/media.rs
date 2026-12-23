@@ -5,20 +5,9 @@
 use std::future::IntoFuture as _;
 use std::pin::pin;
 
-use anemo_core::{ConversationId, EventSink, MediaEvent};
+use anemo_core::Download;
 use matrix_sdk::Client;
 use matrix_sdk::media::{MediaFormat, MediaRequestParameters};
-use web_time::{Duration, Instant};
-
-/// How often the UI hears how far a download has come.
-const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
-
-/// Whose attachment a download is, to report its progress.
-pub(crate) struct Download {
-    pub(crate) events: EventSink,
-    pub(crate) conversation: ConversationId,
-    pub(crate) message_id: String,
-}
 
 /// The content `request` asks for. A thumbnail is the whole file where
 /// that is already on this device, as it is once opened or saved, rather
@@ -42,27 +31,99 @@ pub(crate) async fn content(
         }
     }
     let mut fetch = media.get_media_content(request, true);
-    let Some(download) = download else {
+    let Some(mut download) = download else {
         return fetch.await;
     };
     let mut progress = fetch.subscribe_to_recv_progress();
     let mut fetch = pin!(fetch.into_future());
-    let mut reported: Option<Instant> = None;
     loop {
         tokio::select! {
             result = &mut fetch => return result,
             Some(now) = progress.next() => {
-                if reported.is_some_and(|at| at.elapsed() < PROGRESS_INTERVAL) {
-                    continue;
-                }
-                reported = Some(Instant::now());
-                download.events.send(MediaEvent::DownloadProgress {
-                    conversation: download.conversation.clone(),
-                    message_id: download.message_id.clone(),
-                    received: now.current as u64,
-                    total: (now.total > 0).then_some(now.total as u64),
-                });
+                let total = (now.total > 0).then_some(now.total as u64);
+                download.report(now.current as u64, total);
             }
         }
     }
+}
+
+/// Downloads the file `request` asks for so that its start can be used
+/// before the rest is here: hands it over as asked for at `path`. Says none
+/// where it has to come from [`content`] instead: an encrypted file only
+/// shows once whole that nobody changed it, and one in the media cache
+/// needs no download.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) async fn arriving(
+    client: &Client,
+    request: &MediaRequestParameters,
+    download: &mut Download,
+    path: &std::path::Path,
+) -> anyhow::Result<Option<std::sync::Arc<Vec<u8>>>> {
+    use anemo_core::{Arriving, MediaEvent};
+    use matrix_sdk::ruma::events::room::MediaSource;
+
+    let MediaSource::Plain(uri) = &request.source else {
+        return Ok(None);
+    };
+    let Ok((server, id)) = uri.parts() else {
+        return Ok(None);
+    };
+    if !matches!(
+        client.media().get_cached_media_content(request).await,
+        Ok(None)
+    ) {
+        return Ok(None);
+    }
+    let Some(token) = client.access_token() else {
+        return Ok(None);
+    };
+    let mut url = client.homeserver();
+    let Ok(mut parts) = url.path_segments_mut() else {
+        return Ok(None);
+    };
+    parts
+        .pop_if_empty()
+        .extend(["_matrix", "client", "v1", "media", "download"])
+        .extend([server.as_str(), id]);
+    drop(parts);
+    let answer = client
+        .http_client()
+        .raw()
+        .get(url)
+        .bearer_auth(token)
+        .send()
+        .await;
+    // Whatever went wrong, such as a token to renew or a server without
+    // this endpoint, the SDK knows what to do about it.
+    let mut answer = match answer.and_then(|a| a.error_for_status()) {
+        Ok(answer) => answer,
+        Err(e) => {
+            log::info!("a video is loaded whole: {}", e.without_url());
+            return Ok(None);
+        }
+    };
+    let total = answer.content_length();
+    let (file, mut arrived) = Arriving::new(total);
+    download.events.send(MediaEvent::Arriving {
+        path: path.to_owned(),
+        file,
+    });
+    let mut received = 0;
+    while let Some(chunk) = answer.chunk().await? {
+        received += chunk.len() as u64;
+        arrived.push(&chunk);
+        download.report(received, total);
+    }
+    Ok(Some(arrived.finish()))
+}
+
+/// The browser's player has no use for the start of a file.
+#[cfg(target_family = "wasm")]
+pub(crate) async fn arriving(
+    _: &Client,
+    _: &MediaRequestParameters,
+    _: &mut Download,
+    _: &std::path::Path,
+) -> anyhow::Result<Option<std::sync::Arc<Vec<u8>>>> {
+    Ok(None)
 }

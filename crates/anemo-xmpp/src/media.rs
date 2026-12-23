@@ -4,6 +4,10 @@
 //! as `aesgcm://` links whose fragment holds the key (XEP-0454), and with
 //! what is known about them (see `sharing`).
 
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anemo_core::{Arriving, Download, MediaEvent};
 use anemo_omemo::payload::{FileKey, open_file};
 use anyhow::{Result, anyhow, bail};
 
@@ -68,6 +72,13 @@ impl Chunks {
     }
 }
 
+/// Who follows a download.
+pub struct Watch {
+    pub download: Download,
+    /// The path the file is asked for at, if its start is wanted early.
+    pub early: Option<PathBuf>,
+}
+
 /// Downloads a shared file, decrypts an encrypted one, and checks that it
 /// is the one shared, where that can be told. With a `limit`, larger files
 /// fail early.
@@ -76,21 +87,47 @@ pub async fn download(
     remote: &Remote,
     limit: Option<u64>,
 ) -> Result<Vec<u8>> {
+    let data = load(client, remote, limit, None).await?;
+    Ok(Arc::unwrap_or_clone(data))
+}
+
+/// [`download`] for someone who follows how far it comes, and may use its
+/// start already if it is not encrypted.
+pub async fn download_watched(
+    client: &reqwest::Client,
+    remote: &Remote,
+    watch: Watch,
+) -> Result<Arc<Vec<u8>>> {
+    load(client, remote, None, Some(watch)).await
+}
+
+async fn load(
+    client: &reqwest::Client,
+    remote: &Remote,
+    limit: Option<u64>,
+    mut watch: Option<Watch>,
+) -> Result<Arc<Vec<u8>>> {
     if remote.size.zip(limit).is_some_and(|(size, max)| size > max) {
         bail!("the file is too large to preview");
     }
-    let data = if let Some(rest) = remote.url.strip_prefix("aesgcm://") {
+    let link = remote.url.strip_prefix("aesgcm://");
+    if let Some(watch) = &mut watch
+        && (link.is_some() || remote.key.is_some())
+    {
+        watch.early = None;
+    }
+    let data = if let Some(rest) = link {
         let (location, fragment) = rest
             .split_once('#')
             .ok_or_else(|| anyhow!("the encrypted file's link has no key"))?;
         let key = FileKey::from_fragment(fragment)
             .map_err(|_| anyhow!("the encrypted file's link has no key"))?;
-        let data = fetch(client, &format!("https://{location}"), limit).await?;
-        decrypt(&data, &key, None)?
+        let data = fetch(client, &format!("https://{location}"), limit, watch).await?;
+        Arc::new(decrypt(&data, &key, None)?)
     } else {
-        let data = fetch(client, &remote.url, limit).await?;
+        let data = fetch(client, &remote.url, limit, watch).await?;
         match &remote.key {
-            Some(key) => decrypt(&data, key, remote.size)?,
+            Some(key) => Arc::new(decrypt(&data, key, remote.size)?),
             None => data,
         }
     };
@@ -125,7 +162,12 @@ pub fn encrypted_link(get_url: &str, fragment: &str) -> Result<String> {
     Ok(format!("aesgcm://{location}#{fragment}"))
 }
 
-async fn fetch(client: &reqwest::Client, url: &str, limit: Option<u64>) -> Result<Vec<u8>> {
+async fn fetch(
+    client: &reqwest::Client,
+    url: &str,
+    limit: Option<u64>,
+    mut watch: Option<Watch>,
+) -> Result<Arc<Vec<u8>>> {
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         bail!("not a web address: {url}");
     }
@@ -134,15 +176,27 @@ async fn fetch(client: &reqwest::Client, url: &str, limit: Option<u64>) -> Resul
     if response.content_length().is_some_and(too_big) {
         bail!("the file is too large to preview");
     }
-    let mut bytes = Vec::new();
+    let total = response.content_length();
+    let (file, mut arrived) = Arriving::new(total);
+    if let Some(watch) = &mut watch
+        && let Some(path) = watch.early.take()
+    {
+        let event = MediaEvent::Arriving { path, file };
+        watch.download.events.send(event);
+    }
+    let mut received = 0;
     let mut body = Chunks::new(response);
     while let Some(chunk) = body.next().await? {
-        bytes.extend_from_slice(&chunk);
-        if too_big(bytes.len() as u64) {
+        received += chunk.len() as u64;
+        if too_big(received) {
             bail!("the file is too large to preview");
         }
+        arrived.push(&chunk);
+        if let Some(watch) = &mut watch {
+            watch.download.report(received, total);
+        }
     }
-    Ok(bytes)
+    Ok(arrived.finish())
 }
 
 /// Uploads a file to the PUT URL of an upload slot, with the headers the
@@ -183,6 +237,54 @@ mod tests {
             "aesgcm://up.example.org/a/b%20c.png#00ff"
         );
         assert!(encrypted_link("http://up.example.org/a", "00").is_err());
+    }
+
+    /// Serves `body` once, and gives its address.
+    fn serve(body: &'static [u8]) -> String {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 4096]);
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+            stream.write_all(head.as_bytes()).unwrap();
+            stream.write_all(body).unwrap();
+        });
+        format!("http://{address}/clip.mp4")
+    }
+
+    #[tokio::test]
+    async fn only_a_file_in_the_clear_can_be_used_early() {
+        let (key, sealed) = {
+            let (data, key) = anemo_omemo::payload::seal_file(b"contents");
+            (key, &*data.leak())
+        };
+        let clear = Remote::link(serve(b"contents"));
+        let encrypted = Remote {
+            key: Some(key),
+            ..Remote::link(serve(sealed))
+        };
+        for (remote, early) in [(clear, true), (encrypted, false)] {
+            let (sender, received) = async_channel::unbounded();
+            let account = anemo_core::AccountId::generate(anemo_core::Protocol::Xmpp);
+            let events = anemo_core::EventSink::new(account, sender);
+            let watch = Watch {
+                download: Download::new(
+                    events,
+                    anemo_core::ConversationId("bo@example.org".into()),
+                    "m1".into(),
+                ),
+                early: Some("clip.part".into()),
+            };
+            let data = download_watched(&client(), &remote, watch).await.unwrap();
+            assert_eq!(*data, b"contents");
+            let arriving = std::iter::from_fn(|| received.try_recv().ok()).any(|(_, e)| {
+                matches!(e, anemo_core::BackendEvent::Media(MediaEvent::Arriving { file, .. })
+                    if file.size() == Some(8))
+            });
+            assert_eq!(arriving, early);
+        }
     }
 
     #[test]

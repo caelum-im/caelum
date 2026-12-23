@@ -7,10 +7,10 @@
 
 use std::io::{Read, Seek, SeekFrom};
 
-use anemo_audio::track::{Codec as AudioCodec, Packet};
+use anemo_audio::track::Codec as AudioCodec;
 use anyhow::{Context as _, Result, bail, ensure};
 
-use crate::media::{Color, Media, Micros, Rotation, Sample, Sound, VideoCodec};
+use crate::media::{Color, Media, Micros, Piece, Rotation, Sample, Sound, VideoCodec};
 
 /// The index of a file, its `moov` box, is no larger than this.
 const LARGEST_INDEX: u64 = 128 * 1024 * 1024;
@@ -130,7 +130,12 @@ pub fn read(input: &mut (impl Read + Seek)) -> Result<Media> {
             let mut data = vec![0; usize::try_from(end - body)?];
             input.read_exact(&mut data)?;
             if &kind == b"moov" {
+                let fragmented = find(&data, &[b"mvex"]).is_some();
                 moov.get_or_insert(data);
+                if !fragmented {
+                    // The rest is no index, and may still be on its way.
+                    break;
+                }
             } else {
                 fragments.push((at, data));
             }
@@ -209,25 +214,23 @@ pub fn read(input: &mut (impl Read + Seek)) -> Result<Media> {
         .filter(|t| !t.video && !t.entries.is_empty())
         .find_map(|t| Some((t, sound_format(t.description)?)));
     if let Some((track, codec)) = sound {
-        let mut packets = Vec::with_capacity(track.entries.len());
+        let mut pieces = Vec::with_capacity(track.entries.len());
         let mut total = 0;
         for e in &track.entries {
             total += u64::from(e.size);
             if e.offset.saturating_add(e.size.into()) > len || total > len {
                 break;
             }
-            input.seek(SeekFrom::Start(e.offset))?;
-            let mut data = vec![0; e.size as usize];
-            input.read_exact(&mut data)?;
-            packets.push(Packet {
+            pieces.push(Piece {
                 at: track.time(e.shown),
-                data,
+                offset: e.offset,
+                size: e.size,
             });
             media.duration = media
                 .duration
                 .max(track.time(e.shown.saturating_add(e.lasts.into())));
         }
-        media.sound = Some(Sound { codec, packets });
+        media.sound = Some(Sound { codec, pieces });
     }
     Ok(media)
 }

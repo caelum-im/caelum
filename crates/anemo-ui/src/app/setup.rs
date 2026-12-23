@@ -488,6 +488,7 @@ impl AnemoApp {
                     notifier.dismiss(&tag, cx);
                 }
             }
+            ChatEvent::Arriving(path, file) => self.media_arriving(path, file, cx),
             ChatEvent::Saved(path) => self.saved(path.clone(), cx),
             ChatEvent::SaveFailed(path) => {
                 self.downloads.remove(path);

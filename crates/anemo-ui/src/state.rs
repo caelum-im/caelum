@@ -426,6 +426,8 @@ pub enum ChatEvent {
     DismissNotification(AccountId, ConversationId, Option<String>),
     /// The account's pushes are signed with this key (VAPID), or none.
     PushKey(AccountId, Option<String>),
+    /// The file asked for early at this path is on its way.
+    Arriving(PathBuf, Arc<anemo_core::Arriving>),
     /// A file the user asked to save is at this path.
     Saved(PathBuf),
     /// The file the user asked to save at this path could not be saved.
@@ -1681,12 +1683,15 @@ impl ChatState {
         });
     }
 
-    pub fn save_media(&mut self, message_id: String, path: PathBuf) {
+    /// Downloads a message's attachment to `path`. With `early`, its start
+    /// is used before the rest is here, where possible.
+    pub fn save_media(&mut self, message_id: String, path: PathBuf, early: bool) {
         self.saving.insert(path.clone(), message_id.clone());
         self.send_to_open(|conversation| MediaCommand::SaveMedia {
             conversation,
             message_id,
             path,
+            early,
         });
     }
 

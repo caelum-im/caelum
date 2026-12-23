@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anemo_core::{AttachmentKind, Message, MessageKind, MessageState};
+use anemo_core::{Arriving, AttachmentKind, Message, MessageKind, MessageState};
 use gpui::{
     AnyElement, AnyWindowHandle, App, ClickEvent, Context, CursorStyle, FocusHandle, FontWeight,
     HitboxBehavior, ImageSource, InteractiveElement as _, IntoElement, KeyBinding, MouseButton,
@@ -139,12 +139,12 @@ pub(super) struct Viewer {
 }
 
 impl Viewer {
-    fn is_video(&self) -> bool {
+    pub(super) fn is_video(&self) -> bool {
         is_video(&self.message)
     }
 
     /// Whether the viewer shows `key`'s picture and is not on its way out.
-    fn shows(&self, key: &MediaKey) -> bool {
+    pub(super) fn shows(&self, key: &MediaKey) -> bool {
         &self.key == key && !self.closing
     }
 
@@ -530,18 +530,49 @@ impl AnemoApp {
             self.decode_viewed(key, Source::File(path.to_owned()), cx);
             return;
         }
+        if let Whole::Film(film) = &viewer.whole
+            && film.arrived(path)
+        {
+            cx.notify();
+            return;
+        }
+        self.show_film(video::Reel::File(path.to_owned()), cx);
+    }
+
+    /// The start of `key`'s video is here, and the rest on its way.
+    pub(super) fn viewed_arriving(
+        &mut self,
+        key: &MediaKey,
+        file: Arc<Arriving>,
+        cx: &mut Context<Self>,
+    ) {
+        let waits = self
+            .viewer
+            .as_ref()
+            .is_some_and(|v| v.shows(key) && v.is_video() && matches!(v.whole, Whole::Loading));
+        if waits {
+            self.show_film(video::Reel::Arriving(file), cx);
+        }
+    }
+
+    /// Plays the viewer's video from `reel`.
+    fn show_film(&mut self, reel: video::Reel, cx: &mut Context<Self>) {
+        let Some(viewer) = &self.viewer else {
+            return;
+        };
         let mime = viewer
             .message
             .attachment
             .as_ref()
             .and_then(super::media::openable_mime)
             .unwrap_or_default();
-        let film = self.play_film(path, &mime, viewer.window, cx);
+        let film = self.play_film(reel, &mime, viewer.window, cx);
         if let Some(viewer) = &mut self.viewer {
-            viewer.whole = match film {
+            let film = match film {
                 Ok(film) => Whole::Film(Box::new(film)),
                 Err(reason) => Whole::Failed(Some(reason)),
             };
+            release(std::mem::replace(&mut viewer.whole, film), cx);
         }
         self.keep_rolling(cx);
         cx.notify();
@@ -555,7 +586,8 @@ impl AnemoApp {
             } else {
                 "Could not download the whole picture"
             };
-            viewer.whole = Whole::Failed(Some(what.into()));
+            let failed = Whole::Failed(Some(what.into()));
+            release(std::mem::replace(&mut viewer.whole, failed), cx);
             cx.notify();
         }
     }

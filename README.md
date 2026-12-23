@@ -758,9 +758,12 @@ that expects a refusal there.
   notifications are silent. On Wayland, clicking a notification may not
   bring the window forward, as the compositor decides.
 - **Media:** only one audio message plays at a time, while its
-  conversation is open. Videos download whole before they play. Desktop
-  does not play AV1 videos, and decodes on the processor, so a large video
-  may drop pictures on a slow computer. The picture viewer shows a picture
+  conversation is open. A video plays while it downloads if it is an MP4
+  file with its index at the start and was sent without encryption; others
+  download whole first, as they all do in the browser. (Only the whole of an
+  encrypted file shows that nobody changed it.) Desktop does not play AV1
+  videos, and decodes on the processor, so a large video may drop pictures
+  on a slow computer. The picture viewer shows a picture
   of more than 128 megapixels (64 on Android and in the browser) with less
   detail when zoomed in; opening it in another app shows all of it. Desktop
   plays Opus, Vorbis, MP3, AAC (in MP4), FLAC and WAV.

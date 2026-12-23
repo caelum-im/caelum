@@ -459,6 +459,7 @@ impl ChatState {
                     self.downloads.insert(message_id, (received, total));
                 }
             }
+            MediaEvent::Arriving { path, file } => cx.emit(ChatEvent::Arriving(path, file)),
             MediaEvent::Saved(path) => {
                 self.save_ended(&path);
                 cx.emit(ChatEvent::Saved(path));

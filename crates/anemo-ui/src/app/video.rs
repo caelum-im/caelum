@@ -2,12 +2,12 @@
 //! platform's player: its pictures as they come due, and under them the
 //! button to pause, the slider to seek with, the time and the sound.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anemo_core::format_duration;
+use anemo_core::{Arriving, format_duration};
 use gpui::{
     AnyWindowHandle, App, AppContext as _, Context, Entity, FocusHandle, IntoElement,
     ParentElement as _, RenderImage, Styled as _, Subscription, Task, Window, div,
@@ -33,8 +33,17 @@ const SHARPENING: Duration = Duration::from_millis(500);
 /// The bar under the video, in UI pixels.
 pub(super) const CONTROLS_HEIGHT: f32 = 56.;
 
+/// Where a video plays from.
+pub(super) enum Reel {
+    File(PathBuf),
+    /// As far as it is here.
+    Arriving(Arc<Arriving>),
+}
+
 /// A video open in the viewer.
 pub(super) struct Film {
+    /// The file, if it was still downloading when it opened.
+    arriving: Option<Arc<Arriving>>,
     player: Rc<dyn VideoPlayer>,
     status: VideoStatus,
     /// The picture showing.
@@ -75,7 +84,24 @@ impl Film {
 
     /// Nothing shows yet, and nothing went wrong.
     pub(super) fn loading(&self) -> bool {
-        self.picture.is_none() && self.status.error.is_none()
+        // Once all of it is here, only the first picture takes a moment
+        // worth telling.
+        let waits = self.arriving.as_ref().is_some_and(|file| {
+            self.status.loading && file.part(u64::MAX) == anemo_core::Part::OnItsWay
+        });
+        (self.picture.is_none() || waits) && self.status.error.is_none()
+    }
+
+    /// All of the file is at `path` now. Says no if it has to be opened
+    /// there.
+    pub(super) fn arrived(&self, path: &Path) -> bool {
+        match &self.arriving {
+            Some(file) if self.status.error.is_none() => {
+                file.kept(path);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// It shows at `fit` from now on. Says whether the player should be
@@ -140,10 +166,10 @@ fn render_image(frame: VideoFrame) -> Option<Arc<RenderImage>> {
 }
 
 impl AnemoApp {
-    /// Opens the video at `path` in the platform's player and plays it.
+    /// Opens a video in the platform's player and plays it.
     pub(super) fn play_film(
         &mut self,
-        path: &Path,
+        reel: Reel,
         mime: &str,
         window: AnyWindowHandle,
         cx: &mut Context<Self>,
@@ -151,13 +177,17 @@ impl AnemoApp {
         let device = self.hooks.video.clone().ok_or("There is no player")?;
         // One sound at a time.
         self.stop_audio(cx);
-        let player = device.open(path, mime)?;
+        let (player, arriving) = match reel {
+            Reel::File(path) => (device.open(&path, mime)?, None),
+            Reel::Arriving(file) => (device.open_arriving(file.clone(), mime)?, Some(file)),
+        };
         let slider = cx.new(|_| SliderState::new().step(0.));
         let sought = cx.subscribe(&slider, |this, _, event: &SliderEvent, cx| match event {
             SliderEvent::Change(to) => this.drag_film(to.end(), cx),
             SliderEvent::Release(to) => this.drop_film(to.end(), cx),
         });
         Ok(Film {
+            arriving,
             status: player.status(),
             player,
             picture: None,

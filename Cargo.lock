@@ -492,6 +492,7 @@ name = "anemo-video"
 version = "0.1.0"
 dependencies = [
  "anemo-audio",
+ "anemo-core",
  "anyhow",
  "fast_image_resize",
  "log",

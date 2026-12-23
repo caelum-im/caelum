@@ -1,10 +1,15 @@
 //! The UI's videos through `im.anemo.app.Video`, which uses Android's media
 //! player.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
-use ::jni::objects::{Global, JByteBuffer, JLongArray, JObject, JValue};
+use ::jni::objects::{Global, JByteArray, JByteBuffer, JClass, JLongArray, JObject, JValue};
+use anemo_core::{Arriving, Part};
 use anemo_ui::{PlaybackStatus, VideoDevice, VideoFrame, VideoPlayer, VideoStatus};
 use gpui_mobile::android::jni;
 
@@ -27,11 +32,118 @@ impl VideoDevice for AndroidVideo {
             )?;
             env.new_global_ref(video)
         })
+        .map_err(unplayable)?;
+        Ok(Rc::new(Player(player)))
+    }
+
+    fn plays_early(&self) -> bool {
+        true
+    }
+
+    fn open_arriving(
+        &self,
+        file: Arc<Arriving>,
+        _mime: &str,
+    ) -> Result<Rc<dyn VideoPlayer>, String> {
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        arriving().get_or_insert_default().insert(number, file);
+        let player = with_class("im.anemo.app.Video", |env, class| {
+            let video = env.new_object(class, ::jni::jni_sig!("(J)V"), &[JValue::Long(number)])?;
+            env.new_global_ref(video)
+        })
         .map_err(|e| {
-            log::warn!("video: {e}");
-            "Anemo cannot play this video".to_owned()
+            arriving().get_or_insert_default().remove(&number);
+            unplayable(e)
         })?;
         Ok(Rc::new(Player(player)))
+    }
+}
+
+fn unplayable(e: impl std::fmt::Display) -> String {
+    log::warn!("video: {e}");
+    "Anemo cannot play this video".to_owned()
+}
+
+/// Files still downloading that a player reads, by the numbers Java knows
+/// them by.
+static ARRIVING: Mutex<Option<HashMap<i64, Arc<Arriving>>>> = Mutex::new(None);
+/// The number the next one gets.
+static NEXT: AtomicI64 = AtomicI64::new(1);
+/// How often a read that waits looks whether the player went.
+const LOOK_UP: Duration = Duration::from_millis(50);
+/// The most a read gives at once.
+const CHUNK: usize = 256 * 1024;
+
+fn arriving() -> MutexGuard<'static, Option<HashMap<i64, Arc<Arriving>>>> {
+    ARRIVING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn arriving_file(number: i64) -> Option<Arc<Arriving>> {
+    arriving().as_ref()?.get(&number).cloned()
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_im_anemo_app_Video_readArriving<'local>(
+    mut env: ::jni::EnvUnowned<'local>,
+    _class: JClass<'local>,
+    number: ::jni::sys::jlong,
+    position: ::jni::sys::jlong,
+    buffer: JByteArray<'local>,
+    offset: ::jni::sys::jint,
+    size: ::jni::sys::jint,
+) -> ::jni::sys::jint {
+    const END: i32 = -1;
+    const FAILED: i32 = -2;
+    env.with_env(|env| -> ::jni::errors::Result<i32> {
+        let (Ok(position), Ok(size)) = (u64::try_from(position), usize::try_from(size)) else {
+            return Ok(FAILED);
+        };
+        loop {
+            // Gone once the player is.
+            let Some(file) = arriving_file(number) else {
+                return Ok(FAILED);
+            };
+            match file.wait(position.saturating_add(1), LOOK_UP) {
+                Part::OnItsWay => continue,
+                Part::Never if file.size().is_some_and(|size| position >= size) => {
+                    return Ok(END);
+                }
+                Part::Never => return Ok(FAILED),
+                Part::Here => {}
+            }
+            let mut bytes = vec![0; size.min(CHUNK)];
+            let Ok(read) = file.read_at(position, &mut bytes) else {
+                return Ok(FAILED);
+            };
+            let bytes: Vec<i8> = bytes[..read].iter().map(|b| b.cast_signed()).collect();
+            return Ok(match buffer.set_region(env, offset, &bytes) {
+                Ok(()) => read as i32,
+                Err(_) => FAILED,
+            });
+        }
+    })
+    .resolve::<::jni::errors::LogErrorAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_im_anemo_app_Video_sizeOfArriving<'local>(
+    _env: ::jni::EnvUnowned<'local>,
+    _class: JClass<'local>,
+    number: ::jni::sys::jlong,
+) -> ::jni::sys::jlong {
+    arriving_file(number)
+        .and_then(|file| i64::try_from(file.size()?).ok())
+        .unwrap_or(-1)
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_im_anemo_app_Video_closeArriving<'local>(
+    _env: ::jni::EnvUnowned<'local>,
+    _class: JClass<'local>,
+    number: ::jni::sys::jlong,
+) {
+    if let Some(files) = arriving().as_mut() {
+        files.remove(&number);
     }
 }
 

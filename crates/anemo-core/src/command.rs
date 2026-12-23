@@ -263,11 +263,14 @@ pub enum MediaCommand {
         message_id: String,
         thumbnail: bool,
     },
-    /// Download a message's attachment to a file.
+    /// Download a message's attachment to a file. With `early`, its start
+    /// is wanted before the rest is here, and `Arriving` hands it over if
+    /// it can be used unchecked.
     SaveMedia {
         conversation: ConversationId,
         message_id: String,
         path: std::path::PathBuf,
+        early: bool,
     },
     /// Load a picture: a conversation's, a sender's or the account's own,
     /// by its key; answered by `Avatar`.

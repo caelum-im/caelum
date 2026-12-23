@@ -1136,7 +1136,7 @@ fn downloads_show_until_the_file_is_saved(cx: &mut TestAppContext) {
         );
         chat.open_conversation(room.clone(), cx);
         let path = dir.path().join("report.pdf.part");
-        chat.save_media("1".into(), path.clone());
+        chat.save_media("1".into(), path.clone(), false);
         let progress = |conversation: &ConversationId, received| {
             BackendEvent::Media(MediaEvent::DownloadProgress {
                 conversation: conversation.clone(),

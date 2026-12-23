@@ -10,13 +10,15 @@
 use std::collections::HashMap;
 use std::hash::{Hash as _, Hasher as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use web_time::Instant;
 
 use crate::zoom::px;
 use anemo_core::{
-    AccountId, Attachment, ConversationId, Message, MessageState, WAVEFORM_MAX, format_duration,
+    AccountId, Arriving, Attachment, ConversationId, Message, MessageState, WAVEFORM_MAX,
+    format_duration,
 };
 use gpui::{
     AnyElement, Context, FontWeight, Hsla, InteractiveElement as _, IntoElement,
@@ -42,14 +44,23 @@ const SHORTEST_MS: u64 = 700;
 /// Media files older than this go from the cache when the app starts.
 const KEPT: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 
+/// An attachment downloading.
+struct Fetching {
+    /// The file it becomes.
+    path: PathBuf,
+    /// What to do with it then.
+    waiting: Vec<Then>,
+    /// What there is of it, if that can be used.
+    arriving: Option<Arc<Arriving>>,
+}
+
 #[derive(Default)]
 pub(super) struct MediaState {
     /// The audio message playing, paused, or loading to play.
     playing: Option<Playing>,
     recording: Option<Recording>,
-    /// Attachments downloading: the partial file, the file it becomes, and
-    /// what then.
-    fetching: HashMap<PathBuf, (PathBuf, Vec<Then>)>,
+    /// Attachments downloading, by their partial file.
+    fetching: HashMap<PathBuf, Fetching>,
     ticker: Option<Task<()>>,
 }
 
@@ -84,7 +95,7 @@ struct Recording {
 }
 
 /// What a download is for.
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(super) enum Then {
     Play(MediaKey),
     Open(String),
@@ -389,13 +400,20 @@ impl AnemoApp {
         let mut partial = path.clone().into_os_string();
         partial.push(".part");
         let partial = PathBuf::from(partial);
-        if let Some((_, waiting)) = self.media.fetching.get_mut(&partial) {
+        if let Some(fetching) = self.media.fetching.get_mut(&partial) {
             // Already on its way.
-            if !waiting.contains(&then) {
-                waiting.push(then);
+            let arriving = fetching.arriving.clone();
+            if !fetching.waiting.contains(&then) {
+                fetching.waiting.push(then.clone());
+            }
+            if let (Then::View(key), Some(file)) = (then, arriving) {
+                self.viewed_arriving(&key, file, cx);
             }
             return;
         }
+        let early = matches!(then, Then::View(_))
+            && (self.viewer.as_ref()).is_some_and(|v| v.shows(key) && v.is_video())
+            && (self.hooks.video.as_ref()).is_some_and(|video| video.plays_early());
         if let Some(dir) = path.parent()
             && let Err(e) = anemo_core::fs::create_dir_all(dir)
         {
@@ -405,17 +423,41 @@ impl AnemoApp {
             });
             return;
         }
-        self.media
-            .fetching
-            .insert(partial.clone(), (path, vec![then]));
+        let fetching = Fetching {
+            path,
+            waiting: vec![then],
+            arriving: None,
+        };
+        self.media.fetching.insert(partial.clone(), fetching);
         let id = key.message_id.clone();
-        self.chat.update(cx, |chat, _| chat.save_media(id, partial));
+        self.chat
+            .update(cx, |chat, _| chat.save_media(id, partial, early));
+    }
+
+    /// The start of an attachment downloading here can be used already.
+    pub(super) fn media_arriving(
+        &mut self,
+        partial: &Path,
+        file: &Arc<Arriving>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(fetching) = self.media.fetching.get_mut(partial) else {
+            return;
+        };
+        fetching.arriving = Some(file.clone());
+        let viewed = fetching.waiting.iter().find_map(|then| match then {
+            Then::View(key) => Some(key.clone()),
+            _ => None,
+        });
+        if let Some(key) = viewed {
+            self.viewed_arriving(&key, file.clone(), cx);
+        }
     }
 
     /// A file is saved: if it was an attachment downloading here, finishes
     /// what it was for and says so.
     pub(super) fn media_saved(&mut self, partial: &Path, cx: &mut Context<Self>) -> bool {
-        let Some((path, waiting)) = self.media.fetching.remove(partial) else {
+        let Some(Fetching { path, waiting, .. }) = self.media.fetching.remove(partial) else {
             return false;
         };
         if let Err(e) = anemo_core::fs::rename(partial, &path) {
@@ -445,7 +487,7 @@ impl AnemoApp {
 
     /// A download failed: stops waiting for it.
     pub(super) fn media_save_failed(&mut self, partial: &Path, cx: &mut Context<Self>) {
-        if let Some((_, waiting)) = self.media.fetching.remove(partial) {
+        if let Some(Fetching { waiting, .. }) = self.media.fetching.remove(partial) {
             for then in waiting {
                 self.download_failed(then, cx);
             }

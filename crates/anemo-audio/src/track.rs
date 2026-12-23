@@ -1,7 +1,7 @@
 //! The sound track of a video: packets a container was taken apart into,
 //! decoded one after the other as they play.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -33,6 +33,40 @@ pub struct Packet {
     pub data: Vec<u8>,
 }
 
+/// The packets of a track, in order, some of which may be yet to come.
+#[derive(Default)]
+pub struct Feed(Mutex<Fed>);
+
+#[derive(Default)]
+struct Fed {
+    packets: Vec<Packet>,
+    all: bool,
+}
+
+impl Feed {
+    /// One with all its packets.
+    pub fn whole(packets: Vec<Packet>) -> Arc<Self> {
+        Arc::new(Self(Mutex::new(Fed { packets, all: true })))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Fed> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn push(&self, packet: Packet) {
+        self.lock().packets.push(packet);
+    }
+
+    /// That was the last one.
+    pub fn finish(&self) {
+        self.lock().all = true;
+    }
+}
+
+/// How many packets a track looks at to know its format.
+pub const TELLING: usize = 20;
+/// Silence while a packet is awaited comes in pieces this long.
+const PAUSE: i64 = 20_000;
 /// Packets decoded before the one a seek goes to, for codecs whose sound
 /// builds on what came before.
 const LEAD_IN: usize = 5;
@@ -74,7 +108,7 @@ impl Vorbis {
 /// A sound track as rodio plays it, from the film's start.
 pub struct Track {
     decoder: Decoder,
-    packets: Arc<[Packet]>,
+    packets: Arc<Feed>,
     next: usize,
     channels: u16,
     rate: u32,
@@ -87,10 +121,14 @@ pub struct Track {
     from: Option<i64>,
     /// Where the next packet should start.
     expected: i64,
+    /// How long nothing was heard since, as the next one was not here yet.
+    /// What of it should have played meanwhile is then skipped.
+    missed: i64,
 }
 
 impl Track {
-    pub fn new(codec: Codec, packets: Vec<Packet>) -> Result<Self> {
+    /// The first [`TELLING`] packets have to be there.
+    pub fn new(codec: Codec, packets: Arc<Feed>) -> Result<Self> {
         let decoder = match codec {
             Codec::Opus => Decoder::Opus(
                 opus::Decoder::new(RATE, opus::Channels::Stereo)
@@ -102,7 +140,7 @@ impl Track {
         };
         let mut track = Self {
             decoder,
-            packets: packets.into(),
+            packets,
             next: 0,
             channels: 0,
             rate: 0,
@@ -111,9 +149,11 @@ impl Track {
             silence: 0,
             from: None,
             expected: 0,
+            missed: 0,
         };
         // The packets know the format better than the container.
-        for i in 0..track.packets.len().min(20) {
+        let here = track.packets.lock().packets.len();
+        for i in 0..here.min(TELLING) {
             if track.decode(i).is_ok() && !track.decoded.is_empty() {
                 break;
             }
@@ -127,10 +167,11 @@ impl Track {
 
     /// Goes on from `at`, in microseconds.
     fn go_to(&mut self, at: i64) {
-        let packet = self.packets.partition_point(|p| p.at <= at);
+        let packet = self.packets.lock().packets.partition_point(|p| p.at <= at);
         self.next = packet.saturating_sub(1 + LEAD_IN);
         self.from = Some(at);
         self.silence = 0;
+        self.missed = 0;
         self.decoded.clear();
         self.played = 0;
         match &mut self.decoder {
@@ -146,7 +187,9 @@ impl Track {
     fn decode(&mut self, i: usize) -> Result<()> {
         self.decoded.clear();
         self.played = 0;
-        let data = &self.packets[i].data;
+        let feed = self.packets.clone();
+        let fed = feed.lock();
+        let data = &fed.packets[i].data;
         match &mut self.decoder {
             Decoder::Opus(decoder, frame) => {
                 let frames = decoder
@@ -205,8 +248,15 @@ impl Track {
 
     /// Decodes until there is something to play, or says there is no more.
     fn refill(&mut self) -> bool {
-        while self.next < self.packets.len() {
+        loop {
             let i = self.next;
+            let Some(starts) = self.packets.lock().packets.get(i).map(|p| p.at) else {
+                return false;
+            };
+            if self.missed > 0 {
+                let from = self.from.unwrap_or(self.expected);
+                self.from = Some(from.saturating_add(std::mem::take(&mut self.missed)));
+            }
             self.next += 1;
             if let Err(e) = self.decode(i) {
                 // The next one may be whole again.
@@ -216,7 +266,6 @@ impl Track {
             if self.decoded.is_empty() {
                 continue;
             }
-            let starts = self.packets[i].at;
             let frames = (self.decoded.len() / usize::from(self.channels)) as i64;
             let ends = starts.saturating_add(frames * 1_000_000 / i64::from(self.rate));
             let hole = match self.from {
@@ -238,7 +287,16 @@ impl Track {
                 return true;
             }
         }
-        false
+    }
+
+    /// Waits for the next packet in silence, unless there are no more.
+    fn await_packet(&mut self) -> bool {
+        if self.packets.lock().all {
+            return false;
+        }
+        self.missed += PAUSE;
+        self.silence = self.samples(PAUSE);
+        true
     }
 }
 
@@ -339,7 +397,7 @@ impl Iterator for Track {
             return Some(0.);
         }
         if self.played >= self.decoded.len() {
-            if !self.refill() {
+            if !self.refill() && !self.await_packet() {
                 return None;
             }
             return self.next();
@@ -379,10 +437,10 @@ mod tests {
 
     /// Half a minute of 20 ms packets of a tone, the first starting at
     /// `start`.
-    fn tone(start: i64) -> Track {
+    fn tones(start: i64) -> Vec<Packet> {
         let mut encoder =
             opus::Encoder::new(RATE, opus::Channels::Mono, opus::Application::Audio).unwrap();
-        let packets = (0..1500)
+        (0..1500)
             .map(|i| {
                 let samples: Vec<f32> = (0..960)
                     .map(|s| {
@@ -395,8 +453,15 @@ mod tests {
                     data: encoder.encode_vec_float(&samples, 4000).unwrap(),
                 }
             })
-            .collect();
-        Track::new(Codec::Opus, packets).unwrap()
+            .collect()
+    }
+
+    fn track(packets: Vec<Packet>) -> Track {
+        Track::new(Codec::Opus, Feed::whole(packets)).unwrap()
+    }
+
+    fn tone(start: i64) -> Track {
+        track(tones(start))
     }
 
     fn seconds(track: &mut Track) -> f64 {
@@ -415,6 +480,25 @@ mod tests {
         // And back, after its end.
         track.try_seek(Duration::ZERO).unwrap();
         assert!((seconds(&mut track) - 30.).abs() < 1e-3);
+    }
+
+    #[test]
+    fn packets_yet_to_come_are_awaited_in_silence() {
+        let mut packets = tones(0);
+        let rest = packets.split_off(100);
+        let feed = Feed::whole(packets);
+        feed.lock().all = false;
+        let mut track = Track::new(Codec::Opus, feed.clone()).unwrap();
+        // Two seconds of sound, then one of waiting.
+        let second = RATE as usize * 2;
+        assert_eq!(track.by_ref().take(second * 2).count(), second * 2);
+        assert!(track.by_ref().take(second).all(|s| s == 0.));
+        for packet in rest {
+            feed.push(packet);
+        }
+        feed.finish();
+        // It goes on where it would be by now.
+        assert!((seconds(&mut track) - 27.).abs() < 0.03);
     }
 
     #[test]

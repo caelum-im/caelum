@@ -2,10 +2,14 @@
 
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anemo_audio::Audio;
+use anemo_core::Arriving;
 use anemo_ui::{PlaybackStatus, VideoDevice, VideoFrame, VideoPlayer, VideoStatus};
+
+use anemo_video::Source;
 
 use crate::audio::ms;
 
@@ -14,8 +18,26 @@ pub struct DesktopVideo(pub Rc<Audio>);
 
 impl VideoDevice for DesktopVideo {
     fn open(&self, path: &Path, _mime: &str) -> Result<Rc<dyn VideoPlayer>, String> {
+        self.play(Source::File(path.to_owned()))
+    }
+
+    fn plays_early(&self) -> bool {
+        true
+    }
+
+    fn open_arriving(
+        &self,
+        file: Arc<Arriving>,
+        _mime: &str,
+    ) -> Result<Rc<dyn VideoPlayer>, String> {
+        self.play(Source::Arriving(file))
+    }
+}
+
+impl DesktopVideo {
+    fn play(&self, source: Source) -> Result<Rc<dyn VideoPlayer>, String> {
         let player =
-            anemo_video::Player::open(path, self.0.clone()).map_err(|e| format!("{e:#}"))?;
+            anemo_video::Player::open(source, self.0.clone()).map_err(|e| format!("{e:#}"))?;
         Ok(Rc::new(Player(player)))
     }
 }

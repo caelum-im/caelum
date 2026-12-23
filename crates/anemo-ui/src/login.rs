@@ -170,6 +170,7 @@ impl LoginView {
                     | ChatEvent::Notify(..)
                     | ChatEvent::DismissNotification(..)
                     | ChatEvent::PushKey(..)
+                    | ChatEvent::Arriving(..)
                     | ChatEvent::Saved(..)
                     | ChatEvent::SaveFailed(..) => {}
                 }),

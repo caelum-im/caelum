@@ -11,6 +11,7 @@ rust-version.workspace = true
 
 [dependencies]
 anemo-audio.workspace = true
+anemo-core.workspace = true
 anyhow.workspace = true
 log.workspace = true
 # The pictures of the formats chat clients send, decoded in Rust: the files

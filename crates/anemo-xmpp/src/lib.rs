@@ -2224,10 +2224,20 @@ impl Session {
         }
     }
 
-    fn save_media(&self, conversation: ConversationId, message_id: String, path: PathBuf) {
+    fn save_media(
+        &self,
+        conversation: ConversationId,
+        message_id: String,
+        path: PathBuf,
+        early: bool,
+    ) {
         let source = self.media_source(&conversation, &message_id);
         let http = self.http.clone();
         let events = self.ctx.events.clone();
+        let watch = media::Watch {
+            download: anemo_core::Download::new(events.clone(), conversation, message_id),
+            early: early.then(|| path.clone()),
+        };
         anemo_core::rt::spawn(async move {
             let saved = async {
                 match source? {
@@ -2240,7 +2250,7 @@ impl Session {
                         .await?;
                     }
                     MediaSource::Remote(remote) => {
-                        let bytes = media::download(&http, &remote, None).await?;
+                        let bytes = media::download_watched(&http, &remote, watch).await?;
                         anemo_core::media::save_attachment(&path, move |file| {
                             std::io::Write::write_all(file, &bytes)
                         })
@@ -3213,6 +3223,7 @@ mod tests {
             ConversationId("bo@example.org".into()),
             "m1".into(),
             p.clone(),
+            false,
         );
         loop {
             match tokio::time::timeout(Duration::from_secs(5), rx.recv())

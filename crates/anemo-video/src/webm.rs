@@ -1,46 +1,67 @@
 //! Reads WebM and Matroska files.
 
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::io::{Read, Seek, SeekFrom};
 use std::rc::Rc;
 
-use anemo_audio::track::{Codec as AudioCodec, Packet};
+use anemo_audio::track::Codec as AudioCodec;
 use anyhow::{Context as _, Result, anyhow, ensure};
 use matroska_demuxer::{Frame, MatroskaFile, TrackEntry, TrackType};
 
-use crate::media::{Color, Media, Micros, Rotation, Sample, Sound, VideoCodec};
+use crate::media::{Color, Media, Micros, Piece, Rotation, Sample, Sound, VideoCodec};
 
 /// More pictures and pieces of sound than this are refused.
 const MOST_FRAMES: usize = 3_000_000;
 
-/// Passes reads through, and says where the last one ended: the demuxer
-/// does not say where in the file a frame lies.
+/// Passes reads through, and remembers where they were: the demuxer does
+/// not say where in the file a frame lies.
 struct Tracked<R> {
     input: R,
-    at: Rc<Cell<u64>>,
+    at: u64,
+    reads: Reads,
+}
+
+/// Where reads started and how much they asked for, since the last frame.
+type Reads = Rc<RefCell<Vec<(u64, usize)>>>;
+
+/// Where the frame of `size` bytes lies that was just read. After it, the
+/// demuxer may have read on to the end of its group. What it reads besides
+/// frames is numbers, of up to 8 bytes.
+fn offset(reads: &Reads, size: usize) -> u64 {
+    let mut reads = reads.borrow_mut();
+    let same = |(_, asked): &&(u64, usize)| *asked == size;
+    let found = if size > 8 {
+        reads.iter().rfind(same)
+    } else {
+        reads.iter().find(same)
+    };
+    let offset = found.map_or(0, |(at, _)| *at);
+    reads.clear();
+    offset
 }
 
 impl<R: Read> Read for Tracked<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.reads.borrow_mut().push((self.at, buf.len()));
         let read = self.input.read(buf)?;
-        self.at.set(self.at.get() + read as u64);
+        self.at += read as u64;
         Ok(read)
     }
 }
 
 impl<R: Seek> Seek for Tracked<R> {
     fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
-        let at = self.input.seek(to)?;
-        self.at.set(at);
-        Ok(at)
+        self.at = self.input.seek(to)?;
+        Ok(self.at)
     }
 }
 
 pub fn read(input: impl Read + Seek) -> Result<Media> {
-    let at = Rc::new(Cell::new(0));
+    let reads = Reads::default();
     let mut file = MatroskaFile::open(Tracked {
         input,
-        at: at.clone(),
+        at: 0,
+        reads: reads.clone(),
     })
     .map_err(|e| anyhow!("the file is damaged: {e}"))?;
     let scale = file.info().timestamp_scale().get();
@@ -104,26 +125,28 @@ pub fn read(input: impl Read + Seek) -> Result<Media> {
         .map(|d| time(d as u64));
 
     let mut samples = Vec::new();
-    let mut packets = Vec::new();
+    let mut pieces = Vec::new();
     let mut end = 0;
     let mut frame = Frame::default();
     // A file cut off plays as far as it goes.
     while matches!(file.next_frame(&mut frame), Ok(true)) {
-        ensure!(samples.len() + packets.len() < MOST_FRAMES, "too long");
+        ensure!(samples.len() + pieces.len() < MOST_FRAMES, "too long");
         let shown = time(frame.timestamp);
+        let size = u32::try_from(frame.data.len())?;
+        let offset = offset(&reads, frame.data.len());
         if frame.track == video {
-            let size = u32::try_from(frame.data.len())?;
             samples.push(Sample {
                 at: shown,
-                offset: at.get().saturating_sub(size.into()),
+                offset,
                 size,
                 key: frame.is_keyframe.unwrap_or(samples.is_empty()),
             });
             end = end.max(shown.saturating_add(picture_lasts));
         } else if let Some((_, _, delay)) = sound.as_ref().filter(|s| s.0 == frame.track) {
-            packets.push(Packet {
+            pieces.push(Piece {
                 at: shown.saturating_sub(*delay),
-                data: std::mem::take(&mut frame.data),
+                offset,
+                size,
             });
             end = end.max(shown);
         }
@@ -134,7 +157,7 @@ pub fn read(input: impl Read + Seek) -> Result<Media> {
         rotation: Rotation::None,
         color,
         samples,
-        sound: sound.map(|(_, codec, _)| Sound { codec, packets }),
+        sound: sound.map(|(_, codec, _)| Sound { codec, pieces }),
         // Recordings made in browsers do not say how long they are.
         duration: said.unwrap_or(end),
     })
@@ -159,5 +182,33 @@ fn sound_codec(track: &TrackEntry) -> Option<AudioCodec> {
         "A_MPEG/L3" => Some(AudioCodec::Mp3),
         id if id.starts_with("A_AAC") => Some(AudioCodec::Aac(private.to_vec())),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frames_lie_where_they_were_read() {
+        for name in ["vp8.webm", "vp9.webm"] {
+            let path = format!("{}/tests/videos/{name}", env!("CARGO_MANIFEST_DIR"));
+            let whole = std::fs::read(path).unwrap();
+            let reads = Reads::default();
+            let mut file = MatroskaFile::open(Tracked {
+                input: std::io::Cursor::new(&whole),
+                at: 0,
+                reads: reads.clone(),
+            })
+            .unwrap();
+            let mut frame = Frame::default();
+            let mut frames = 0;
+            while file.next_frame(&mut frame).unwrap() {
+                let at = offset(&reads, frame.data.len()) as usize;
+                assert_eq!(whole[at..at + frame.data.len()], frame.data);
+                frames += 1;
+            }
+            assert!(frames > 100, "{name}: {frames}");
+        }
     }
 }

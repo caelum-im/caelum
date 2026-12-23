@@ -3,21 +3,20 @@
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::fs::File;
-use std::io::{Read as _, Seek as _, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::io::SeekFrom;
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use anemo_audio::track::Track;
+use anemo_audio::track::{Feed, Packet, TELLING, Track};
 use anemo_audio::{Audio, Playing};
+use anemo_core::Part;
 use anyhow::{Context as _, Result, anyhow, ensure};
 
 use crate::VideoFrame;
 use crate::convert::Converter;
 use crate::decode::{Decoder, Picture};
-use crate::media::{self, Media, Micros};
+use crate::media::{self, Input, Media, Micros, Piece, Source};
 
 /// Pictures decoded ahead.
 const AHEAD: usize = 6;
@@ -34,6 +33,11 @@ const APART: Micros = 80_000;
 const MOST_DAMAGED: usize = 60;
 /// No encoded picture is larger.
 const LARGEST_SAMPLE: u32 = 64 * 1024 * 1024;
+/// Once the film ran into what is still downloading, it goes on when this
+/// much more of it is here, not to stop again right away.
+const CUSHION: Micros = 2_000_000;
+/// How often the thread looks up from waiting for the download.
+const LOOK_UP: Duration = Duration::from_millis(50);
 
 /// Where playback stands.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -74,6 +78,8 @@ struct State {
     seek: Option<Micros>,
     /// There are no more pictures.
     ended: bool,
+    /// The next picture is still downloading.
+    starved: bool,
     /// The player is gone.
     stop: bool,
     /// Where playback stands, while it plays.
@@ -163,17 +169,16 @@ impl Clock {
 }
 
 impl Player {
-    /// Opens the file at `path` and starts playing it. That it cannot play
-    /// shows in [`Self::status`] later on.
-    pub fn open(path: &Path, audio: Rc<Audio>) -> Result<Self> {
+    /// Opens a film and starts playing it. That it cannot play shows in
+    /// [`Self::status`] later on.
+    pub fn open(source: Source, audio: Rc<Audio>) -> Result<Self> {
         let shared = Arc::new(Shared::default());
         shared.lock().fit = (u32::MAX, u32::MAX);
         let theirs = shared.clone();
-        let path = PathBuf::from(path);
         std::thread::Builder::new()
             .name("anemo-video".into())
             .spawn(move || {
-                if let Err(e) = decode(&path, &theirs) {
+                if let Err(e) = decode(&source, &theirs) {
                     log::info!("video: {e:#}");
                     theirs.lock().error = Some(format!("{e:#}"));
                 }
@@ -305,7 +310,12 @@ impl Player {
             state = self.shared.lock();
         }
         let mut due = None;
-        if clock.waiting && state.seek.is_none() && (state.ended || !state.ready.is_empty()) {
+        if state.starved && state.ready.is_empty() && !clock.waiting {
+            clock.stop();
+            clock.waiting = true;
+        }
+        let there = state.ended || !state.ready.is_empty() && !state.starved;
+        if clock.waiting && state.seek.is_none() && there {
             clock.waiting = false;
             due = state.ready.pop_front();
             if let Some(to) = clock.then.take() {
@@ -342,27 +352,38 @@ impl Drop for Player {
 }
 
 /// The decoding thread, from opening the file until the player goes.
-fn decode(path: &Path, shared: &Shared) -> Result<()> {
-    let mut media = media::open(path)?;
+fn decode(source: &Source, shared: &Shared) -> Result<()> {
+    let mut media = media::open(source)?;
     let mut decoder = Decoder::new(&media.codec, media.color)?;
-    let sound = media.sound.take().and_then(|sound| {
-        Track::new(sound.codec, sound.packets)
+    let mut supply = None;
+    let mut track = None;
+    if let Some(sound) = media.sound.take() {
+        let mut sounds = Supply::new(source, sound.pieces)?;
+        while !sounds.tells() {
+            if shared.lock().stop {
+                return Ok(());
+            }
+            sounds.wait();
+        }
+        track = Track::new(sound.codec, sounds.feed.clone())
             .inspect_err(|e| log::info!("playing without sound: {e:#}"))
-            .ok()
-    });
+            .ok();
+        supply = track.is_some().then_some(sounds);
+    }
     {
         let mut state = shared.lock();
-        state.sound = sound;
+        state.sound = track;
         state.opened = Some((media.rotation.turned(media.size), media.duration));
     }
     let mut thread = Thread {
-        file: File::open(path)?,
+        file: source.input()?,
         shared,
         media: &media,
         converter: Converter::default(),
         from: Some(0),
         held: None,
         last: Micros::MIN,
+        starved: None,
     };
     let mut next = 0;
     let mut encoded = Vec::new();
@@ -370,8 +391,21 @@ fn decode(path: &Path, shared: &Shared) -> Result<()> {
     let mut damaged = 0;
     let mut worked = false;
     loop {
+        if let Some(sounds) = &mut supply {
+            sounds.go_on();
+        }
         // Wait at the end for a seek back.
         let mut state = shared.lock();
+        if state.ended
+            && state.seek.is_none()
+            && !state.stop
+            && let Some(sounds) = supply.as_mut().filter(|s| !s.over())
+        {
+            // The sound may go on for longer.
+            drop(state);
+            sounds.wait();
+            continue;
+        }
         while state.ended && state.seek.is_none() && !state.stop {
             state = shared
                 .changed
@@ -389,6 +423,8 @@ fn decode(path: &Path, shared: &Shared) -> Result<()> {
             decoder = Decoder::new(&media.codec, media.color)?;
             pictures.clear();
             thread.from = Some(to);
+            thread.starved = None;
+            shared.lock().starved = false;
             thread.held = None;
             thread.last = Micros::MIN;
         } else if let Some(now) = now
@@ -405,9 +441,32 @@ fn decode(path: &Path, shared: &Shared) -> Result<()> {
         }
 
         if let Some(&sample) = media.samples.get(next) {
+            if let Source::Arriving(file) = source
+                && file.part(end_of(sample.offset, sample.size)) == Part::OnItsWay
+            {
+                let state = &mut *shared.lock();
+                state.starved = true;
+                thread.starved = Some(sample.at);
+            }
+            if let Some(from) = thread.starved
+                && let Source::Arriving(file) = source
+            {
+                // Those until then take no longer to come than to play, at
+                // worst.
+                let enough = media.samples[next..]
+                    .iter()
+                    .take_while(|s| s.at < from.saturating_add(CUSHION))
+                    .map(|s| end_of(s.offset, s.size))
+                    .max()
+                    .unwrap_or(0);
+                if file.wait(enough, LOOK_UP) == Part::OnItsWay {
+                    continue;
+                }
+                thread.starved = None;
+                shared.lock().starved = false;
+            }
             next += 1;
-            let result = thread
-                .read(sample.offset, sample.size, &mut encoded)
+            let result = read(&mut *thread.file, sample.offset, sample.size, &mut encoded)
                 .and_then(|()| decoder.decode(&encoded, sample.at, sample.key, &mut pictures));
             match result {
                 Ok(()) => worked |= !pictures.is_empty(),
@@ -458,8 +517,85 @@ fn key_before(media: &Media, at: Micros) -> usize {
         .unwrap_or(0)
 }
 
+fn end_of(offset: u64, size: u32) -> u64 {
+    offset.saturating_add(size.into())
+}
+
+/// Hands the sound over as it downloads.
+struct Supply {
+    source: Source,
+    input: Box<dyn Input>,
+    pieces: std::vec::IntoIter<Piece>,
+    handed: usize,
+    feed: Arc<Feed>,
+}
+
+impl Supply {
+    fn new(source: &Source, pieces: Vec<Piece>) -> Result<Self> {
+        let mut supply = Self {
+            source: source.clone(),
+            input: source.input()?,
+            pieces: pieces.into_iter(),
+            handed: 0,
+            feed: Arc::default(),
+        };
+        supply.go_on();
+        Ok(supply)
+    }
+
+    /// The whole sound is handed over.
+    fn over(&self) -> bool {
+        self.pieces.as_slice().is_empty()
+    }
+
+    /// Enough is handed over to tell the format.
+    fn tells(&self) -> bool {
+        self.over() || self.handed >= TELLING
+    }
+
+    /// Hands over what has come since.
+    fn go_on(&mut self) {
+        while let Some(&piece) = self.pieces.as_slice().first() {
+            if let Source::Arriving(file) = &self.source
+                && file.part(end_of(piece.offset, piece.size)) == Part::OnItsWay
+            {
+                return;
+            }
+            let mut data = Vec::new();
+            if let Err(e) = read(&mut *self.input, piece.offset, piece.size, &mut data) {
+                log::info!("the sound ends early: {e:#}");
+                self.pieces = Vec::new().into_iter();
+                break;
+            }
+            self.pieces.next();
+            self.handed += 1;
+            self.feed.push(Packet { at: piece.at, data });
+        }
+        self.feed.finish();
+    }
+
+    /// Waits a moment for the next piece, and hands it over if it came.
+    fn wait(&mut self) {
+        if let (Some(piece), Source::Arriving(file)) =
+            (self.pieces.as_slice().first(), &self.source)
+        {
+            file.wait(end_of(piece.offset, piece.size), LOOK_UP);
+        }
+        self.go_on();
+    }
+}
+
+fn read(input: &mut dyn Input, offset: u64, size: u32, into: &mut Vec<u8>) -> Result<()> {
+    ensure!(size <= LARGEST_SAMPLE, "a sample of {size} bytes");
+    into.resize(size as usize, 0);
+    input.seek(SeekFrom::Start(offset))?;
+    input
+        .read_exact(into)
+        .map_err(|e| anyhow!("cannot read the file: {e}"))
+}
+
 struct Thread<'a> {
-    file: File,
+    file: Box<dyn Input>,
     shared: &'a Shared,
     media: &'a Media,
     converter: Converter,
@@ -470,18 +606,11 @@ struct Thread<'a> {
     held: Option<(Micros, Picture)>,
     /// When the last picture handed over shows.
     last: Micros,
+    /// When the picture shows that the download has yet to reach.
+    starved: Option<Micros>,
 }
 
 impl Thread<'_> {
-    fn read(&mut self, offset: u64, size: u32, into: &mut Vec<u8>) -> Result<()> {
-        ensure!(size <= LARGEST_SAMPLE, "a picture of {size} bytes");
-        into.resize(size as usize, 0);
-        self.file.seek(SeekFrom::Start(offset))?;
-        self.file
-            .read_exact(into)
-            .map_err(|e| anyhow!("cannot read the file: {e}"))
-    }
-
     /// Hands a decoded picture over, or drops it if it is before what was
     /// sought. Says no once the player seeks again or goes.
     fn show(&mut self, at: Micros, picture: Picture, color: media::Color) -> Result<bool> {

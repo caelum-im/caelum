@@ -12,6 +12,7 @@ mod mp4;
 mod player;
 mod webm;
 
+pub use media::Source;
 pub use player::{Player, Status};
 
 /// A picture of a video, ready to draw.

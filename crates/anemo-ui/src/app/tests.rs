@@ -257,7 +257,10 @@ impl DummyVideo {
     }
 }
 
-struct DummyDevice(Rc<DummyVideo>);
+struct DummyDevice {
+    video: Rc<DummyVideo>,
+    early: bool,
+}
 
 impl crate::VideoDevice for DummyDevice {
     fn open(
@@ -266,7 +269,25 @@ impl crate::VideoDevice for DummyDevice {
         mime: &str,
     ) -> Result<Rc<dyn crate::VideoPlayer>, String> {
         assert!(path.is_file());
-        self.0.state.replace(Some(crate::VideoStatus {
+        Ok(self.start(format!("open {mime}")))
+    }
+
+    fn plays_early(&self) -> bool {
+        self.early
+    }
+
+    fn open_arriving(
+        &self,
+        _: std::sync::Arc<anemo_core::Arriving>,
+        mime: &str,
+    ) -> Result<Rc<dyn crate::VideoPlayer>, String> {
+        Ok(self.start(format!("open early {mime}")))
+    }
+}
+
+impl DummyDevice {
+    fn start(&self, how: String) -> Rc<DummyVideo> {
+        self.video.state.replace(Some(crate::VideoStatus {
             playback: crate::PlaybackStatus {
                 position_ms: 0,
                 duration_ms: Some(4000),
@@ -278,9 +299,9 @@ impl crate::VideoDevice for DummyDevice {
             size: Some((16, 8)),
             error: None,
         }));
-        self.0.new_frame.set(true);
-        self.0.ask(format!("open {mime}"), |_| {});
-        Ok(self.0.clone())
+        self.video.new_frame.set(true);
+        self.video.ask(how, |_| {});
+        self.video.clone()
     }
 }
 
@@ -873,11 +894,59 @@ fn clip(id: &str) -> Message {
 }
 
 #[gpui::test]
+fn a_video_plays_while_it_downloads(cx: &mut TestAppContext) {
+    let (mut cx, app, chat, rx, _dir, id) = chat_fixture(cx);
+    let video = Rc::new(DummyVideo::default());
+    let device = Rc::new(DummyDevice {
+        video: video.clone(),
+        early: true,
+    });
+    app.update(&mut cx, |app, _| app.hooks.video = Some(device));
+    let clip = clip("v1");
+    let apply = |event, cx: &mut VisualTestContext| {
+        chat.update(cx, |chat, cx| chat.apply_test_event(id.clone(), event, cx));
+        draw(cx);
+    };
+    let reset = TimelineEvent::TimelineReset {
+        conversation: ConversationId("!a:example.org".into()),
+        messages: vec![clip.clone()],
+    };
+    apply(BackendEvent::Timeline(reset), &mut cx);
+    while rx.try_recv().is_ok() {}
+    app.update_in(&mut cx, |app, window, cx| {
+        app.open_attachment(&clip, window, cx)
+    });
+    draw(&mut cx);
+    let asked = std::iter::from_fn(|| rx.try_recv().ok()).find_map(|command| match command {
+        BackendCommand::Media(MediaCommand::SaveMedia { path, early, .. }) => Some((path, early)),
+        _ => None,
+    });
+    let (path, true) = asked.unwrap() else {
+        panic!("not asked for early");
+    };
+    let (file, sender) = anemo_core::Arriving::new(None);
+    let arriving = MediaEvent::Arriving {
+        path: path.clone(),
+        file,
+    };
+    apply(BackendEvent::Media(arriving), &mut cx);
+    assert_eq!(video.asked(), ["open early video/mp4"]);
+    // Once it is all here, it just goes on.
+    std::fs::write(&path, &*sender.finish()).unwrap();
+    apply(BackendEvent::Media(MediaEvent::Saved(path)), &mut cx);
+    assert_eq!(video.asked(), Vec::<String>::new());
+    assert!(app.read_with(&cx, |app, _| app.film_status()).is_some());
+}
+
+#[gpui::test]
 fn a_video_plays_in_the_viewer(cx: &mut TestAppContext) {
     cx.update(bind_keys);
     let (mut cx, app, chat, rx, _dir, id) = chat_fixture(cx);
     let video = Rc::new(DummyVideo::default());
-    let device = Rc::new(DummyDevice(video.clone()));
+    let device = Rc::new(DummyDevice {
+        video: video.clone(),
+        early: false,
+    });
     app.update(&mut cx, |app, _| app.hooks.video = Some(device));
     let conversation = ConversationId("!a:example.org".into());
     let clips = [clip("v1"), clip("v2")];

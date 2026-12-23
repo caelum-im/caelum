@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use anemo_core::{ConversationId, MediaCommand, MediaEvent, Protocol};
+use anemo_core::{ConversationId, Download, MediaCommand, MediaEvent, Protocol};
 use anyhow::Result;
 
 use crate::error::SdkResult as _;
@@ -30,7 +30,11 @@ impl Session {
                 conversation,
                 message_id,
                 path,
-            } => self.save_media(conversation, message_id, path).await?,
+                early,
+            } => {
+                self.save_media(conversation, message_id, path, early)
+                    .await?
+            }
             MediaCommand::ListImagePacks(conversation) => {
                 let room = self.room(&conversation)?;
                 let packs = packs::list(&room, &self.spaces).await?;
@@ -95,11 +99,8 @@ impl Session {
         let client = self.client.clone();
         let events = self.ctx.events.clone();
         // Thumbnails are small; a whole picture may take a while.
-        let download = (!thumbnail).then(|| media::Download {
-            events: events.clone(),
-            conversation: conversation.clone(),
-            message_id: message_id.clone(),
-        });
+        let download = (!thumbnail)
+            .then(|| Download::new(events.clone(), conversation.clone(), message_id.clone()));
         anemo_core::rt::spawn(async move {
             let result = match request {
                 Ok((request, _)) => media::content(&client, &request, download)
@@ -156,6 +157,7 @@ impl Session {
         conversation: ConversationId,
         message_id: String,
         path: std::path::PathBuf,
+        early: bool,
     ) -> Result<()> {
         let request = self
             .media_request(&conversation, &message_id, false)
@@ -163,16 +165,23 @@ impl Session {
             .map(|(request, _)| request);
         let client = self.client.clone();
         let events = self.ctx.events.clone();
-        let download = media::Download {
-            events: events.clone(),
-            conversation,
-            message_id,
-        };
+        let mut download = Download::new(events.clone(), conversation, message_id);
         anemo_core::rt::spawn(async move {
             let saved = async {
-                let bytes = media::content(&client, &request?, Some(download))
-                    .await
-                    .into_anyhow()?;
+                let request = request?;
+                let arrived = if early {
+                    media::arriving(&client, &request, &mut download, &path).await?
+                } else {
+                    None
+                };
+                let bytes = match arrived {
+                    Some(bytes) => bytes,
+                    None => Arc::new(
+                        media::content(&client, &request, Some(download))
+                            .await
+                            .into_anyhow()?,
+                    ),
+                };
                 anemo_core::media::save_attachment(&path, move |file| {
                     std::io::Write::write_all(file, &bytes)
                 })

@@ -128,7 +128,7 @@ impl AnemoApp {
             self.chat.update(cx, |chat, cx| match chat.staging_path() {
                 Ok(path) => {
                     self.downloads.insert(path.clone(), name);
-                    chat.save_media(id, path);
+                    chat.save_media(id, path, false);
                 }
                 Err(e) => {
                     chat.error = Some(format!("Could not save the file: {e}"));
@@ -157,7 +157,7 @@ impl AnemoApp {
                                 })
                             })
                         {
-                            chat.save_media(id, path);
+                            chat.save_media(id, path, false);
                         } else {
                             chat.set_notice("Chat changed. File not saved.".into(), cx);
                         }

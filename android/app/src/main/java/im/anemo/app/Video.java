@@ -4,6 +4,7 @@ package im.anemo.app;
 import android.app.Activity;
 import android.graphics.SurfaceTexture;
 import android.media.AudioAttributes;
+import android.media.MediaDataSource;
 import android.media.MediaPlayer;
 import android.opengl.EGL14;
 import android.opengl.EGLConfig;
@@ -52,9 +53,27 @@ public final class Video {
     private boolean muted;
     private boolean failed;
     private boolean released;
+    /** It ran into what is still downloading. */
+    private boolean stalled;
+
+    /** What it plays from while that downloads, else null. */
+    private final Arriving arriving;
 
     /** Opens the file and plays it. What goes wrong shows in the status. */
     public Video(String path) {
+        this(path, null);
+    }
+
+    /**
+     * Plays a file still downloading, which the Rust library knows by this
+     * number.
+     */
+    public Video(long file) {
+        this(null, new Arriving(file));
+    }
+
+    private Video(String path, Arriving arriving) {
+        this.arriving = arriving;
         pictures = new Pictures();
         player.setOnPreparedListener(p -> onPrepared());
         player.setOnVideoSizeChangedListener((p, w, h) -> pictures.resize(w, h));
@@ -62,6 +81,8 @@ public final class Video {
         player.setOnCompletionListener(p -> onFinished());
         player.setOnInfoListener((p, what, extra) -> {
             if (what == MediaPlayer.MEDIA_INFO_VIDEO_NOT_PLAYING) fail("no decoder", null);
+            if (what == MediaPlayer.MEDIA_INFO_BUFFERING_START) stall(true);
+            if (what == MediaPlayer.MEDIA_INFO_BUFFERING_END) stall(false);
             return false;
         });
         player.setOnErrorListener((p, what, extra) -> {
@@ -76,11 +97,15 @@ public final class Video {
                             .setUsage(AudioAttributes.USAGE_MEDIA)
                             .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
                             .build());
-                    player.setDataSource(path);
+                    if (arriving != null) {
+                        player.setDataSource(arriving);
+                    } else {
+                        player.setDataSource(path);
+                    }
                     player.setSurface(surface);
                     player.prepareAsync();
                 } catch (IOException | RuntimeException e) {
-                    fail("cannot open " + path, e);
+                    fail("cannot open the file", e);
                 }
             }
         }, e -> fail("no OpenGL", e));
@@ -91,6 +116,10 @@ public final class Video {
         failed = true;
         playing = false;
         keepScreenOn(false);
+    }
+
+    private synchronized void stall(boolean on) {
+        stalled = on;
     }
 
     private synchronized void onPrepared() {
@@ -195,7 +224,7 @@ public final class Video {
             if (finished && duration > 0) position = duration;
         }
         return new long[] {
-            position, duration, playing ? 1 : 0, !prepared || seeking ? 1 : 0,
+            position, duration, playing ? 1 : 0, !prepared || seeking || stalled ? 1 : 0,
             finished ? 1 : 0, muted ? 1 : 0, failed ? 1 : 0,
             pictures.width, pictures.height,
         };
@@ -216,9 +245,52 @@ public final class Video {
         if (released) return;
         released = true;
         keepScreenOn(false);
+        // First, as the player waits for what it reads.
+        if (arriving != null) arriving.close();
         player.release();
         pictures.quit();
     }
+
+    /** Reads a file still downloading, waiting for what is not here yet. */
+    private static final class Arriving extends MediaDataSource {
+        private final long file;
+
+        Arriving(long file) {
+            this.file = file;
+        }
+
+        @Override
+        public int readAt(long position, byte[] buffer, int offset, int size)
+                throws IOException {
+            if (size == 0) return 0;
+            int read = readArriving(file, position, buffer, offset, size);
+            if (read == -2) throw new IOException("the download failed");
+            return read;
+        }
+
+        @Override
+        public long getSize() {
+            return sizeOfArriving(file);
+        }
+
+        @Override
+        public void close() {
+            closeArriving(file);
+        }
+    }
+
+    /**
+     * Reads at most `size` bytes at `position`, as soon as one is there.
+     * Returns how many, -1 at the end, and -2 when they will not come.
+     */
+    private static native int readArriving(long file, long position, byte[] buffer, int offset,
+            int size);
+
+    /** How large the file will be, or -1 when that is not known. */
+    private static native long sizeOfArriving(long file);
+
+    /** Ends reads under way, and lets go of the file. */
+    private static native void closeArriving(long file);
 
     private static void keepScreenOn(boolean on) {
         Activity activity = AnemoActivity.current();

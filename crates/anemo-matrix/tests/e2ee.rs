@@ -1895,6 +1895,7 @@ async fn send_and_fetch_files() {
         conversation: room_id.clone(),
         message_id: file.id.clone(),
         path: saved.clone(),
+        early: false,
     });
     tokio::time::timeout(STEP, async {
         while std::fs::read(&saved).ok().as_deref() != Some(b"hello file".as_slice()) {
@@ -1926,7 +1927,17 @@ async fn send_and_fetch_files() {
         conversation: room_id.clone(),
         message_id: received.id.clone(),
         path: saved.clone(),
+        early: true,
     });
+    // It is not encrypted, so its start can be used at once.
+    let arriving = anemo
+        .expect("the start of the file", |e| match e {
+            BackendEvent::Media(MediaEvent::Arriving { path, file }) if *path == saved => {
+                Some(file.clone())
+            }
+            _ => None,
+        })
+        .await;
     anemo
         .expect("download progress", |e| match e {
             BackendEvent::Media(MediaEvent::DownloadProgress {
@@ -1949,6 +1960,7 @@ async fn send_and_fetch_files() {
         })
         .await;
     assert_eq!(std::fs::read(&saved).unwrap(), data);
+    assert_eq!(arriving.size(), Some(data.len() as u64));
 
     // A large picture goes with a thumbnail of the same shape, which other
     // clients show without downloading the whole.

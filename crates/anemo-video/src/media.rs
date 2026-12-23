@@ -1,10 +1,12 @@
 //! What a video file holds, whichever container it is in.
 
 use std::fs::File;
-use std::io::{BufReader, Read as _, Seek as _};
-use std::path::Path;
+use std::io::{BufReader, Read, Seek};
+use std::path::PathBuf;
+use std::sync::Arc;
 
-use anemo_audio::track::{Codec as AudioCodec, Packet};
+use anemo_audio::track::Codec as AudioCodec;
+use anemo_core::Arriving;
 use anyhow::{Context as _, Result, bail};
 
 use crate::{mp4, webm};
@@ -48,7 +50,36 @@ pub struct Sample {
 
 pub struct Sound {
     pub codec: AudioCodec,
-    pub packets: Vec<Packet>,
+    pub pieces: Vec<Piece>,
+}
+
+/// An encoded piece of sound.
+#[derive(Clone, Copy, Debug)]
+pub struct Piece {
+    pub at: Micros,
+    pub offset: u64,
+    pub size: u32,
+}
+
+/// Where a film is read from.
+#[derive(Clone)]
+pub enum Source {
+    File(PathBuf),
+    /// Still downloading.
+    Arriving(Arc<Arriving>),
+}
+
+pub trait Input: Read + Seek + Send {}
+impl<T: Read + Seek + Send> Input for T {}
+
+impl Source {
+    /// Reads it from its start, waiting for what is not here yet.
+    pub fn input(&self) -> std::io::Result<Box<dyn Input>> {
+        Ok(match self {
+            Self::File(path) => Box::new(File::open(path)?),
+            Self::Arriving(file) => Box::new(file.reader()),
+        })
+    }
 }
 
 /// What the container says about the colors, where it does.
@@ -90,10 +121,10 @@ impl Rotation {
     }
 }
 
-/// Reads what the file at `path` holds, by what it starts with rather than
-/// by its name, which the sender chose.
-pub fn open(path: &Path) -> Result<Media> {
-    let mut input = BufReader::new(File::open(path).context("cannot open the file")?);
+/// Reads what a file holds, by what it starts with rather than by its name,
+/// which the sender chose.
+pub fn open(source: &Source) -> Result<Media> {
+    let mut input = BufReader::new(source.input().context("cannot open the file")?);
     let mut head = [0; 12];
     input.read_exact(&mut head).context("the file is empty")?;
     input.rewind()?;

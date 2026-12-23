@@ -288,6 +288,19 @@ pub trait VideoDevice {
     /// background, and what goes wrong there shows in
     /// [`VideoPlayer::status`]. The errors are for the user.
     fn open(&self, path: &std::path::Path, mime: &str) -> Result<Rc<dyn VideoPlayer>, String>;
+    /// Whether it can play a video still downloading.
+    fn plays_early(&self) -> bool {
+        false
+    }
+    /// Plays a video still downloading, as far as it is here. Only asked
+    /// where [`Self::plays_early`].
+    fn open_arriving(
+        &self,
+        _file: Arc<anemo_core::Arriving>,
+        _mime: &str,
+    ) -> Result<Rc<dyn VideoPlayer>, String> {
+        Err("this player needs the whole file".to_owned())
+    }
 }
 
 /// A video, which stops once this is dropped.

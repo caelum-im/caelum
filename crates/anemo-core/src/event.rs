@@ -231,6 +231,13 @@ pub enum MediaEvent {
         received: u64,
         total: Option<u64>,
     },
+    /// The file `SaveMedia` asked for `early` at this path is on its way.
+    /// Never sent for an encrypted one, which only shows once whole that
+    /// nobody changed it.
+    Arriving {
+        path: std::path::PathBuf,
+        file: std::sync::Arc<crate::Arriving>,
+    },
     /// A file `SaveMedia` asked for is saved at this path.
     Saved(std::path::PathBuf),
     /// The file `SaveMedia` asked for at this path could not be saved.
