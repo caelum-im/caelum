@@ -13,6 +13,7 @@
 //! store. The XMPP side (PEP, stanzas) is the caller's: this crate provides
 //! the elements in [`xml`].
 
+mod history;
 mod keys;
 pub mod payload;
 mod proto;
@@ -20,13 +21,14 @@ mod ratchet;
 mod serde_bytes;
 pub mod xml;
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anemo_core::now_ms;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
+use history::History;
 pub use keys::{KeyPair, PublicKey, verify_ed25519};
 use ratchet::{LocalKeys, PreKeyLookup, RemoteBundle, SessionRecord, SessionState};
 pub use xml::{Bundle, Encrypted, KeyElement};
@@ -62,11 +64,8 @@ const SIGNED_PRE_KEY_LIFETIME_MS: i64 = 7 * 24 * 3600 * 1000;
 /// Signed pre keys kept, newest last, so sessions started from a recently
 /// replaced one still work.
 const SIGNED_PRE_KEYS_KEPT: usize = 4;
-/// Decrypted bodies remembered for archive reloads.
-const HISTORY_LIMIT: usize = 20_000;
 
 const STATE_FILE: &str = "omemo-state";
-const HISTORY_FILE: &str = "omemo-history";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -376,33 +375,6 @@ impl State {
     }
 }
 
-/// Decrypted bodies by [`cache_key`], oldest first.
-#[derive(Default, Serialize, Deserialize)]
-struct History {
-    entries: VecDeque<(String, String)>,
-    #[serde(skip)]
-    index: HashMap<String, String>,
-}
-
-impl History {
-    fn rebuild(&mut self) {
-        self.index = self.entries.iter().cloned().collect();
-    }
-
-    fn insert(&mut self, key: String, body: String) {
-        if self.index.contains_key(&key) {
-            return;
-        }
-        self.index.insert(key.clone(), body.clone());
-        self.entries.push_back((key, body));
-        while self.entries.len() > HISTORY_LIMIT {
-            if let Some((old, _)) = self.entries.pop_front() {
-                self.index.remove(&old);
-            }
-        }
-    }
-}
-
 struct Files {
     dir: PathBuf,
     key: [u8; 32],
@@ -412,7 +384,9 @@ struct Files {
 pub struct Omemo {
     state: State,
     history: History,
-    history_dirty: bool,
+    /// The state changed since it was last written; see
+    /// [`Omemo::decrypt_archived`].
+    unsaved: bool,
     files: Option<Files>,
 }
 
@@ -429,22 +403,11 @@ impl Omemo {
                 .map_err(|e| Error::Storage(format!("unreadable state: {e}")))?,
             None => State::new(),
         };
-        let mut history: History = match read_sealed(&files, HISTORY_FILE) {
-            Ok(Some(bytes)) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-                log::warn!("OMEMO history unreadable, starting over: {e}");
-                History::default()
-            }),
-            Ok(None) => History::default(),
-            Err(e) => {
-                log::warn!("OMEMO history unreadable, starting over: {e}");
-                History::default()
-            }
-        };
-        history.rebuild();
+        let history = History::open(&files);
         let mut omemo = Self {
             state,
             history,
-            history_dirty: false,
+            unsaved: false,
             files: Some(files),
         };
         omemo.state.maintain(now_ms());
@@ -457,7 +420,7 @@ impl Omemo {
         Self {
             state: State::new(),
             history: History::default(),
-            history_dirty: false,
+            unsaved: false,
             files: None,
         }
     }
@@ -479,21 +442,22 @@ impl Omemo {
             return Ok(());
         };
         let json = serde_json::to_vec(&self.state).map_err(|e| Error::Storage(e.to_string()))?;
-        write_sealed(files, STATE_FILE, &json)
+        write_sealed(files, STATE_FILE, &json)?;
+        self.unsaved = false;
+        Ok(())
     }
 
-    /// Writes the cache of decrypted bodies if it changed.
+    /// Writes the state if [`Omemo::decrypt_archived`] left changes to write.
+    pub fn save_unsaved(&mut self) -> Result<(), Error> {
+        if self.unsaved { self.save() } else { Ok(()) }
+    }
+
+    /// Writes what is new in the cache of decrypted bodies.
     pub fn save_history(&mut self) -> Result<(), Error> {
-        if !self.history_dirty {
-            return Ok(());
+        match &self.files {
+            Some(files) => self.history.save(files),
+            None => Ok(()),
         }
-        if let Some(files) = &self.files {
-            let json =
-                serde_json::to_vec(&self.history).map_err(|e| Error::Storage(e.to_string()))?;
-            write_sealed(files, HISTORY_FILE, &json)?;
-        }
-        self.history_dirty = false;
-        Ok(())
     }
 
     /// Reads a file the app keeps with this state, encrypted like it.
@@ -756,6 +720,28 @@ impl Omemo {
 
     /// Decrypts a message from `sender` (a bare JID).
     pub fn decrypt(&mut self, sender: &str, encrypted: &Encrypted) -> Result<Decrypted, Error> {
+        self.decrypt_with(sender, encrypted, true)
+    }
+
+    /// As [`Omemo::decrypt`], for a message the server's archive keeps:
+    /// leaves writing the state to [`Omemo::save_unsaved`], which goes after
+    /// the last of several, or to the next change that is written at once.
+    /// Were the app to end before, the state on disk could still decrypt
+    /// the messages when they are loaded again.
+    pub fn decrypt_archived(
+        &mut self,
+        sender: &str,
+        encrypted: &Encrypted,
+    ) -> Result<Decrypted, Error> {
+        self.decrypt_with(sender, encrypted, false)
+    }
+
+    fn decrypt_with(
+        &mut self,
+        sender: &str,
+        encrypted: &Encrypted,
+        save: bool,
+    ) -> Result<Decrypted, Error> {
         let key = encrypted
             .keys
             .iter()
@@ -810,7 +796,11 @@ impl Omemo {
             }
             None => false,
         };
-        self.save()?;
+        self.unsaved = true;
+        // New pre keys are published next, so they are kept before that.
+        if save || republish {
+            self.save()?;
+        }
 
         let plaintext = match (&encrypted.payload, version) {
             (Some(payload), Version::Legacy) => {
@@ -898,13 +888,12 @@ impl Omemo {
 
     /// A body decrypted earlier, by [`cache_key`].
     pub fn cached(&self, key: &str) -> Option<&str> {
-        self.history.index.get(key).map(String::as_str)
+        self.history.get(key)
     }
 
     /// Remembers a decrypted (or own) body for archive reloads.
     pub fn remember(&mut self, key: String, body: String) {
         self.history.insert(key, body);
-        self.history_dirty = true;
     }
 }
 
@@ -930,6 +919,17 @@ fn read_sealed(files: &Files, name: &str) -> Result<Option<Vec<u8>>, Error> {
         Ok(data) => payload::open_store(&files.key, &data).map(Some),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(Error::Storage(e.to_string())),
+    }
+}
+
+fn remove_file(files: &Files, name: &str) -> Result<(), Error> {
+    #[cfg(target_family = "wasm")]
+    use anemo_core::fs::remove_file;
+    #[cfg(not(target_family = "wasm"))]
+    use std::fs::remove_file;
+    match remove_file(files.dir.join(name)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(Error::Storage(e.to_string())),
+        _ => Ok(()),
     }
 }
 
@@ -1192,6 +1192,42 @@ mod tests {
             .unwrap();
         assert_eq!(text(&bob.decrypt(ALICE, &message).unwrap()), Some("after"));
         assert!(Omemo::open(dir.path(), [0u8; 32]).is_err());
+    }
+
+    #[test]
+    fn archived_messages_are_saved_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = [42u8; 32];
+        let mut bob = Omemo::in_memory();
+        let mut alice = Omemo::open(dir.path(), key).unwrap();
+        introduce(&mut alice, &mut bob, Version::Two);
+        let recipients = alice.recipients(&[BOB]);
+        let hello = alice
+            .encrypt(Version::Two, &recipients, Some(b"hello"))
+            .unwrap();
+        bob.decrypt(ALICE, &hello).unwrap();
+        bob.set_device_list(Version::Two, ALICE, vec![alice.device_id()])
+            .unwrap();
+        let to_alice = bob.recipients(&[ALICE]);
+        let sent: Vec<Encrypted> = [b"one", b"two"]
+            .iter()
+            .map(|body| {
+                bob.encrypt(Version::Two, &to_alice, Some(body.as_slice()))
+                    .unwrap()
+            })
+            .collect();
+        let state = || std::fs::read(dir.path().join(STATE_FILE)).unwrap();
+        let before = state();
+        for message in &sent {
+            alice.decrypt_archived(BOB, message).unwrap();
+        }
+        assert_eq!(state(), before, "not written with each message");
+        // Had the app ended here, the messages could be read again.
+        let mut again = Omemo::open(dir.path(), key).unwrap();
+        assert_eq!(text(&again.decrypt(BOB, &sent[0]).unwrap()), Some("one"));
+        alice.save_unsaved().unwrap();
+        let mut later = Omemo::open(dir.path(), key).unwrap();
+        assert!(later.decrypt(BOB, &sent[1]).is_err(), "already read");
     }
 
     #[test]

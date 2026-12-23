@@ -3,10 +3,11 @@
 //!
 //! Each conversation has a file of its own, encrypted with the key of the
 //! OMEMO state and next to it, so that a new message rewrites only its
-//! conversation's. Corrections and retractions change what is kept, also of
-//! messages that are not loaded.
+//! conversation's. What changed lately is in a second, small file, so that
+//! a new message need not rewrite the first either. Corrections and
+//! retractions change what is kept, also of messages that are not loaded.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use anemo_core::markup::{Rich, split_spoiler};
 use anemo_core::{Message, MessageKind, MessageState};
@@ -17,6 +18,9 @@ use tokio_xmpp::jid::BareJid;
 
 /// Messages kept of each conversation, the newest.
 const KEPT: usize = 10_000;
+/// Changes to a conversation written apart from the rest of it, before they
+/// are written with it.
+const RECENT: usize = 200;
 
 /// The index of every conversation used this session.
 #[derive(Default)]
@@ -32,6 +36,28 @@ struct Texts {
     entries: HashMap<String, Entry>,
     /// Every id an entry is known by, to its key in `entries`.
     ids: HashMap<String, String>,
+    /// The keys of what changed, or went, since all of it was written.
+    recent: HashSet<String>,
+    /// What [`digest`] gives of the file with all of it, once there is one.
+    written: Option<String>,
+}
+
+/// The file of what changed since the one with all of a conversation.
+#[derive(Serialize, Deserialize)]
+struct Recent<E> {
+    /// The file it goes with, by its [`digest`]: once that is written anew,
+    /// what is here is in it, or outdated.
+    of: String,
+    gone: Vec<String>,
+    entries: Vec<E>,
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn digest(contents: &[u8]) -> String {
+    hex(&Sha1::digest(contents))
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -74,9 +100,12 @@ pub enum Change<'a> {
 }
 
 fn file(conversation: &BareJid) -> String {
-    let digest = Sha1::digest(conversation.as_str().as_bytes());
-    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    format!("search-{hex}")
+    format!("search-{}", digest(conversation.as_str().as_bytes()))
+}
+
+/// The file of what changed lately.
+fn recent_file(conversation: &BareJid) -> String {
+    format!("{}-recent", file(conversation))
 }
 
 impl Texts {
@@ -85,7 +114,76 @@ impl Texts {
         for entry in entries {
             texts.insert(entry);
         }
+        texts.recent.clear();
         texts
+    }
+
+    /// Reads what is kept of `conversation`.
+    fn load(omemo: &Omemo, conversation: &BareJid) -> Self {
+        let read = |name: String| {
+            omemo.read_file(&name).unwrap_or_else(|e| {
+                log::warn!("starting the search index of a chat over: {e}");
+                None
+            })
+        };
+        let Some(all) = read(file(conversation)) else {
+            return Self::default();
+        };
+        let entries = match serde_json::from_slice(&all) {
+            Ok(entries) => entries,
+            Err(e) => {
+                log::warn!("starting the search index of a chat over: {e}");
+                return Self::default();
+            }
+        };
+        let mut texts = Self::from_entries(entries);
+        let written = digest(&all);
+        if let Some(bytes) = read(recent_file(conversation)) {
+            match serde_json::from_slice::<Recent<Entry>>(&bytes) {
+                Ok(recent) if recent.of == written => {
+                    for key in recent.gone {
+                        texts.recent.insert(key.clone());
+                        texts.remove(&key);
+                    }
+                    for entry in recent.entries {
+                        texts.insert(entry);
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => log::warn!("what a chat's search index had lately is lost: {e}"),
+            }
+        }
+        texts.written = Some(written);
+        texts
+    }
+
+    /// Writes what changed: apart, or with the rest once it is much.
+    fn save(&mut self, omemo: &Omemo, conversation: &BareJid) -> Result<(), String> {
+        let write =
+            |name: String, json: &[u8]| omemo.write_file(&name, json).map_err(|e| e.to_string());
+        if let Some(of) = self.written.clone()
+            && self.recent.len() <= RECENT
+        {
+            let (kept, gone): (Vec<&String>, _) = self
+                .recent
+                .iter()
+                .partition(|key| self.entries.contains_key(*key));
+            let recent = Recent {
+                of,
+                gone: gone.into_iter().cloned().collect(),
+                entries: kept.iter().map(|key| &self.entries[*key]).collect(),
+            };
+            let json = serde_json::to_vec(&recent).map_err(|e| e.to_string())?;
+            return write(recent_file(conversation), &json);
+        }
+        self.prune(KEPT);
+        let mut entries: Vec<&Entry> = self.entries.values().collect();
+        entries.sort_by_key(|e| e.at);
+        let json = serde_json::to_vec(&entries).map_err(|e| e.to_string())?;
+        write(file(conversation), &json)?;
+        self.written = Some(digest(&json));
+        self.recent.clear();
+        Ok(())
     }
 
     /// The key of the message by `sender` known by one of `ids`.
@@ -123,6 +221,7 @@ impl Texts {
         for id in &entry.ids {
             self.ids.entry(id.clone()).or_insert_with(|| key.clone());
         }
+        self.recent.insert(key.clone());
         self.entries.insert(key, entry);
         true
     }
@@ -131,6 +230,7 @@ impl Texts {
         let Some(entry) = self.entries.remove(key) else {
             return false;
         };
+        self.recent.insert(key.to_owned());
         for id in &entry.ids {
             if self.ids.get(id).is_some_and(|k| k == key) {
                 self.ids.remove(id);
@@ -204,20 +304,7 @@ impl Index {
     fn texts(&mut self, omemo: &Omemo, conversation: &BareJid) -> &mut Texts {
         self.conversations
             .entry(conversation.clone())
-            .or_insert_with(|| {
-                let entries = match omemo.read_file(&file(conversation)) {
-                    Ok(Some(bytes)) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-                        log::warn!("starting the search index of a chat over: {e}");
-                        Vec::new()
-                    }),
-                    Ok(None) => Vec::new(),
-                    Err(e) => {
-                        log::warn!("starting the search index of a chat over: {e}");
-                        Vec::new()
-                    }
-                };
-                Texts::from_entries(entries)
-            })
+            .or_insert_with(|| Texts::load(omemo, conversation))
     }
 
     /// Keeps a message as it shows now, or drops it once deleted. Leaves alone what is not an encrypted message with
@@ -280,6 +367,7 @@ impl Index {
                 entry.emote = new.kind == MessageKind::Emote;
                 entry.spoiler = new.formatted.as_ref().is_some_and(Rich::has_spoilers);
                 entry.edited = true;
+                texts.recent.insert(key);
                 true
             }
             _ => false,
@@ -305,17 +393,7 @@ impl Index {
             let Some(texts) = self.conversations.get_mut(&conversation) else {
                 continue;
             };
-            texts.prune(KEPT);
-            let mut entries: Vec<&Entry> = texts.entries.values().collect();
-            entries.sort_by_key(|e| e.at);
-            let result = serde_json::to_vec(&entries)
-                .map_err(|e| e.to_string())
-                .and_then(|json| {
-                    omemo
-                        .write_file(&file(&conversation), &json)
-                        .map_err(|e| e.to_string())
-                });
-            if let Err(e) = result {
+            if let Err(e) = texts.save(omemo, &conversation) {
                 log::warn!("saving the search index of a chat: {e}");
             }
         }
@@ -381,6 +459,48 @@ mod tests {
         let again = index.search(&omemo, &bo, "soup");
         assert_eq!(again[0].formatted, hidden.formatted);
         assert_eq!(again[0].timestamp_ms, 2);
+    }
+
+    #[test]
+    fn a_new_message_does_not_rewrite_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let bo = BareJid::new(BO).unwrap();
+        let omemo = Omemo::open(dir.path(), [7; 32]).unwrap();
+        let mut index = Index::default();
+        let keep = |index: &mut Index, id: &str, body: &str| {
+            index.keep(&omemo, &bo, &said(id, BO, body, 1), Known::default());
+        };
+        let bodies = |omemo: &Omemo| found(&mut Index::default(), omemo, "said");
+        keep(&mut index, "1", "said first");
+        keep(&mut index, "2", "said second");
+        index.save(&omemo);
+        let all = std::fs::read(dir.path().join(file(&bo))).unwrap();
+        keep(&mut index, "3", "said third");
+        index.change(&omemo, &bo, "1", BO, None, Change::Delete);
+        index.save(&omemo);
+        let new = said("x", BO, "said better", 5);
+        index.change(&omemo, &bo, "2", BO, None, Change::Correct(&new));
+        index.save(&omemo);
+        assert_eq!(std::fs::read(dir.path().join(file(&bo))).unwrap(), all);
+        assert_eq!(bodies(&omemo), ["said better", "said third"]);
+
+        // A session that goes on from there keeps the earlier changes.
+        let mut index = Index::default();
+        keep(&mut index, "4", "said fourth");
+        index.save(&omemo);
+        assert_eq!(bodies(&omemo), ["said better", "said fourth", "said third"]);
+
+        // Once all is written again, what was written apart before, as a
+        // crash leaves it, brings nothing back.
+        let apart = std::fs::read(dir.path().join(recent_file(&bo))).unwrap();
+        index.change(&omemo, &bo, "3", BO, None, Change::Delete);
+        for i in 0..RECENT {
+            keep(&mut index, &format!("more-{i}"), "more");
+        }
+        index.save(&omemo);
+        assert_ne!(std::fs::read(dir.path().join(file(&bo))).unwrap(), all);
+        std::fs::write(dir.path().join(recent_file(&bo)), apart).unwrap();
+        assert_eq!(bodies(&omemo), ["said better", "said fourth"]);
     }
 
     #[test]

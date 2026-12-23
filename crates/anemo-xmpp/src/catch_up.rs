@@ -281,13 +281,21 @@ impl Session {
             }
             debug_assert!(matches!(unwrapped.envelope, Envelope::Archive { .. }));
             let unread = new && !handled;
-            if unread && self.on_invitation(&unwrapped.message).await? {
-                continue;
+            if unread {
+                match self.on_invitation(&unwrapped.message).await {
+                    Ok(false) => {}
+                    Ok(true) => continue,
+                    Err(e) => {
+                        self.save_omemo_history();
+                        return Err(e);
+                    }
+                }
             }
             if let Err(e) = self.on_unwrapped(unwrapped, Some(unread)).await {
                 log::warn!("a message from the archive: {e:#}");
             }
         }
+        self.save_omemo_history();
         Ok(())
     }
 

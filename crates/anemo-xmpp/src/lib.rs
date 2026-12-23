@@ -878,7 +878,7 @@ impl Session {
         let archived = archive_query.is_some() || missed.is_some();
         let sender = self.real_sender(&unwrapped.message, archived);
         let incoming = self
-            .decrypt_incoming(&mut unwrapped.message, sender.as_ref())
+            .decrypt_incoming(&mut unwrapped.message, sender.as_ref(), archived)
             .await;
         if incoming == Incoming::KeysOnly {
             return Ok(());
@@ -2791,6 +2791,7 @@ impl Session {
         let Some(query) = self.mam_queries.remove(query_id) else {
             return;
         };
+        self.save_omemo_history();
         let from_archive = from
             .map(|f| f.to_bare())
             .unwrap_or_else(|| self.own.clone());

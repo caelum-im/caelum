@@ -1104,11 +1104,13 @@ impl Session {
     /// Decrypts an OMEMO message in place: the body (and, for OMEMO 2, the
     /// other encrypted content) becomes the plaintext, or the body becomes
     /// a note on why it cannot be read. `sender` is the real address of who
-    /// sent it, unknown for room occupants whose address is hidden.
+    /// sent it, unknown for room occupants whose address is hidden. After
+    /// messages that are `archived`, [`Self::save_omemo_history`] is due.
     pub(crate) async fn decrypt_incoming(
         &mut self,
         message: &mut XmppMessage,
         sender: Option<&BareJid>,
+        archived: bool,
     ) -> Incoming {
         let is_encrypted =
             |p: &Element| p.is("encrypted", oxml::NS) || p.is("encrypted", oxml::NS_2);
@@ -1177,7 +1179,12 @@ impl Session {
             .unwrap_or(0);
         let encrypted = parsed.swap_remove(index);
         let key = cache_key(&encrypted);
-        match omemo.decrypt(sender.as_str(), &encrypted) {
+        let result = if archived {
+            omemo.decrypt_archived(sender.as_str(), &encrypted)
+        } else {
+            omemo.decrypt(sender.as_str(), &encrypted)
+        };
+        match result {
             Ok(decrypted) => {
                 if decrypted.republish
                     && let Err(e) = self.publish_bundles().await
@@ -1220,12 +1227,16 @@ impl Session {
         }
     }
 
-    /// Writes the cache of decrypted bodies if it changed.
+    /// Writes what is new in the cache of decrypted bodies, then what
+    /// archived messages changed in the state: only with the bodies kept
+    /// may the keys that read them go.
     pub(crate) fn save_omemo_history(&mut self) {
-        if let Some(omemo) = self.e2e.omemo.as_mut()
-            && let Err(e) = omemo.save_history()
-        {
-            log::warn!("saving OMEMO history: {e}");
+        if let Some(omemo) = self.e2e.omemo.as_mut() {
+            if let Err(e) = omemo.save_history() {
+                log::warn!("saving OMEMO history: {e}");
+            } else if let Err(e) = omemo.save_unsaved() {
+                log::warn!("saving the OMEMO state: {e}");
+            }
         }
         if let Some(omemo) = &self.e2e.omemo {
             self.search.index.save(omemo);
