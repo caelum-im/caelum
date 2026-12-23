@@ -761,9 +761,9 @@ that expects a refusal there.
   conversation is open. Videos download whole before they play. Desktop
   does not play AV1 videos, and decodes on the processor, so a large video
   may drop pictures on a slow computer. The picture viewer shows a picture
-  at most 4096 pixels on its longer side (2048 in the browser), so a larger
-  photo loses detail when zoomed in; opening it in another app shows all of
-  it. Desktop plays Opus, Vorbis, MP3, AAC (in MP4), FLAC and WAV.
+  of more than 128 megapixels (64 on Android and in the browser) with less
+  detail when zoomed in; opening it in another app shows all of it. Desktop
+  plays Opus, Vorbis, MP3, AAC (in MP4), FLAC and WAV.
   Downloaded media is kept for 14 days. On Android, saved files go to
   Downloads (on Android 8 and 9, the app's own downloads folder), as there
   is no dialog to choose where.

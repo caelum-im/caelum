@@ -20,6 +20,23 @@ use image::{AnimationDecoder, Delay, DynamicImage, Frame, ImageDecoder, Rgba, Rg
 use imagesize::ImageType;
 
 const MAX_PIXELS: u32 = 16 * 1024 * 1024;
+/// The most a picture without animation may have where someone opened it,
+/// or sends it: as many as the largest cameras make.
+const MAX_STILL_PIXELS: u32 = if cfg!(target_family = "wasm") {
+    // The page's memory never shrinks again.
+    64 * 1024 * 1024
+} else if cfg!(target_os = "android") {
+    128 * 1024 * 1024
+} else {
+    256 * 1024 * 1024
+};
+/// The most it may have to be kept in all its detail, which takes four
+/// bytes for each.
+const MAX_DETAIL_PIXELS: u32 = if cfg!(any(target_family = "wasm", target_os = "android")) {
+    64 * 1024 * 1024
+} else {
+    128 * 1024 * 1024
+};
 const MAX_FRAMES: usize = 1024;
 const FRAME_BUDGET: usize = 64 * 1024 * 1024;
 /// The smallest copy [`decode_levels`] makes is no larger than this either
@@ -38,17 +55,33 @@ pub async fn decode(kind: ImageType, bytes: &[u8], target: (u32, u32)) -> Result
     Ok(frames)
 }
 
+/// A whole picture, as [`decode_levels`] gives it.
+pub struct Whole {
+    /// Its own width and height, which the first level may be smaller than.
+    pub size: (u32, u32),
+    pub levels: Vec<Vec<Frame>>,
+}
+
+/// Part of a picture, as [`decode_tiles`] cuts it.
+pub struct Tile {
+    /// Where its left upper corner is in the picture.
+    pub x: u32,
+    pub y: u32,
+    pub frame: Frame,
+}
+
 /// Decodes a whole picture to look at on its own, zoomed in and out: turned
 /// as its file says, no larger than `max` pixels either way, and after it
 /// smaller copies, each half the size of the one before, down to one that
 /// fits within [`SMALLEST_LEVEL`]. The atlas has no mipmaps, so showing the
 /// copy nearest in size keeps fine detail from flickering when it shrinks.
 /// An animation gets no copies. Frames come out in BGRA, as from [`decode`].
-pub async fn decode_levels(kind: ImageType, bytes: &[u8], max: u32) -> Result<Vec<Vec<Frame>>> {
+pub async fn decode_levels(kind: ImageType, bytes: &[u8], max: u32) -> Result<Whole> {
     let mut frames = Frames::new(Fit::Within(max.max(1)));
     frames.decode(kind, bytes).await?;
     let mut whole = frames.items;
     ensure!(!whole.is_empty(), "No image frames");
+    let size = (frames.natural).unwrap_or_else(|| whole[0].buffer().dimensions());
     to_bgra(&mut whole).await;
     let mut levels = vec![whole];
     let mut resizer = Resizer::new();
@@ -62,12 +95,30 @@ pub async fn decode_levels(kind: ImageType, bytes: &[u8], max: u32) -> Result<Ve
         levels.push(vec![half]);
         pacer.breathe().await;
     }
-    Ok(levels)
+    Ok(Whole { size, levels })
+}
+
+/// Decodes a picture without animation in all its detail, for one larger
+/// than [`decode_levels`] made it: turned as its file says, and cut into
+/// tiles that show `side` pixels each way, as textures only grow so large.
+/// Each has a pixel more of what is beside it, so that no seam shows
+/// between two.
+pub async fn decode_tiles(kind: ImageType, bytes: &[u8], side: u32) -> Result<Vec<Tile>> {
+    let mut frames = Frames::new(Fit::Tiles(side.max(1)));
+    frames.decode(kind, bytes).await?;
+    ensure!(!frames.tiles.is_empty(), "No picture to cut");
+    Ok(frames.tiles)
+}
+
+/// [`decode_tiles`] in one go, for a background thread.
+#[cfg(not(target_family = "wasm"))]
+pub fn decode_tiles_now(kind: ImageType, bytes: &[u8], side: u32) -> Result<Vec<Tile>> {
+    now(decode_tiles(kind, bytes, side))
 }
 
 /// [`decode_levels`] in one go, for a background thread.
 #[cfg(not(target_family = "wasm"))]
-pub fn decode_levels_now(kind: ImageType, bytes: &[u8], max: u32) -> Result<Vec<Vec<Frame>>> {
+pub fn decode_levels_now(kind: ImageType, bytes: &[u8], max: u32) -> Result<Whole> {
     now(decode_levels(kind, bytes, max))
 }
 
@@ -165,7 +216,7 @@ pub fn thumbnail(bytes: &[u8], max: u32) -> Result<Option<Thumbnail>> {
     let size = imagesize::blob_size(bytes).context("Not a picture Anemo can read")?;
     let (width, height) = (size.width as u64, size.height as u64);
     ensure!(
-        width.saturating_mul(height) <= u64::from(MAX_PIXELS),
+        width.saturating_mul(height) <= u64::from(MAX_STILL_PIXELS),
         "Image too large"
     );
     if width <= u64::from(max) && height <= u64::from(max) {
@@ -269,8 +320,12 @@ impl Future for YieldNow {
 }
 
 fn check_size(decoder: &impl ImageDecoder) -> Result<()> {
+    check_pixels(decoder, MAX_PIXELS)
+}
+
+fn check_pixels(decoder: &impl ImageDecoder, most: u32) -> Result<()> {
     let (w, h) = decoder.dimensions();
-    ensure!(w.saturating_mul(h) <= MAX_PIXELS, "Image too large");
+    ensure!(w.saturating_mul(h) <= most, "Image too large");
     Ok(())
 }
 
@@ -281,6 +336,8 @@ enum Fit {
     Cover((u32, u32)),
     /// Whole, no larger than this either way.
     Within(u32),
+    /// As large as it is, in tiles of this size: see [`decode_tiles`].
+    Tiles(u32),
 }
 
 struct Frames {
@@ -289,6 +346,9 @@ struct Frames {
     first_only: bool,
     resizer: Resizer,
     items: Vec<Frame>,
+    tiles: Vec<Tile>,
+    /// The size of a picture without animation, before it shrinks.
+    natural: Option<(u32, u32)>,
     pacer: Pacer,
 }
 
@@ -299,6 +359,8 @@ impl Frames {
             first_only: false,
             resizer: Resizer::new(),
             items: Vec::new(),
+            tiles: Vec::new(),
+            natural: None,
             pacer: Pacer::new(),
         }
     }
@@ -318,20 +380,22 @@ impl Frames {
             }
             ImageType::Webp => {
                 let mut decoder = WebPDecoder::new(cursor)?;
-                check_size(&decoder)?;
                 if decoder.has_animation() {
+                    check_size(&decoder)?;
                     let _ = decoder.set_background_color(Rgba([0; 4]));
                     self.collect(decoder).await
                 } else {
+                    self.check_preview(&decoder)?;
                     self.decode_still(decoder)
                 }
             }
             ImageType::Png => {
                 let decoder = PngDecoder::new(cursor)?;
-                check_size(&decoder)?;
                 if decoder.is_apng()? {
+                    check_size(&decoder)?;
                     self.collect(decoder.apng()?).await
                 } else {
+                    self.check_preview(&decoder)?;
                     self.decode_still(decoder)
                 }
             }
@@ -340,15 +404,34 @@ impl Frames {
         }
     }
 
+    /// Previews decode unasked, and formats that pack well can hide a huge
+    /// picture in a small file.
+    fn check_preview(&self, decoder: &impl ImageDecoder) -> Result<()> {
+        match self.fit {
+            Fit::Cover(_) => check_size(decoder),
+            _ => Ok(()),
+        }
+    }
+
     fn decode_still(&mut self, mut decoder: impl ImageDecoder) -> Result<()> {
+        let most = match self.fit {
+            Fit::Tiles(_) => MAX_DETAIL_PIXELS,
+            _ => MAX_STILL_PIXELS,
+        };
+        check_pixels(&decoder, most)?;
         let orientation = decoder.orientation()?;
         let mut image = DynamicImage::from_decoder(decoder)?;
         image.apply_orientation(orientation);
-        self.still(image.into_rgba8())
+        self.still(image)
     }
 
-    fn still(&mut self, pixels: RgbaImage) -> Result<()> {
-        let frame = Frame::new(pixels);
+    fn still(&mut self, image: DynamicImage) -> Result<()> {
+        self.natural = Some((image.width(), image.height()));
+        if let Fit::Tiles(side) = self.fit {
+            self.tiles = tiles(&image, side);
+            return Ok(());
+        }
+        let frame = Frame::new(image.into_rgba8());
         let size = self.size(&frame);
         self.push(frame, size)
     }
@@ -371,6 +454,7 @@ impl Frames {
             Fit::Cover(target) if w < target.0 || h < target.1 => (w, h),
             Fit::Cover(target) => target,
             Fit::Within(max) => within((w, h), max),
+            Fit::Tiles(_) => (w, h),
         }
     }
 
@@ -387,6 +471,9 @@ impl Frames {
     /// Scale composited canvases, never individual frame patches. When a long
     /// animation fills the budget, halve the resolution and keep its timing.
     fn append(&mut self, frame: Frame) -> Result<bool> {
+        if let Fit::Tiles(_) = self.fit {
+            return Ok(false);
+        }
         if self.items.len() >= MAX_FRAMES {
             self.items.truncate(1);
             return Ok(false);
@@ -451,10 +538,35 @@ impl Frames {
             }
         } else {
             let image = decode_frame_bytes_strict_with_limits(bytes, &limits)?;
-            self.still(rgba(image.frame())?)?;
+            self.still(rgba(image.frame())?.into())?;
         }
         Ok(())
     }
+}
+
+/// Cuts a picture into tiles, in BGRA.
+fn tiles(image: &DynamicImage, side: u32) -> Vec<Tile> {
+    let (width, height) = (image.width(), image.height());
+    let spans = |length: u32| {
+        (0..length.div_ceil(side)).map(move |n| {
+            let start = (n * side).saturating_sub(1);
+            (start, ((n + 1) * side + 1).min(length) - start)
+        })
+    };
+    spans(height)
+        .flat_map(|(y, h)| spans(width).map(move |(x, w)| (x, y, w, h)))
+        .map(|(x, y, w, h)| {
+            let mut pixels = image.crop_imm(x, y, w, h).into_rgba8();
+            for pixel in pixels.pixels_mut() {
+                pixel.0.swap(0, 2);
+            }
+            Tile {
+                x,
+                y,
+                frame: Frame::new(pixels),
+            }
+        })
+        .collect()
 }
 
 /// `size` scaled down, keeping its shape, until it is no larger than `max`
@@ -583,14 +695,14 @@ mod tests {
             }
         });
         let mut frames = Frames::new(Fit::Cover((40, 40)));
-        frames.still(wide).unwrap();
+        frames.still(wide.into()).unwrap();
         let avatar = frames.items[0].buffer();
         assert_eq!(avatar.dimensions(), (40, 40));
         for x in 3..37 {
             let [r, g, b, a] = avatar.get_pixel(x, 20).0;
             assert!(r >= 250 && g == 0 && b == 0 && a.abs_diff(128) <= 2);
         }
-        frames.still(RgbaImage::new(24, 16)).unwrap();
+        frames.still(RgbaImage::new(24, 16).into()).unwrap();
         assert_eq!(frames.items[1].buffer().dimensions(), (24, 16));
     }
 
@@ -645,7 +757,9 @@ mod tests {
         ));
         let mut bytes = Cursor::new(Vec::new());
         photo.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
-        let levels = decode_levels_now(ImageType::Png, bytes.get_ref(), 2048).unwrap();
+        let whole = decode_levels_now(ImageType::Png, bytes.get_ref(), 2048).unwrap();
+        assert_eq!(whole.size, (3000, 1500));
+        let levels = whole.levels;
         let sizes: Vec<_> = levels
             .iter()
             .map(|level| {
@@ -676,15 +790,46 @@ mod tests {
         .concat();
         let len = u16::try_from(exif.len() + 2).unwrap().to_be_bytes();
         let turned = [&jpeg[..2], &[0xFF, 0xE1], &len, &exif, &jpeg[2..]].concat();
-        let levels = decode_levels_now(ImageType::Jpeg, &turned, 4096).unwrap();
-        assert_eq!(levels.len(), 1);
-        assert_eq!(levels[0][0].buffer().dimensions(), (2, 4));
+        let whole = decode_levels_now(ImageType::Jpeg, &turned, 4096).unwrap();
+        assert_eq!((whole.size, whole.levels.len()), ((2, 4), 1));
+        assert_eq!(whole.levels[0][0].buffer().dimensions(), (2, 4));
+        let tiles = decode_tiles_now(ImageType::Jpeg, &turned, 4096).unwrap();
+        assert_eq!(tiles.len(), 1);
+        assert_eq!(tiles[0].frame.buffer().dimensions(), (2, 4));
+    }
+
+    #[test]
+    fn tiles_hold_all_of_a_picture_and_a_pixel_of_what_is_beside_them() {
+        let picture = RgbaImage::from_fn(25, 10, |x, y| Rgba([x as u8, y as u8, 7, 255]));
+        let mut bytes = Cursor::new(Vec::new());
+        picture
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        let tiles = decode_tiles_now(ImageType::Png, bytes.get_ref(), 10).unwrap();
+        let places: Vec<_> = tiles
+            .iter()
+            .map(|t| (t.x, t.y, t.frame.buffer().dimensions()))
+            .collect();
+        assert_eq!(
+            places,
+            [(0, 0, (11, 10)), (9, 0, (12, 10)), (19, 0, (6, 10))]
+        );
+        for tile in &tiles {
+            for (x, y, pixel) in tile.frame.buffer().enumerate_pixels() {
+                assert_eq!(pixel.0, [7, (y + tile.y) as u8, (x + tile.x) as u8, 255]);
+            }
+        }
+        // An animation shows as it is.
+        let gif = include_bytes!("../tests/images/two.gif");
+        assert!(decode_tiles_now(ImageType::Gif, gif, 10).is_err());
     }
 
     #[test]
     fn animations_come_whole_without_copies() {
         let bytes = include_bytes!("../tests/images/two.gif");
-        let levels = decode_levels_now(ImageType::Gif, bytes, 4096).unwrap();
+        let levels = decode_levels_now(ImageType::Gif, bytes, 4096)
+            .unwrap()
+            .levels;
         assert_eq!(levels.len(), 1);
         assert_eq!(levels[0].len(), 2);
         assert_eq!(levels[0][0].buffer().dimensions(), (16, 16));

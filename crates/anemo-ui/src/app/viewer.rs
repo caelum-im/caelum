@@ -7,7 +7,8 @@
 //!
 //! A picture is decoded once, with copies of half the size and less (see
 //! [`anemo_image::decode_levels`]), and drawn from the copy nearest in size
-//! to how large it shows.
+//! to how large it shows. Of one larger than Anemo decodes whole pictures
+//! to, zoomed in, tiles in all its detail go over that.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -69,13 +70,19 @@ pub(super) fn bind_keys(cx: &mut App) {
     ]);
 }
 
-/// The longest side a whole picture is decoded to; larger ones shrink.
+/// The longest side a whole picture is decoded to; larger ones shrink,
+/// until they are zoomed in to where that shows.
 /// The browser decodes on the page's only thread.
 const LARGEST: u32 = if cfg!(target_family = "wasm") {
     2048
 } else {
     4096
 };
+/// How much of a picture each tile of its [`Detail`] shows, either way.
+const TILE: u32 = 1024;
+/// The detail loads once the picture shows this much larger than the copy
+/// there is.
+const BLURRED: f32 = 1.1;
 /// Zoomed in all the way, one pixel of the picture covers this many of
 /// the screen's either way.
 const MOST_MAGNIFIED: f32 = 4.;
@@ -151,10 +158,14 @@ impl Viewer {
 enum Whole {
     Loading,
     Ready {
-        /// Width and height in pixels of the largest copy.
+        /// Its own width and height in pixels.
         pixels: (u32, u32),
-        /// The picture, then copies each half the size of the one before.
+        /// The picture, no larger than [`LARGEST`], then copies each half
+        /// the size of the one before.
         levels: Vec<Arc<RenderImage>>,
+        /// Its file, for the detail.
+        source: Source,
+        detail: Detail,
     },
     /// A video, in the platform's player.
     Film(Box<Film>),
@@ -162,7 +173,25 @@ enum Whole {
     Failed(Option<String>),
 }
 
+/// What a picture larger than [`LARGEST`] has beyond that.
+enum Detail {
+    /// Not needed so far, or no longer.
+    None,
+    Loading(#[expect(dead_code, reason = "held to go on")] Task<()>),
+    Ready(Vec<Tile>),
+    /// It cannot be had.
+    Failed,
+}
+
+/// Part of a picture, by its left upper corner and size in it.
+struct Tile {
+    origin: Point<f32>,
+    size: Size<f32>,
+    image: Arc<RenderImage>,
+}
+
 /// Where the whole picture's file comes from.
+#[derive(Clone)]
 enum Source {
     Bytes(Arc<Vec<u8>>),
     File(PathBuf),
@@ -536,14 +565,9 @@ impl AnemoApp {
             return;
         };
         let key = key.clone();
+        let file = source.clone();
         let work = async move {
-            let bytes = match source {
-                Source::Bytes(bytes) => bytes,
-                Source::File(path) => Arc::new(
-                    anemo_core::fs::read(&path)
-                        .map_err(|e| format!("Could not read the picture: {e}"))?,
-                ),
-            };
+            let bytes = file.read()?;
             let unreadable = || "Anemo cannot show this picture whole".to_owned();
             let kind = imagesize::image_type(&bytes).map_err(|_| unreadable())?;
             #[cfg(not(target_family = "wasm"))]
@@ -566,17 +590,75 @@ impl AnemoApp {
                 };
                 viewer.decoding = None;
                 viewer.whole = match result {
-                    Ok(levels) => {
-                        let (w, h) = levels[0][0].buffer().dimensions();
-                        Whole::Ready {
-                            pixels: (w, h),
-                            levels: levels
-                                .into_iter()
-                                .map(|frames| Arc::new(RenderImage::new(frames)))
-                                .collect(),
-                        }
-                    }
+                    Ok(whole) => Whole::Ready {
+                        pixels: whole.size,
+                        levels: whole
+                            .levels
+                            .into_iter()
+                            .map(|frames| Arc::new(RenderImage::new(frames)))
+                            .collect(),
+                        source,
+                        detail: Detail::None,
+                    },
                     Err(reason) => Whole::Failed(Some(reason)),
+                };
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Loads the picture's detail once it shows larger than the copy there
+    /// is, and lets go of it once the whole picture shows again.
+    fn follow_detail(&mut self, layout: Layout, cx: &mut Context<Self>) {
+        let Some(viewer) = &mut self.viewer else {
+            return;
+        };
+        let (key, zoomed) = (viewer.key.clone(), viewer.zoomed());
+        let shown = layout.shown(viewer.zoom).width * layout.scale;
+        let Whole::Ready {
+            pixels,
+            levels,
+            source,
+            detail,
+        } = &mut viewer.whole
+        else {
+            return;
+        };
+        if !zoomed {
+            std::mem::replace(detail, Detail::None).release(cx);
+            return;
+        }
+        let has = levels[0].size(0).width.0 as u32;
+        if !matches!(detail, Detail::None) || pixels.0 <= has || shown < has as f32 * BLURRED {
+            return;
+        }
+        let source = source.clone();
+        let work = async move {
+            let bytes = source.read()?;
+            let kind = imagesize::image_type(&bytes).map_err(|e| e.to_string())?;
+            #[cfg(not(target_family = "wasm"))]
+            let tiles = anemo_image::decode_tiles_now(kind, &bytes, TILE);
+            #[cfg(target_family = "wasm")]
+            let tiles = anemo_image::decode_tiles(kind, &bytes, TILE).await;
+            tiles.map_err(|e| format!("{e:#}"))
+        };
+        #[cfg(not(target_family = "wasm"))]
+        let work = cx.background_executor().spawn(work);
+        *detail = Detail::Loading(cx.spawn(async move |this, cx| {
+            let tiles: Result<_, String> = work.await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(viewer) = this.viewer.as_mut().filter(|v| v.shows(&key)) else {
+                    return;
+                };
+                let Whole::Ready { detail, .. } = &mut viewer.whole else {
+                    return;
+                };
+                *detail = match tiles {
+                    Ok(tiles) => Detail::Ready(tiles.into_iter().map(Tile::from).collect()),
+                    Err(e) => {
+                        log::debug!("viewer: no detail: {e}");
+                        Detail::Failed
+                    }
                 };
                 cx.notify();
             });
@@ -655,6 +737,7 @@ impl AnemoApp {
             layout.stage.size,
         );
         viewer.zoom = to;
+        self.follow_detail(layout, cx);
         cx.notify();
     }
 
@@ -1036,6 +1119,36 @@ impl AnemoApp {
                 )
             }),
         };
+        let tiles: Vec<_> = match &viewer.whole {
+            Whole::Ready {
+                pixels,
+                detail: Detail::Ready(tiles),
+                ..
+            } => {
+                let scale = shown_size.width / pixels.0 as f32;
+                let corner = middle - point(shown_size.width / 2., shown_size.height / 2.);
+                tiles
+                    .iter()
+                    .map(|tile| {
+                        let size = size(tile.size.width * scale, tile.size.height * scale);
+                        let middle =
+                            corner + tile.origin * scale + point(size.width / 2., size.height / 2.);
+                        (tile, middle, size)
+                    })
+                    // Only those in sight take the window's memory.
+                    .filter(|(_, middle, size)| {
+                        (middle.x - stage.width / 2.).abs() < (size.width + stage.width) / 2.
+                            && (middle.y - stage.height / 2.).abs()
+                                < (size.height + stage.height) / 2.
+                    })
+                    .map(|(tile, middle, size)| {
+                        let image = gpui::img(ImageSource::Render(tile.image.clone()));
+                        place(image, middle, size)
+                    })
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
         // The picture swiped in from the side.
         let coming = if swipe.x < 0. {
             after
@@ -1182,6 +1295,7 @@ impl AnemoApp {
             .children(touch_layer)
             .children(coming)
             .children(picture)
+            .children(tiles)
             .when(loading && preview(&viewer.key.message_id).is_none(), |d| {
                 d.child(
                     div()
@@ -1496,13 +1610,46 @@ impl AnemoApp {
     }
 }
 
+impl Detail {
+    fn release(self, cx: &mut App) {
+        if let Detail::Ready(tiles) = self {
+            for tile in tiles {
+                cx.drop_image(tile.image, None);
+            }
+        }
+    }
+}
+
+impl From<anemo_image::Tile> for Tile {
+    fn from(tile: anemo_image::Tile) -> Self {
+        let (width, height) = tile.frame.buffer().dimensions();
+        Self {
+            origin: point(tile.x as f32, tile.y as f32),
+            size: size(width as f32, height as f32),
+            image: Arc::new(RenderImage::new(vec![tile.frame])),
+        }
+    }
+}
+
+impl Source {
+    fn read(&self) -> Result<Arc<Vec<u8>>, String> {
+        match self {
+            Source::Bytes(bytes) => Ok(bytes.clone()),
+            Source::File(path) => anemo_core::fs::read(path)
+                .map(Arc::new)
+                .map_err(|e| format!("Could not read the picture: {e}")),
+        }
+    }
+}
+
 /// Gives the window's atlas back the space of a picture no longer shown.
 fn release(whole: Whole, cx: &mut App) {
     match whole {
-        Whole::Ready { levels, .. } => {
+        Whole::Ready { levels, detail, .. } => {
             for level in levels {
                 cx.drop_image(level, None);
             }
+            detail.release(cx);
         }
         Whole::Film(film) => film.release(cx),
         Whole::Loading | Whole::Failed(_) => {}
@@ -1516,6 +1663,24 @@ impl AnemoApp {
         match &self.viewer.as_ref()?.whole {
             Whole::Ready { pixels, .. } => Some(*pixels),
             _ => None,
+        }
+    }
+
+    /// Zooms the picture in `by` this much at its middle.
+    pub(super) fn zoom_viewed(&mut self, by: f32, window: &Window, cx: &mut Context<Self>) {
+        let layout = self.viewer_layout(window, cx).expect("viewing");
+        let zoom = self.viewer.as_ref().map_or(1., |v| v.zoom);
+        self.zoom_viewer(zoom * by, Point::default(), layout, cx);
+    }
+
+    /// How many tiles of the picture's detail there are.
+    pub(super) fn viewed_tiles(&self) -> usize {
+        match &self.viewer.as_ref().map(|v| &v.whole) {
+            Some(Whole::Ready {
+                detail: Detail::Ready(tiles),
+                ..
+            }) => tiles.len(),
+            _ => 0,
         }
     }
 

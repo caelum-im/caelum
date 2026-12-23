@@ -778,6 +778,42 @@ fn viewing_two_pictures(
 }
 
 #[gpui::test]
+fn a_large_picture_shows_all_its_detail_zoomed_in(cx: &mut TestAppContext) {
+    let (mut cx, app, chat, _rx, _dir, id) = chat_fixture(cx);
+    let conversation = ConversationId("!a:example.org".into());
+    let m = photo();
+    chat.update(&mut cx, |chat, cx| {
+        let event = TimelineEvent::TimelineReset {
+            conversation: conversation.clone(),
+            messages: vec![m.clone()],
+        };
+        chat.apply_test_event(id.clone(), BackendEvent::Timeline(event), cx);
+        chat.load_media(m.id.clone());
+        let event = MediaEvent::Media {
+            conversation,
+            message_id: m.id.clone(),
+            thumbnail: true,
+            whole: true,
+            result: Ok(std::sync::Arc::new(png(5000, 1500))),
+        };
+        chat.apply_test_event(id, BackendEvent::Media(event), cx);
+    });
+    draw(&mut cx);
+    app.update_in(&mut cx, |app, window, cx| app.view_media(&m, window, cx));
+    draw(&mut cx);
+    let shown = |cx: &VisualTestContext| {
+        app.read_with(cx, |app, _| (app.viewed_pixels(), app.viewed_tiles()))
+    };
+    assert_eq!(shown(&cx), (Some((5000, 1500)), 0));
+    app.update_in(&mut cx, |app, window, cx| app.zoom_viewed(100., window, cx));
+    draw(&mut cx);
+    assert_eq!(shown(&cx), (Some((5000, 1500)), 10));
+    app.update_in(&mut cx, |app, window, cx| app.zoom_viewed(0., window, cx));
+    draw(&mut cx);
+    assert_eq!(shown(&cx), (Some((5000, 1500)), 0));
+}
+
+#[gpui::test]
 fn the_files_of_one_message_show_and_step_as_pictures(cx: &mut TestAppContext) {
     let (mut cx, app, chat, rx, _dir, id) = chat_fixture(cx);
     let conversation = ConversationId("!a:example.org".into());
