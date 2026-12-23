@@ -1,6 +1,7 @@
 //! End-to-end encryption: turning it on, trust, verification and recovery.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 
 use anemo_core::{EncryptionCommand, EncryptionEvent, Protocol};
 use anyhow::{Result, anyhow, bail};
@@ -73,7 +74,9 @@ impl Session {
             EncryptionCommand::AcceptVerification => {
                 if let Some(flow) = &self.verification {
                     flow.request
-                        .accept_with_methods(crypto::methods(self.ctx.can_scan_qr))
+                        .accept_with_methods(crypto::methods(
+                            self.ctx.can_scan_qr.load(Ordering::Relaxed),
+                        ))
                         .await
                         .into_anyhow()?;
                 }
@@ -167,7 +170,9 @@ impl Session {
             anyhow!("this account has no cross-signing identity yet; set up recovery first")
         })?;
         let request = identity
-            .request_verification_with_methods(crypto::methods(self.ctx.can_scan_qr))
+            .request_verification_with_methods(crypto::methods(
+                self.ctx.can_scan_qr.load(Ordering::Relaxed),
+            ))
             .await
             .into_anyhow()?;
         self.follow(request).await;
@@ -187,7 +192,9 @@ impl Session {
         // Sent into the direct chat with them, which the SDK creates
         // if there is none.
         let request = identity
-            .request_verification_with_methods(crypto::methods(self.ctx.can_scan_qr))
+            .request_verification_with_methods(crypto::methods(
+                self.ctx.can_scan_qr.load(Ordering::Relaxed),
+            ))
             .await
             .into_anyhow()?;
         self.follow(request).await;

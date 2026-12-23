@@ -341,6 +341,7 @@ dependencies = [
  "anyhow",
  "cameras",
  "image",
+ "libloading",
  "linuxvideo",
  "log",
  "objc2-av-foundation",

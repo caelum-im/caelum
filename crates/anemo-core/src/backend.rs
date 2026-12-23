@@ -7,6 +7,8 @@
 //! from a single shared channel.
 
 use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use async_channel::{Receiver, Sender};
 
@@ -100,8 +102,8 @@ pub struct BackendContext {
     pub events: EventSink,
     pub storage: Storage,
     /// The platform can scan QR codes with a camera, so verifications may
-    /// offer to scan the other side's code.
-    pub can_scan_qr: bool,
+    /// offer to scan the other side's code. A camera may come and go.
+    pub can_scan_qr: Arc<AtomicBool>,
 }
 
 /// Owns the tokio runtime all backends run on. In the browser, backends
@@ -212,7 +214,7 @@ pub fn account_channels(
         mode,
         commands: cmd_rx,
         storage,
-        can_scan_qr: false,
+        can_scan_qr: Arc::default(),
     };
     (handle, ctx)
 }

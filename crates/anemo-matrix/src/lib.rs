@@ -1267,7 +1267,9 @@ impl Session {
             request.clone(),
             self.ctx.events.clone(),
             other,
-            self.ctx.can_scan_qr,
+            self.ctx
+                .can_scan_qr
+                .load(std::sync::atomic::Ordering::Relaxed),
         ));
         self.verification = Some(Flow { request, task });
         self.update_subscriptions().await;

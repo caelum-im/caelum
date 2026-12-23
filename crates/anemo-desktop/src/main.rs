@@ -133,7 +133,7 @@ fn hooks(running: anemo_ui::RunningHooks) -> anemo_ui::PlatformHooks {
     let mut hooks = anemo_ui::PlatformHooks {
         audio: Some(std::rc::Rc::new(audio::DesktopAudio(audio.clone()))),
         video: Some(std::rc::Rc::new(video::DesktopVideo(audio))),
-        qr_scanner: camera::scanner(),
+        qr_scanner: Some(camera::scanner()),
         running: Some(running),
         ..Default::default()
     };

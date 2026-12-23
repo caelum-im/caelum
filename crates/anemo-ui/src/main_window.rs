@@ -90,8 +90,12 @@ fn start(storage: Storage, mut hooks: PlatformHooks, fullscreen: bool, cx: &mut 
         });
         hooks.notification_actions = Some(actions);
     }
-    let can_scan_qr = hooks.qr_scanner.is_some();
+    let camera = hooks.qr_scanner.as_ref().map(|s| s.is_there.clone());
+    let can_scan_qr = matches!(camera, Some(None));
     let chat = cx.new(|cx| ChatState::with_camera(storage, can_scan_qr, cx));
+    if let Some(Some(check)) = camera {
+        chat.update(cx, |chat, cx| chat.follow_camera(check, cx));
+    }
     zoom::handle_actions(chat.downgrade(), cx);
     keys::install(cx);
     let shutdown_chat = chat.clone();

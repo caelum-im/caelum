@@ -16,9 +16,12 @@ const PATIENCE: Duration = Duration::from_secs(10);
 /// How wide the picture shows at most, in the screen's pixels.
 const SHOWN: u32 = 960;
 
-/// The scanner, if there is a camera.
-pub fn scanner() -> Option<QrScanner> {
-    anemo_camera::is_there().then(|| with(Camera::open, Camera::next))
+/// The scanner, which knows whether there is a camera now.
+pub fn scanner() -> QrScanner {
+    QrScanner {
+        is_there: Some(Arc::new(anemo_camera::is_there)),
+        ..with(Camera::open, Camera::next)
+    }
 }
 
 /// One opening of the camera. It gives one answer, and is over then.
@@ -131,6 +134,7 @@ fn with<C: 'static>(
         open: Arc::new(open),
         scanned,
         view: Some(CameraView { shows, close }),
+        is_there: None,
     }
 }
 

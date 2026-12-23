@@ -169,6 +169,7 @@ impl AnemoApp {
         // hears what the platform reports.
         let mut tasks = Self::follow_platform(&hooks, window, cx);
         tasks.extend(Self::follow_camera(&hooks, window, cx));
+        tasks.extend(Self::look_for_cameras(&hooks, window, cx));
 
         let mut subscriptions = rooms.subscriptions(
             [&fields.contact, &fields.invite, &fields.create_invite],
@@ -427,6 +428,7 @@ impl AnemoApp {
         self.chat
             .update(cx, |chat, cx| chat.set_window_active(active, cx));
         if active {
+            self.chat.update(cx, |chat, cx| chat.look_for_camera(cx));
             self.hooks.update_background(&self.chat, cx);
         }
     }

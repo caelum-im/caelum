@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anemo_core::{
     AccountCommand, AccountHandle, AccountId, AttachmentKind, BackendCommand, BackendEvent,
@@ -531,7 +532,11 @@ pub struct ChatState {
     /// Conversations with a system notification showing.
     notified: HashSet<(AccountId, ConversationId, Option<String>)>,
     /// The platform scans QR codes (see [`ChatState::with_camera`]).
-    can_scan_qr: bool,
+    can_scan_qr: Arc<AtomicBool>,
+    /// Finds out whether there is a camera now, where that may change.
+    camera_check: Option<crate::CameraCheck>,
+    /// It is finding out.
+    camera_asked: bool,
     /// Text written and not sent, by conversation and thread.
     drafts: crate::drafts::Drafts,
     /// The space whose rooms the conversation list shows, if one.
@@ -636,7 +641,9 @@ impl ChatState {
             downloads: HashMap::new(),
             saving: HashMap::new(),
             notified: HashSet::new(),
-            can_scan_qr,
+            can_scan_qr: Arc::new(can_scan_qr.into()),
+            camera_check: None,
+            camera_asked: false,
             drafts,
             space: None,
             space_rooms: None,
@@ -662,6 +669,36 @@ impl ChatState {
         // Files left from saves the app did not finish.
         let _ = anemo_core::fs::remove_dir_all(state.staging_dir());
         state
+    }
+
+    /// Whether there is a camera to scan QR codes with.
+    pub(crate) fn can_scan_qr(&self) -> bool {
+        self.can_scan_qr.load(Ordering::Relaxed)
+    }
+
+    /// Has [`Self::look_for_camera`] ask `check`, and does.
+    pub(crate) fn follow_camera(&mut self, check: crate::CameraCheck, cx: &mut Context<Self>) {
+        self.camera_check = Some(check);
+        self.look_for_camera(cx);
+    }
+
+    /// Finds out whether a camera came or went.
+    pub(crate) fn look_for_camera(&mut self, cx: &mut Context<Self>) {
+        let Some(check) = self.camera_check.clone().filter(|_| !self.camera_asked) else {
+            return;
+        };
+        self.camera_asked = true;
+        let asked = cx.background_executor().spawn(async move { check() });
+        cx.spawn(async move |this, cx| {
+            let there = asked.await;
+            let _ = this.update(cx, |chat, cx| {
+                chat.camera_asked = false;
+                if chat.can_scan_qr.swap(there, Ordering::Relaxed) != there {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// The text written and not sent in a conversation or thread.
@@ -793,7 +830,7 @@ impl ChatState {
         let signing_in = !matches!(mode, StartMode::Restore);
         let (handle, mut ctx) =
             account_channels(id.clone(), mode, self.events.clone(), self.storage.clone());
-        ctx.can_scan_qr = self.can_scan_qr;
+        ctx.can_scan_qr = self.can_scan_qr.clone();
         let task = match protocol {
             Protocol::Matrix => self.runtime.spawn(anemo_matrix::run(ctx)),
             Protocol::Xmpp => self.runtime.spawn(anemo_xmpp::run(ctx)),

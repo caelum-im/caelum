@@ -2741,6 +2741,7 @@ fn the_camera_shows_over_the_window_until_it_closes(cx: &mut TestAppContext) {
                 shows,
                 close: Rc::new(move || counted.set(counted.get() + 1)),
             }),
+            is_there: None,
         }),
         ..Default::default()
     };

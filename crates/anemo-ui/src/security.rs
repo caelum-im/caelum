@@ -328,6 +328,10 @@ impl SecurityPanel {
 
     /// Opens the dialog for `account`: verifying this device, or managing
     /// its encryption once it is verified.
+    pub(crate) fn is_open(&self) -> bool {
+        self.open.is_some()
+    }
+
     pub fn open(&mut self, account: &AccountId, window: &mut Window, cx: &mut Context<Self>) {
         self.open = Some(account.clone());
         self.confirm_reset = false;
@@ -582,7 +586,7 @@ impl SecurityPanel {
             )
             .into_any_element()
         };
-        let can_scan = self.hooks.qr_scanner.is_some();
+        let can_scan = self.chat.read(cx).can_scan_qr();
         let cancel_button = |label: &'static str| {
             button(
                 "verify-cancel",
@@ -1458,7 +1462,7 @@ impl SecurityPanel {
         if recovery == RecoveryStatus::Enabled {
             let ways = self.chat.read(cx).account(&id);
             let ways = ways.map(|a| a.grant_ways).unwrap_or_default();
-            let scan = ways.scan && self.hooks.qr_scanner.is_some();
+            let scan = ways.scan && self.chat.read(cx).can_scan_qr();
             let error = if ways.show || scan {
                 let shown = id.clone();
                 Some(

@@ -248,7 +248,13 @@ pub struct QrScanner {
     /// For the UI to show what the camera sees, where the platform does not
     /// do that itself (the desktop).
     pub view: Option<CameraView>,
+    /// Whether there is a camera now, where one may be plugged in or out
+    /// (the desktop). It may take a moment.
+    pub is_there: Option<CameraCheck>,
 }
+
+/// See [`QrScanner::is_there`].
+pub type CameraCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// See [`QrScanner::view`].
 #[derive(Clone)]

@@ -1,5 +1,5 @@
 //! Pictures from the computer's camera, for scanning QR codes: V4L2 on
-//! Linux, AVFoundation on macOS and Media Foundation on Windows. Other
+//! Linux (or PipeWire, for those that need libcamera), AVFoundation on macOS and Media Foundation on Windows. Other
 //! systems have no camera here.
 
 use std::fmt;

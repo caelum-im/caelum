@@ -744,13 +744,22 @@ ANEMO_TEST_OAUTH_HOMESERVER=http://localhost:8018 \
 `ANEMO_TEST_HOMESERVER` (a server without MAS) is only needed by the test
 that expects a refusal there.
 
+#### Cameras through PipeWire
+
+One test of `anemo-camera` needs a PipeWire server with a camera. Where
+yours has none, GStreamer's test pattern can stand in for one:
+
+```sh
+gst-launch-1.0 videotestsrc is-live=true ! video/x-raw,format=YUY2,width=640,height=480 ! \
+  pipewiresink mode=provide stream-properties='props,media.class=Video/Source'
+cargo test -p anemo-camera -- --ignored
+```
+
 ## Known limitations
 
 - **Matrix encryption:** in the browser, scanning a QR code needs a page
-  served over HTTPS or from localhost. On a computer, Anemo looks for a
-  camera when it starts, so one plugged in later is found after a restart;
-  on Linux it uses those that V4L2 lists with ordinary pictures, which some
-  newer laptops' cameras, made for libcamera, are not among.
+  served over HTTPS or from localhost. On Linux, the cameras of some newer
+  laptops, made for libcamera, need PipeWire with its libcamera plugin.
 - **Matrix:** search reaches back about three months, less in very busy
   rooms. Further back you start it for one room at a time, or let Anemo load
   the whole history of your rooms in the background, which takes data, space

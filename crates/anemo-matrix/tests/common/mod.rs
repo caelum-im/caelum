@@ -1,6 +1,7 @@
 //! A Matrix backend the live tests drive as the app would.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anemo_core::{
@@ -40,7 +41,7 @@ impl Anemo {
         let storage = Storage::new(dir, false).unwrap();
         let (tx, events) = async_channel::unbounded();
         let (handle, mut ctx) = account_channels(account, mode, tx, storage);
-        ctx.can_scan_qr = can_scan_qr;
+        ctx.can_scan_qr = Arc::new(can_scan_qr.into());
         let task = tokio::spawn(anemo_matrix::run(ctx));
         Self {
             events,

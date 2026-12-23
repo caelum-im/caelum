@@ -1369,3 +1369,23 @@ fn pins_directory_and_people_found_land_where_the_ui_reads_them(cx: &mut TestApp
         assert!(commands.try_recv().is_err(), "asked already");
     });
 }
+
+#[gpui::test]
+fn a_camera_plugged_in_later_is_noticed(cx: &mut TestAppContext) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::new(dir.path(), false).unwrap();
+    let chat = cx.new(|cx| ChatState::new(storage, cx));
+    let there = std::sync::Arc::new(AtomicBool::new(false));
+    let camera = there.clone();
+    let check: crate::CameraCheck = std::sync::Arc::new(move || camera.load(Ordering::Relaxed));
+    chat.update(cx, |chat, cx| chat.follow_camera(check, cx));
+    cx.run_until_parked();
+    assert!(!chat.read_with(cx, |chat, _| chat.can_scan_qr()));
+    for plugged in [true, false] {
+        there.store(plugged, Ordering::Relaxed);
+        chat.update(cx, |chat, cx| chat.look_for_camera(cx));
+        cx.run_until_parked();
+        assert_eq!(chat.read_with(cx, |chat, _| chat.can_scan_qr()), plugged);
+    }
+}

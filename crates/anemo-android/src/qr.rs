@@ -18,6 +18,7 @@ pub fn scanner() -> QrScanner {
         open: Arc::new(open),
         scanned,
         view: None,
+        is_there: None,
     }
 }
 

@@ -862,7 +862,7 @@ impl Render for LoginView {
                                             .disabled(self.pending),
                                         )
                                     })
-                                    .when(self.hooks.qr_scanner.is_some() && !register, |d| {
+                                    .when(self.chat.read(cx).can_scan_qr() && !register, |d| {
                                         d.child(
                                             icon_label_button(
                                                 "login-qr",

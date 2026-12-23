@@ -20,6 +20,9 @@ use crate::{CameraShows, PlatformHooks};
 /// The picture's place, in UI pixels: as wide as most cameras see.
 const PICTURE: (f32, f32) = (480., 270.);
 
+/// How often to look for a camera while one would be of use.
+const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_secs(3);
+
 pub(super) struct CameraLayer {
     text: SharedString,
     picture: Option<Arc<RenderImage>>,
@@ -51,6 +54,31 @@ impl AnemoApp {
             while let Ok(shows) = shows.recv().await {
                 let alive =
                     this.update_in(cx, |this, window, cx| this.camera_shows(shows, window, cx));
+                if alive.is_err() {
+                    break;
+                }
+            }
+        }))
+    }
+
+    /// Notices a camera plugged in while the window offers to scan a code.
+    pub(super) fn look_for_cameras(
+        hooks: &PlatformHooks,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<()>> {
+        hooks.qr_scanner.as_ref()?.is_there.as_ref()?;
+        Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(LOOK_AGAIN).await;
+                let alive = this.update_in(cx, |this, window, cx| {
+                    let offers = this.adding_account
+                        || this.security.read(cx).is_open()
+                        || this.chat.read(cx).signed_in().next().is_none();
+                    if offers && this.camera.is_none() && window.is_window_active() {
+                        this.chat.update(cx, |chat, cx| chat.look_for_camera(cx));
+                    }
+                });
                 if alive.is_err() {
                     break;
                 }
