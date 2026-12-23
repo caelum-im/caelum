@@ -4618,11 +4618,20 @@ async fn whole_histories_load_to_be_searched() {
             })
             .await
     };
-    let (found, note) = search().await;
-    assert!(
-        found == 0 && note.contains("three months"),
-        "{found}: {note}"
-    );
+    // The room is listed a little before the whole list has loaded, which is
+    // when it looks at how far back it has messages.
+    tokio::time::timeout(STEP, async {
+        loop {
+            let (found, note) = search().await;
+            assert_eq!(found, 0, "{note}");
+            if note == "Searched the messages of about the last three months." {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("it does not believe it has the last months");
     anemo.handle.send(AccountCommand::SetLoadsHistory(true));
     anemo
         .expect("the setting", |e| match e {

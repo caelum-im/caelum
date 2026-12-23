@@ -393,7 +393,7 @@ run() {
   local suite=$1
   shift
   echo "== $suite"
-  cargo test --locked "$@" || failed+=("$suite")
+  cargo test --locked --no-fail-fast "$@" || failed+=("$suite")
 }
 if wanted omemo; then
   run omemo -p anemo-omemo --test interop -- --ignored "$@"

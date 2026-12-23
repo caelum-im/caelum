@@ -472,26 +472,55 @@ async fn resetting_the_encryption_is_approved_in_the_browser() {
     let _alone = IDENTITY.lock().await;
     let hs = homeserver();
     let (user, password) = user();
-    // A first device gives the account an encryption identity, if it has
-    // none yet, so the next one starts unverified.
-    let first_dir = tempfile::tempdir().unwrap();
-    let first = signed_in(first_dir.path(), &hs, &user, &password).await;
-    log_out(first).await;
-
     let dir = tempfile::tempdir().unwrap();
-    let anemo = signed_in(dir.path(), &hs, &user, &password).await;
-    anemo
-        .expect("an unverified device", |e| match e {
-            BackendEvent::Encryption(EncryptionEvent::Encryption(s))
-                if s.device == DeviceTrust::Unverified =>
-            {
-                Some(())
-            }
-            _ => None,
-        })
-        .await;
+    let anemo = unverified(dir.path(), &hs, &user, &password).await;
     reset_encryption(&anemo, &user, &password).await;
     log_out(anemo).await;
+}
+
+/// Signs `user` in on a device in `dir` that is not verified, as the account
+/// has an encryption identity from another. The server lets the first one be
+/// uploaded without approval, so a reset before that would not ask for any.
+async fn unverified(dir: &Path, hs: &str, user: &str, password: &str) -> Anemo {
+    let first_dir = tempfile::tempdir().unwrap();
+    // Verified if it made the identity, unverified if there was one.
+    let first = signed_in_once(first_dir.path(), hs, user, password, |trust| {
+        trust != DeviceTrust::Unknown
+    })
+    .await;
+    log_out(first).await;
+    signed_in_once(dir, hs, user, password, |trust| {
+        trust == DeviceTrust::Unverified
+    })
+    .await
+}
+
+/// Signs `user` in with the browser in `dir`, once the room list is synced
+/// and the device's trust is as `wanted`, whichever comes first.
+async fn signed_in_once(
+    dir: &Path,
+    hs: &str,
+    user: &str,
+    password: &str,
+    wanted: impl Fn(DeviceTrust) -> bool,
+) -> Anemo {
+    let anemo = sign_in_with_browser(dir, hs, "");
+    let url = browser_page(&anemo).await;
+    sign_in_on_the_web(&url, user, password).await;
+    let (mut synced, mut trusted) = (false, false);
+    anemo
+        .expect("the room list and the device's trust", |e| {
+            match e {
+                BackendEvent::Room(RoomEvent::ConversationsReset(_)) => synced = true,
+                BackendEvent::Encryption(EncryptionEvent::Encryption(s)) => {
+                    trusted = wanted(s.device)
+                }
+                _ => {}
+            }
+            (synced && trusted).then_some(())
+        })
+        .await;
+    anemo
 }
 
 /// Resets the encryption, allowing it on the account page.
@@ -545,7 +574,7 @@ async fn a_qr_code_on_either_device_signs_in_the_new_one() {
     let hs = homeserver();
     let (user, password) = user();
     let dir = tempfile::tempdir().unwrap();
-    let old = signed_in(dir.path(), &hs, &user, &password).await;
+    let old = unverified(dir.path(), &hs, &user, &password).await;
     reset_encryption(&old, &user, &password).await;
 
     // The new device shows the code, and asks for the digits.
@@ -680,15 +709,6 @@ async fn verified(anemo: &Anemo) {
             _ => None,
         })
         .await;
-}
-
-/// Signs `user` in with the browser in `dir`, once the room list is synced.
-async fn signed_in(dir: &Path, hs: &str, user: &str, password: &str) -> Anemo {
-    let anemo = sign_in_with_browser(dir, hs, "");
-    let url = browser_page(&anemo).await;
-    sign_in_on_the_web(&url, user, password).await;
-    synced(&anemo).await;
-    anemo
 }
 
 async fn log_out(anemo: Anemo) {
