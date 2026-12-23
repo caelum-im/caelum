@@ -4417,6 +4417,109 @@ impl Raw {
         }
         panic!("no {answer} in {came}");
     }
+
+    /// Asks the user's own account, and returns the answer.
+    async fn iq(&mut self, kind: &str, payload: &str) -> String {
+        let id = format!("raw{}", self.rid);
+        self.ask(
+            &format!("<iq xmlns='jabber:client' type='{kind}' id='{id}'>{payload}</iq>"),
+            &format!("id='{id}'"),
+        )
+        .await
+    }
+
+    /// Asks until the answer is one `want` accepts.
+    async fn until(&mut self, what: &str, payload: &str, want: impl Fn(&str) -> bool) -> String {
+        for _ in 0..60 {
+            let answer = self.iq("get", payload).await;
+            if want(&answer) {
+                return answer;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        panic!("{what}: {}", self.iq("get", payload).await);
+    }
+}
+
+const LEGACY_PEP: &str = "<pubsub xmlns='http://jabber.org/protocol/pubsub'>\
+    <items node='storage:bookmarks'/></pubsub>";
+const VCARD: &str = "<vCard xmlns='vcard-temp'/>";
+
+/// On a server that converts nothing, Anemo keeps the vCard's picture and
+/// the older list of bookmarks itself, for clients that know only those.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a test XMPP server"]
+async fn older_clients_see_the_picture_and_the_rooms() {
+    let mut server = server();
+    server.domain = "plain.localhost".into();
+    let alice_jid = server.register("alice").await;
+    let bob_jid = server.register("bob").await;
+    server.befriend(&alice_jid, &bob_jid).await;
+    let mut older = Raw::sign_in(&server, &alice_jid).await;
+    older
+        .iq(
+            "set",
+            "<vCard xmlns='vcard-temp'><FN>Alice Liddell</FN></vCard>",
+        )
+        .await;
+    older
+        .iq(
+            "set",
+            "<pubsub xmlns='http://jabber.org/protocol/pubsub'>\
+             <publish node='storage:bookmarks'><item id='current'>\
+             <storage xmlns='storage:bookmarks'>\
+             <conference jid='quiet@conference.plain.localhost' name='Quiet'/>\
+             </storage></item></publish><publish-options>\
+             <x xmlns='jabber:x:data' type='submit'><field var='FORM_TYPE' type='hidden'>\
+             <value>http://jabber.org/protocol/pubsub#publish-options</value></field>\
+             <field var='pubsub#access_model'><value>whitelist</value></field>\
+             </x></publish-options></pubsub>",
+        )
+        .await;
+    let mut contact = Raw::sign_in(&server, &bob_jid).await;
+    contact.post("", "<presence xmlns='jabber:client'/>").await;
+
+    let alice = Anemo::sign_in(&server, &alice_jid);
+    alice.online().await;
+    let png = alice.dir.path().join("me.png");
+    std::fs::write(&png, pixel_png()).unwrap();
+    alice.send(AccountCommand::SetOwnAvatar(Some(png)));
+    let hash = alice
+        .expect("her own picture", |e| match e {
+            BackendEvent::Account(AccountEvent::OwnAvatar(Some(hash))) => Some(hash.clone()),
+            _ => None,
+        })
+        .await;
+    let vcard = older
+        .until("the picture in the vCard", VCARD, |a| a.contains("BINVAL"))
+        .await;
+    assert!(vcard.contains("Alice Liddell"), "{vcard}");
+    contact.ask("", &format!("<photo>{hash}</photo>")).await;
+
+    let room = "tea@conference.plain.localhost".to_owned();
+    alice.send(RoomCommand::Join(room.clone()));
+    alice.expect("the room joined", ready(&room)).await;
+    let list = older
+        .until("the room in the list", LEGACY_PEP, |a| a.contains(&room))
+        .await;
+    assert!(list.contains("quiet@") && list.contains("Quiet"), "{list}");
+    assert!(list.contains("autojoin='true'"), "{list}");
+
+    alice.send(ConversationCommand::LeaveConversation(conversation(&room)));
+    alice.expect("the room left", removed(&room)).await;
+    let list = older
+        .until("the room gone from the list", LEGACY_PEP, |a| {
+            !a.contains(&room)
+        })
+        .await;
+    assert!(list.contains("quiet@"), "{list}");
+
+    alice.send(AccountCommand::SetOwnAvatar(None));
+    let vcard = older
+        .until("no picture in the vCard", VCARD, |a| !a.contains("BINVAL"))
+        .await;
+    assert!(vcard.contains("Alice Liddell"), "{vcard}");
+    contact.ask("", "<photo/>").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

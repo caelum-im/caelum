@@ -8,6 +8,20 @@ use tokio_xmpp::parsers::ns;
 /// Publishes `payload` as the item `id` of `node`, which keeps every item
 /// and shows them to nobody else.
 pub fn publish_private(node: &str, id: &str, payload: Element) -> Element {
+    let more = [
+        ("pubsub#max_items", "max"),
+        ("pubsub#send_last_published_item", "never"),
+    ];
+    publish_with(node, id, payload, &more)
+}
+
+/// Publishes `payload` as the only item of a node nobody else sees. Asks
+/// for no more than that, as another client may have made the node.
+pub fn publish_private_item(node: &str, id: &str, payload: Element) -> Element {
+    publish_with(node, id, payload, &[])
+}
+
+fn publish_with(node: &str, id: &str, payload: Element, more: &[(&str, &str)]) -> Element {
     let value = |value: &str| {
         Element::builder("value", ns::DATA_FORMS)
             .append(value)
@@ -43,9 +57,8 @@ pub fn publish_private(node: &str, id: &str, payload: Element) -> Element {
                         .attr(xml_ncname!("type").into(), "submit")
                         .append(form_type)
                         .append(field("pubsub#persist_items", "true"))
-                        .append(field("pubsub#max_items", "max"))
-                        .append(field("pubsub#send_last_published_item", "never"))
                         .append(field("pubsub#access_model", "whitelist"))
+                        .append_all(more.iter().map(|(var, value)| field(var, value)))
                         .build(),
                 )
                 .build(),

@@ -24,6 +24,7 @@ use tokio_xmpp::parsers::ns;
 use tokio_xmpp::parsers::presence::{Presence, Type as PresenceType};
 use tokio_xmpp::parsers::stanza_error::{DefinedCondition, StanzaError};
 
+use crate::legacy_bookmarks::{LegacyChanges, Place};
 use crate::parse::occupant_id;
 use crate::{Session, notify_sync};
 
@@ -233,6 +234,10 @@ pub enum MucIq {
     Bookmarks,
     /// A list of bookmarks older clients kept (see `legacy_bookmarks`).
     LegacyBookmarks,
+    /// A list of bookmarks for older clients, to write changes to.
+    LegacyList(Place),
+    /// That list, written.
+    LegacyWritten(Place),
     /// Publishing (with the item) or retracting one bookmark.
     Bookmark {
         room: BareJid,
@@ -276,6 +281,11 @@ pub struct MucSession {
     removed: HashSet<BareJid>,
     /// How many lists of older bookmarks are yet to come.
     pub legacy_waiting: u8,
+    /// Whether the server gives older clients the bookmarks Anemo keeps;
+    /// `None` until it answered.
+    pub converts_bookmarks: Option<bool>,
+    /// What older clients' bookmarks are yet to be told.
+    pub legacy_changes: LegacyChanges,
 }
 
 impl MucSession {
@@ -758,6 +768,7 @@ impl Session {
     /// Stream setup: join the rooms known here at once (but those a
     /// resumed stream is still in), then whatever the bookmarks add.
     pub(crate) async fn rooms_stream_started(&mut self) -> Result<()> {
+        self.muc.legacy_changes.stream_started();
         let rooms: Vec<BareJid> = self
             .rooms
             .iter()
@@ -876,6 +887,7 @@ impl Session {
             return Ok(());
         };
         self.save_rooms();
+        self.change_legacy_bookmark(jid.clone()).await?;
         self.open.remove(jid);
         self.history.remove(jid);
         self.ctx
@@ -1231,6 +1243,9 @@ impl Session {
         if self.muc.bookmarks == Some(true) && self.rooms.get(jid).is_some_and(|r| !r.bookmarked) {
             self.publish_bookmark(jid, true).await?;
         }
+        if self.muc.bookmarks == Some(false) {
+            self.change_legacy_bookmark(jid.clone()).await?;
+        }
         Ok(())
     }
 
@@ -1396,10 +1411,18 @@ impl Session {
             }
             MucIq::Bookmarks => {
                 self.on_bookmarks(result).await?;
-                self.fetch_legacy_bookmarks().await?
+                self.fetch_legacy_bookmarks().await?;
+                self.write_all_legacy_bookmarks().await?
             }
             // No such list, more often than not.
             MucIq::LegacyBookmarks => self.on_legacy_bookmarks(result.ok().flatten()).await?,
+            MucIq::LegacyList(place) => self.on_legacy_list(place, result).await?,
+            MucIq::LegacyWritten(place) => {
+                if let Err(e) = &result {
+                    log::info!("bookmarks for older clients: {:?}", e.defined_condition);
+                }
+                self.legacy_list_done(place, result.is_ok()).await?
+            }
             MucIq::ConfigForm { room, changes } => {
                 self.on_config_form(room, changes, result).await?
             }
@@ -1428,6 +1451,7 @@ impl Session {
                         }
                         self.save_rooms();
                     }
+                    self.change_legacy_bookmark(room).await?;
                 }
                 (Ok(_), None) => {}
                 // Servers without publish options refuse them; publish

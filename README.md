@@ -193,7 +193,8 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     another server's, and search them by name or description. Rooms are
     kept as bookmarks on the server (XEP-0402), so your other clients
     join and leave them too. Rooms that older clients bookmarked
-    (XEP-0048) are joined the first time you sign in.
+    (XEP-0048) are joined the first time you sign in, and theirs get the
+    rooms you join, where the server does not see to that itself.
   - Mention people in a group chat by typing @ and picking them, or
     `@room` for everyone (XEP-0513, and XEP-0372 for older clients).
   - Reactions (XEP-0444), replies (XEP-0461), corrections (XEP-0308) and

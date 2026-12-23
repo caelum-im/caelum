@@ -32,6 +32,7 @@ mod nick;
 mod notify;
 mod notify_sync;
 mod omemo;
+mod own_vcard;
 mod parse;
 mod people;
 mod pep;
@@ -497,6 +498,7 @@ impl Session {
         self.load_answers();
         self.load_rooms();
         self.load_avatars();
+        self.load_vcard_photo();
         self.load_nicknames();
         self.load_pack_order();
         let mut tick = anemo_core::rt::time::interval(Duration::from_secs(5));
@@ -764,6 +766,7 @@ impl Session {
         self.send(Iq::from_set("carbons", carbons::Enable).into())
             .await?;
         self.discover_services().await?;
+        self.ask_account_features().await?;
         self.blocking_stream_started().await?;
         self.rooms_stream_started().await?;
         self.mds_stream_started().await?;
@@ -786,6 +789,7 @@ impl Session {
         )
         .await?;
         self.discover_services().await?;
+        self.ask_account_features().await?;
         // Blocks made while this run was away came as pushes to no one.
         self.blocking_stream_started().await?;
         // Joins only rooms the session is not in, such as new bookmarks.
@@ -2452,7 +2456,7 @@ impl Session {
             self.on_vcard_update(&bare, &presence);
         }
         if bare == self.own {
-            return Ok(());
+            return self.own_photo_named(&presence).await;
         }
         match presence.type_ {
             PresenceType::Subscribe => {

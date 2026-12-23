@@ -13,15 +13,21 @@ use sha1::{Digest as _, Sha1};
 use tokio_xmpp::jid::{BareJid, Jid};
 use tokio_xmpp::minidom::Element;
 use tokio_xmpp::minidom::rxml::xml_ncname;
+use tokio_xmpp::parsers::disco::{DiscoInfoQuery, DiscoInfoResult};
+use tokio_xmpp::parsers::iq::Iq;
 use tokio_xmpp::parsers::ns;
 use tokio_xmpp::parsers::stanza_error::{DefinedCondition, StanzaError};
 
+use crate::own_vcard::Photo;
 use crate::{Session, reason};
 
 /// The side of a published picture, in pixels. Small, as every contact
 /// downloads it and some servers limit PEP items.
 const AVATAR_SIZE: u32 = 256;
 const NS_VCARD: &str = "vcard-temp";
+/// The server keeps a vCard's picture and the published one the same
+/// (XEP-0398).
+const NS_PICTURE_CONVERSION: &str = "urn:xmpp:pep-vcard-conversion:0";
 
 pub enum AccountIq {
     /// A new password, which the server takes once this answers.
@@ -44,6 +50,12 @@ pub enum AccountIq {
     Nickname(Option<String>),
     /// The name a contact chose.
     NicknameOf(BareJid),
+    /// What the account can do on its server.
+    Features,
+    /// The user's vCard, whose picture is to change.
+    OwnVCard(Photo),
+    /// The user's vCard with its new picture, by hash.
+    OwnVCardSet(Option<String>),
     /// A room's vCard with its new picture.
     RoomVCard(BareJid),
 }
@@ -53,6 +65,9 @@ pub struct AccountSession {
     pub iqs: HashMap<String, AccountIq>,
     /// The server closed the account: the session ends.
     pub removed: bool,
+    /// Whether the server gives clients that know only vCards the user's
+    /// picture (XEP-0398); `None` until it answered.
+    pub converts_pictures: Option<bool>,
 }
 
 impl AccountSession {
@@ -194,6 +209,19 @@ impl Session {
         self.send(crate::iq_set(id, to, payload).into()).await
     }
 
+    /// Asks what the server does for the account by itself.
+    pub(crate) async fn ask_account_features(&mut self) -> Result<()> {
+        let id = self.next_id("account-features");
+        self.account.iqs.insert(id.clone(), AccountIq::Features);
+        let own = Jid::from(self.own.clone());
+        self.send(
+            Iq::from_get(id, DiscoInfoQuery { node: None })
+                .with_to(own)
+                .into(),
+        )
+        .await
+    }
+
     /// Whether `password` is the account's, so that someone at an
     /// unlocked device cannot take the account over.
     fn check_password(&self, password: &str) -> bool {
@@ -241,6 +269,7 @@ impl Session {
             Some(path) => {
                 let png = avatar_png(&path).await?;
                 let (hash, data, metadata) = avatar_items(&png, AVATAR_SIZE);
+                self.keep_avatar(&hash, &png);
                 let request = publish(ns::AVATAR_DATA, Some(&hash), data.clone(), true);
                 self.send_account_iq(
                     None,
@@ -389,7 +418,15 @@ impl Session {
                 )
                 .await?;
             }
-            (AccountIq::AvatarMetadata { .. }, Ok(_)) => {
+            (AccountIq::AvatarMetadata { metadata, .. }, Ok(_)) => {
+                let hash = metadata
+                    .get_child("info", ns::AVATAR_METADATA)
+                    .and_then(|info| info.attr("id"));
+                match hash.map(|hash| self.kept_avatar(hash)) {
+                    Some(None) => log::warn!("the published picture was not kept"),
+                    Some(png) => self.change_vcard_photo(Photo::Set(png)).await?,
+                    None => self.change_vcard_photo(Photo::Set(None)).await?,
+                }
                 // The server's notification shows the picture.
                 self.ctx
                     .events
@@ -409,6 +446,25 @@ impl Session {
                     "Your server did not take the picture: {}",
                     reason(&error)
                 ));
+            }
+            (AccountIq::Features, result) => {
+                // A server that does not say does not convert.
+                let features = result
+                    .ok()
+                    .flatten()
+                    .and_then(|info| DiscoInfoResult::try_from(info).ok())
+                    .map(|info| info.features)
+                    .unwrap_or_default();
+                self.account.converts_pictures = Some(features.contains(NS_PICTURE_CONVERSION));
+                self.vcard_stream_started().await?;
+                self.muc.converts_bookmarks = Some(crate::legacy_bookmarks::converted(&features));
+                self.write_all_legacy_bookmarks().await?;
+            }
+            (AccountIq::OwnVCard(photo), result) => self.on_own_vcard(photo, result).await?,
+            (AccountIq::OwnVCardSet(hash), Ok(_)) => self.photo_in_vcard(hash).await?,
+            // Clients that know the published one still show it.
+            (AccountIq::OwnVCardSet(_), Err(error)) => {
+                log::warn!("the picture in the user's vCard: {}", reason(&error));
             }
             (AccountIq::RoomVCard(room), Ok(_)) => {
                 // Rooms announce the change with status 104, but not all.

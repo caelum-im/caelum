@@ -93,7 +93,8 @@ impl Session {
         presence
     }
 
-    /// Adds the user's availability and status message to a presence.
+    /// Adds the user's availability, status message and, for older clients,
+    /// picture to a presence.
     pub(crate) fn dress(&self, presence: &mut Presence) {
         presence.show = match self.own_presence.presence {
             Availability::Away => Some(Show::Away),
@@ -103,6 +104,7 @@ impl Session {
         if let Some(status) = &self.own_presence.status {
             presence.set_status("", status.clone());
         }
+        self.name_photo(presence);
     }
 
     /// Sets the user's availability and status message, for their contacts
@@ -129,6 +131,12 @@ impl Session {
             // The next stream starts with it.
             return Ok(());
         }
+        self.send_own_presence().await
+    }
+
+    /// Tells the user's contacts, and every room they are in, their presence
+    /// as it is now.
+    pub(crate) async fn send_own_presence(&mut self) -> Result<()> {
         let presence = self.own_available();
         self.send(presence.clone().into()).await?;
         let occupants: Vec<_> = self

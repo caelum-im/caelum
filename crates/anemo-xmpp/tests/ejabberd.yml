@@ -1,6 +1,9 @@
 # Test server for Anemo: loopback only, throwaway users.
 hosts:
   - localhost
+  # A server that does nothing for older clients: without private XML
+  # storage, ejabberd does not convert bookmarks either.
+  - plain.localhost
 loglevel: info
 # The tests create accounts in-band one after another, which ejabberd
 # otherwise allows once every 10 minutes per address.
@@ -140,3 +143,27 @@ modules:
   # With the directory of people (XEP-0055).
   mod_vcard:
     search: true
+host_config:
+  plain.localhost:
+    modules:
+      mod_bosh: {}
+      mod_caps: {}
+      mod_carboncopy: {}
+      mod_disco: {}
+      mod_mam:
+        assume_mam_usage: true
+        default: always
+      mod_muc:
+        access:
+          - allow
+        access_create: muc_create
+        access_persistent: muc_create
+      mod_offline: {}
+      mod_pubsub:
+        access_createnode: pubsub_createnode
+        plugins:
+          - flat
+          - pep
+      mod_roster: {}
+      mod_stream_mgmt: {}
+      mod_vcard: {}

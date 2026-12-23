@@ -237,7 +237,7 @@ start_xmpp() {
       -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign"
     openssl req -newkey rsa:2048 -nodes -subj /CN=localhost -keyout server.key -out server.csr
     openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 2 \
-      -out server.crt -extfile /dev/stdin <<<'subjectAltName=DNS:localhost,DNS:*.localhost,IP:127.0.0.1
+      -out server.crt -extfile /dev/stdin <<<'subjectAltName=DNS:localhost,DNS:*.localhost,DNS:plain.localhost,IP:127.0.0.1
 extendedKeyUsage=serverAuth
 subjectKeyIdentifier=hash
 authorityKeyIdentifier=keyid'

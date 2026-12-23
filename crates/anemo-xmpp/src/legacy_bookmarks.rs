@@ -4,13 +4,21 @@
 //! the lists once for each account, and joins the rooms they join at
 //! sign-in. Reading them only once keeps rooms the user leaves later from
 //! coming back.
+//!
+//! On those servers Anemo also writes both lists, so that older clients
+//! join and leave the rooms it does: every room once for each account, then
+//! what changes here. A room an older client leaves is thus not added
+//! again. Whatever else the lists hold stays as it is.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use anyhow::Result;
 use tokio_xmpp::jid::BareJid;
 use tokio_xmpp::minidom::Element;
+use tokio_xmpp::minidom::rxml::xml_ncname;
 use tokio_xmpp::parsers::iq::Iq;
+use tokio_xmpp::parsers::stanza_error::{DefinedCondition, StanzaError};
 
 use crate::muc::{MucIq, Room};
 use crate::{Session, pep};
@@ -19,7 +27,7 @@ use crate::{Session, pep};
 const NS_LEGACY: &str = "storage:bookmarks";
 const NS_PRIVATE: &str = "jabber:iq:private";
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct LegacyBookmark {
     room: BareJid,
     name: Option<String>,
@@ -56,6 +64,125 @@ fn parse(payload: &Element) -> Vec<LegacyBookmark> {
             })
         })
         .collect()
+}
+
+/// Where a list is kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// The PEP node.
+    Pep,
+    /// Private XML storage.
+    Private,
+}
+
+/// Rooms whose place in the lists changed.
+#[derive(Default)]
+pub struct LegacyChanges {
+    waiting: BTreeSet<BareJid>,
+    /// Those being written, to both lists.
+    writing: BTreeSet<BareJid>,
+    /// How many lists are being written.
+    lists: u8,
+    /// Whether every room is among those being written.
+    all: bool,
+}
+
+impl LegacyChanges {
+    /// What was being written may not have arrived.
+    pub fn stream_started(&mut self) {
+        self.waiting.append(&mut self.writing);
+        self.lists = 0;
+        self.all = false;
+    }
+}
+
+/// Whether a server with these features keeps the lists and the bookmarks
+/// Anemo publishes the same (XEP-0402 §5, XEP-0411).
+pub fn converted(features: &BTreeSet<String>) -> bool {
+    [
+        "urn:xmpp:bookmarks:1#compat",
+        "urn:xmpp:bookmarks:1#compat-pep",
+        "urn:xmpp:bookmarks-conversion:0",
+    ]
+    .iter()
+    .any(|feature| features.contains(*feature))
+}
+
+/// The list in an answer, wherever in it that is.
+fn storage(payload: &Element) -> Option<&Element> {
+    if payload.is("storage", NS_LEGACY) {
+        return Some(payload);
+    }
+    payload.children().find_map(storage)
+}
+
+fn is_for(conference: &Element, room: &BareJid) -> bool {
+    conference.name() == "conference"
+        && conference
+            .attr("jid")
+            .and_then(|jid| BareJid::new(jid).ok())
+            .is_some_and(|jid| jid == *room)
+}
+
+/// Makes `list` say what `room` is now, joined or left (`None`), and
+/// whether that changed anything. What Anemo does not know stays, in the
+/// room's entry too.
+fn write(list: &mut Element, jid: &BareJid, room: Option<&Room>) -> bool {
+    let entry = list.children().find(|c| is_for(c, jid)).cloned();
+    let Some(room) = room else {
+        if entry.is_none() {
+            return false;
+        }
+        let kept: Vec<Element> = list
+            .children()
+            .filter(|c| !is_for(c, jid))
+            .cloned()
+            .collect();
+        *list = Element::builder("storage", NS_LEGACY)
+            .append_all(kept)
+            .build();
+        return true;
+    };
+    let wanted = LegacyBookmark {
+        room: jid.clone(),
+        name: room.name.clone(),
+        nick: Some(room.nick.clone()),
+        password: room.password.clone(),
+    };
+    let mut entry = entry.unwrap_or_else(|| Element::builder("conference", NS_LEGACY).build());
+    let current = parse(
+        &Element::builder("storage", NS_LEGACY)
+            .append(entry.clone())
+            .build(),
+    );
+    if current.first().is_some_and(|current| {
+        // A room without a name keeps the one another client gave it.
+        LegacyBookmark {
+            name: wanted.name.clone().or_else(|| current.name.clone()),
+            ..wanted.clone()
+        } == *current
+    }) {
+        return false;
+    }
+    let none = tokio_xmpp::minidom::rxml::Namespace::NONE;
+    entry.set_attr(none.clone(), xml_ncname!("jid").to_owned(), jid.as_str());
+    entry.set_attr(none.clone(), xml_ncname!("autojoin").to_owned(), "true");
+    if let Some(name) = &wanted.name {
+        entry.set_attr(none.clone(), xml_ncname!("name").to_owned(), name.as_str());
+    }
+    for (name, text) in [("nick", &wanted.nick), ("password", &wanted.password)] {
+        while entry.remove_child(name, NS_LEGACY).is_some() {}
+        if let Some(text) = text {
+            entry.append_child(
+                Element::builder(name, NS_LEGACY)
+                    .append(text.as_str())
+                    .build(),
+            );
+        }
+    }
+    write(list, jid, None);
+    list.append_child(entry);
+    true
 }
 
 impl Session {
@@ -114,13 +241,177 @@ impl Session {
         {
             log::warn!("noting that older bookmarks were read: {e}");
         }
+        self.write_all_legacy_bookmarks().await
+    }
+
+    /// Exists once every room was written to the lists.
+    fn legacy_written_path(&self) -> Option<PathBuf> {
+        let dir = self.ctx.storage.account_dir(&self.ctx.account).ok()?;
+        Some(dir.join("xmpp-legacy-bookmarks-written"))
+    }
+
+    /// Tells older clients of every room, unless they were told before.
+    /// Called when anything this waits for arrives.
+    pub(crate) async fn write_all_legacy_bookmarks(&mut self) -> Result<()> {
+        if self.muc.converts_bookmarks != Some(false)
+            || self.muc.bookmarks.is_none()
+            || self.muc.legacy_waiting > 0
+        {
+            return Ok(());
+        }
+        if self.muc.legacy_changes.lists == 0
+            && self
+                .legacy_written_path()
+                .is_some_and(|path| anemo_core::fs::read(path).is_err())
+        {
+            // Rooms yet to be joined, or published, follow once they are.
+            let kept_here = self.muc.bookmarks == Some(false);
+            let rooms = self
+                .rooms
+                .iter()
+                .filter(|(_, room)| room.bookmarked || (kept_here && room.joined))
+                .map(|(jid, _)| jid.clone());
+            self.muc.legacy_changes.waiting.extend(rooms);
+            self.muc.legacy_changes.all = true;
+        }
+        self.write_legacy_bookmarks().await
+    }
+
+    /// Tells older clients that the user joined, changed or left a room.
+    pub(crate) async fn change_legacy_bookmark(&mut self, room: BareJid) -> Result<()> {
+        if self.muc.converts_bookmarks == Some(true) {
+            return Ok(());
+        }
+        self.muc.legacy_changes.waiting.insert(room);
+        self.write_legacy_bookmarks().await
+    }
+
+    /// Starts writing what waits, by asking for the lists as they are.
+    async fn write_legacy_bookmarks(&mut self) -> Result<()> {
+        if self.muc.converts_bookmarks != Some(false) {
+            return Ok(());
+        }
+        let changes = &mut self.muc.legacy_changes;
+        if changes.lists > 0 || (changes.waiting.is_empty() && !changes.all) {
+            return Ok(());
+        }
+        changes.writing = std::mem::take(&mut changes.waiting);
+        changes.lists = 2;
+        let private = Element::builder("query", NS_PRIVATE)
+            .append(Element::builder("storage", NS_LEGACY).build())
+            .build();
+        for (place, payload) in [
+            (Place::Pep, pep::items_request(NS_LEGACY)),
+            (Place::Private, private),
+        ] {
+            let iq = Iq::Get {
+                from: None,
+                to: None,
+                id: self.next_id("legacy-list"),
+                payload,
+            };
+            self.send_muc_iq(iq, MucIq::LegacyList(place)).await?;
+        }
         Ok(())
+    }
+
+    /// A list as it is on the server: writes the changes to it.
+    pub(crate) async fn on_legacy_list(
+        &mut self,
+        place: Place,
+        result: Result<Option<Element>, StanzaError>,
+    ) -> Result<()> {
+        let list = match result {
+            Ok(payload) => payload.as_ref().and_then(storage).cloned(),
+            Err(e) if e.defined_condition == DefinedCondition::ItemNotFound => None,
+            // Writing one now could lose what is in it.
+            Err(e) => {
+                log::info!("older bookmarks: {:?}", e.defined_condition);
+                return self.legacy_list_done(place, false).await;
+            }
+        };
+        let mut list = list.unwrap_or_else(|| Element::builder("storage", NS_LEGACY).build());
+        let mut changed = false;
+        for jid in &self.muc.legacy_changes.writing {
+            changed |= write(&mut list, jid, self.rooms.get(jid));
+        }
+        if !changed {
+            return self.legacy_list_done(place, true).await;
+        }
+        let payload = match place {
+            // Only as a private node: rooms' passwords are in it.
+            Place::Pep => pep::publish_private_item(NS_LEGACY, "current", list),
+            Place::Private => Element::builder("query", NS_PRIVATE).append(list).build(),
+        };
+        let iq = Iq::Set {
+            from: None,
+            to: None,
+            id: self.next_id("legacy-list"),
+            payload,
+        };
+        self.send_muc_iq(iq, MucIq::LegacyWritten(place)).await
+    }
+
+    /// A list is written, or was refused. One place is enough, as not every
+    /// server has both.
+    pub(crate) async fn legacy_list_done(&mut self, place: Place, written: bool) -> Result<()> {
+        log::debug!("bookmarks for older clients in {place:?}: {written}");
+        let path = self.legacy_written_path();
+        let changes = &mut self.muc.legacy_changes;
+        changes.lists = changes.lists.saturating_sub(1);
+        if written
+            && changes.all
+            && let Some(path) = path
+            && let Err(e) = anemo_core::fs::write(path, b"")
+        {
+            log::warn!("noting that older bookmarks were written: {e}");
+        }
+        if changes.lists > 0 {
+            return Ok(());
+        }
+        changes.writing.clear();
+        changes.all = false;
+        self.write_legacy_bookmarks().await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn writing_a_room_keeps_what_else_the_list_holds() {
+        let mut list: Element = "<storage xmlns='storage:bookmarks'>\
+              <url name='Site' url='https://example.org/'/>\
+              <conference jid='quiet@muc.example.org' name='Quiet'/>\
+              <conference jid='pond@muc.example.org' name='Old pond' minimize='1'>\
+                <nick>Bea</nick><color xmlns='urn:example'>green</color></conference>\
+            </storage>"
+            .parse()
+            .unwrap();
+        let pond = BareJid::new("pond@muc.example.org").unwrap();
+        let mut room = Room::new("Ann".into());
+        room.password = Some("rose".into());
+        assert!(write(&mut list, &pond, Some(&room)));
+        assert!(!write(&mut list, &pond, Some(&room)));
+        assert_eq!(
+            parse(&list),
+            [LegacyBookmark {
+                room: pond.clone(),
+                name: Some("Old pond".into()),
+                nick: Some("Ann".into()),
+                password: Some("rose".into()),
+            }]
+        );
+        let entry = list.children().find(|c| is_for(c, &pond)).unwrap();
+        assert_eq!(entry.attr("minimize"), Some("1"));
+        assert!(entry.has_child("color", "urn:example"));
+
+        assert!(write(&mut list, &pond, None));
+        assert!(!write(&mut list, &pond, None));
+        let left: Vec<_> = list.children().map(|c| c.name()).collect();
+        assert_eq!(left, ["url", "conference"]);
+    }
 
     #[test]
     fn rooms_to_join_are_read_from_either_place() {

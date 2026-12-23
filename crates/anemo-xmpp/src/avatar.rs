@@ -78,6 +78,9 @@ pub struct AvatarSession {
     /// Who else waits for a picture's content, by hash (see
     /// [`Session::picture`]).
     wanted: HashMap<String, Vec<oneshot::Sender<Vec<u8>>>>,
+    /// The hash of the picture in the user's own vCard, or that it has
+    /// none, where Anemo looks after it (see `own_vcard`).
+    pub in_vcard: Option<Option<String>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -88,12 +91,12 @@ struct Saved {
 }
 
 /// Whether `key` is a SHA-1 hash in hex, as picture keys are.
-fn is_hash(key: &str) -> bool {
+pub fn is_hash(key: &str) -> bool {
     key.len() == 40 && key.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// The hash of `bytes` in lowercase hex.
-fn sha1_hex(bytes: &[u8]) -> String {
+pub fn sha1_hex(bytes: &[u8]) -> String {
     Sha1::digest(bytes)
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -137,6 +140,26 @@ impl Session {
     fn avatar_file(&self, hash: &str) -> Option<PathBuf> {
         let dir = self.ctx.storage.account_dir(&self.ctx.account).ok()?;
         Some(dir.join("avatars").join(hash))
+    }
+
+    /// The content of a picture downloaded or published before.
+    pub(crate) fn kept_avatar(&self, hash: &str) -> Option<Vec<u8>> {
+        anemo_core::fs::read(self.avatar_file(hash)?).ok()
+    }
+
+    /// Keeps a picture's content on this device.
+    pub(crate) fn keep_avatar(&self, hash: &str, bytes: &[u8]) {
+        let Some(path) = self.avatar_file(hash) else {
+            return;
+        };
+        let saved = path
+            .parent()
+            .map(anemo_core::fs::create_dir_all)
+            .transpose()
+            .and_then(|_| anemo_core::fs::write(&path, bytes));
+        if let Err(e) = saved {
+            log::warn!("caching a picture: {e}");
+        }
     }
 
     pub(crate) fn load_avatars(&mut self) {
@@ -434,16 +457,7 @@ impl Session {
         if sha1_hex(&bytes) != hash {
             return self.avatar_failed(hash, "the picture does not match its hash");
         }
-        if let Some(path) = self.avatar_file(&hash) {
-            let saved = path
-                .parent()
-                .map(anemo_core::fs::create_dir_all)
-                .transpose()
-                .and_then(|_| anemo_core::fs::write(&path, &bytes));
-            if let Err(e) = saved {
-                log::warn!("caching a picture: {e}");
-            }
-        }
+        self.keep_avatar(&hash, &bytes);
         for wanted in self.avatars.wanted.remove(&hash).unwrap_or_default() {
             let _ = wanted.send(bytes.clone());
         }

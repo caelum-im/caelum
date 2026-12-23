@@ -180,7 +180,7 @@
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0054.html"/>
         <xmpp:status>partial</xmpp:status>
         <xmpp:since>0.1.0</xmpp:since>
-        <xmpp:note xml:lang="en">Fetched only for pictures (XEP-0153, XEP-0486); room vCards are set for their pictures</xmpp:note>
+        <xmpp:note xml:lang="en">Fetched only for pictures (XEP-0153, XEP-0486); the user's and rooms' vCards are set for their pictures</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>
@@ -196,7 +196,15 @@
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0153.html"/>
         <xmpp:status>partial</xmpp:status>
         <xmpp:since>0.1.0</xmpp:since>
-        <xmpp:note xml:lang="en">Picture hashes in presence, fetched from the vCard when there is no PEP picture; does not publish</xmpp:note>
+        <xmpp:note xml:lang="en">Picture hashes in presence, fetched from the vCard when there is no PEP picture; publishes the user's where the server does not convert it (XEP-0398)</xmpp:note>
+      </xmpp:SupportedXep>
+    </implements>
+    <implements>
+      <xmpp:SupportedXep>
+        <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0398.html"/>
+        <xmpp:status>complete</xmpp:status>
+        <xmpp:since>0.1.0</xmpp:since>
+        <xmpp:note xml:lang="en">Whether the server converts, or Anemo has to publish the vCard's picture</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>
@@ -399,7 +407,7 @@
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0048.html"/>
         <xmpp:status>partial</xmpp:status>
         <xmpp:since>0.1.0</xmpp:since>
-        <xmpp:note xml:lang="en">Read once, to join rooms that older clients bookmarked; never written</xmpp:note>
+        <xmpp:note xml:lang="en">Read once, to join rooms that older clients bookmarked; written where the server does not convert them (XEP-0411)</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>
@@ -407,7 +415,15 @@
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0049.html"/>
         <xmpp:status>partial</xmpp:status>
         <xmpp:since>0.1.0</xmpp:since>
-        <xmpp:note xml:lang="en">Only to read legacy bookmarks</xmpp:note>
+        <xmpp:note xml:lang="en">Only for legacy bookmarks</xmpp:note>
+      </xmpp:SupportedXep>
+    </implements>
+    <implements>
+      <xmpp:SupportedXep>
+        <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0411.html"/>
+        <xmpp:status>complete</xmpp:status>
+        <xmpp:since>0.1.0</xmpp:since>
+        <xmpp:note xml:lang="en">Whether the server converts, or Anemo has to write the legacy bookmarks</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>
