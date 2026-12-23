@@ -3,7 +3,7 @@
 # files.
 #
 #   scripts/build-web.sh            # debug build
-#   scripts/build-web.sh --release  # release build, optimized with wasm-opt if installed
+#   scripts/build-web.sh --release  # release build, optimized for size
 #
 # Serve target/web over HTTPS, or from localhost, for example with
 # `python3 -m http.server -d target/web 8000`.
@@ -11,14 +11,18 @@
 # Needs: rustup target wasm32-unknown-unknown, and wasm-bindgen-cli at the
 # version of wasm-bindgen in Cargo.lock:
 #   cargo install wasm-bindgen-cli --version <that version> --locked
+#
+# wasm-opt is left out on purpose: it takes a tenth off the modules, but what
+# it leaves compresses worse, and the download grows by 4 to 10%. Serve the
+# modules compressed.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 profile=web-dev
 cargo_flags=(--profile web-dev)
 if [[ "${1:-}" == "--release" ]]; then
-    profile=release
-    cargo_flags=(--release)
+    profile=web-release
+    cargo_flags=(--profile web-release)
 fi
 
 wanted="$(cargo metadata --format-version 1 | python3 -c '
@@ -40,12 +44,6 @@ wasm-bindgen --target web --no-typescript --out-dir "$out" \
 # What the service worker runs, as a script: Firefox has no modules there.
 wasm-bindgen --target no-modules --no-typescript --out-dir "$out" \
     "target/wasm32-unknown-unknown/$profile/anemo_web_wake.wasm"
-if [[ "$profile" == release ]] && command -v wasm-opt >/dev/null; then
-    for module in anemo_web anemo_web_wake; do
-        wasm-opt -O2 --enable-bulk-memory --enable-nontrapping-float-to-int \
-            "$out/${module}_bg.wasm" -o "$out/${module}_bg.wasm"
-    done
-fi
 cp crates/anemo-web/index.html crates/anemo-web/manifest.webmanifest "$out/"
 cp -r crates/anemo-web/icons "$out/"
 # The service worker keeps the module it goes with, by this name.

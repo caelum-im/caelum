@@ -164,6 +164,57 @@ opt-level = 3
 overflow-checks = false
 debug-assertions = false
 
+# The browser downloads all of it before anything shows, so there size comes
+# before speed, except for pictures, encryption, layout and text, which the
+# page's only thread waits for.
+[profile.web-release]
+inherits = "release"
+opt-level = "s"
+[profile.web-release.package.anemo-image]
+opt-level = 3
+[profile.web-release.package.image]
+opt-level = 3
+[profile.web-release.package.image-webp]
+opt-level = 3
+[profile.web-release.package.avif-rust]
+opt-level = 3
+[profile.web-release.package.zune-jpeg]
+opt-level = 3
+[profile.web-release.package.png]
+opt-level = 3
+[profile.web-release.package.fdeflate]
+opt-level = 3
+[profile.web-release.package.miniz_oxide]
+opt-level = 3
+[profile.web-release.package.gif]
+opt-level = 3
+[profile.web-release.package.weezl]
+opt-level = 3
+[profile.web-release.package.fast_image_resize]
+opt-level = 3
+[profile.web-release.package.argon2]
+opt-level = 3
+[profile.web-release.package.blake2]
+opt-level = 3
+[profile.web-release.package.sha2]
+opt-level = 3
+[profile.web-release.package.aes]
+opt-level = 3
+[profile.web-release.package.ghash]
+opt-level = 3
+[profile.web-release.package.polyval]
+opt-level = 3
+[profile.web-release.package.chacha20]
+opt-level = 3
+[profile.web-release.package.curve25519-dalek]
+opt-level = 3
+[profile.web-release.package.taffy]
+opt-level = 3
+[profile.web-release.package.harfrust]
+opt-level = 3
+[profile.web-release.package.swash]
+opt-level = 3
+
 # Debug builds for devices: no DWARF (it makes the APK gigabytes large), but
 # symbols stay so tombstones and panics show function names.
 [profile.android-dev]

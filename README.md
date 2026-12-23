@@ -442,7 +442,7 @@ stores, XMPP over WebSocket (RFC 7395) or BOSH (XEP-0124/0206).
 rustup target add wasm32-unknown-unknown
 cargo install wasm-bindgen-cli --version <wasm-bindgen's version in Cargo.lock> --locked
 scripts/build-web.sh            # debug build in target/web
-scripts/build-web.sh --release  # optimised; also runs wasm-opt -O2 if it is installed
+scripts/build-web.sh --release  # optimised for size
 python3 -m http.server -d target/web 8000   # then open http://localhost:8000
 ```
 
@@ -478,7 +478,7 @@ For push, Anemo registers a service worker (`sw.js`, next to the page) for
 each account, at `push/<account>/`. Serve `sw.js` as JavaScript from the
 page's own origin. The worker holds the backends without the UI
 (`crates/anemo-web-wake`), a module of its own that the browser downloads
-once per build (about 12 MB compressed) and keeps. It runs an account only
+once per build (about 8 MB compressed) and keeps. It runs an account only
 while no tab does: tabs and workers take turns through a web lock.
 
 Matrix accounts push through the gateway that `index.html` names in
