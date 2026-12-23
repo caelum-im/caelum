@@ -1,6 +1,6 @@
-//! Writing a poll, in place of the composer.
+//! Writing a poll, or changing one, in place of the composer.
 
-use anemo_core::NewPoll;
+use anemo_core::{Message, NewPoll};
 use gpui::{
     Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
@@ -27,6 +27,10 @@ pub(super) struct PollDraft {
     several: bool,
     /// The votes show only once the poll ended.
     hidden: bool,
+    /// The message with the poll this changes, if it is not a new one.
+    changes: Option<String>,
+    /// How many answers that one lets people choose, if fewer than all.
+    most: Option<u32>,
     subscriptions: Vec<Subscription>,
 }
 
@@ -39,6 +43,8 @@ impl PollDraft {
             answers: Vec::new(),
             several: false,
             hidden: false,
+            changes: None,
+            most: None,
         };
         for _ in 0..FEWEST_ANSWERS {
             draft.add_answer(app, window, cx);
@@ -64,7 +70,7 @@ impl PollDraft {
             .filter(|answer| !answer.is_empty())
             .collect();
         let max_selections = match self.several {
-            true => u32::try_from(answers.len()).ok()?,
+            true => self.most.unwrap_or(u32::try_from(answers.len()).ok()?),
             false => 1,
         };
         (!question.is_empty() && answers.len() >= FEWEST_ANSWERS).then_some(NewPoll {
@@ -83,6 +89,44 @@ impl AnemoApp {
             self.cancel_editing(window, cx);
         }
         let draft = PollDraft::new(self, window, cx);
+        self.write_poll(draft, window, cx);
+    }
+
+    /// Opens the editor to change the poll in a message of the user's.
+    pub(super) fn change_poll(
+        &mut self,
+        message: &Message,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(poll) = &message.poll else {
+            return;
+        };
+        if self.open.editing.is_some() {
+            self.cancel_editing(window, cx);
+        }
+        self.open.replying_to = None;
+        self.open.location = None;
+        let mut draft = PollDraft::new(self, window, cx);
+        while draft.answers.len() < poll.answers.len() {
+            draft.add_answer(self, window, cx);
+        }
+        let texts = std::iter::once(&poll.question).chain(poll.answers.iter().map(|a| &a.text));
+        for (field, text) in std::iter::once(&draft.question)
+            .chain(&draft.answers)
+            .zip(texts)
+        {
+            field.update(cx, |s, cx| s.set_value(text.clone(), window, cx));
+        }
+        draft.several = poll.max_selections > 1;
+        draft.most = (draft.several && (poll.max_selections as usize) < poll.answers.len())
+            .then_some(poll.max_selections);
+        draft.hidden = !poll.disclosed;
+        draft.changes = Some(message.id.clone());
+        self.write_poll(draft, window, cx);
+    }
+
+    fn write_poll(&mut self, draft: PollDraft, window: &mut Window, cx: &mut Context<Self>) {
         draft.question.update(cx, |s, cx| s.focus(window, cx));
         self.open.poll = Some(draft);
         cx.notify();
@@ -92,9 +136,16 @@ impl AnemoApp {
         let Some(poll) = self.open.poll.as_ref().and_then(|p| p.finished(cx)) else {
             return;
         };
-        self.open.poll = None;
-        self.chat.update(cx, |chat, _| chat.create_poll(poll));
-        self.messages.jump_to_end();
+        let changes = self.open.poll.take().and_then(|draft| draft.changes);
+        match changes {
+            Some(message) => self
+                .chat
+                .update(cx, |chat, _| chat.edit_poll(message, poll)),
+            None => {
+                self.chat.update(cx, |chat, _| chat.create_poll(poll));
+                self.messages.jump_to_end();
+            }
+        }
         cx.notify();
     }
 
@@ -136,7 +187,7 @@ impl AnemoApp {
         cx.notify();
     }
 
-    /// The editor for a new poll: its question, answers and how it is
+    /// The editor for a poll: its question, answers and how it is
     /// voted in.
     pub(super) fn render_poll_editor(
         &self,
@@ -216,7 +267,10 @@ impl AnemoApp {
                 div()
                     .t_name()
                     .text_color(palette.foreground)
-                    .child("New poll"),
+                    .child(match poll.changes {
+                        Some(_) => "Change poll",
+                        None => "New poll",
+                    }),
             )
             .child(text_field_with(
                 "poll-question",
@@ -263,7 +317,10 @@ impl AnemoApp {
                     .child(
                         button(
                             "poll-send",
-                            "Start poll",
+                            match poll.changes {
+                                Some(_) => "Save",
+                                None => "Start poll",
+                            },
                             ButtonKind::Primary,
                             palette,
                             cx.listener(|this, _, _, cx| this.submit_poll(cx)),

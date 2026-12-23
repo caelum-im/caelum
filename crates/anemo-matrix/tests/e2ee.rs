@@ -1850,9 +1850,27 @@ async fn send_and_fetch_files() {
             .cloned()
     })
     .await;
-    let poll = asked.poll.clone().unwrap();
-    assert_eq!(poll.question, "Lunch?");
+    assert_eq!(asked.poll.as_ref().unwrap().question, "Lunch?");
+    // Until someone votes, it can be changed.
+    let change = |question: &str| MessageCommand::EditPoll {
+        conversation: room_id.clone(),
+        message_id: asked.id.clone(),
+        poll: anemo_core::NewPoll {
+            question: question.into(),
+            answers: vec!["Bread".into(), "Rice".into()],
+            max_selections: 1,
+            disclosed: true,
+        },
+    };
+    anemo.handle.send(change("Dinner?"));
+    let poll = expect_timeline(&anemo, "the changed poll", &room_id, |messages| {
+        let message = messages.iter().find(|m| m.id == asked.id)?;
+        let poll = message.poll.clone()?;
+        (poll.question == "Dinner?" && message.state == MessageState::Sent).then_some(poll)
+    })
+    .await;
     assert!(poll.disclosed && poll.max_selections == 1);
+    assert_eq!(poll.answers[0].text, "Bread");
     anemo.handle.send(MessageCommand::VotePoll {
         conversation: room_id.clone(),
         message_id: asked.id.clone(),
@@ -3081,6 +3099,35 @@ async fn polls_by_their_stable_name_are_shown_and_answered() {
         the_poll(messages)?.poll?.ended.then_some(())
     })
     .await;
+
+    // One the user started with another client is changed by that name.
+    let mine = OtherDevice::sign_in(&hs, &me).await;
+    mine.client.sync_once(Default::default()).await.unwrap();
+    let there = mine.client.get_room(room.room_id()).unwrap();
+    there.send_raw("m.poll.start", poll("Walk?")).await.unwrap();
+    let own = |messages: &[Message]| {
+        let own = messages.iter().rfind(|m| m.own && m.poll.is_some());
+        own.map(|m| (m.id.clone(), m.poll.clone().unwrap()))
+    };
+    let (message_id, _) = expect_timeline(&anemo, "the user's poll", &id, own).await;
+    anemo.handle.send(MessageCommand::EditPoll {
+        conversation: id.clone(),
+        message_id,
+        poll: anemo_core::NewPoll {
+            question: "Swim?".into(),
+            answers: vec!["Rice".into(), "No".into()],
+            max_selections: 1,
+            disclosed: true,
+        },
+    });
+    let changed = expect_timeline(&anemo, "the changed poll", &id, |messages| {
+        own(messages)
+            .map(|(_, poll)| poll)
+            .filter(|p| p.question == "Swim?")
+    })
+    .await;
+    let ids: Vec<&str> = changed.answers.iter().map(|a| a.id.as_str()).collect();
+    assert_eq!(ids, ["rice", "1"]);
     anemo.stop().await;
 }
 

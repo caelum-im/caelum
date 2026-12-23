@@ -67,8 +67,24 @@ impl Session {
                 thread,
             } => {
                 let timeline = self.send_timeline(&conversation, thread).await?;
-                let content = poll::start(poll)?;
+                let content = poll::start(&poll)?;
                 timeline.send(content.into()).await.into_anyhow()?;
+            }
+            MessageCommand::EditPoll {
+                conversation,
+                message_id,
+                poll,
+            } => {
+                let (timeline, event) = self.find_message(&conversation, &message_id).await?;
+                match poll::change(&event, &poll)? {
+                    poll::Change::Edit(content) => timeline
+                        .edit(&event.identifier(), *content)
+                        .await
+                        .into_anyhow()?,
+                    poll::Change::Send(content) => {
+                        timeline.room().send(*content).await.into_anyhow()?;
+                    }
+                }
             }
             MessageCommand::SendLocation {
                 conversation,

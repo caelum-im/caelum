@@ -100,6 +100,7 @@ impl Session {
             }
             // Matrix polls.
             command @ (MessageCommand::CreatePoll { .. }
+            | MessageCommand::EditPoll { .. }
             | MessageCommand::VotePoll { .. }
             | MessageCommand::EndPoll { .. }) => anemo_core::unsupported(Protocol::Xmpp, &command),
             MessageCommand::SendSticker {

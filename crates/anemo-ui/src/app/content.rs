@@ -197,21 +197,46 @@ impl AnemoApp {
                     .child(footer),
             )
             .when(message.own && !poll.ended, |d| {
+                let change =
+                    poll.can_change() && message.state != anemo_core::MessageState::Sending;
+                let changed = message.clone();
                 d.child(
                     // The label under the votes, not the chip's edge.
-                    div().flex().ml(px(-8.)).child(
-                        action_chip(
-                            format!("end-poll-{}", message.id),
-                            "End poll",
-                            None,
-                            palette,
-                        )
-                        .h(crate::widgets::target_size(28.))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.chat.update(cx, |chat, _| chat.end_poll(id.clone()));
-                            cx.stop_propagation();
-                        })),
-                    ),
+                    div()
+                        .flex()
+                        .ml(px(-8.))
+                        .when(change, |d| {
+                            d.child(
+                                action_chip(
+                                    format!("change-poll-{}", message.id),
+                                    "Change",
+                                    None,
+                                    palette,
+                                )
+                                .h(crate::widgets::target_size(28.))
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.change_poll(&changed, window, cx);
+                                        cx.stop_propagation();
+                                    },
+                                )),
+                            )
+                        })
+                        .child(
+                            action_chip(
+                                format!("end-poll-{}", message.id),
+                                "End poll",
+                                None,
+                                palette,
+                            )
+                            .h(crate::widgets::target_size(28.))
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.chat.update(cx, |chat, _| chat.end_poll(id.clone()));
+                                    cx.stop_propagation();
+                                },
+                            )),
+                        ),
                 )
             })
             .into_any_element()

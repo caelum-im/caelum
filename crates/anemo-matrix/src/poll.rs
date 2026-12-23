@@ -1,25 +1,42 @@
-//! Starting, answering and ending polls (MSC3381). Anemo starts them by
+//! Starting, changing, answering and ending polls (MSC3381). Anemo starts them by
 //! their unstable name, which the clients in use read, and answers those
 //! others start by the name they gave them.
 
 use anemo_core::NewPoll;
 use anyhow::{Result, bail};
+use matrix_sdk::room::edit::EditedContent;
 use matrix_sdk::ruma::OwnedEventId;
 use matrix_sdk::ruma::events::AnyMessageLikeEventContent;
+use matrix_sdk::ruma::events::message::TextContentBlock;
 use matrix_sdk::ruma::events::poll::end::PollEndEventContent;
 use matrix_sdk::ruma::events::poll::response::PollResponseEventContent;
-use matrix_sdk::ruma::events::poll::start::PollKind;
+use matrix_sdk::ruma::events::poll::start::{
+    PollAnswer, PollAnswers, PollContentBlock, PollKind, PollStartEventContent,
+};
 use matrix_sdk::ruma::events::poll::unstable_end::UnstablePollEndEventContent;
 use matrix_sdk::ruma::events::poll::unstable_response::UnstablePollResponseEventContent;
 use matrix_sdk::ruma::events::poll::unstable_start::{
     NewUnstablePollStartEventContent, UnstablePollAnswer, UnstablePollAnswers,
     UnstablePollStartContentBlock, UnstablePollStartEventContent,
 };
+use matrix_sdk::ruma::events::relation::Replacement;
+use matrix_sdk::ruma::events::room::message::Relation;
 use matrix_sdk_ui::timeline::EventTimelineItem;
 
-/// The event that starts `poll`. Clients without polls show its question
-/// and answers as text.
-pub(crate) fn start(poll: NewPoll) -> Result<UnstablePollStartEventContent> {
+/// What a poll asks, checked.
+struct Asked<'a> {
+    question: &'a str,
+    /// The id and text of each answer.
+    answers: Vec<(String, &'a str)>,
+    kind: PollKind,
+    max_selections: u32,
+    /// All of it, for clients without polls.
+    text: String,
+}
+
+/// Reads `poll`, whose answers keep the ids they have in `before`: a vote
+/// that is on its way then still counts for what it was given to.
+fn asked<'a>(poll: &'a NewPoll, before: &[(String, String)]) -> Result<Asked<'a>> {
     let answers: Vec<&str> = poll
         .answers
         .iter()
@@ -38,19 +55,105 @@ pub(crate) fn start(poll: NewPoll) -> Result<UnstablePollStartEventContent> {
         text.push_str(&format!("\n{}. {answer}", ix + 1));
     }
     let most = u32::try_from(answers.len())?;
-    let answers: Vec<_> = answers
+    let mut kept: Vec<&(String, String)> = before.iter().collect();
+    let mut fresh = (1..)
+        .map(|n: u32| n.to_string())
+        .filter(|id| !before.iter().any(|(used, _)| used == id));
+    let answers = answers
         .into_iter()
-        .enumerate()
-        .map(|(ix, answer)| UnstablePollAnswer::new((ix + 1).to_string(), answer))
+        .map(|answer| {
+            let id = match kept.iter().position(|(_, text)| text == answer) {
+                Some(ix) => Some(kept.remove(ix).0.clone()),
+                None => fresh.next(),
+            };
+            (id.expect("numbers do not run out"), answer)
+        })
         .collect();
-    let mut start =
-        UnstablePollStartContentBlock::new(question, UnstablePollAnswers::try_from(answers)?);
-    start.kind = match poll.disclosed {
-        true => PollKind::Disclosed,
-        false => PollKind::Undisclosed,
+    Ok(Asked {
+        question,
+        answers,
+        kind: match poll.disclosed {
+            true => PollKind::Disclosed,
+            false => PollKind::Undisclosed,
+        },
+        max_selections: poll.max_selections.clamp(1, most),
+        text,
+    })
+}
+
+impl Asked<'_> {
+    fn unstable(self) -> Result<UnstablePollStartContentBlock> {
+        let answers: Vec<_> = self
+            .answers
+            .into_iter()
+            .map(|(id, text)| UnstablePollAnswer::new(id, text))
+            .collect();
+        let answers = UnstablePollAnswers::try_from(answers)?;
+        let mut start = UnstablePollStartContentBlock::new(self.question, answers);
+        start.kind = self.kind;
+        start.max_selections = self.max_selections.into();
+        Ok(start)
+    }
+
+    fn stable(self) -> Result<PollContentBlock> {
+        let answers: Vec<_> = self
+            .answers
+            .into_iter()
+            .map(|(id, text)| PollAnswer::new(id, TextContentBlock::plain(text)))
+            .collect();
+        let question = TextContentBlock::plain(self.question);
+        let mut start = PollContentBlock::new(question, PollAnswers::try_from(answers)?);
+        start.kind = self.kind;
+        start.max_selections = self.max_selections.into();
+        Ok(start)
+    }
+}
+
+/// The event that starts `poll`. Clients without polls show its question
+/// and answers as text.
+pub(crate) fn start(poll: &NewPoll) -> Result<UnstablePollStartEventContent> {
+    let asked = asked(poll, &[])?;
+    let text = asked.text.clone();
+    Ok(NewUnstablePollStartEventContent::plain_text(text, asked.unstable()?).into())
+}
+
+/// How a poll is changed.
+pub(crate) enum Change {
+    /// With the SDK, which knows polls by their unstable name only.
+    Edit(Box<EditedContent>),
+    /// With an event of its own, for a poll by the name in the spec.
+    Send(Box<PollStartEventContent>),
+}
+
+/// Changes the poll `event` starts to `poll`.
+pub(crate) fn change(event: &EventTimelineItem, poll: &NewPoll) -> Result<Change> {
+    let Some(state) = event.content().as_poll() else {
+        bail!("that message is not a poll");
     };
-    start.max_selections = poll.max_selections.clamp(1, most).into();
-    Ok(NewUnstablePollStartEventContent::plain_text(text, start).into())
+    if !event.is_editable() {
+        bail!("a poll cannot be changed once someone voted or it ended");
+    }
+    let before: Vec<_> = state
+        .results()
+        .answers
+        .into_iter()
+        .map(|answer| (answer.id, answer.text))
+        .collect();
+    let asked = asked(poll, &before)?;
+    let text = asked.text.clone();
+    if !is_stable(event) {
+        return Ok(Change::Edit(Box::new(EditedContent::PollStart {
+            fallback_text: text,
+            new_content: asked.unstable()?,
+        })));
+    }
+    let Some(id) = event.event_id() else {
+        bail!("that poll is still sending");
+    };
+    let mut content = PollStartEventContent::with_plain_text(text, asked.stable()?);
+    let replacement = Replacement::new(id.to_owned(), content.clone().into());
+    content.relates_to = Some(Relation::Replacement(replacement));
+    Ok(Change::Send(Box::new(content)))
 }
 
 /// Whether the event starts a poll by the name in the spec.
@@ -96,7 +199,7 @@ mod tests {
 
     #[test]
     fn a_poll_has_its_answers_and_a_text() {
-        let content = start(poll(&["Soup", "", "Rice"])).unwrap();
+        let content = start(&poll(&["Soup", "", "Rice"])).unwrap();
         let json = serde_json::to_value(&content).unwrap();
         let start = &json["org.matrix.msc3381.poll.start"];
         assert_eq!(json["org.matrix.msc1767.text"], "Lunch?\n1. Soup\n2. Rice");
@@ -107,8 +210,17 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_poll_keeps_the_ids_of_its_answers() {
+        let before = [("1", "Soup"), ("2", "Rice")].map(|(id, t)| (id.into(), t.into()));
+        let poll = poll(&["Bread", "Rice", "Rice"]);
+        let answers = asked(&poll, &before).unwrap().answers;
+        let ids: Vec<&str> = answers.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["3", "2", "4"]);
+    }
+
+    #[test]
     fn a_poll_needs_something_to_choose_from() {
-        assert!(start(poll(&["Soup", " "])).is_err());
-        assert!(start(poll(&["a"; 21])).is_err());
+        assert!(start(&poll(&["Soup", " "])).is_err());
+        assert!(start(&poll(&["a"; 21])).is_err());
     }
 }

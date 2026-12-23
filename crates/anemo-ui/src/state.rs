@@ -1682,6 +1682,15 @@ impl ChatState {
         });
     }
 
+    /// Changes a poll the user started.
+    pub fn edit_poll(&mut self, message_id: String, poll: anemo_core::NewPoll) {
+        self.send_to_open(|conversation| MessageCommand::EditPoll {
+            conversation,
+            message_id,
+            poll,
+        });
+    }
+
     /// Shares a place, the user's `own` if they are there.
     pub fn send_location(&mut self, location: anemo_core::Location, own: bool) {
         let thread = self.thread_root();

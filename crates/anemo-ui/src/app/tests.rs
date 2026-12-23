@@ -1412,6 +1412,48 @@ fn a_poll_starts_once_it_has_a_question_and_answers(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_poll_is_changed_from_what_it_was(cx: &mut TestAppContext) {
+    let (mut cx, app, _chat, rx, _dir, _id) = chat_fixture(cx);
+    let answer = |text: &str| anemo_core::PollAnswer {
+        id: text.into(),
+        text: text.into(),
+        votes: 0,
+        own: false,
+    };
+    let mut message = Message::text("m", "@me:example.org", "", 1);
+    message.poll = Some(anemo_core::Poll {
+        question: "Lunch?".into(),
+        answers: ["Soup", "Rice", "Bread"].map(answer).to_vec(),
+        max_selections: 2,
+        disclosed: false,
+        ended: false,
+        voters: 0,
+    });
+    app.update_in(&mut cx, |app, window, cx| {
+        app.change_poll(&message, window, cx);
+        let question = app.open.poll.as_ref().unwrap().question.clone();
+        question.update(cx, |s, cx| s.set_value("Dinner?", window, cx));
+    });
+    draw(&mut cx);
+    app.update(&mut cx, |app, cx| app.submit_poll(cx));
+    let sent = sent(&rx);
+    let [
+        MessageCommand::EditPoll {
+            message_id, poll, ..
+        },
+    ] = &sent[..]
+    else {
+        panic!("{sent:?}");
+    };
+    assert_eq!(
+        (message_id.as_str(), poll.question.as_str()),
+        ("m", "Dinner?")
+    );
+    assert_eq!(poll.answers, ["Soup", "Rice", "Bread"]);
+    assert!(!poll.disclosed && poll.max_selections == 2);
+}
+
+#[gpui::test]
 fn a_place_is_shared_from_coordinates_or_the_device(cx: &mut TestAppContext) {
     let (mut cx, app, _chat, rx, _dir, _id) = chat_fixture(cx);
     app.update(&mut cx, |app, _| {

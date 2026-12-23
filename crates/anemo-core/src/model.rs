@@ -875,6 +875,12 @@ impl Poll {
         self.ended || (self.disclosed && self.answers.iter().any(|a| a.own))
     }
 
+    /// Whether who started it may change it: only until someone votes, as
+    /// votes are for the poll they saw (MSC3381).
+    pub fn can_change(&self) -> bool {
+        !self.ended && self.voters == 0
+    }
+
     /// The answers with the most votes, once the poll ended.
     pub fn is_winner(&self, answer: &PollAnswer) -> bool {
         let most = self.answers.iter().map(|a| a.votes).max().unwrap_or(0);
@@ -882,7 +888,7 @@ impl Poll {
     }
 }
 
-/// A poll the user starts.
+/// A poll the user starts, or changes one to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewPoll {
     pub question: String,

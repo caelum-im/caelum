@@ -94,7 +94,7 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     place someone shared opens on OpenStreetMap; a live location shows
     where they were last.
   - Polls (MSC3381): start one from the attach button, vote, change your
-    vote, and end your own polls. The votes show once you have voted, or
+    vote, and end your own polls, or change them until someone votes. The votes show once you have voted, or
     for some polls once they end.
   - Stickers, as small pictures.
   - Custom emoji and stickers from image packs: the room's, its spaces',

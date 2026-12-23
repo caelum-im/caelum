@@ -200,6 +200,12 @@ pub enum MessageCommand {
         /// As for `SendText`.
         thread: Option<String>,
     },
+    /// Change a poll the user started, which nobody voted in yet (Matrix).
+    EditPoll {
+        conversation: ConversationId,
+        message_id: String,
+        poll: NewPoll,
+    },
     /// Share a place.
     SendLocation {
         conversation: ConversationId,
