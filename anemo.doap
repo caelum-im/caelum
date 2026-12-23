@@ -496,7 +496,7 @@
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0201.html"/>
         <xmpp:status>partial</xmpp:status>
         <xmpp:since>0.1.0</xmpp:since>
-        <xmpp:note xml:lang="en">Threads are shown on their own, listed and sent; parent threads are ignored</xmpp:note>
+        <xmpp:note xml:lang="en">Threads are shown on their own, listed, followed, counted as unread and sent; parent threads are ignored</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>

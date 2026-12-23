@@ -1019,6 +1019,8 @@ pub fn thread_entry(
             replies: item.num_replies,
             latest: item.latest_event.as_ref().map(describe),
         },
+        // The conversation counts them.
+        unread: 0,
     }
 }
 

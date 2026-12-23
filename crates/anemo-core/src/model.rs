@@ -1097,6 +1097,9 @@ pub struct ThreadEntry {
     pub sender: String,
     pub body: String,
     pub summary: ThreadSummary,
+    /// Replies the user has not seen, where the conversation's
+    /// `thread_unread` does not count them.
+    pub unread: u64,
 }
 
 /// A thread's replies, as its first message shows them.

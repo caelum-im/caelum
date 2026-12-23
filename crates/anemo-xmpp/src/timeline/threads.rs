@@ -11,10 +11,15 @@
 //! answer a message count as such, or those both sides wrote in, as this
 //! client puts no message in one unasked.
 
-use anemo_core::{Message, MessageKind, ThreadEntry, ThreadSummary};
+use std::collections::HashMap;
+
+#[cfg(test)]
+use anemo_core::ThreadEntry;
+use anemo_core::{Message, MessageKind, ThreadSummary};
 use tokio_xmpp::jid::BareJid;
 
 use super::{Conversation, Record, Timelines};
+use crate::index::InThread;
 
 /// The messages that name one thread.
 #[derive(Default)]
@@ -35,6 +40,55 @@ impl Timelines {
         let record = self.record(conversation, id)?;
         let conversation = self.conversations.get(conversation)?;
         conversation.thread_of(&record.message.id)
+    }
+
+    /// Whether [`Self::set_starts`] was called for this conversation.
+    pub fn has_starts(&self, conversation: &BareJid) -> bool {
+        self.conversations
+            .get(conversation)
+            .is_some_and(|c| c.starts.is_some())
+    }
+
+    /// Says what the threads known from before start with, so that they count
+    /// as threads, and their messages lead there while it is not loaded.
+    pub fn set_starts(&mut self, conversation: &BareJid, starts: HashMap<String, String>) {
+        self.conversations
+            .entry(conversation.clone())
+            .or_default()
+            .starts = Some(starts);
+    }
+
+    /// Where message `id` is in a thread that counts as one.
+    pub fn place_in_thread(&self, conversation: &BareJid, id: &str) -> Option<InThread> {
+        let record = self.record(conversation, id)?;
+        let conversation = self.conversations.get(conversation)?;
+        let thread = conversation.thread_of(&record.message.id)?;
+        conversation.threads.get(thread)?.root.as_ref()?;
+        Some(InThread {
+            id: thread.to_owned(),
+            starts: record.thread.is_none(),
+        })
+    }
+
+    /// The ids of the threads of a conversation that count as such.
+    pub fn thread_ids(&self, conversation: &BareJid) -> Vec<String> {
+        let threads = self.conversations.get(conversation).map(|c| &c.threads);
+        threads
+            .into_iter()
+            .flatten()
+            .filter(|(_, thread)| thread.root.is_some())
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// The loaded messages of a thread, by its id.
+    pub fn messages_of_thread(&self, conversation: &BareJid, thread: &str) -> Vec<Message> {
+        self.conversations
+            .get(conversation)
+            .and_then(|c| c.threads.get(thread))
+            .and_then(|t| t.messages.first())
+            .map(|(_, id)| self.thread(conversation, id))
+            .unwrap_or_default()
     }
 
     /// The thread that message `id` is in, or starts, or would start, with
@@ -86,7 +140,9 @@ impl Timelines {
         root.is_some_and(|root| conversation.records[root].thread.is_none())
     }
 
-    /// The threads of a conversation, the one with the latest message first.
+    /// The loaded threads of a conversation, the one with the latest message
+    /// first.
+    #[cfg(test)]
     pub fn threads(&self, conversation: &BareJid) -> Vec<ThreadEntry> {
         let Some(conversation) = self.conversations.get(conversation) else {
             return Vec::new();
@@ -101,6 +157,7 @@ impl Timelines {
                     sender: root.sender_name.clone(),
                     body: root.preview(),
                     summary: conversation.summary(thread)?,
+                    unread: 0,
                 };
                 Some((thread.messages.last()?.0, entry))
             })
@@ -156,10 +213,14 @@ impl Conversation {
                     && self.roots.get(&record.message.id).is_none_or(|t| t == id)
             })
             .map(|record| record.message.id.clone());
-        let counts = match self.group {
-            true => thread.messages.len() > 1,
-            false => thread.own && thread.others,
-        };
+        let counts = self
+            .starts
+            .as_ref()
+            .is_some_and(|starts| starts.contains_key(id))
+            || match self.group {
+                true => thread.messages.len() > 1,
+                false => thread.own && thread.others,
+            };
         let root = answered.or_else(|| counts.then(|| first.id.clone()));
         let before = thread.root.clone();
         let mut again: Vec<String> = root.iter().cloned().collect();
@@ -187,9 +248,21 @@ impl Conversation {
 
     /// Has a message show the thread it starts, or that it is in one.
     pub(super) fn show_thread(&self, id: &str, record: &Record, message: &mut Message) {
-        let Some(thread) = self.thread_of(id).and_then(|t| self.threads.get(t)) else {
+        let Some(name) = self.thread_of(id) else {
             return;
         };
+        let Some(thread) = self.threads.get(name) else {
+            return;
+        };
+        // It starts with an earlier message, yet to be loaded.
+        if let Some(start) = self.starts.as_ref().and_then(|starts| starts.get(name))
+            && !self.ids.contains_key(start)
+        {
+            if record.message.kind != MessageKind::Redacted {
+                message.in_thread = Some(start.clone());
+            }
+            return;
+        }
         match &thread.root {
             Some(root) if root == id => message.thread = self.summary(thread),
             Some(root) if record.message.kind != MessageKind::Redacted => {
@@ -325,5 +398,24 @@ mod tests {
         own.message.own = true;
         assert_eq!(ids(&t.apply(own)), ["d", "a", "b"]);
         assert_eq!(t.threads(&room())[0].root, "a");
+    }
+
+    #[test]
+    fn a_thread_known_from_before_leads_to_its_start() {
+        let mut t = Timelines::default();
+        t.set_starts(&room(), HashMap::from([("t".into(), "sid-m".into())]));
+        // Alone it would be no thread.
+        let out = t.apply(said("c", 30, Some("t"), None));
+        assert_eq!(out[0].in_thread.as_deref(), Some("sid-m"));
+        assert_eq!(out[0].thread, None);
+        assert_eq!(t.thread_ids(&room()), ["t"]);
+        assert!(!t.thread_starts_here(&room(), "c"));
+        t.apply(said("a", 10, Some("t"), Some("m")));
+        let out = t.apply(said("m", 5, None, None));
+        assert_eq!(out[0].thread.as_ref().unwrap().replies, 2);
+        assert_eq!(
+            t.get(&room(), "c").map(|_| t.thread(&room(), "c").len()),
+            Some(3)
+        );
     }
 }

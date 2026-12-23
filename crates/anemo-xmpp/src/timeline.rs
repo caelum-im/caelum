@@ -50,6 +50,9 @@ struct Conversation {
     threads: HashMap<String, threads::Thread>,
     /// The thread each message starts, by the message's id.
     roots: HashMap<String, String>,
+    /// What each thread kept from before starts with, by the thread's id:
+    /// a message that may not be loaded. `None` until that was read.
+    starts: Option<HashMap<String, String>>,
 }
 
 /// Someone who writes, reacts or reads in a conversation.

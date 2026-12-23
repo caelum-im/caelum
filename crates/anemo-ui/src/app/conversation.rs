@@ -740,6 +740,11 @@ impl AnemoApp {
                     1 => "1 reply".to_string(),
                     n => format!("{n} replies"),
                 };
+                let unread = conversation
+                    .thread_unread
+                    .get(&entry.root)
+                    .copied()
+                    .or((entry.unread > 0).then_some(entry.unread));
                 Button::new(("thread-entry", ix))
                     .hover_fade(gpui::transparent_black(), hover)
                     .accessibility_label(format!("{} · {} · {replies}", entry.sender, entry.body))
@@ -779,7 +784,7 @@ impl AnemoApp {
                                     .text_color(palette.muted_foreground)
                                     .child(replies),
                             )
-                            .when_some(conversation.thread_unread.get(&entry.root), |d, n| {
+                            .when_some(unread, |d, n| {
                                 d.child(badge(
                                     n.to_string(),
                                     palette.primary,

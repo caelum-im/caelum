@@ -34,6 +34,7 @@ impl Session {
                     self.open.remove(&jid);
                     self.close_thread(&jid);
                     self.close_thread_list(&jid);
+                    self.threads_read(&jid);
                 }
             }
             ConversationCommand::LoadOlder(id) => {

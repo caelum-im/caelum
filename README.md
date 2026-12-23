@@ -203,7 +203,9 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     which then shows how many replies it has and the latest. The replies
     show in the conversation as well, marked as in a thread, as not every
     client keeps threads apart. The threads button in the header lists
-    them.
+    them, also those from before what is loaded, and is tinted while one has
+    replies you have not seen. The bell in a thread's header follows it:
+    then every reply notifies you, and otherwise only mentions.
   - Messages encrypted in a way Anemo cannot read, such as with OpenPGP,
     say which.
   - Shared images in the timeline, and sending files through HTTP File
@@ -777,8 +779,9 @@ cargo test -p anemo-camera -- --ignored
   keeps the uploads, and the order you put their packs in stays on this
   device. A search finds only the encrypted messages that this device has
   read, and those read before Anemo kept them for searching once they load
-  again. Threads are known only as far as the conversation's history is
-  loaded, and cannot be followed or marked read apart from it.
+  again. XMPP names no place for which threads you follow and how far you
+  read them, so both stay on this device. It knows the threads of the
+  messages it has loaded once, the newest 10,000 of each conversation.
 - **Notifications:** without a UnifiedPush distributor there is no push:
   on Android, Anemo then offers to stay connected while it is closed, which
   uses more battery; otherwise notifications come only while it runs, and

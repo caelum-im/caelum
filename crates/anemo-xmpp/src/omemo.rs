@@ -1249,6 +1249,7 @@ impl Session {
         }
         if let Some(omemo) = &self.e2e.omemo {
             self.search.index.save(omemo);
+            self.threads.index.save(omemo);
         }
     }
 

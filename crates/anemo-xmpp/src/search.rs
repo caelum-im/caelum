@@ -181,17 +181,24 @@ impl Session {
         Ok(())
     }
 
-    /// Keeps encrypted messages as they show now, to be searched.
+    /// Keeps encrypted messages as they show now, to be searched, and those
+    /// in threads.
     pub(crate) fn index_messages(&mut self, conversation: &BareJid, messages: &[Message]) {
         let Some(omemo) = &self.e2e.omemo else { return };
         for message in messages {
             let known = self.timelines.known(conversation, &message.id);
             self.search.index.keep(omemo, conversation, message, known);
+            if let Some(thread) = self.timelines.place_in_thread(conversation, &message.id) {
+                let known = self.timelines.known(conversation, &message.id);
+                self.threads
+                    .index
+                    .keep_in_thread(omemo, conversation, message, known, thread);
+            }
         }
     }
 
-    /// Lets a correction or a deletion change a message that is kept to be
-    /// searched but not loaded, as the timeline only waits for it.
+    /// Lets a correction or a deletion change a message that is kept, to be
+    /// searched or in a thread, but not loaded, as the timeline only waits for it.
     pub(crate) fn index_change(&mut self, parsed: &Parsed) {
         let Some(omemo) = &self.e2e.omemo else { return };
         let (target, change) = match &parsed.action {
@@ -201,14 +208,16 @@ impl Session {
             Action::New | Action::Reactions { .. } | Action::Source { .. } => return,
         };
         if self.timelines.get(&parsed.conversation, target).is_none() {
-            self.search.index.change(
-                omemo,
-                &parsed.conversation,
-                target,
-                &parsed.message.sender_id,
-                parsed.occupant_id.as_deref(),
-                change,
-            );
+            for index in [&mut self.search.index, &mut self.threads.index] {
+                index.change(
+                    omemo,
+                    &parsed.conversation,
+                    target,
+                    &parsed.message.sender_id,
+                    parsed.occupant_id.as_deref(),
+                    change,
+                );
+            }
         }
     }
 

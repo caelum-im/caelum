@@ -174,6 +174,24 @@ impl Session {
         }
     }
 
+    /// The level in effect for the messages of a thread: following it asks
+    /// for all of them, and no longer following it for mentions only. A
+    /// conversation that is off stays so.
+    pub(crate) fn thread_level(
+        &self,
+        jid: &BareJid,
+        group: bool,
+        thread: Option<&str>,
+    ) -> NotifyLevel {
+        let level = self.effective_level(jid, group);
+        let follows = thread.and_then(|thread| self.follows(jid, thread));
+        match (level, follows) {
+            (NotifyLevel::Off, _) | (_, None) => level,
+            (_, Some(true)) => NotifyLevel::All,
+            (_, Some(false)) => NotifyLevel::Mentions,
+        }
+    }
+
     pub(crate) async fn set_notify(
         &mut self,
         conversation: &ConversationId,
@@ -219,13 +237,14 @@ impl Session {
     }
 
     /// Notifies about a new message from someone else, if its
-    /// conversation's level asks for it. `mention` says whether it mentions
-    /// the user.
+    /// conversation's level, or what the user chose for its `thread`, asks
+    /// for it. `mention` says whether it mentions the user.
     pub(crate) async fn notify_message(
         &mut self,
         jid: &BareJid,
         group: bool,
         message: &Message,
+        thread: Option<&str>,
         mention: bool,
     ) -> Result<()> {
         // A push woke the app for messages that waited on the server: in a
@@ -241,7 +260,9 @@ impl Session {
             MessageKind::Emote => format!("* {}", message.open_text()),
             _ => message.preview(),
         };
-        if !wanted(self.effective_level(jid, group), mention) {
+        if !wanted(self.thread_level(jid, group, thread), mention)
+            || thread.is_some_and(|thread| self.reads_thread(jid, thread))
+        {
             return Ok(());
         }
         let (title, sender) = if group {

@@ -358,6 +358,7 @@ pub fn threads() -> BackendEvent {
                 replies,
                 latest: Some((latest.0.into(), latest.1.into())),
             },
+            unread: 0,
         }
     };
     BackendEvent::Timeline(TimelineEvent::ThreadList {

@@ -201,6 +201,9 @@ impl Session {
         if unread == 0 {
             // The other client sent the contact its own marker.
             self.unmarked.remove(&conversation);
+            if !self.open.contains(&conversation) {
+                self.threads_read(&conversation);
+            }
         }
     }
 }

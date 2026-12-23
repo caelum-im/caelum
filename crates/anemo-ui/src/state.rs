@@ -195,6 +195,9 @@ pub struct Account {
     /// What notifies where a conversation does not say, once known, for
     /// accounts that can change it (Matrix).
     pub notify_defaults: Option<anemo_core::NotifyDefaults>,
+    /// Conversations with unseen replies in threads that their unread count
+    /// leaves out (XMPP).
+    pub unread_threads: HashSet<ConversationId>,
     /// The pinned messages of open rooms (Matrix).
     pub pinned: HashMap<ConversationId, Vec<Message>>,
     /// The last people found in the user directory: for what, who, and any
@@ -881,6 +884,7 @@ impl ChatState {
             private_receipts: false,
             loads_history: false,
             notify_defaults: None,
+            unread_threads: HashSet::new(),
             pinned: HashMap::new(),
             user_matches: None,
             handle,
@@ -1046,6 +1050,21 @@ impl ChatState {
                 follow,
             });
         }
+    }
+
+    /// Whether the open conversation has threads with unseen replies.
+    pub fn has_unread_threads(&self) -> bool {
+        self.active_account
+            .as_ref()
+            .and_then(|id| self.account(id))
+            .zip(self.active_conversation.as_ref())
+            .is_some_and(|(account, id)| {
+                account.unread_threads.contains(id)
+                    || account
+                        .conversations
+                        .get(id)
+                        .is_some_and(|c| !c.thread_unread.is_empty())
+            })
     }
 
     /// The open thread's first message, to send in it.
@@ -2928,6 +2947,7 @@ impl ChatState {
             private_receipts: false,
             loads_history: false,
             notify_defaults: None,
+            unread_threads: HashSet::new(),
             pinned: HashMap::new(),
             user_matches: None,
             handle,

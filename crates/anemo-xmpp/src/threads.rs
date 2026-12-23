@@ -1,12 +1,20 @@
 //! Threads of replies (XEP-0201): the one the user reads, the list of a
 //! conversation's, and what a message sent in one carries.
 //!
-//! A thread is known as far as the conversation's history is loaded: an
-//! archive cannot be asked for the messages of one. So to load more of a
-//! thread is to load more of the conversation, until more of the thread
-//! turns up.
+//! An archive cannot be asked for the messages of one thread. So this device
+//! keeps those it has seen (see `index`), and shows them with the ones that
+//! are loaded; and to load more of a thread is to load more of the
+//! conversation, until more of the thread turns up.
+//!
+//! Which threads the user follows, and what is new in them, stays on this
+//! device, as no protocol extension has a place for it.
 
-use anemo_core::{ConversationId, Message, TimelineEvent};
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+
+use anemo_core::{
+    ConversationId, Message, MessageKind, NotifyLevel, ThreadEntry, ThreadSummary, TimelineEvent,
+};
 use anyhow::{Result, anyhow};
 use tokio_xmpp::jid::BareJid;
 use tokio_xmpp::minidom::Element;
@@ -14,17 +22,40 @@ use tokio_xmpp::minidom::rxml::xml_ncname;
 use tokio_xmpp::parsers::message::Thread;
 
 use crate::Session;
-use crate::parse::{NS_REPLY, ReplyRef};
+use crate::index::{Index, Kept};
+use crate::parse::{NS_REPLY, Parsed, ReplyRef};
 
 /// Pages of a conversation's history to look for more of a thread in, before
 /// its first known message is taken to be its first.
 const PAGES: u32 = 5;
 
-#[derive(Default)]
 pub(crate) struct ThreadSession {
     open: Option<OpenThread>,
     /// The conversation whose threads are listed.
     list: Option<BareJid>,
+    /// The messages in threads this device has seen.
+    pub(crate) index: Index,
+    /// The threads the user chose to follow, or not to, by conversation and
+    /// thread id.
+    follows: BTreeMap<BareJid, BTreeMap<String, bool>>,
+    /// How many messages came to each thread while its conversation was
+    /// closed, until the thread is opened or the conversation closed again.
+    unread: HashMap<BareJid, HashMap<String, u64>>,
+    /// Conversations the user interface was told have such threads.
+    told: std::collections::HashSet<BareJid>,
+}
+
+impl ThreadSession {
+    pub(crate) fn new() -> Self {
+        Self {
+            open: None,
+            list: None,
+            index: Index::of_threads(),
+            follows: BTreeMap::new(),
+            unread: HashMap::new(),
+            told: Default::default(),
+        }
+    }
 }
 
 /// The thread the user reads.
@@ -50,15 +81,242 @@ pub(crate) struct InThread {
 }
 
 impl Session {
+    /// The id of the thread that message `id` is in, or starts, loaded or
+    /// not.
+    fn thread_id(&self, conversation: &BareJid, id: &str) -> Option<String> {
+        self.timelines
+            .thread_of(conversation, id)
+            .or_else(|| self.threads.index.thread_of(conversation, id))
+            .map(str::to_owned)
+    }
+
+    /// Reads what is kept of a conversation's threads, before its first
+    /// messages show.
+    pub(crate) fn read_kept_threads(&mut self, conversation: &BareJid) {
+        let Some(omemo) = &self.e2e.omemo else { return };
+        if self.timelines.has_starts(conversation) {
+            return;
+        }
+        let starts = self.threads.index.threads(omemo, conversation);
+        self.timelines.set_starts(conversation, starts);
+    }
+
+    /// The messages kept of a thread that are not loaded.
+    fn kept_of_thread(&mut self, conversation: &BareJid, thread: &str) -> Vec<Kept> {
+        let Some(omemo) = &self.e2e.omemo else {
+            return Vec::new();
+        };
+        let mut kept = self.threads.index.thread(omemo, conversation, thread);
+        kept.retain(|kept| {
+            kept.ids
+                .iter()
+                .all(|id| self.timelines.get(conversation, id).is_none())
+        });
+        for kept in &mut kept {
+            let sender = &kept.message.sender_id;
+            kept.message.sender_avatar = match kept.message.own {
+                true => self.avatar_of(&self.own),
+                false => BareJid::new(sender).ok().and_then(|j| self.avatar_of(&j)),
+            };
+        }
+        kept
+    }
+
+    /// All that is known of a thread, its first message first, and whether
+    /// its start is known but not loaded.
+    fn whole_thread(&mut self, conversation: &BareJid, thread: &str) -> (Vec<Message>, bool) {
+        let kept = self.kept_of_thread(conversation, thread);
+        let start_missing = kept.first().is_some_and(|kept| kept.starts);
+        let mut loaded = self.timelines.messages_of_thread(conversation, thread);
+        if kept.is_empty() {
+            return (loaded, false);
+        }
+        // The first is where the thread starts, whenever its clock says it
+        // was sent.
+        let mut all = Vec::with_capacity(kept.len() + loaded.len());
+        let starts_loaded = !start_missing
+            && loaded
+                .first()
+                .is_some_and(|m| self.timelines.thread_starts_here(conversation, &m.id));
+        let mut kept: Vec<Message> = kept.into_iter().map(|kept| kept.message).collect();
+        if start_missing {
+            all.push(kept.remove(0));
+        } else if starts_loaded {
+            all.push(loaded.remove(0));
+        }
+        let mut rest = kept;
+        rest.append(&mut loaded);
+        rest.sort_by_key(|m| m.timestamp_ms);
+        all.append(&mut rest);
+        // Only the first can start it.
+        for message in all.iter_mut().skip(1) {
+            message.thread = None;
+        }
+        (all, start_missing)
+    }
+
+    /// Every thread of a conversation known here, the one with the latest
+    /// message first.
+    fn all_threads(&mut self, conversation: &BareJid) -> Vec<ThreadEntry> {
+        self.read_kept_threads(conversation);
+        let mut ids = self.timelines.thread_ids(conversation);
+        if let Some(omemo) = &self.e2e.omemo {
+            ids.extend(self.threads.index.threads(omemo, conversation).into_keys());
+        }
+        ids.sort();
+        ids.dedup();
+        let mut threads: Vec<(i64, ThreadEntry)> = ids
+            .into_iter()
+            .filter_map(|id| {
+                let (messages, _) = self.whole_thread(conversation, &id);
+                let (root, replies) = messages.split_first()?;
+                let there = || replies.iter().filter(|m| m.kind != MessageKind::Redacted);
+                let latest = there().next_back()?;
+                let unread = self.threads.unread.get(conversation);
+                let entry = ThreadEntry {
+                    root: root.id.clone(),
+                    sender: root.sender_name.clone(),
+                    body: root.preview(),
+                    summary: ThreadSummary {
+                        replies: there().count() as u32,
+                        latest: Some((latest.sender_name.clone(), latest.preview())),
+                    },
+                    unread: unread.and_then(|u| u.get(&id)).copied().unwrap_or(0),
+                };
+                Some((latest.timestamp_ms, entry))
+            })
+            .collect();
+        threads.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+        threads.into_iter().map(|(_, entry)| entry).collect()
+    }
+
+    /// Counts a message that came while its conversation was closed as new
+    /// in its thread.
+    pub(crate) fn count_in_thread(&mut self, parsed: &Parsed) {
+        let Some(thread) = &parsed.thread else { return };
+        if parsed.message.own || self.open.contains(&parsed.conversation) {
+            return;
+        }
+        *self
+            .threads
+            .unread
+            .entry(parsed.conversation.clone())
+            .or_default()
+            .entry(thread.clone())
+            .or_default() += 1;
+    }
+
+    /// The user has seen what was new in a conversation's threads.
+    pub(crate) fn threads_read(&mut self, conversation: &BareJid) {
+        if self.threads.unread.remove(conversation).is_some() {
+            self.tell_unread_threads(conversation);
+        }
+    }
+
+    /// Tells the user interface whether any of a conversation's threads has
+    /// something new, if that changed.
+    pub(crate) fn tell_unread_threads(&mut self, conversation: &BareJid) {
+        // Messages may name a thread that does not count as one (yet).
+        let any = self.threads.unread.get(conversation).is_some_and(|unread| {
+            let counts = self.timelines.thread_ids(conversation);
+            unread.keys().any(|thread| counts.contains(thread))
+        });
+        let changed = match any {
+            true => self.threads.told.insert(conversation.clone()),
+            false => self.threads.told.remove(conversation),
+        };
+        if changed {
+            self.ctx.events.send(TimelineEvent::UnreadThreads {
+                conversation: ConversationId(conversation.to_string()),
+                any,
+            });
+        }
+    }
+
+    fn follows_path(&self) -> Option<PathBuf> {
+        let dir = self.ctx.storage.account_dir(&self.ctx.account).ok()?;
+        Some(dir.join("xmpp-threads-followed.json"))
+    }
+
+    pub(crate) fn load_follows(&mut self) {
+        let saved: BTreeMap<String, BTreeMap<String, bool>> = self
+            .follows_path()
+            .and_then(|path| anemo_core::fs::read(path).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        self.threads.follows = saved
+            .into_iter()
+            .filter_map(|(jid, threads)| Some((BareJid::new(&jid).ok()?, threads)))
+            .collect();
+    }
+
+    /// What the user chose for a thread, if anything.
+    pub(crate) fn follows(&self, conversation: &BareJid, thread: &str) -> Option<bool> {
+        self.threads.follows.get(conversation)?.get(thread).copied()
+    }
+
+    /// Whether the user has this thread in front of them.
+    pub(crate) fn reads_thread(&self, conversation: &BareJid, thread: &str) -> bool {
+        !self.in_background
+            && self.threads.list.is_none()
+            && self.threads.open.as_ref().is_some_and(|open| {
+                open.conversation == *conversation
+                    && self.thread_id(conversation, &open.root).as_deref() == Some(thread)
+            })
+    }
+
+    /// Has the replies of the thread that `root` is in notify the user, or
+    /// no longer.
+    pub(crate) fn follow_thread(&mut self, conversation: BareJid, root: String, follow: bool) {
+        // One without replies has no id yet.
+        let Some(thread) = self.thread_id(&conversation, &root) else {
+            return;
+        };
+        self.threads
+            .follows
+            .entry(conversation.clone())
+            .or_default()
+            .insert(thread, follow);
+        let saved: BTreeMap<String, &BTreeMap<String, bool>> = self
+            .threads
+            .follows
+            .iter()
+            .map(|(jid, threads)| (jid.to_string(), threads))
+            .collect();
+        if let Some(path) = self.follows_path()
+            && let Err(e) = serde_json::to_vec(&saved)
+                .map_err(anyhow::Error::from)
+                .and_then(|bytes| anemo_core::fs::write(path, bytes).map_err(Into::into))
+        {
+            log::error!("saving the threads followed: {e:#}");
+        }
+        self.tell_followed(&conversation, root);
+    }
+
+    /// Tells whether the replies of the thread `root` is in notify the user,
+    /// where that can be changed.
+    fn tell_followed(&self, conversation: &BareJid, root: String) {
+        let Some(thread) = self.thread_id(conversation, &root) else {
+            return;
+        };
+        let group = self.rooms.contains_key(conversation);
+        let level = self.thread_level(conversation, group, Some(&thread));
+        if level == NotifyLevel::Off {
+            return;
+        }
+        self.ctx.events.send(TimelineEvent::ThreadFollowed {
+            conversation: ConversationId(conversation.to_string()),
+            root,
+            followed: level == NotifyLevel::All,
+        });
+    }
+
     /// What to send with a message in the thread that `root` is in, or
     /// starts with this one.
     pub(crate) fn in_thread(&self, to: &BareJid, root: &str) -> Result<InThread> {
-        if let Some(id) = self.timelines.thread_of(to, root) {
+        if let Some(id) = self.thread_id(to, root) {
             return Ok(InThread {
-                thread: Thread {
-                    parent: None,
-                    id: id.to_owned(),
-                },
+                thread: Thread { parent: None, id },
                 answers: None,
             });
         }
@@ -97,14 +355,18 @@ impl Session {
             .iter()
             .any(|m| m.thread.is_some() || m.in_thread.is_some());
         let paging = self.history.get(conversation).is_some_and(|h| h.in_flight);
-        if let Some(open) = &mut self.threads.open
+        if let Some(open) = &self.threads.open
             && open.conversation == *conversation
         {
-            let thread = self.timelines.thread_of(conversation, &open.root);
-            open.stale |= messages.iter().any(|m| {
+            let thread = self.thread_id(conversation, &open.root);
+            let stale = messages.iter().any(|m| {
                 m.id == open.root
-                    || thread.is_some() && self.timelines.thread_of(conversation, &m.id) == thread
+                    || thread.is_some()
+                        && self.timelines.thread_of(conversation, &m.id) == thread.as_deref()
             });
+            if let Some(open) = &mut self.threads.open {
+                open.stale |= stale;
+            }
         }
         self.ctx.events.send(TimelineEvent::MessagesUpserted {
             conversation: ConversationId(conversation.to_string()),
@@ -128,25 +390,38 @@ impl Session {
         if open.conversation != *conversation || !std::mem::take(&mut open.stale) {
             return false;
         }
-        let messages = self.timelines.thread(conversation, &open.root);
-        let grew = messages.len() > open.shown;
-        open.shown = messages.len();
+        let (root, shown) = (open.root.clone(), open.shown);
+        let messages = match self.thread_id(conversation, &root) {
+            Some(thread) => self.whole_thread(conversation, &thread).0,
+            None => self.timelines.thread(conversation, &root),
+        };
+        // One that is in no thread that is known, and not loaded.
+        let messages = match messages.is_empty() {
+            true => self.timelines.thread(conversation, &root),
+            false => messages,
+        };
+        let now = messages.len();
         self.ctx.events.send(TimelineEvent::ThreadReset {
             conversation: ConversationId(conversation.to_string()),
-            root: open.root.clone(),
+            root: root.clone(),
             messages,
         });
-        grew
+        self.tell_followed(conversation, root);
+        if let Some(open) = &mut self.threads.open {
+            open.shown = now;
+        }
+        now > shown
     }
 
-    fn show_thread_list(&self, conversation: &BareJid) {
+    fn show_thread_list(&mut self, conversation: &BareJid) {
         if self.threads.list.as_ref() != Some(conversation) {
             return;
         }
         let complete = self.history.get(conversation).is_some_and(|h| h.complete);
+        let entries = self.all_threads(conversation);
         self.ctx.events.send(TimelineEvent::ThreadList {
             conversation: ConversationId(conversation.to_string()),
-            entries: self.timelines.threads(conversation),
+            entries,
             more: !complete,
             error: None,
         });
@@ -160,7 +435,15 @@ impl Session {
             shown: 0,
             stale: true,
         });
+        self.read_kept_threads(&conversation);
         self.show_open_thread(&conversation);
+        let root = self.threads.open.as_ref().map(|open| open.root.clone());
+        if let Some(thread) = root.and_then(|root| self.thread_id(&conversation, &root))
+            && let Some(unread) = self.threads.unread.get_mut(&conversation)
+            && unread.remove(&thread).is_some()
+        {
+            self.tell_unread_threads(&conversation);
+        }
     }
 
     /// Closes the open thread, if it is of this conversation.
@@ -202,16 +485,31 @@ impl Session {
     /// Loads another page of history if the user waits for more of the open
     /// thread, and the last page had none.
     async fn look_through_history(&mut self, conversation: &BareJid, found: bool) -> Result<()> {
+        let Some(root) = self
+            .threads
+            .open
+            .as_ref()
+            .filter(|open| open.conversation == *conversation)
+            .map(|open| open.root.clone())
+        else {
+            return Ok(());
+        };
+        // A start known from before is there to be found, however far back.
+        let start_missing = match self.thread_id(conversation, &root) {
+            Some(thread) => self.whole_thread(conversation, &thread).1,
+            None => false,
+        };
         let Some(open) = &mut self.threads.open else {
             return Ok(());
         };
-        let Some(pages) = open.pages.filter(|_| open.conversation == *conversation) else {
+        let Some(pages) = open.pages else {
             return Ok(());
         };
         let history = self.history.entry(conversation.clone()).or_default();
         let start = history.complete
-            || pages == 0
+            || pages == 0 && !start_missing
             || self.timelines.thread_starts_here(conversation, &open.root);
+        let found = found || pages == 0;
         let id = ConversationId(conversation.to_string());
         if start || found {
             open.pages = None;

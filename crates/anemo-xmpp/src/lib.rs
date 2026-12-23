@@ -483,7 +483,7 @@ impl Session {
             catch_up,
             moderation: moderation::ModerationSession::default(),
             directory: directory::DirectorySession::default(),
-            threads: threads::ThreadSession::default(),
+            threads: threads::ThreadSession::new(),
             search: search::SearchSession::default(),
             stickers: stickers::StickerSession::default(),
             blocking: blocking::BlockSession::default(),
@@ -501,6 +501,7 @@ impl Session {
         self.load_vcard_photo();
         self.load_nicknames();
         self.load_pack_order();
+        self.load_follows();
         let mut tick = anemo_core::rt::time::interval(Duration::from_secs(5));
         loop {
             tokio::select! {
@@ -1000,17 +1001,21 @@ impl Session {
                     );
                 }
                 if live {
+                    self.count_in_thread(&parsed);
                     self.notify_message(
                         &parsed.conversation,
                         parsed.group,
                         &parsed.message,
+                        parsed.thread.as_deref(),
                         mention,
                     )
                     .await?;
                 }
             }
         }
+        let conversation = parsed.conversation.clone();
         self.apply(parsed);
+        self.tell_unread_threads(&conversation);
         Ok(())
     }
 
@@ -1057,6 +1062,7 @@ impl Session {
         }
         let conversation = parsed.conversation.clone();
         let group = parsed.group;
+        self.read_kept_threads(&conversation);
         self.index_change(&parsed);
         let messages = self.timelines.apply(parsed);
         self.index_messages(&conversation, &messages);
@@ -2624,6 +2630,10 @@ impl Session {
                 .with_payloads(vec![Displayed { id: MessageId(id) }.into(), hint("store")]);
             self.send(marker.into()).await?;
         }
+        // Those of an open conversation stay marked while the user is there.
+        if !self.open.contains(&jid) {
+            self.threads_read(&jid);
+        }
         self.unmarked.remove(&jid);
         self.forget_answer(&jid);
         self.publish_displayed(&jid).await
@@ -3305,7 +3315,7 @@ mod tests {
         let peer = BareJid::new("bo@example.org").unwrap();
         let incoming = Message::text("m", peer.as_str(), "Hello", now_ms());
         session
-            .notify_message(&peer, false, &incoming, false)
+            .notify_message(&peer, false, &incoming, None, false)
             .await
             .unwrap();
         session.answers.roster_ready = true;

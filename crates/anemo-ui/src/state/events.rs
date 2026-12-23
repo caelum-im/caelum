@@ -204,6 +204,12 @@ impl ChatState {
                     thread.followed = Some(followed);
                 }
             }
+            TimelineEvent::UnreadThreads { conversation, any } => {
+                match any {
+                    true => account.unread_threads.insert(conversation),
+                    false => account.unread_threads.remove(&conversation),
+                };
+            }
             TimelineEvent::HistoryExhausted(conversation) => {
                 let timeline = account.timelines.entry(conversation.clone());
                 timeline.at_start = true;

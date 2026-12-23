@@ -105,6 +105,13 @@ pub enum TimelineEvent {
         root: String,
         followed: bool,
     },
+    /// Whether replies the user has not seen came to threads of a
+    /// conversation that does not count them in `thread_unread`, as they
+    /// show in the conversation too.
+    UnreadThreads {
+        conversation: ConversationId,
+        any: bool,
+    },
     /// The open thread's timeline holds all of it.
     ThreadExhausted {
         conversation: ConversationId,

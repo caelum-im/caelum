@@ -1,5 +1,6 @@
-//! The encrypted messages this device has read, kept to be searched: a
-//! server cannot search what it cannot read.
+//! Messages this device has read, kept for what a server cannot find: the
+//! encrypted ones, to be searched, as it cannot read them, and those in
+//! threads, as an archive cannot be asked for the messages of one.
 //!
 //! Each conversation has a file of its own, encrypted with the key of the
 //! OMEMO state and next to it, so that a new message rewrites only its
@@ -22,9 +23,18 @@ const KEPT: usize = 10_000;
 /// are written with it.
 const RECENT: usize = 200;
 
+/// What an index is for.
+#[derive(Clone, Copy, Default)]
+enum Kind {
+    #[default]
+    Search,
+    Threads,
+}
+
 /// The index of every conversation used this session.
 #[derive(Default)]
 pub struct Index {
+    kind: Kind,
     conversations: HashMap<BareJid, Texts>,
     /// Those with changes to write.
     changed: BTreeSet<BareJid>,
@@ -81,6 +91,32 @@ struct Entry {
     spoiler: bool,
     #[serde(default)]
     edited: bool,
+    /// It was sent unencrypted.
+    #[serde(default)]
+    plain: bool,
+    /// It was deleted, and is only here as the start of a thread.
+    #[serde(default)]
+    deleted: bool,
+    /// The thread it is in, or starts by being answered.
+    #[serde(default)]
+    thread: Option<InThread>,
+}
+
+/// A message's place in a thread.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InThread {
+    /// The thread's id.
+    pub id: String,
+    /// It is the one that the thread's first message answers.
+    pub starts: bool,
+}
+
+/// A message kept of a thread.
+pub struct Kept {
+    /// All that it is known by.
+    pub ids: Vec<String>,
+    pub message: Message,
+    pub starts: bool,
 }
 
 /// How the timeline knows a message, beside the id it shows it under.
@@ -91,6 +127,7 @@ pub struct Known {
 }
 
 /// A change to a message that is not loaded.
+#[derive(Clone, Copy)]
 pub enum Change<'a> {
     /// Its sender deleted it.
     Delete,
@@ -99,13 +136,17 @@ pub enum Change<'a> {
     Correct(&'a Message),
 }
 
-fn file(conversation: &BareJid) -> String {
-    format!("search-{}", digest(conversation.as_str().as_bytes()))
+fn file(kind: Kind, conversation: &BareJid) -> String {
+    let kind = match kind {
+        Kind::Search => "search",
+        Kind::Threads => "threads",
+    };
+    format!("{kind}-{}", digest(conversation.as_str().as_bytes()))
 }
 
 /// The file of what changed lately.
-fn recent_file(conversation: &BareJid) -> String {
-    format!("{}-recent", file(conversation))
+fn recent_file(kind: Kind, conversation: &BareJid) -> String {
+    format!("{}-recent", file(kind, conversation))
 }
 
 impl Texts {
@@ -119,14 +160,14 @@ impl Texts {
     }
 
     /// Reads what is kept of `conversation`.
-    fn load(omemo: &Omemo, conversation: &BareJid) -> Self {
+    fn load(kind: Kind, omemo: &Omemo, conversation: &BareJid) -> Self {
         let read = |name: String| {
             omemo.read_file(&name).unwrap_or_else(|e| {
                 log::warn!("starting the search index of a chat over: {e}");
                 None
             })
         };
-        let Some(all) = read(file(conversation)) else {
+        let Some(all) = read(file(kind, conversation)) else {
             return Self::default();
         };
         let entries = match serde_json::from_slice(&all) {
@@ -138,7 +179,7 @@ impl Texts {
         };
         let mut texts = Self::from_entries(entries);
         let written = digest(&all);
-        if let Some(bytes) = read(recent_file(conversation)) {
+        if let Some(bytes) = read(recent_file(kind, conversation)) {
             match serde_json::from_slice::<Recent<Entry>>(&bytes) {
                 Ok(recent) if recent.of == written => {
                     for key in recent.gone {
@@ -158,7 +199,7 @@ impl Texts {
     }
 
     /// Writes what changed: apart, or with the rest once it is much.
-    fn save(&mut self, omemo: &Omemo, conversation: &BareJid) -> Result<(), String> {
+    fn save(&mut self, kind: Kind, omemo: &Omemo, conversation: &BareJid) -> Result<(), String> {
         let write =
             |name: String, json: &[u8]| omemo.write_file(&name, json).map_err(|e| e.to_string());
         if let Some(of) = self.written.clone()
@@ -174,13 +215,13 @@ impl Texts {
                 entries: kept.iter().map(|key| &self.entries[*key]).collect(),
             };
             let json = serde_json::to_vec(&recent).map_err(|e| e.to_string())?;
-            return write(recent_file(conversation), &json);
+            return write(recent_file(kind, conversation), &json);
         }
         self.prune(KEPT);
         let mut entries: Vec<&Entry> = self.entries.values().collect();
         entries.sort_by_key(|e| e.at);
         let json = serde_json::to_vec(&entries).map_err(|e| e.to_string())?;
-        write(file(conversation), &json)?;
+        write(file(kind, conversation), &json)?;
         self.written = Some(digest(&json));
         self.recent.clear();
         Ok(())
@@ -275,6 +316,9 @@ impl Entry {
             emote: message.kind == MessageKind::Emote,
             spoiler: message.formatted.as_ref().is_some_and(Rich::has_spoilers),
             edited: message.edited,
+            plain: !message.encrypted,
+            deleted: message.kind == MessageKind::Redacted,
+            thread: None,
         }
     }
 
@@ -287,10 +331,14 @@ impl Entry {
         );
         message.sender_name = self.name.clone();
         message.own = self.own;
-        message.encrypted = true;
+        message.encrypted = !self.plain;
         message.edited = self.edited;
         if self.emote {
             message.kind = MessageKind::Emote;
+        }
+        if self.deleted {
+            message.kind = MessageKind::Redacted;
+            message.body = "Message deleted".into();
         }
         if self.spoiler {
             message.formatted =
@@ -304,11 +352,93 @@ impl Index {
     fn texts(&mut self, omemo: &Omemo, conversation: &BareJid) -> &mut Texts {
         self.conversations
             .entry(conversation.clone())
-            .or_insert_with(|| Texts::load(omemo, conversation))
+            .or_insert_with(|| Texts::load(self.kind, omemo, conversation))
     }
 
-    /// Keeps a message as it shows now, or drops it once deleted. Leaves alone what is not an encrypted message with
-    /// a text, or was not sent.
+    /// An index of the messages in threads.
+    pub fn of_threads() -> Self {
+        Self {
+            kind: Kind::Threads,
+            ..Self::default()
+        }
+    }
+
+    /// Keeps a message in a thread as it shows now, or drops it once
+    /// deleted, unless the thread starts with it.
+    pub fn keep_in_thread(
+        &mut self,
+        omemo: &Omemo,
+        conversation: &BareJid,
+        message: &Message,
+        known: Known,
+        thread: InThread,
+    ) {
+        if matches!(message.state, MessageState::Sending | MessageState::Failed) {
+            return;
+        }
+        let mut entry = Entry::new(message, known);
+        let drop = entry.deleted && !thread.starts;
+        entry.thread = Some(thread);
+        // A file without a caption.
+        if entry.body.is_empty() && !entry.deleted {
+            entry.body = message.preview();
+        }
+        let texts = self.texts(omemo, conversation);
+        let changed = match texts.find(&entry.ids, &entry.sender) {
+            Some(key) if drop => texts.remove(&key),
+            None if drop => false,
+            _ => texts.insert(entry),
+        };
+        if changed {
+            self.changed.insert(conversation.clone());
+        }
+    }
+
+    /// The thread that a message known by `id` is in, or starts, if this
+    /// conversation is loaded.
+    pub fn thread_of(&self, conversation: &BareJid, id: &str) -> Option<&str> {
+        let texts = self.conversations.get(conversation)?;
+        let thread = texts.entries.get(texts.ids.get(id)?)?.thread.as_ref()?;
+        Some(&thread.id)
+    }
+
+    /// What is kept of a thread, oldest first.
+    pub fn thread(&mut self, omemo: &Omemo, conversation: &BareJid, thread: &str) -> Vec<Kept> {
+        let mut kept: Vec<Kept> = self
+            .texts(omemo, conversation)
+            .entries
+            .values()
+            .filter_map(|entry| {
+                let place = entry.thread.as_ref().filter(|place| place.id == thread)?;
+                Some(Kept {
+                    ids: entry.ids.clone(),
+                    message: entry.message(),
+                    starts: place.starts,
+                })
+            })
+            .collect();
+        kept.sort_by_key(|kept| (!kept.starts, kept.message.timestamp_ms));
+        kept
+    }
+
+    /// The threads kept of a conversation, each with the id of the first
+    /// message kept of it.
+    pub fn threads(&mut self, omemo: &Omemo, conversation: &BareJid) -> HashMap<String, String> {
+        let mut first: HashMap<&str, (bool, i64, &str)> = HashMap::new();
+        for (key, entry) in &self.texts(omemo, conversation).entries {
+            let Some(place) = &entry.thread else { continue };
+            let this = (!place.starts, entry.at, key.as_str());
+            let known = first.entry(&place.id).or_insert(this);
+            *known = this.min(*known);
+        }
+        first
+            .into_iter()
+            .map(|(thread, (_, _, id))| (thread.to_owned(), id.to_owned()))
+            .collect()
+    }
+
+    /// Keeps a message as it shows now, or drops it once deleted. Leaves
+    /// alone what is not an encrypted message with a text, or was not sent.
     pub fn keep(&mut self, omemo: &Omemo, conversation: &BareJid, message: &Message, known: Known) {
         let entry = Entry::new(message, known);
         let changed = match message.kind {
@@ -360,9 +490,23 @@ impl Index {
         // The room speaks for itself only.
         let by_room = entry.sender.split_once('/').map(|(room, _)| room) == Some(sender);
         let changed = match change {
-            Change::Delete if by_sender => texts.remove(&key),
-            Change::Moderate if by_room => texts.remove(&key),
-            Change::Correct(new) if by_sender && new.encrypted => {
+            Change::Delete | Change::Moderate
+                if match change {
+                    Change::Delete => by_sender,
+                    _ => by_room,
+                } =>
+            {
+                if entry.thread.as_ref().is_some_and(|place| place.starts) {
+                    entry.body.clear();
+                    entry.deleted = true;
+                    texts.recent.insert(key);
+                    true
+                } else {
+                    texts.remove(&key)
+                }
+            }
+            // What was encrypted is not corrected in the clear.
+            Change::Correct(new) if by_sender && (new.encrypted || entry.plain) => {
                 entry.body = new.body.clone();
                 entry.emote = new.kind == MessageKind::Emote;
                 entry.spoiler = new.formatted.as_ref().is_some_and(Rich::has_spoilers);
@@ -393,8 +537,8 @@ impl Index {
             let Some(texts) = self.conversations.get_mut(&conversation) else {
                 continue;
             };
-            if let Err(e) = texts.save(omemo, &conversation) {
-                log::warn!("saving the search index of a chat: {e}");
+            if let Err(e) = texts.save(self.kind, omemo, &conversation) {
+                log::warn!("saving the index of a chat: {e}");
             }
         }
     }
@@ -474,14 +618,17 @@ mod tests {
         keep(&mut index, "1", "said first");
         keep(&mut index, "2", "said second");
         index.save(&omemo);
-        let all = std::fs::read(dir.path().join(file(&bo))).unwrap();
+        let all = std::fs::read(dir.path().join(file(Kind::Search, &bo))).unwrap();
         keep(&mut index, "3", "said third");
         index.change(&omemo, &bo, "1", BO, None, Change::Delete);
         index.save(&omemo);
         let new = said("x", BO, "said better", 5);
         index.change(&omemo, &bo, "2", BO, None, Change::Correct(&new));
         index.save(&omemo);
-        assert_eq!(std::fs::read(dir.path().join(file(&bo))).unwrap(), all);
+        assert_eq!(
+            std::fs::read(dir.path().join(file(Kind::Search, &bo))).unwrap(),
+            all
+        );
         assert_eq!(bodies(&omemo), ["said better", "said third"]);
 
         // A session that goes on from there keeps the earlier changes.
@@ -492,14 +639,17 @@ mod tests {
 
         // Once all is written again, what was written apart before, as a
         // crash leaves it, brings nothing back.
-        let apart = std::fs::read(dir.path().join(recent_file(&bo))).unwrap();
+        let apart = std::fs::read(dir.path().join(recent_file(Kind::Search, &bo))).unwrap();
         index.change(&omemo, &bo, "3", BO, None, Change::Delete);
         for i in 0..RECENT {
             keep(&mut index, &format!("more-{i}"), "more");
         }
         index.save(&omemo);
-        assert_ne!(std::fs::read(dir.path().join(file(&bo))).unwrap(), all);
-        std::fs::write(dir.path().join(recent_file(&bo)), apart).unwrap();
+        assert_ne!(
+            std::fs::read(dir.path().join(file(Kind::Search, &bo))).unwrap(),
+            all
+        );
+        std::fs::write(dir.path().join(recent_file(Kind::Search, &bo)), apart).unwrap();
         assert_eq!(bodies(&omemo), ["said better", "said fourth"]);
     }
 
@@ -590,5 +740,47 @@ mod tests {
         left.sort();
         assert_eq!(left, [3, 4]);
         assert_eq!(texts.ids.len(), 2);
+    }
+
+    #[test]
+    fn threads_are_kept_with_their_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let bo = BareJid::new(BO).unwrap();
+        let omemo = Omemo::open(dir.path(), [7; 32]).unwrap();
+        let mut index = Index::of_threads();
+        let keep = |index: &mut Index, id: &str, at: i64, starts: bool| {
+            let mut message = said(id, BO, id, at);
+            message.encrypted = false;
+            let thread = InThread {
+                id: "t".into(),
+                starts,
+            };
+            index.keep_in_thread(&omemo, &bo, &message, Known::default(), thread);
+        };
+        keep(&mut index, "late", 3, false);
+        keep(&mut index, "early", 2, false);
+        // Sent at the same time as the answer to it.
+        keep(&mut index, "start", 2, true);
+        index.save(&omemo);
+
+        let mut index = Index::of_threads();
+        let bodies = |index: &mut Index| -> Vec<String> {
+            let kept = index.thread(&omemo, &bo, "t").into_iter();
+            kept.map(|k| k.message.body).collect()
+        };
+        assert_eq!(bodies(&mut index), ["start", "early", "late"]);
+        assert_eq!(index.thread_of(&bo, "late"), Some("t"));
+        assert_eq!(
+            index.threads(&omemo, &bo),
+            HashMap::from([("t".to_owned(), "start".to_owned())])
+        );
+        // Deleted, a reply goes, and the start leaves its place.
+        for id in ["late", "start"] {
+            index.change(&omemo, &bo, id, BO, None, Change::Delete);
+        }
+        let kept = index.thread(&omemo, &bo, "t");
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].message.kind, MessageKind::Redacted);
+        assert!(!kept[0].message.body.contains("start"));
     }
 }

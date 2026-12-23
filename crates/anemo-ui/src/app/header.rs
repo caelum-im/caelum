@@ -141,10 +141,10 @@ impl AnemoApp {
                     "threads",
                     Icon::MessagesSquare,
                     18.,
-                    if conversation.thread_unread.is_empty() {
-                        palette.muted_foreground
-                    } else {
+                    if chat.has_unread_threads() {
                         palette.brand
+                    } else {
+                        palette.muted_foreground
                     },
                     "Threads",
                     palette,

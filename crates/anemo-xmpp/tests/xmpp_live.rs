@@ -496,6 +496,27 @@ impl Anemo {
         .await
     }
 
+    /// Lists the threads of `chat`, and returns the first once it has as many
+    /// replies.
+    async fn first_thread(&self, chat: &str, replies: u32) -> anemo_core::ThreadEntry {
+        self.send(ThreadCommand::ListThreads {
+            conversation: conversation(chat),
+            more: false,
+        });
+        self.expect("the first thread", |e| match e {
+            BackendEvent::Timeline(TimelineEvent::ThreadList {
+                conversation: c,
+                entries,
+                ..
+            }) if c.0 == chat => entries
+                .first()
+                .filter(|entry| entry.summary.replies >= replies)
+                .cloned(),
+            _ => None,
+        })
+        .await
+    }
+
     fn set_notify(&self, conversation: &str, level: NotifyLevel) {
         self.send(ConversationCommand::SetNotify {
             conversation: self::conversation(conversation),
@@ -4294,7 +4315,58 @@ async fn threads_start_at_a_message_and_stay_together() {
         assert_eq!(thread(&alice, to_alice, "Good").await, whole);
     }
 
-    // From the archive, the threads are as they were.
+    // Bob stops following one, and hears of what is new in it no more; it is
+    // marked as having something new.
+    bob.send(ConversationCommand::CloseConversation(conversation(
+        &alice_jid,
+    )));
+    alice.say(&bob_jid, "Outside");
+    bob.notification("a message outside the thread", &alice_jid)
+        .await;
+    let root = bob.first_thread(&alice_jid, 3).await.root;
+    bob.send(ThreadCommand::FollowThread {
+        conversation: conversation(&alice_jid),
+        root: root.clone(),
+        follow: false,
+    });
+    let followed = |e: &BackendEvent| match e {
+        BackendEvent::Timeline(TimelineEvent::ThreadFollowed {
+            root: r, followed, ..
+        }) if *r == root => Some(*followed),
+        _ => None,
+    };
+    while bob.expect("no longer followed", followed).await {}
+    let mine = alice.first_thread(&bob_jid, 3).await.root;
+    answer(&alice, &bob_jid, &mine, "Quietly");
+    bob.quietly("a reply in the thread", &alice_jid, "Quietly")
+        .await;
+    bob.expect("something new in a thread", |e| match e {
+        BackendEvent::Timeline(TimelineEvent::UnreadThreads {
+            conversation: c,
+            any,
+        }) => (c.0 == alice_jid && *any).then_some(()),
+        _ => None,
+    })
+    .await;
+    let entry = bob.first_thread(&alice_jid, 4).await;
+    assert_eq!((entry.unread, entry.summary.replies), (1, 4));
+
+    // This device knows the threads before any history is loaded, and that
+    // Bob does not follow the one.
+    let bob = bob.restart().await;
+    let entry = bob.first_thread(&alice_jid, 4).await;
+    assert_eq!((entry.body.as_str(), entry.summary.replies), ("Lunch?", 4));
+    open_thread(&bob, &alice_jid, &entry.root);
+    assert_eq!(
+        thread(&bob, &alice_jid, "Quietly").await,
+        ["Lunch?", "Where?", "Here", "Good", "Quietly"]
+    );
+    bob.send(ThreadCommand::CloseThread(conversation(&alice_jid)));
+    answer(&alice, &bob_jid, &mine, "Still quiet");
+    bob.quietly("another reply", &alice_jid, "Still quiet")
+        .await;
+
+    // With the archive too, the threads are as they were.
     let bob = bob.restart().await;
     bob.expect("the room", |e| match e {
         BackendEvent::Room(RoomEvent::ConversationUpserted(c)) => {
@@ -4303,7 +4375,8 @@ async fn threads_start_at_a_message_and_stay_together() {
         _ => None,
     })
     .await;
-    for chat in [&alice_jid, &room] {
+    let quiet = ["Lunch?", "Where?", "Here", "Good", "Quietly", "Still quiet"];
+    for (chat, whole) in [(&alice_jid, &quiet[..]), (&room, &whole[..])] {
         bob.open(chat);
         bob.send(ThreadCommand::ListThreads {
             conversation: conversation(chat),
@@ -4321,9 +4394,9 @@ async fn threads_start_at_a_message_and_stay_together() {
             .await;
         assert_eq!(entries.len(), 1, "{entries:?}");
         assert_eq!(entries[0].body, "Lunch?");
-        assert_eq!(entries[0].summary.replies, 3);
+        assert_eq!(entries[0].summary.replies as usize, whole.len() - 1);
         open_thread(&bob, chat, &entries[0].root);
-        assert_eq!(thread(&bob, chat, "Good").await, whole);
+        assert_eq!(thread(&bob, chat, whole[whole.len() - 1]).await, whole);
         bob.expect("all of the thread", |e| match e {
             BackendEvent::Timeline(TimelineEvent::ThreadExhausted {
                 conversation: c, ..

@@ -1,6 +1,6 @@
 //! Threads of replies to a message.
 
-use anemo_core::{Protocol, ThreadCommand};
+use anemo_core::ThreadCommand;
 use anyhow::Result;
 use tokio_xmpp::jid::BareJid;
 
@@ -26,10 +26,11 @@ impl Session {
                 self.load_older_in_thread(&BareJid::new(&conversation.0)?)
                     .await?
             }
-            // A thread's replies notify as the conversation's messages do.
-            command @ ThreadCommand::FollowThread { .. } => {
-                anemo_core::unsupported(Protocol::Xmpp, &command)
-            }
+            ThreadCommand::FollowThread {
+                conversation,
+                root,
+                follow,
+            } => self.follow_thread(BareJid::new(&conversation.0)?, root, follow),
         }
         Ok(())
     }
