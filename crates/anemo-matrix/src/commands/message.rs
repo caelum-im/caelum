@@ -7,7 +7,7 @@ use anyhow::{Result, anyhow};
 use matrix_sdk::attachment::{AttachmentInfo, BaseAudioInfo, BaseFileInfo, BaseImageInfo};
 use matrix_sdk::room::edit::EditedContent;
 use matrix_sdk::ruma::events::room::message::{
-    MessageType, RoomMessageEventContentWithoutRelation,
+    MessageType, RoomMessageEventContent, RoomMessageEventContentWithoutRelation,
 };
 use matrix_sdk::ruma::{OwnedEventId, UInt};
 use matrix_sdk_ui::timeline::{AttachmentConfig, Timeline};
@@ -68,6 +68,33 @@ impl Session {
             } => {
                 let timeline = self.send_timeline(&conversation, thread).await?;
                 let content = poll::start(poll)?;
+                timeline.send(content.into()).await.into_anyhow()?;
+            }
+            MessageCommand::SendLocation {
+                conversation,
+                location,
+                own,
+                thread,
+            } => {
+                use matrix_sdk::ruma::events::location::AssetType;
+                use matrix_sdk::ruma::events::room::message::LocationMessageEventContent;
+                let timeline = self.send_timeline(&conversation, thread).await?;
+                let uri = location.uri();
+                // Its body is what clients that show no locations have.
+                let body = match &location.description {
+                    Some(description) => format!("Location: {description} ({uri})"),
+                    None => format!("Location: {uri}"),
+                };
+                let mut content =
+                    LocationMessageEventContent::new(body, uri).with_asset_type(if own {
+                        AssetType::Self_
+                    } else {
+                        AssetType::Pin
+                    });
+                if let Some(place) = &mut content.location {
+                    place.description = location.description;
+                }
+                let content = RoomMessageEventContent::new(MessageType::Location(content));
                 timeline.send(content.into()).await.into_anyhow()?;
             }
             MessageCommand::VotePoll {

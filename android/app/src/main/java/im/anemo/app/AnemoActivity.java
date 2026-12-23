@@ -144,6 +144,12 @@ public class AnemoActivity extends GpuiInputActivity {
         nativeBottomInsets(safe / density, Math.max(0, ime - safe) / density);
     }
 
+    @Override public void onRequestPermissionsResult(
+            int request, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(request, permissions, results);
+        if (request == Whereabouts.PERMISSION_REQUEST) Whereabouts.answered(this);
+    }
+
     @Override protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);

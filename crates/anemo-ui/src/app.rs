@@ -149,6 +149,7 @@ mod encryption;
 mod files;
 mod header;
 mod info;
+mod location;
 mod media;
 mod members;
 mod message;

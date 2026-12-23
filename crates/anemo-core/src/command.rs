@@ -200,6 +200,15 @@ pub enum MessageCommand {
         /// As for `SendText`.
         thread: Option<String>,
     },
+    /// Share a place.
+    SendLocation {
+        conversation: ConversationId,
+        location: crate::Location,
+        /// It is where the user is now, not some other place.
+        own: bool,
+        /// As for `SendText`.
+        thread: Option<String>,
+    },
     /// Vote in a poll, replacing the user's earlier vote (Matrix).
     VotePoll {
         conversation: ConversationId,

@@ -158,6 +158,8 @@ pub struct PlatformHooks {
     /// Lets the user lock the accounts with a passphrase, where nothing else
     /// keeps the secrets (the browser); told when that changed.
     pub passphrase_changed: Option<Rc<dyn Fn()>>,
+    /// Finds out where the device is, to share that.
+    pub locate: Option<Locator>,
     /// Lets the user pick a file to send, where GPUI's `prompt_for_paths`
     /// cannot (the browser).
     pub pick_file: Option<FilePicker>,
@@ -213,6 +215,10 @@ pub(crate) fn pick_file<T>(
         }
     }
 }
+
+/// See [`PlatformHooks::locate`]. The receiver gets the place, or an error
+/// for the user. It closes without either when the user does not allow it.
+pub type Locator = Arc<dyn Fn() -> async_channel::Receiver<Result<anemo_core::Location, String>>>;
 
 /// See [`PlatformHooks::pick_file`]. The receiver gets the picked file,
 /// copied where [`anemo_core::fs`] reads it, or an error for the user. It

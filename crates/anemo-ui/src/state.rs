@@ -1659,6 +1659,17 @@ impl ChatState {
         });
     }
 
+    /// Shares a place, the user's `own` if they are there.
+    pub fn send_location(&mut self, location: anemo_core::Location, own: bool) {
+        let thread = self.thread_root();
+        self.send_to_open(|conversation| MessageCommand::SendLocation {
+            conversation,
+            location,
+            own,
+            thread,
+        });
+    }
+
     pub fn send_voice(&mut self, path: PathBuf, duration_ms: u64, waveform: Vec<u16>) {
         let thread = self.thread_root();
         self.send_to_open(|conversation| MessageCommand::SendVoice {
@@ -2891,6 +2902,7 @@ pub fn message_link(message: &Message) -> Option<&str> {
     if message.attachment.is_some()
         || message.formatted.as_ref().is_some_and(|r| r.has_spoilers())
         || message.poll.is_some()
+        || message.place().is_some()
         || !matches!(message.kind, MessageKind::Text | MessageKind::Notice)
     {
         return None;

@@ -105,6 +105,7 @@ impl AnemoApp {
         self.open.editing = None;
         self.open.attached.clear();
         self.open.poll = None;
+        self.open.location = None;
         self.editing_draft = None;
         self.open.mention_at = None;
         self.open.mentions.clear();
@@ -146,6 +147,7 @@ impl AnemoApp {
     ) {
         self.open.replying_to = None;
         self.open.poll = None;
+        self.open.location = None;
         if self.editing_draft.is_none() {
             self.editing_draft = Some(self.composer.read(cx).value().to_string());
         }
@@ -279,6 +281,7 @@ impl AnemoApp {
                     && matches!(m.kind, MessageKind::Text | MessageKind::Emote)
                     && m.attachment.is_none()
                     && m.poll.is_none()
+                    && m.place().is_none()
                     && m.state != MessageState::Sending
             })
             .cloned()
@@ -301,6 +304,14 @@ impl AnemoApp {
                 .pt_1()
                 .pb(px(16. + keyboard))
                 .child(self.render_poll_editor(poll, palette, window, cx));
+        }
+        if let Some(draft) = &self.open.location {
+            return div()
+                .flex_none()
+                .px_4()
+                .pt_1()
+                .pb(px(16. + keyboard))
+                .child(self.render_location_editor(draft, palette, window, cx));
         }
         let input_row = if self.media.recording() {
             self.render_recording(palette, cx)
@@ -343,11 +354,6 @@ impl AnemoApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let editable_last = self.last_editable(cx);
-        let polls = self
-            .chat
-            .read(cx)
-            .active()
-            .is_some_and(|a| a.protocol.capabilities().polls);
         let anchor = Anchor::default();
         div()
             .flex()
@@ -360,11 +366,10 @@ impl AnemoApp {
                 Icon::CirclePlus,
                 20.,
                 palette.muted_foreground,
-                if polls { "Attach" } else { "Attach a file" },
+                "Attach",
                 palette,
-                cx.listener(move |this, _, _, cx| match polls {
-                    true => this.toggle_menu(MenuKind::Attach, anchor.bounds(), cx),
-                    false => this.attach(cx),
+                cx.listener(move |this, _, _, cx| {
+                    this.toggle_menu(MenuKind::Attach, anchor.bounds(), cx)
                 }),
             )))
             .child(

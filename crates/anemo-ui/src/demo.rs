@@ -178,7 +178,13 @@ fn rust_timeline() -> Vec<Message> {
             ],
         }
     });
-    vec![link, poll, sticker, reply, tip]
+    let mut place = message("r6", "@lee:example.org", "Lee", "", 57, false);
+    place.location = anemo_core::Location::new(52.5163, 13.3777).map(|mut place| {
+        place.description = Some("The meetup, by the east gate".into());
+        place.accuracy = Some(20.);
+        place
+    });
+    vec![link, poll, sticker, reply, tip, place]
 }
 
 /// What a backend answers when the demo browses [`space`].

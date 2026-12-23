@@ -63,6 +63,7 @@ impl Protocol {
                 registration_tokens: true,
                 bare_user_names: true,
                 polls: true,
+                named_places: true,
                 room_previews: true,
                 spaces: true,
                 // The SDK leaves this out in the browser.
@@ -95,6 +96,7 @@ impl Protocol {
                 registration_tokens: false,
                 bare_user_names: false,
                 polls: false,
+                named_places: false,
                 room_previews: false,
                 spaces: false,
                 key_files: false,
@@ -160,6 +162,8 @@ pub struct Capabilities {
     pub bare_user_names: bool,
     /// The user can start polls.
     pub polls: bool,
+    /// A shared location can say what is there.
+    pub named_places: bool,
     /// A room can be looked at before joining it.
     pub room_previews: bool,
     /// Rooms are grouped in spaces, which the user can create.
@@ -199,6 +203,7 @@ impl Capabilities {
         registration_tokens: false,
         bare_user_names: false,
         polls: false,
+        named_places: false,
         room_previews: false,
         spaces: false,
         key_files: false,
@@ -1006,6 +1011,9 @@ pub struct Message {
     pub sender_avatar: Option<String>,
     /// The poll this message asks, if it is one.
     pub poll: Option<Poll>,
+    /// The place this message shares, where the protocol sends it apart
+    /// from `body` (Matrix). See [`Message::place`].
+    pub location: Option<crate::Location>,
     /// The text with its formatting, when the protocol sends it apart from
     /// `body` (Matrix HTML). Otherwise the UI reads `body` as the protocol
     /// marks text up.
@@ -1081,11 +1089,23 @@ impl Message {
         }
     }
 
+    /// The place this message shares: its own, or the `geo:` address that
+    /// is all of its text, as XMPP clients send one.
+    pub fn place(&self) -> Option<crate::Location> {
+        self.location.clone().or_else(|| {
+            (self.kind == MessageKind::Text && self.attachment.is_none())
+                .then(|| crate::Location::from_uri(&self.body))?
+        })
+    }
+
     /// One line for conversation lists and reply quotes: the text, or a
     /// summary of the attachment when there is no caption.
     pub fn preview(&self) -> String {
         if let Some(poll) = &self.poll {
             return format!("Poll: {}", poll.question);
+        }
+        if let Some(place) = self.place() {
+            return place.preview();
         }
         match &self.attachment {
             Some(attachment) if self.body.is_empty() => match self.more_files.len() {
@@ -1279,6 +1299,7 @@ impl Message {
             thread: None,
             sender_avatar: None,
             poll: None,
+            location: None,
             formatted: None,
             read_by: Vec::new(),
         }

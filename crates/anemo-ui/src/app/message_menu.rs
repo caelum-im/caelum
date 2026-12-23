@@ -220,6 +220,7 @@ impl AnemoApp {
         let editable = matches!(message.kind, MessageKind::Text | MessageKind::Emote)
             && message.attachment.is_none()
             && message.poll.is_none()
+            && message.place().is_none()
             && message.state != MessageState::Sending;
         if message.own && features.edits && editable {
             let message = message.clone();
@@ -258,6 +259,9 @@ impl AnemoApp {
             message.kind,
             MessageKind::Text | MessageKind::Notice | MessageKind::Emote
         ) && message.poll.is_none()
+            && message
+                .place()
+                .is_none_or(|place| place.live_until.is_none())
             && !message.attachment.as_ref().is_some_and(|a| a.sticker)
             && (message.attachment.is_some() || !message.body.trim().is_empty())
             && !matches!(message.state, MessageState::Sending | MessageState::Failed);

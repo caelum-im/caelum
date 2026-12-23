@@ -9,6 +9,7 @@ use gpui::{Bounds, Pixels, Task};
 
 use super::MenuKind;
 use super::emoji::EmojiTarget;
+use super::location::LocationDraft;
 use super::poll::PollDraft;
 use super::rooms::Confirm;
 
@@ -43,6 +44,8 @@ pub(super) struct OpenConversation {
     pub attached: Vec<PathBuf>,
     /// The poll being written, in place of the composer.
     pub poll: Option<PollDraft>,
+    /// The place being picked to share, there too.
+    pub location: Option<LocationDraft>,
     /// The own message whose text the composer is editing.
     pub editing: Option<String>,
     /// The "@name" being typed in the composer of a group chat: its byte

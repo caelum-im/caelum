@@ -290,6 +290,9 @@ impl AnemoApp {
             .poll
             .as_ref()
             .map(|poll| self.render_poll(message, poll, fg, palette, cx));
+        let place = message
+            .place()
+            .map(|place| self.render_place(message, &place, palette, cx));
         let link = self.render_link_preview(message, palette, cx);
         // Attachments keep their own width rather than the row's.
         let mut attachments = Vec::new();
@@ -306,8 +309,10 @@ impl AnemoApp {
         let rich = self.message_rich(message, cx);
         // An emote shows its sender's name before its text.
         let has_text = !message.body.is_empty() || message.kind == MessageKind::Emote;
-        let show_body =
-            poll.is_none() && !undecryptable && (has_text || message.attachment.is_none());
+        let show_body = poll.is_none()
+            && place.is_none()
+            && !undecryptable
+            && (has_text || message.attachment.is_none());
         let tail = self.render_message_tail(message, palette, cx);
         // Short text puts the edit mark right after its words;
         // anything taller puts them below.
@@ -325,6 +330,7 @@ impl AnemoApp {
             .when(first, |d| d.child(sender_line(message, order, palette)))
             .children(attachments)
             .children(poll)
+            .children(place)
             .when(undecryptable, |d| {
                 d.child(self.render_unreadable(message, palette, cx))
             })

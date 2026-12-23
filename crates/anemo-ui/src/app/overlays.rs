@@ -480,20 +480,31 @@ impl AnemoApp {
             }
             MenuKind::Room => self.room_menu(narrow, cx),
             MenuKind::Message => self.message_menu(cx),
-            MenuKind::Attach => vec![
-                MenuItem::action(
-                    "menu-file",
-                    Icon::Paperclip,
-                    "Attach a file",
-                    self.menu_action(cx, |this, _, cx| this.attach(cx)),
-                ),
-                MenuItem::action(
-                    "menu-poll",
-                    Icon::ChartBar,
-                    "Create a poll",
-                    self.menu_action(cx, |this, window, cx| this.start_poll(window, cx)),
-                ),
-            ],
+            MenuKind::Attach => {
+                let mut items = vec![
+                    MenuItem::action(
+                        "menu-file",
+                        Icon::Paperclip,
+                        "Attach a file",
+                        self.menu_action(cx, |this, _, cx| this.attach(cx)),
+                    ),
+                    MenuItem::action(
+                        "menu-location",
+                        Icon::MapPin,
+                        "Share a location",
+                        self.menu_action(cx, |this, window, cx| this.start_location(window, cx)),
+                    ),
+                ];
+                if self.chat.read(cx).capabilities().polls {
+                    items.push(MenuItem::action(
+                        "menu-poll",
+                        Icon::ChartBar,
+                        "Create a poll",
+                        self.menu_action(cx, |this, window, cx| this.start_poll(window, cx)),
+                    ));
+                }
+                items
+            }
         };
         if items.is_empty() {
             return None;
@@ -966,6 +977,7 @@ impl AnemoApp {
                 && self.open.editing.is_none()
                 && self.open.replying_to.is_none()
                 && self.open.poll.is_none()
+                && self.open.location.is_none()
                 && self.open.attached.is_empty()
         };
         if narrow || !bare_chat {

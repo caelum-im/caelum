@@ -6,8 +6,8 @@ use super::conversation::typing_line;
 use super::*;
 use anemo_core::{
     AccountId, Attachment, AttachmentKind, BackendCommand, BackendEvent, Conversation,
-    ConversationCommand, ConversationId, ConversationKind, JoinRule, MediaCommand, MediaEvent,
-    Message, MessageCommand, PackChange, Protocol, RoomCommand, RoomEvent, RoomPreview,
+    ConversationCommand, ConversationId, ConversationKind, JoinRule, Location, MediaCommand,
+    MediaEvent, Message, MessageCommand, PackChange, Protocol, RoomCommand, RoomEvent, RoomPreview,
     SettingsField, SettingsForm, SettingsInput, SettingsOption, Space, SpaceChild, Storage,
     ThreadCommand, TimelineEvent,
 };
@@ -1303,6 +1303,56 @@ fn a_poll_starts_once_it_has_a_question_and_answers(cx: &mut TestAppContext) {
     assert_eq!(poll.answers, ["Soup", "Rice"]);
     assert!(poll.disclosed && poll.max_selections == 1);
     assert!(app.read_with(&cx, |app, _| app.open.poll.is_none()));
+}
+
+#[gpui::test]
+fn a_place_is_shared_from_coordinates_or_the_device(cx: &mut TestAppContext) {
+    let (mut cx, app, _chat, rx, _dir, _id) = chat_fixture(cx);
+    app.update(&mut cx, |app, _| {
+        app.hooks.locate = Some(std::sync::Arc::new(|| {
+            let (sender, found) = async_channel::bounded(1);
+            let here = Location::new(48.2, 16.37).map(|here| Location {
+                accuracy: Some(12.),
+                ..here
+            });
+            sender.try_send(Ok(here.unwrap())).unwrap();
+            found
+        }))
+    });
+    let write = |cx: &mut VisualTestContext, text: &'static str| {
+        app.update_in(cx, |app, window, cx| {
+            let place = app.open.location.as_ref().unwrap().place.clone();
+            place.update(cx, |s, cx| s.set_value(text, window, cx));
+        });
+    };
+    app.update_in(&mut cx, |app, window, cx| app.start_location(window, cx));
+    write(&mut cx, "Berlin");
+    app.update(&mut cx, |app, cx| app.submit_location(cx));
+    draw(&mut cx);
+    assert!(sent(&rx).is_empty(), "nobody knows where that is");
+    write(&mut cx, "52.5, 13.4");
+    app.update(&mut cx, |app, cx| app.submit_location(cx));
+
+    app.update_in(&mut cx, |app, window, cx| {
+        app.start_location(window, cx);
+        app.locate(window, cx);
+    });
+    cx.run_until_parked();
+    app.update(&mut cx, |app, cx| app.submit_location(cx));
+    let sent: Vec<_> = sent(&rx)
+        .into_iter()
+        .map(|command| match command {
+            MessageCommand::SendLocation { location, own, .. } => (location.uri(), own),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            ("geo:52.5,13.4".to_owned(), false),
+            ("geo:48.2,16.37;u=12".to_owned(), true)
+        ]
+    );
 }
 
 #[gpui::test]

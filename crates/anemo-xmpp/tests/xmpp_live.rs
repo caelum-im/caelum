@@ -830,6 +830,20 @@ async fn forwarding_messages() {
             !m.own && m.body == "the beans are up"
         })
         .await;
+    let here = anemo_core::Location::new(52.5163, 13.3777).unwrap();
+    bob.send(MessageCommand::SendLocation {
+        conversation: conversation(&alice_jid),
+        location: here.clone(),
+        own: true,
+        thread: None,
+    });
+    let place = alice
+        .message("Bob's place", &bob_jid, |m| !m.own && m.place().is_some())
+        .await;
+    assert_eq!(
+        (place.place(), place.preview()),
+        (Some(here), "Location".into())
+    );
     let file = bob.dir.path().join("plan.txt");
     let contents = b"row 1: beans\n".repeat(50);
     std::fs::write(&file, &contents).unwrap();

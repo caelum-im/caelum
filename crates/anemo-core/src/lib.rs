@@ -12,6 +12,7 @@ pub mod backend;
 pub mod command;
 pub mod event;
 pub mod fs;
+pub mod geo;
 pub mod links;
 pub mod markup;
 pub mod media;
@@ -35,6 +36,7 @@ pub use command::{
 pub use event::{
     AccountEvent, BackendEvent, EncryptionEvent, MediaEvent, RoomEvent, TimelineEvent,
 };
+pub use geo::Location;
 pub use media::LocalFile;
 pub use model::*;
 pub use notifications::NotificationQueue;

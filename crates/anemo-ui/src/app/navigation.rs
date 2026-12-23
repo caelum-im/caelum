@@ -171,6 +171,8 @@ impl AnemoApp {
                     self.cancel_editing(window, cx);
                 } else if self.open.poll.is_some() {
                     self.open.poll = None;
+                } else if self.open.location.is_some() {
+                    self.open.location = None;
                 } else if !self.open.attached.is_empty() {
                     self.open.attached.clear();
                 } else if self.open.replying_to.is_some() {

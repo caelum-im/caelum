@@ -445,6 +445,7 @@ pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
             thread: None,
             sender_avatar: None,
             poll: None,
+            location: None,
             formatted: text.formatted,
             read_by: Vec::new(),
         },

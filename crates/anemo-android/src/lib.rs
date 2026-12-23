@@ -11,6 +11,8 @@ mod ime;
 #[cfg(target_os = "android")]
 mod keystore;
 #[cfg(target_os = "android")]
+mod location;
+#[cfg(target_os = "android")]
 mod qr;
 #[cfg(target_os = "android")]
 mod video;
@@ -516,6 +518,7 @@ mod android {
             video: Some(Rc::new(crate::video::AndroidVideo)),
             open_file: Some(Arc::new(crate::audio::open_file)),
             qr_scanner: Some(crate::qr::scanner()),
+            locate: Some(crate::location::locator()),
             // GPUI's prompt opens gpui-mobile's picker.
             pick_file: None,
             // The Keystore keeps the secrets.

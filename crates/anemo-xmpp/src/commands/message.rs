@@ -19,6 +19,16 @@ impl Session {
                 self.send_text(BareJid::new(&conversation.0)?, body, reply_to, &mentions)
                     .await?;
             }
+            // Its `geo:` address as text, as Conversations and others send
+            // and show one.
+            MessageCommand::SendLocation {
+                conversation,
+                location,
+                ..
+            } => {
+                let to = BareJid::new(&conversation.0)?;
+                self.send_text(to, location.uri(), None, &[]).await?;
+            }
             MessageCommand::ToggleReaction {
                 conversation,
                 message_id,

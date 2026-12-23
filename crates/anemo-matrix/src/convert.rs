@@ -5,12 +5,13 @@ use std::sync::Arc;
 
 use anemo_core::markup::Rich;
 use anemo_core::{
-    Attachment, AttachmentKind, Conversation, ConversationKind, IdentityTrust, Invite, Message,
-    MessageKind, MessageState, PeerIdentity, Poll, PollAnswer, Reaction, Reader, ReplyPreview,
-    ThreadSummary, WAVEFORM_MAX,
+    Attachment, AttachmentKind, Conversation, ConversationKind, IdentityTrust, Invite, Location,
+    Message, MessageKind, MessageState, PeerIdentity, Poll, PollAnswer, Reaction, Reader,
+    ReplyPreview, ThreadSummary, WAVEFORM_MAX,
 };
 use matrix_sdk::encryption::identities::UserIdentity;
 use matrix_sdk::media::{MediaFormat, MediaRequestParameters, MediaThumbnailSettings};
+use matrix_sdk::ruma::events::location::AssetType;
 use matrix_sdk::ruma::events::poll::start::PollKind;
 use matrix_sdk::ruma::events::room::message::MessageType;
 use matrix_sdk::ruma::events::room::{ImageInfo, MediaSource};
@@ -21,9 +22,9 @@ use matrix_sdk::ruma::{
 };
 use matrix_sdk::{BaseRoom, Room, RoomState};
 use matrix_sdk_ui::timeline::{
-    EmbeddedEvent, EventSendState, EventTimelineItem, LatestEventValue, MembershipChange,
-    MsgLikeContent, MsgLikeKind, Profile, RoomExt as _, TimelineDetails, TimelineItem,
-    TimelineItemContent,
+    EmbeddedEvent, EventSendState, EventTimelineItem, LatestEventValue, LiveLocationState,
+    MembershipChange, MsgLikeContent, MsgLikeKind, Profile, RoomExt as _, TimelineDetails,
+    TimelineItem, TimelineItemContent,
 };
 
 /// What an invitation says, read once from the store.
@@ -249,6 +250,10 @@ fn summary(name: String, event: &TimelineItemContent) -> Option<Preview> {
             kind: MsgLikeKind::Poll(poll),
             ..
         }) => by(format!("Poll: {}", poll.results().question)),
+        TimelineItemContent::MsgLike(MsgLikeContent {
+            kind: MsgLikeKind::Message(message),
+            ..
+        }) if let Some(place) = shared_place(message.msgtype()) => by(place.preview()),
         TimelineItemContent::CallInvite | TimelineItemContent::RtcNotification { .. } => {
             about(format!("{name} started a call"))
         }
@@ -424,6 +429,15 @@ pub fn message(item: &TimelineItem, own: &UserId) -> Option<Message> {
             MsgLikeKind::Poll(state) => Some(poll(state, own)),
             _ => None,
         });
+    let location = event
+        .content()
+        .as_msglike()
+        .and_then(|msg_like| match &msg_like.kind {
+            MsgLikeKind::Message(message) => shared_place(message.msgtype()),
+            MsgLikeKind::LiveLocation(state) => live_place(state),
+            _ => None,
+        });
+    let body = location.as_ref().map_or(body, Location::uri);
     Some(Message {
         id: item.unique_id().0.clone(),
         event_id: event.event_id().map(ToString::to_string),
@@ -454,9 +468,40 @@ pub fn message(item: &TimelineItem, own: &UserId) -> Option<Message> {
             _ => None,
         },
         poll,
+        location,
         formatted: formatted(event.content()),
         read_by: Vec::new(),
     })
+}
+
+/// The place a message shares, if it says one that Anemo can read.
+fn shared_place(msgtype: &MessageType) -> Option<Location> {
+    let MessageType::Location(content) = msgtype else {
+        return None;
+    };
+    let mut place = Location::from_uri(content.geo_uri())?;
+    place.description = content
+        .location
+        .as_ref()
+        .and_then(|location| location.description.clone())
+        .filter(|description| !description.trim().is_empty());
+    Some(place)
+}
+
+/// Where someone who shares their location was last.
+fn live_place(state: &LiveLocationState) -> Option<Location> {
+    let latest = state.latest_location()?;
+    let mut place = Location::from_uri(latest.geo_uri())?;
+    place.description = latest
+        .description()
+        .or(state.description())
+        .map(str::to_owned);
+    let timeout = i64::try_from(state.timeout().as_millis()).unwrap_or(i64::MAX);
+    place.live_until = Some(match state.is_live() {
+        true => i64::from(state.ts().0).saturating_add(timeout),
+        false => 0,
+    });
+    Some(place)
 }
 
 /// A message's formatting, when it was sent as HTML.
@@ -618,6 +663,10 @@ pub fn forwardable(content: &TimelineItemContent) -> Option<MessageType> {
     match &msg_like.kind {
         MsgLikeKind::Message(message) => match message.msgtype() {
             MessageType::VerificationRequest(_) => None,
+            // It says where its sender was, not where the user is.
+            MessageType::Location(place) => Some(MessageType::Location(
+                place.clone().with_asset_type(AssetType::Pin),
+            )),
             other => Some(other.clone()),
         },
         _ => None,
@@ -677,6 +726,10 @@ fn content(content: &TimelineItemContent) -> Option<Content> {
             state.is_edit(),
             None,
         ),
+        // Until there is a first place, which goes in its stead.
+        MsgLikeKind::LiveLocation(_) => {
+            (MessageKind::Text, "Live location".to_owned(), false, None)
+        }
         _ => (
             MessageKind::Unsupported,
             "Unsupported message".to_owned(),
@@ -783,8 +836,11 @@ pub fn message_type(msgtype: &MessageType) -> (MessageKind, String, Option<Attac
             )
         }
         MessageType::Location(l) => (
-            MessageKind::Unsupported,
-            format!("Location: {}", l.body),
+            MessageKind::Text,
+            match shared_place(msgtype) {
+                Some(place) => place.preview(),
+                None => format!("Location: {}", l.body),
+            },
             None,
         ),
         // Its body is a fallback saying the client cannot verify in chats.

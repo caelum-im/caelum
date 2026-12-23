@@ -13,6 +13,7 @@
 
 mod camera;
 mod files;
+mod location;
 mod logging;
 mod notifications;
 mod push;
@@ -163,6 +164,7 @@ fn hooks(root: &std::path::Path, camera: Option<anemo_ui::QrScanner>) -> anemo_u
         save_download: Some(files::downloader()),
         open_file: Some(files::opener()),
         qr_scanner: camera,
+        locate: location::locator(),
         video: Some(Rc::new(video::WebVideo)),
         passphrase_changed: Some(Rc::new(|| {
             let told = web_sys::BroadcastChannel::new(LOCK_CHANNEL)

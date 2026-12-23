@@ -76,6 +76,7 @@ mod tests {
             Icon::Link,
             Icon::Loader,
             Icon::Lock,
+            Icon::MapPin,
             Icon::LockKeyhole,
             Icon::LockOpen,
             Icon::LogOut,

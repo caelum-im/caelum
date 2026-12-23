@@ -89,6 +89,10 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     to them, change their name, topic and picture, and choose their rooms,
     the order of these and which to suggest. A room can let the members of a
     space join without an invitation.
+  - Locations: share a place from the attach button, by its coordinates or
+    a link to a map, or, on Android and in the browser, where you are. A
+    place someone shared opens on OpenStreetMap; a live location shows
+    where they were last.
   - Polls (MSC3381): start one from the attach button, vote, change your
     vote, and end your own polls. The votes show once you have voted, or
     for some polls once they end.
@@ -201,6 +205,8 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     for people outside your contacts instead of it. What you type goes with the file
     as its caption; clients without XEP-0447 show it as a message before
     the file.
+  - Locations: share a place from the attach button, as for Matrix, sent
+    as its `geo:` address as in Conversations.
   - Stickers (XEP-0449): the sticker button in the emoji picker sends
     them. Its + makes a pack of your pictures, the pencil beside a pack
     names it, adds and removes stickers or moves it up, and **Add sticker

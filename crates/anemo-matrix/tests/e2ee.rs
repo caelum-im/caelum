@@ -1511,6 +1511,113 @@ async fn custom_emoji_and_stickers_from_the_rooms_pack() {
     anemo.stop().await;
 }
 
+/// A shared place shows as one, as does the one someone shares live, and
+/// the user's own goes as others read it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ANEMO_TEST_HOMESERVER"]
+async fn places_are_shared() {
+    use matrix_sdk::ruma::events::location::AssetType;
+    let hs = homeserver();
+    let me = unique("me");
+    let friend = unique("friend");
+    register(&hs, &me).await;
+    register(&hs, &friend).await;
+    let other = OtherDevice::sign_in(&hs, &friend).await;
+    let my_id = format!("@{me}:{}", other.client.user_id().unwrap().server_name());
+    let mut request = create_room::v3::Request::new();
+    request.invite = vec![my_id.as_str().try_into().unwrap()];
+    request.preset = Some(create_room::v3::RoomPreset::PrivateChat);
+    let room = other.client.create_room(request).await.unwrap();
+    let id = ConversationId(room.room_id().to_string());
+    let anemo = Anemo::sign_in(&hs, &me);
+    anemo.handle.send(RoomCommand::Join(id.0.clone()));
+    assert_eq!(anemo.ready("joined the room").await, id);
+    anemo
+        .handle
+        .send(ConversationCommand::OpenConversation(id.clone()));
+
+    room.send_raw(
+        "m.room.message",
+        serde_json::json!({
+            "msgtype": "m.location",
+            "body": "Location: the gate at geo:52.5163,13.3777;u=20",
+            "geo_uri": "geo:52.5163,13.3777;u=20",
+            "org.matrix.msc3488.location": {
+                "uri": "geo:52.5163,13.3777;u=20",
+                "description": "the gate",
+            },
+        }),
+    )
+    .await
+    .unwrap();
+    let place = expect_timeline(&anemo, "the friend's place", &id, |messages| {
+        messages.iter().find(|m| !m.own)?.place()
+    })
+    .await;
+    assert_eq!(place.uri(), "geo:52.5163,13.3777;u=20");
+    assert_eq!(place.preview(), "Location: the gate");
+    assert_eq!(place.live_until, None);
+
+    anemo.handle.send(MessageCommand::SendLocation {
+        conversation: id.clone(),
+        location: anemo_core::Location {
+            description: Some("lunch".into()),
+            ..anemo_core::Location::new(48.2, 16.37).unwrap()
+        },
+        own: false,
+        thread: None,
+    });
+    let sent = friend_sees(&room, "the user's place", |event| match event {
+        AnySyncMessageLikeEvent::RoomMessage(SyncMessageLikeEvent::Original(m)) => {
+            match m.content.msgtype {
+                MessageType::Location(place) if place.geo_uri == "geo:48.2,16.37" => Some(place),
+                _ => None,
+            }
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(sent.body, "Location: lunch (geo:48.2,16.37)");
+    assert_eq!(sent.asset_type(), AssetType::Pin);
+
+    // The friend shares where they go, then stops.
+    room.start_live_location_share(600_000, None).await.unwrap();
+    let live = |place: anemo_core::Location| place.live_until.map(|until| (place, until));
+    // Their device has to hear of its own start first.
+    for _ in 0..40 {
+        if room
+            .send_location_beacon("geo:1,2".to_owned())
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let (place, until) = expect_timeline(&anemo, "the friend, live", &id, |messages| {
+        messages.iter().filter_map(|m| m.place()).find_map(live)
+    })
+    .await;
+    assert_eq!(place.uri(), "geo:1,2");
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as i64;
+    assert!(until > now + 500_000, "{until}");
+    room.send_location_beacon("geo:1,3".to_owned())
+        .await
+        .unwrap();
+    expect_timeline(&anemo, "the friend, further on", &id, |messages| {
+        let (place, _) = messages.iter().filter_map(|m| m.place()).find_map(live)?;
+        (place.uri() == "geo:1,3").then_some(())
+    })
+    .await;
+    room.stop_live_location_share().await.unwrap();
+    expect_timeline(&anemo, "the friend, no longer", &id, |messages| {
+        let (_, until) = messages.iter().filter_map(|m| m.place()).find_map(live)?;
+        (until == 0).then_some(())
+    })
+    .await;
+    anemo.stop().await;
+}
+
 /// Packs are made and changed in the user's room, used in another once
 /// enabled everywhere, and removed.
 #[tokio::test(flavor = "multi_thread")]
