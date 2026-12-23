@@ -8,10 +8,12 @@
 
 mod common;
 
+use std::time::Duration;
+
 use anemo_call::testing::{Phone, call_each_other, until};
 use anemo_core::{
     AccountCommand, AccountId, BackendEvent, CallEvent, ConversationCommand, ConversationId,
-    LoginRequest, Protocol, RoomCommand, RoomEvent, StartMode,
+    LoginRequest, MessageCommand, Protocol, RoomCommand, RoomEvent, StartMode,
 };
 use common::{Anemo, login};
 
@@ -84,6 +86,38 @@ async fn chat(ann: &Person, bob: &Person) -> ConversationId {
     room
 }
 
+/// Waits until a device that just signed in reads what `writer` sends to
+/// `room`. Before `writer` knows its keys it cannot, and what rings is
+/// encrypted as well.
+async fn reads(device: &Person, writer: &Person, room: &ConversationId) {
+    for n in 0..20 {
+        let text = format!("hello {n}");
+        writer.anemo.handle.send(MessageCommand::SendText {
+            conversation: room.clone(),
+            body: text.clone(),
+            reply_to: None,
+            mentions: Vec::new(),
+            thread: None,
+        });
+        let read = device.anemo.expect("a message it can read", |e| match e {
+            BackendEvent::Room(RoomEvent::ConversationsReset(list)) => list
+                .iter()
+                .filter(|c| c.id == *room)
+                .filter_map(|c| c.last_message.as_ref())
+                .any(|last| last.contains(&text))
+                .then_some(()),
+            _ => None,
+        });
+        if tokio::time::timeout(Duration::from_secs(3), read)
+            .await
+            .is_ok()
+        {
+            return;
+        }
+    }
+    panic!("the new device reads nothing");
+}
+
 async fn join(person: &Person, room: &ConversationId) {
     let invited = |e: &BackendEvent, invited: bool| match e {
         BackendEvent::Room(RoomEvent::ConversationsReset(list)) => list
@@ -112,6 +146,7 @@ async fn two_people_call_each_other() {
     let room = chat(&ann, &bob).await;
     // Bob's other device rings as well.
     let laptop = Person::sign_in(&name, false).await;
+    reads(&laptop, &ann, &room).await;
     let mut phones = [ann.phone(), bob.phone(), laptop.phone()];
     call_each_other(&mut phones, room.clone(), room).await;
     for person in [ann, bob, laptop] {
@@ -136,6 +171,7 @@ async fn two_people_call_each_other_through_a_media_server() {
         let bob = Person::sign_in_at(&server, &name, true).await;
         let room = chat(&ann, &bob).await;
         let laptop = Person::sign_in_at(&server, &name, false).await;
+        reads(&laptop, &ann, &room).await;
         let mut phones = [ann.phone(), bob.phone(), laptop.phone()];
         call_each_other(&mut phones, room.clone(), room).await;
         for phone in &phones {

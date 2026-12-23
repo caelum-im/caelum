@@ -682,16 +682,7 @@ async fn reactions_replies_typing_and_read_receipts() {
 
     let anemo = Anemo::sign_in(&hs, &me);
     anemo.handle.send(RoomCommand::Join(id.0.clone()));
-    anemo
-        .expect("the joined room", |e| match e {
-            BackendEvent::Room(RoomEvent::ConversationsReset(list))
-                if list.iter().any(|c| c.id == id) =>
-            {
-                Some(())
-            }
-            _ => None,
-        })
-        .await;
+    expect_listed(&anemo, "joined", &id, Some(&|c| c.invite.is_none())).await;
     room.send(RoomMessageEventContent::text_plain("hello"))
         .await
         .unwrap();
@@ -825,16 +816,7 @@ async fn threads_keep_their_replies_apart() {
 
     let anemo = Anemo::sign_in(&hs, &me);
     anemo.handle.send(RoomCommand::Join(id.0.clone()));
-    anemo
-        .expect("the joined room", |e| match e {
-            BackendEvent::Room(RoomEvent::ConversationsReset(list))
-                if list.iter().any(|c| c.id == id) =>
-            {
-                Some(())
-            }
-            _ => None,
-        })
-        .await;
+    expect_listed(&anemo, "joined", &id, Some(&|c| c.invite.is_none())).await;
     let root_event = room
         .send(RoomMessageEventContent::text_plain("a topic"))
         .await
@@ -1053,16 +1035,7 @@ async fn edit_and_delete_own_messages() {
 
     let anemo = Anemo::sign_in(&hs, &me);
     anemo.handle.send(RoomCommand::Join(id.0.clone()));
-    anemo
-        .expect("the joined room", |e| match e {
-            BackendEvent::Room(RoomEvent::ConversationsReset(list))
-                if list.iter().any(|c| c.id == id) =>
-            {
-                Some(())
-            }
-            _ => None,
-        })
-        .await;
+    expect_listed(&anemo, "joined", &id, Some(&|c| c.invite.is_none())).await;
     anemo
         .handle
         .send(ConversationCommand::OpenConversation(id.clone()));
@@ -1952,16 +1925,7 @@ async fn send_and_fetch_files() {
     let room_id = ConversationId(room.room_id().to_string());
     let anemo = Anemo::sign_in(&hs, &me);
     anemo.handle.send(RoomCommand::Join(room_id.0.clone()));
-    anemo
-        .expect("the joined room", |e| match e {
-            BackendEvent::Room(RoomEvent::ConversationsReset(list))
-                if list.iter().any(|c| c.id == room_id) =>
-            {
-                Some(())
-            }
-            _ => None,
-        })
-        .await;
+    expect_listed(&anemo, "joined", &room_id, Some(&|c| c.invite.is_none())).await;
     anemo
         .handle
         .send(ConversationCommand::OpenConversation(room_id.clone()));
