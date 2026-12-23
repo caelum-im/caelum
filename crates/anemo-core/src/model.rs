@@ -60,6 +60,7 @@ impl Protocol {
                 bare_user_names: true,
                 polls: true,
                 named_places: true,
+                live_locations: true,
                 room_previews: true,
                 spaces: true,
                 // The SDK leaves this out in the browser.
@@ -94,6 +95,7 @@ impl Protocol {
                 bare_user_names: false,
                 polls: false,
                 named_places: false,
+                live_locations: false,
                 room_previews: false,
                 spaces: false,
                 key_files: false,
@@ -162,6 +164,8 @@ pub struct Capabilities {
     pub polls: bool,
     /// A shared location can say what is there.
     pub named_places: bool,
+    /// The user can share where they are as they move, for a while.
+    pub live_locations: bool,
     /// A room can be looked at before joining it.
     pub room_previews: bool,
     /// Rooms are grouped in spaces, which the user can create.
@@ -205,6 +209,7 @@ impl Capabilities {
         bare_user_names: false,
         polls: false,
         named_places: false,
+        live_locations: false,
         room_previews: false,
         spaces: false,
         key_files: false,

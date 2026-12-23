@@ -14,8 +14,16 @@ use crate::icons::{Icon, icon};
 use crate::ime::Field;
 use crate::motion::HoverFadeExt as _;
 use crate::theme::{Palette, Type as _};
-use crate::widgets::{Button, ButtonKind, button, target_size, text_field};
+use crate::widgets::{Button, ButtonKind, Tone, button, notice, target_size, text_field};
 use crate::zoom::px;
+
+/// How long a live location can go on: its button, what that says, and the
+/// time in milliseconds.
+const LIVE_FOR: [(&str, &str, u64); 3] = [
+    ("live-15m", "15 minutes", 15 * 60_000),
+    ("live-1h", "1 hour", 60 * 60_000),
+    ("live-8h", "8 hours", 8 * 60 * 60_000),
+];
 
 /// A place being picked to share.
 pub(super) struct LocationDraft {
@@ -131,6 +139,77 @@ impl AnemoApp {
         cx.notify();
     }
 
+    /// Shares where the user goes, from now on for so long.
+    pub(super) fn start_live_location(&mut self, duration_ms: u64, cx: &mut Context<Self>) {
+        self.open.location = None;
+        self.chat
+            .update(cx, |chat, _| chat.start_live_location(duration_ms));
+        self.messages.jump_to_end();
+        cx.notify();
+    }
+
+    /// Over the timeline, while the conversation follows the user: until
+    /// when, and how to stop that.
+    pub(super) fn render_live_share(
+        &self,
+        palette: &Palette,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let share = self.chat.read(cx).open_live_share()?;
+        let text = match share.until_ms {
+            Some(until) => format!(
+                "You share your live location here until {}.",
+                format_time(until)
+            ),
+            None => "Finding out where you are, to share that here…".to_owned(),
+        };
+        let stop = button(
+            "live-stop",
+            "Stop",
+            ButtonKind::Outline,
+            palette,
+            cx.listener(|this, _, _, cx| {
+                this.chat.update(cx, |chat, _| chat.stop_live_location());
+            }),
+        );
+        Some(
+            notice(
+                Tone::Action,
+                Icon::MapPin,
+                text,
+                vec![stop.into_any_element()],
+                palette,
+            )
+            .into_any_element(),
+        )
+    }
+
+    /// Offers to share where the user goes, for a while.
+    fn render_live_choices(&self, palette: &Palette, cx: &Context<Self>) -> gpui::Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .t_small()
+                    .text_color(palette.muted_foreground)
+                    .child("Or share your live location, as you move, for"),
+            )
+            .child(div().flex().flex_wrap().gap_2().children(LIVE_FOR.map(
+                |(id, label, duration)| {
+                    button(
+                        id,
+                        label,
+                        ButtonKind::Outline,
+                        palette,
+                        cx.listener(move |this, _, _, cx| this.start_live_location(duration, cx)),
+                    )
+                    .flex_none()
+                },
+            )))
+    }
+
     /// The editor to share a place.
     pub(super) fn render_location_editor(
         &self,
@@ -139,7 +218,13 @@ impl AnemoApp {
         window: &Window,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
-        let named = self.chat.read(cx).capabilities().named_places;
+        let chat = self.chat.read(cx);
+        let named = chat.capabilities().named_places;
+        // Its messages stand outside any thread.
+        let live = chat.capabilities().live_locations
+            && self.hooks.follow_location.is_some()
+            && chat.thread.is_none()
+            && chat.open_live_share().is_none();
         let ready = draft.finished(cx).is_some();
         let locating = draft.locating.is_some();
         div()
@@ -195,6 +280,7 @@ impl AnemoApp {
                     cx,
                 ))
             })
+            .when(live, |d| d.child(self.render_live_choices(palette, cx)))
             .children(draft.problem.clone().map(|problem| {
                 div()
                     .t_small()

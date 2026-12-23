@@ -38,10 +38,22 @@ pub fn login(server: &str, user: &str) -> LoginRequest {
 impl Anemo {
     /// Starts an account whose data is in `dir`.
     pub fn start(dir: &Path, account: AccountId, mode: StartMode, can_scan_qr: bool) -> Self {
+        Self::start_with(dir, account, mode, |ctx| {
+            ctx.can_scan_qr = Arc::new(can_scan_qr.into())
+        })
+    }
+
+    /// The same, on a device that `set_up` says more of.
+    pub fn start_with(
+        dir: &Path,
+        account: AccountId,
+        mode: StartMode,
+        set_up: impl FnOnce(&mut anemo_core::BackendContext),
+    ) -> Self {
         let storage = Storage::new(dir, false).unwrap();
         let (tx, events) = async_channel::unbounded();
         let (handle, mut ctx) = account_channels(account, mode, tx, storage);
-        ctx.can_scan_qr = Arc::new(can_scan_qr.into());
+        set_up(&mut ctx);
         let task = tokio::spawn(anemo_matrix::run(ctx));
         Self {
             events,

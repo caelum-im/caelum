@@ -1,6 +1,65 @@
 //! Places on the map: as `geo:` addresses (RFC 5870), which both protocols
 //! send them as, and as people write them.
 
+use std::sync::Arc;
+
+use async_channel::Receiver;
+
+/// Follows the device as it moves, once called, until what it gave is
+/// dropped.
+#[cfg(not(target_family = "wasm"))]
+pub type LocationFollower = Arc<dyn Fn() -> Following + Send + Sync>;
+/// Follows the device as it moves, once called, until what it gave is
+/// dropped.
+#[cfg(target_family = "wasm")]
+pub type LocationFollower = Arc<dyn Fn() -> Following>;
+
+/// Where the device is, as it moves. Dropping this stops looking.
+pub struct Following {
+    /// Each place, or why there will be none, for the user, which ends it.
+    /// It closes without a word when the user does not allow it.
+    pub places: Receiver<Result<Location, String>>,
+    _stop: Stop,
+}
+
+#[cfg(not(target_family = "wasm"))]
+type StopFollowing = Box<dyn FnOnce() + Send + Sync>;
+#[cfg(target_family = "wasm")]
+type StopFollowing = Box<dyn FnOnce()>;
+
+struct Stop(Option<StopFollowing>);
+
+impl Drop for Stop {
+    fn drop(&mut self) {
+        if let Some(stop) = self.0.take() {
+            stop();
+        }
+    }
+}
+
+impl Following {
+    /// `stop` runs once nobody wants to know any more.
+    pub fn new(
+        places: Receiver<Result<Location, String>>,
+        #[cfg(not(target_family = "wasm"))] stop: impl FnOnce() + Send + Sync + 'static,
+        #[cfg(target_family = "wasm")] stop: impl FnOnce() + 'static,
+    ) -> Self {
+        Self {
+            places,
+            _stop: Stop(Some(Box::new(stop))),
+        }
+    }
+}
+
+/// The user's live location in a conversation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveShare {
+    pub conversation: crate::ConversationId,
+    /// When it ends, in milliseconds since the epoch; `None` while the
+    /// device finds out where it is, before anyone sees anything.
+    pub until_ms: Option<i64>,
+}
+
 /// A place someone shared.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Location {
@@ -75,6 +134,16 @@ impl Location {
             return from_link(input);
         }
         from_words(input)
+    }
+
+    /// How many metres `other` is away.
+    pub fn distance(&self, other: &Location) -> f64 {
+        const EARTH: f64 = 6_371_000.;
+        let (from, to) = (self.latitude.to_radians(), other.latitude.to_radians());
+        let north = (to - from) / 2.;
+        let east = (other.longitude - self.longitude).to_radians() / 2.;
+        let part = north.sin().powi(2) + from.cos() * to.cos() * east.sin().powi(2);
+        2. * EARTH * part.min(1.).sqrt().asin()
     }
 
     /// The `geo:` address of the place.
@@ -205,6 +274,18 @@ mod tests {
 
     fn at(place: Option<Location>) -> Option<(f64, f64)> {
         place.map(|p| (p.latitude, p.longitude))
+    }
+
+    #[test]
+    fn distances_are_in_metres() {
+        let place = |lat, lon| Location::new(lat, lon).unwrap();
+        // The Brandenburg Gate and the Television Tower.
+        let far = place(52.5163, 13.3777).distance(&place(52.5208, 13.4094));
+        assert!((2190. ..2220.).contains(&far), "{far}");
+        // Across the date line.
+        let near = place(0., 179.9999).distance(&place(0., -179.9999));
+        assert!((22. ..23.).contains(&near), "{near}");
+        assert_eq!(place(1., 2.).distance(&place(1., 2.)), 0.);
     }
 
     #[test]

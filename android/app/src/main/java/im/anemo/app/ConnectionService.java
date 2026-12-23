@@ -109,6 +109,32 @@ public class ConnectionService extends Service {
         }
     }
 
+    /**
+     * The user shares where they go ({@link Whereabouts}), which Android tells
+     * an app in the background only through a service that says so.
+     */
+    private static boolean following;
+
+    /** Starts the service again, for its notification to say so. */
+    static void setFollowing(Context context, boolean on) {
+        if (following == on) return;
+        following = on;
+        if (instance == null && !on) return;
+        try {
+            context.startForegroundService(new Intent(context, ConnectionService.class));
+        } catch (RuntimeException e) {
+            Log.w("anemo", "cannot follow the device in the background", e);
+        }
+    }
+
+    /** The service while it runs. */
+    private static ConnectionService instance;
+
+    @Override public void onDestroy() {
+        if (instance == this) instance = null;
+        super.onDestroy();
+    }
+
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
         boolean wake = ACTION_WAKE.equals(action);
@@ -143,6 +169,7 @@ public class ConnectionService extends Service {
      */
     @Override public void onCreate() {
         super.onCreate();
+        instance = this;
         if (AnemoActivity.current() != null || !StayConnected.isOn(this)) return;
         runInForeground(R.string.connected, R.string.connected_detail);
         loadNative(this);
@@ -158,21 +185,33 @@ public class ConnectionService extends Service {
         Notification notification = new Notification.Builder(this, Notifications.CONNECTION)
                 .setSmallIcon(R.drawable.ic_notification)
                 .setContentTitle(getString(title))
-                .setContentText(getString(detail))
+                .setContentText(getString(following ? R.string.following_detail : detail))
                 .setCategory(Notification.CATEGORY_SERVICE)
                 .setOngoing(true)
                 .setContentIntent(open)
                 .build();
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                startForeground(ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
-            } else {
-                startForeground(ID, notification);
-            }
+            startForeground(ID, notification, following);
+        } catch (SecurityException e) {
+            // The user took the permission back, or the app is not in front.
+            Log.w("anemo", "cannot follow the device in the background", e);
+            startForeground(ID, notification, false);
         } catch (IllegalStateException e) {
             // Android 12+ may refuse this to a service it started again
             // while battery limits apply. Go on as long as it lets us.
             Log.w("anemo", "cannot run in the foreground", e);
+        }
+    }
+
+    private void startForeground(int id, Notification notification, boolean location) {
+        // Before Android 14 nothing asks what else the service is for.
+        int type = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+                ? ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE : 0;
+        if (location) type |= ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(id, notification, type);
+        } else {
+            startForeground(id, notification);
         }
     }
 

@@ -92,7 +92,8 @@ fn start(storage: Storage, mut hooks: PlatformHooks, fullscreen: bool, cx: &mut 
     }
     let camera = hooks.qr_scanner.as_ref().map(|s| s.is_there.clone());
     let can_scan_qr = matches!(camera, Some(None));
-    let chat = cx.new(|cx| ChatState::with_camera(storage, can_scan_qr, cx));
+    let follow = hooks.follow_location.clone();
+    let chat = cx.new(|cx| ChatState::on_device(storage, can_scan_qr, follow, cx));
     if let Some(Some(check)) = camera {
         chat.update(cx, |chat, cx| chat.follow_camera(check, cx));
     }

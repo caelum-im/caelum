@@ -215,6 +215,14 @@ pub enum MessageCommand {
         /// As for `SendText`.
         thread: Option<String>,
     },
+    /// Share where the user is, as they move, for so long (Matrix). It goes
+    /// on over a restart of the app.
+    StartLiveLocation {
+        conversation: ConversationId,
+        duration_ms: u64,
+    },
+    /// Stop that early.
+    StopLiveLocation(ConversationId),
     /// Vote in a poll, replacing the user's earlier vote (Matrix).
     VotePoll {
         conversation: ConversationId,

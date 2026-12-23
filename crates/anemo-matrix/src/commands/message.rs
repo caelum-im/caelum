@@ -86,6 +86,16 @@ impl Session {
                     }
                 }
             }
+            MessageCommand::StartLiveLocation {
+                conversation,
+                duration_ms,
+            } => {
+                let room = self.room(&conversation)?;
+                self.live_locations.start(&room, duration_ms).await?;
+            }
+            MessageCommand::StopLiveLocation(conversation) => {
+                self.live_locations.stop(&self.room(&conversation)?);
+            }
             MessageCommand::SendLocation {
                 conversation,
                 location,

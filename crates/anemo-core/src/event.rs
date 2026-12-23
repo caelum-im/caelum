@@ -105,6 +105,8 @@ pub enum TimelineEvent {
         root: String,
         followed: bool,
     },
+    /// Every conversation the user shares their live location in now.
+    LiveShares(Vec<crate::LiveShare>),
     /// Whether replies the user has not seen came to threads of a
     /// conversation that does not count them in `thread_unread`, as they
     /// show in the conversation too.

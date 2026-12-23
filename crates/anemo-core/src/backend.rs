@@ -104,6 +104,8 @@ pub struct BackendContext {
     /// The platform can scan QR codes with a camera, so verifications may
     /// offer to scan the other side's code. A camera may come and go.
     pub can_scan_qr: Arc<AtomicBool>,
+    /// Follows the device, to share where it goes, where the platform can.
+    pub follow_location: Option<crate::LocationFollower>,
 }
 
 /// Owns the tokio runtime all backends run on. In the browser, backends
@@ -215,6 +217,7 @@ pub fn account_channels(
         commands: cmd_rx,
         storage,
         can_scan_qr: Arc::default(),
+        follow_location: None,
     };
     (handle, ctx)
 }

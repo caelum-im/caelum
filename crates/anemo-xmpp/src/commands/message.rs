@@ -99,7 +99,9 @@ impl Session {
                     .await?
             }
             // Matrix polls.
-            command @ (MessageCommand::CreatePoll { .. }
+            command @ (MessageCommand::StartLiveLocation { .. }
+            | MessageCommand::StopLiveLocation(_)
+            | MessageCommand::CreatePoll { .. }
             | MessageCommand::EditPoll { .. }
             | MessageCommand::VotePoll { .. }
             | MessageCommand::EndPoll { .. }) => anemo_core::unsupported(Protocol::Xmpp, &command),

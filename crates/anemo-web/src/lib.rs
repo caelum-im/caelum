@@ -165,6 +165,7 @@ fn hooks(root: &std::path::Path, camera: Option<anemo_ui::QrScanner>) -> anemo_u
         open_file: Some(files::opener()),
         qr_scanner: camera,
         locate: location::locator(),
+        follow_location: location::follower(),
         video: Some(Rc::new(video::WebVideo)),
         passphrase_changed: Some(Rc::new(|| {
             let told = web_sys::BroadcastChannel::new(LOCK_CHANNEL)

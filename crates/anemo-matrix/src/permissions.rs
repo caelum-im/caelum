@@ -49,6 +49,11 @@ fn rights() -> Vec<(&'static str, &'static str, Right)> {
         ("avatar", "Change the picture", Right::State(S::RoomAvatar)),
         ("pins", "Pin messages", Right::State(S::RoomPinnedEvents)),
         (
+            "live_location",
+            "Share a live location",
+            Right::State(S::BeaconInfo),
+        ),
+        (
             "addresses",
             "Change the addresses",
             Right::State(S::RoomCanonicalAlias),

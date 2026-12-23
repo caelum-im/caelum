@@ -1503,6 +1503,50 @@ fn a_place_is_shared_from_coordinates_or_the_device(cx: &mut TestAppContext) {
     );
 }
 
+#[gpui::test]
+fn a_live_location_is_shared_for_a_while_and_stopped(cx: &mut TestAppContext) {
+    let (mut cx, app, chat, rx, _dir, id) = chat_fixture(cx);
+    app.update(&mut cx, |app, _| {
+        app.hooks.follow_location = Some(std::sync::Arc::new(|| {
+            let (_, places) = async_channel::bounded(1);
+            anemo_core::Following::new(places, || {})
+        }))
+    });
+    app.update_in(&mut cx, |app, window, cx| app.start_location(window, cx));
+    draw(&mut cx);
+    app.update(&mut cx, |app, cx| app.start_live_location(900_000, cx));
+    assert!(app.read_with(&cx, |app, _| app.open.location.is_none()));
+    let conversation = ConversationId("!a:example.org".into());
+    let shares = |cx: &mut VisualTestContext, shares| {
+        chat.update(cx, |chat, cx| {
+            chat.apply(id.clone(), TimelineEvent::LiveShares(shares).into(), cx)
+        });
+        draw(cx);
+        chat.read_with(cx, |chat, _| chat.open_live_share().is_some())
+    };
+    let share = |conversation: &ConversationId| anemo_core::LiveShare {
+        conversation: conversation.clone(),
+        until_ms: Some(1_900_000_000_000),
+    };
+    assert!(shares(&mut cx, vec![share(&conversation)]));
+    chat.update(&mut cx, |chat, _| chat.stop_live_location());
+    assert!(!shares(
+        &mut cx,
+        vec![share(&ConversationId("!b:example.org".into()))]
+    ));
+    let sent = sent(&rx);
+    assert!(
+        matches!(
+            &sent[..],
+            [
+                MessageCommand::StartLiveLocation { conversation: started, duration_ms: 900_000 },
+                MessageCommand::StopLiveLocation(stopped),
+            ] if *started == conversation && *stopped == conversation
+        ),
+        "{sent:?}"
+    );
+}
+
 /// XMPP messages in a thread show in the conversation as well.
 #[gpui::test]
 fn a_message_opens_the_thread_it_is_in(cx: &mut TestAppContext) {

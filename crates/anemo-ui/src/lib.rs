@@ -165,6 +165,8 @@ pub struct PlatformHooks {
     pub passphrase_changed: Option<Rc<dyn Fn()>>,
     /// Finds out where the device is, to share that.
     pub locate: Option<Locator>,
+    /// Follows where the device goes, to share that for a while.
+    pub follow_location: Option<anemo_core::LocationFollower>,
     /// Lets the user pick a file to send, where GPUI's `prompt_for_paths`
     /// cannot (the browser).
     pub pick_file: Option<FilePicker>,

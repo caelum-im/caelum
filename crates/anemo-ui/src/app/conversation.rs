@@ -445,6 +445,7 @@ impl AnemoApp {
             .child(self.render_header(conversation, details, palette, narrow, window, cx))
             .children(self.render_contact_banner(conversation, own_verified, palette, cx))
             .children(self.render_identity_changes(conversation, own_verified, palette, cx))
+            .children(self.render_live_share(palette, cx))
             .children(self.render_room_banners(room, palette, cx))
             .children(self.render_panels(conversation, own_verified, palette, cx))
             .child(self.panes.timeline())

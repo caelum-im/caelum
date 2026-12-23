@@ -9,6 +9,7 @@
     <string name="channel_connection_description">Shown while Anemo stays connected in the background</string>
     <string name="connected">Connected</string>
     <string name="connected_detail">Anemo stays connected to receive messages</string>
+    <string name="following_detail">Sharing your live location</string>
     <string name="checking">Checking for messages</string>
     <string name="checking_detail">Anemo was told of a new message</string>
     <string name="answering">Updating your chat</string>

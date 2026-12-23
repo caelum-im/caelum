@@ -12,7 +12,7 @@ use super::{
 };
 
 impl ChatState {
-    pub(super) fn apply(&mut self, id: AccountId, event: BackendEvent, cx: &mut Context<Self>) {
+    pub(crate) fn apply(&mut self, id: AccountId, event: BackendEvent, cx: &mut Context<Self>) {
         let Some(account) = self.account_mut(&id) else {
             return;
         };
@@ -204,6 +204,7 @@ impl ChatState {
                     thread.followed = Some(followed);
                 }
             }
+            TimelineEvent::LiveShares(shares) => account.live_shares = shares,
             TimelineEvent::UnreadThreads { conversation, any } => {
                 match any {
                     true => account.unread_threads.insert(conversation),

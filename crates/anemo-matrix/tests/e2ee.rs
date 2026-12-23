@@ -1619,6 +1619,197 @@ async fn places_are_shared() {
     anemo.stop().await;
 }
 
+/// The user shares where they go: the friend sees it start, move and stop,
+/// also over a restart, and the device is followed only meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ANEMO_TEST_HOMESERVER"]
+async fn the_user_shares_where_they_go() {
+    use anemo_core::{Following, LiveShare, Location};
+    use matrix_sdk::ruma::events::StateEventType;
+    use matrix_sdk::ruma::events::beacon_info::BeaconInfoEventContent;
+    use std::sync::{Arc, Mutex};
+    type Places = async_channel::Sender<Result<Location, String>>;
+
+    let hs = homeserver();
+    let me = unique("me");
+    let friend = unique("friend");
+    register(&hs, &me).await;
+    register(&hs, &friend).await;
+    let other = OtherDevice::sign_in(&hs, &friend).await;
+    let my_id = format!("@{me}:{}", other.client.user_id().unwrap().server_name());
+    let mut request = create_room::v3::Request::new();
+    request.invite = vec![my_id.as_str().try_into().unwrap()];
+    request.preset = Some(create_room::v3::RoomPreset::PrivateChat);
+    let room = other.client.create_room(request).await.unwrap();
+    let id = ConversationId(room.room_id().to_string());
+
+    // A device that is where the test says, while it is followed.
+    let device: Arc<Mutex<Option<Places>>> = Arc::default();
+    let follower: anemo_core::LocationFollower = {
+        let device = device.clone();
+        Arc::new(move || {
+            let (sender, places) = async_channel::unbounded();
+            sender
+                .try_send(Ok(Location::new(52.5, 13.4).unwrap()))
+                .unwrap();
+            *device.lock().unwrap() = Some(sender);
+            let device = device.clone();
+            Following::new(places, move || *device.lock().unwrap() = None)
+        })
+    };
+    let start = |dir: tempfile::TempDir, account, mode| {
+        let backend = common::Anemo::start_with(dir.path(), account, mode, |ctx| {
+            ctx.follow_location = Some(follower.clone())
+        });
+        Anemo { backend, dir }
+    };
+    let shares = |event: &BackendEvent| match event {
+        BackendEvent::Timeline(TimelineEvent::LiveShares(shares)) => Some(shares.clone()),
+        _ => None,
+    };
+    let running = |event: &BackendEvent| match &shares(event)?[..] {
+        [
+            LiveShare {
+                conversation,
+                until_ms: Some(until),
+            },
+        ] if *conversation == id => Some(*until),
+        _ => None,
+    };
+    let sign_in = StartMode::Login(LoginRequest {
+        password: PASSWORD.into(),
+        ..login(&hs, &me)
+    });
+    let account = AccountId::generate(Protocol::Matrix);
+    let anemo = start(tempfile::tempdir().unwrap(), account, sign_in);
+    anemo.handle.send(RoomCommand::Join(id.0.clone()));
+    assert_eq!(anemo.ready("joined the room").await, id);
+    anemo
+        .handle
+        .send(ConversationCommand::OpenConversation(id.clone()));
+
+    let share = || MessageCommand::StartLiveLocation {
+        conversation: id.clone(),
+        duration_ms: 600_000,
+    };
+    // Members may not, unless the room lets them.
+    anemo.handle.send(share());
+    let refused = anemo
+        .expect("why not", |e| match e {
+            BackendEvent::Error(problem) => Some(problem.clone()),
+            _ => None,
+        })
+        .await;
+    assert!(refused.contains("permissions"), "{refused}");
+    assert!(device.lock().unwrap().is_none());
+    // The room's creator needs no level of their own.
+    let levels = serde_json::json!({
+        "events": { "org.matrix.msc3672.beacon_info": 0 },
+    });
+    room.send_state_event_raw("m.room.power_levels", "", levels)
+        .await
+        .unwrap();
+    // Their device has to hear of that.
+    let until = tokio::time::timeout(STEP, async {
+        loop {
+            anemo.handle.send(share());
+            let begun = anemo
+                .expect("the share, or why not", |e| match e {
+                    BackendEvent::Error(_) => Some(None),
+                    e => running(e).map(Some),
+                })
+                .await;
+            if let Some(until) = begun {
+                return until;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .expect("the room lets the user share");
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as i64;
+    assert!((now + 500_000..now + 610_000).contains(&until), "{until}");
+
+    let place = async |what: &str, uri: &str| {
+        friend_sees(&room, what, |event| match event {
+            AnySyncMessageLikeEvent::Beacon(SyncMessageLikeEvent::Original(beacon)) => {
+                (beacon.content.location.uri == uri).then_some(beacon.content.relates_to.event_id)
+            }
+            _ => None,
+        })
+        .await
+    };
+    let info = async || {
+        let content = room
+            .client()
+            .send(
+                matrix_sdk::ruma::api::client::state::get_state_event_for_key::v3::Request::new(
+                    room.room_id().to_owned(),
+                    StateEventType::BeaconInfo,
+                    my_id.clone(),
+                ),
+            )
+            .await
+            .unwrap()
+            .into_content();
+        content
+            .deserialize_as_unchecked::<BeaconInfoEventContent>()
+            .unwrap()
+    };
+    let beacon = place("where the user is", "geo:52.5,13.4").await;
+    assert!(info().await.is_live());
+    // The user sees it as well.
+    expect_timeline(&anemo, "the own live location", &id, |messages| {
+        let mut places = messages.iter().filter(|m| m.own).filter_map(|m| m.place());
+        places.find(|p| p.live_until == Some(until)).map(|_| ())
+    })
+    .await;
+    let go = |to: f64| {
+        let device = device.lock().unwrap();
+        let device = device.as_ref().expect("the device is followed");
+        device.try_send(Ok(Location::new(to, 13.4).unwrap()))
+    };
+    // Not before a while has passed since the last place.
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    go(52.6).unwrap();
+    assert_eq!(place("the next place", "geo:52.6,13.4").await, beacon);
+
+    // It goes on after a restart, as the same share.
+    let (dir, account) = anemo.stop_keeping_data().await;
+    assert!(device.lock().unwrap().is_none());
+    let anemo = start(dir, account, StartMode::Restore);
+    let again = anemo.expect("the share goes on", running).await;
+    assert_eq!(again, until);
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    go(52.7).unwrap();
+    assert_eq!(place("after the restart", "geo:52.7,13.4").await, beacon);
+
+    anemo
+        .handle
+        .send(MessageCommand::StopLiveLocation(id.clone()));
+    anemo
+        .expect("no more shares", |e| shares(e)?.is_empty().then_some(()))
+        .await;
+    let ended = async |what: &str| {
+        tokio::time::timeout(STEP, async {
+            while info().await.live {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{what}"))
+    };
+    ended("the share never ended").await;
+    assert!(device.lock().unwrap().is_none());
+
+    // Signing out ends one too.
+    anemo.handle.send(share());
+    anemo.expect("another share", running).await;
+    assert!(info().await.is_live());
+    anemo.handle.send(BackendCommand::Logout);
+    ended("signing out left the share").await;
+}
+
 /// Packs are made and changed in the user's room, used in another once
 /// enabled everywhere, and removed.
 #[tokio::test(flavor = "multi_thread")]

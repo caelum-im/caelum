@@ -522,6 +522,7 @@ mod android {
             open_file: Some(Arc::new(crate::audio::open_file)),
             qr_scanner: Some(crate::qr::scanner()),
             locate: Some(crate::location::locator()),
+            follow_location: Some(crate::location::follower()),
             // GPUI's prompt opens gpui-mobile's picker.
             pick_file: None,
             // The Keystore keeps the secrets.

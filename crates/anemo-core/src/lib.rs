@@ -39,7 +39,7 @@ pub use command::{
 pub use event::{
     AccountEvent, BackendEvent, EncryptionEvent, MediaEvent, RoomEvent, TimelineEvent,
 };
-pub use geo::Location;
+pub use geo::{Following, LiveShare, Location, LocationFollower};
 pub use media::LocalFile;
 pub use model::*;
 pub use notifications::NotificationQueue;

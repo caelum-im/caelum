@@ -1261,6 +1261,7 @@ impl AnemoApp {
         let id = conversation.id.clone();
         let request = conversation.contact_request || conversation.invite.is_some();
         let muted = conversation.notify == NotifyLevel::Off;
+        let live = account.live_shares.iter().any(|s| s.conversation == id);
         // Marked unread reads as unread.
         let unread = conversation.looks_unread() && !muted;
         let person = conversation.kind == ConversationKind::Direct;
@@ -1359,6 +1360,7 @@ impl AnemoApp {
                 d.child(icon(Icon::Star, 12., palette.faint))
             })
             .when(muted, |d| d.child(icon(Icon::BellOff, 12., palette.faint)))
+            .when(live, |d| d.child(icon(Icon::MapPin, 12., palette.brand)))
             .when(for_you > 0, |d| {
                 d.child(badge(
                     for_you.min(999).to_string(),

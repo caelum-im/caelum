@@ -198,6 +198,8 @@ pub struct Account {
     /// Conversations with unseen replies in threads that their unread count
     /// leaves out (XMPP).
     pub unread_threads: HashSet<ConversationId>,
+    /// Where the user shares their live location (Matrix).
+    pub live_shares: Vec<anemo_core::LiveShare>,
     /// The pinned messages of open rooms (Matrix).
     pub pinned: HashMap<ConversationId, Vec<Message>>,
     /// The last people found in the user directory: for what, who, and any
@@ -534,8 +536,10 @@ pub struct ChatState {
     saving: HashMap<PathBuf, String>,
     /// Conversations with a system notification showing.
     notified: HashSet<(AccountId, ConversationId, Option<String>)>,
-    /// The platform scans QR codes (see [`ChatState::with_camera`]).
+    /// The platform scans QR codes (see [`ChatState::on_device`]).
     can_scan_qr: Arc<AtomicBool>,
+    /// Follows where the device goes, if the platform can.
+    follow_location: Option<anemo_core::LocationFollower>,
     /// Finds out whether there is a camera now, where that may change.
     camera_check: Option<crate::CameraCheck>,
     /// It is finding out.
@@ -586,12 +590,18 @@ impl EventEmitter<ChatEvent> for ChatState {}
 
 impl ChatState {
     pub fn new(storage: Storage, cx: &mut Context<Self>) -> Self {
-        Self::with_camera(storage, false, cx)
+        Self::on_device(storage, false, None, cx)
     }
 
     /// With `can_scan_qr`, the platform scans QR codes, so verifications
-    /// offer to scan the other side's code.
-    pub fn with_camera(storage: Storage, can_scan_qr: bool, cx: &mut Context<Self>) -> Self {
+    /// offer to scan the other side's code. With `follow_location`, the
+    /// user can share where they go.
+    pub fn on_device(
+        storage: Storage,
+        can_scan_qr: bool,
+        follow_location: Option<anemo_core::LocationFollower>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let runtime = Runtime::new().expect("cannot start network runtime");
         let (tx, rx) = async_channel::unbounded::<(AccountId, BackendEvent)>();
         let pump = cx.spawn(async move |this, cx| {
@@ -645,6 +655,7 @@ impl ChatState {
             saving: HashMap::new(),
             notified: HashSet::new(),
             can_scan_qr: Arc::new(can_scan_qr.into()),
+            follow_location,
             camera_check: None,
             camera_asked: false,
             drafts,
@@ -834,6 +845,7 @@ impl ChatState {
         let (handle, mut ctx) =
             account_channels(id.clone(), mode, self.events.clone(), self.storage.clone());
         ctx.can_scan_qr = self.can_scan_qr.clone();
+        ctx.follow_location = self.follow_location.clone();
         let task = match protocol {
             Protocol::Matrix => self.runtime.spawn(anemo_matrix::run(ctx)),
             Protocol::Xmpp => self.runtime.spawn(anemo_xmpp::run(ctx)),
@@ -885,6 +897,7 @@ impl ChatState {
             loads_history: false,
             notify_defaults: None,
             unread_threads: HashSet::new(),
+            live_shares: Vec::new(),
             pinned: HashMap::new(),
             user_matches: None,
             handle,
@@ -1756,6 +1769,26 @@ impl ChatState {
             own,
             thread,
         });
+    }
+
+    /// Shares where the user goes with the open conversation, for so long.
+    pub fn start_live_location(&mut self, duration_ms: u64) {
+        self.send_to_open(|conversation| MessageCommand::StartLiveLocation {
+            conversation,
+            duration_ms,
+        });
+    }
+
+    pub fn stop_live_location(&mut self) {
+        self.send_to_open(MessageCommand::StopLiveLocation);
+    }
+
+    /// The user's live location in the open conversation, while they share
+    /// it.
+    pub fn open_live_share(&self) -> Option<&anemo_core::LiveShare> {
+        let id = self.active_conversation.as_ref()?;
+        let shares = &self.active()?.live_shares;
+        shares.iter().find(|share| share.conversation == *id)
     }
 
     pub fn send_voice(&mut self, path: PathBuf, duration_ms: u64, waveform: Vec<u16>) {
@@ -2948,6 +2981,7 @@ impl ChatState {
             loads_history: false,
             notify_defaults: None,
             unread_threads: HashSet::new(),
+            live_shares: Vec::new(),
             pinned: HashMap::new(),
             user_matches: None,
             handle,

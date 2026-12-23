@@ -19,6 +19,7 @@ mod error;
 mod history;
 mod html;
 mod identity;
+mod live_location;
 mod manage;
 mod media;
 mod mention;
@@ -646,6 +647,8 @@ struct Session {
     retention: tokio::sync::watch::Receiver<retention::Retention>,
     /// Files whose messages went out before them.
     uploads: uploads::Uploads,
+    /// The rooms that are told where the user goes.
+    live_locations: live_location::LiveLocations,
     /// Looks for expired messages again.
     retention_check: Arc<tokio::sync::Notify>,
     /// How far back a search goes, and what extends that.
@@ -809,6 +812,7 @@ impl Session {
         // change.
         let (tags_tx, tags_changed) = mpsc::unbounded_channel();
         let uploads = uploads::Uploads::resume(client.clone(), ctx.events.clone()).await;
+        let live_locations = live_location::LiveLocations::resume(client.clone(), &ctx);
         let client_for_retention = client.clone();
         let retention_check = Arc::new(tokio::sync::Notify::new());
         let tags_handler = client.add_event_handler(
@@ -849,6 +853,7 @@ impl Session {
             tags_changed,
             tags_handler,
             uploads,
+            live_locations,
             retention: retention::follow(client_for_retention, retention_check.clone()),
             retention_check,
             index_reach: tokio::sync::watch::channel(search::Reach::default()).1,
@@ -1656,6 +1661,7 @@ impl Session {
     }
 
     async fn logout(mut self) {
+        self.live_locations.finish().await;
         self.uploads.stop();
         self.grant = None;
         self.cancel_verification("Verification cancelled.").await;
@@ -1686,6 +1692,7 @@ impl Session {
 
     async fn shutdown(mut self) {
         self.missed.save(true);
+        self.live_locations.pause();
         self.uploads.stop();
         self.grant = None;
         self.stop_searching();

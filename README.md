@@ -93,6 +93,13 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     a link to a map, or, on Android and in the browser, where you are. A
     place someone shared opens on OpenStreetMap; a live location shows
     where they were last.
+  - Live locations (MSC3489): on Android and in the browser, share where you
+    go for 15 minutes, an hour or eight. The conversation says so
+    meanwhile, with a button to stop, and a pin marks it in the list. On
+    Android it goes on while the app is in the background, whose
+    notification then says so. The room has to let you: often only its
+    moderators may, until **Share a live location** in its permissions is
+    set to 0.
   - Polls (MSC3381): start one from the attach button, vote, change your
     vote, and end your own polls, or change them until someone votes. The votes show once you have voted, or
     for some polls once they end.
@@ -765,6 +772,11 @@ cargo test -p anemo-camera -- --ignored
 - **Matrix encryption:** in the browser, scanning a QR code needs a page
   served over HTTPS or from localhost. On Linux, the cameras of some newer
   laptops, made for libcamera, need PipeWire with its libcamera plugin.
+- **Live locations:** sharing yours goes on only while Anemo runs. Closed
+  before the time is up, it leaves others with the last place, and goes on
+  when it opens again; staying connected on Android does not share where you
+  go. In the browser, the page has to stay open. On the desktop, Anemo does
+  not know where you are.
 - **Matrix:** search reaches back about three months, less in very busy
   rooms. Further back you start it for one room at a time, or let Anemo load
   the whole history of your rooms in the background, which takes data, space
