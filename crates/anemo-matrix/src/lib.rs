@@ -1758,13 +1758,15 @@ impl Session {
         conversation: &ConversationId,
         thread: Option<String>,
     ) -> Result<Arc<Timeline>> {
-        let Some(root) = thread else {
-            return self.timeline(conversation).await;
+        let timeline = match thread {
+            None => self.timeline(conversation).await?,
+            Some(root) => match self.threads.get(conversation) {
+                Some(open) if open.root == root => open.timeline.clone(),
+                _ => bail!("that thread is no longer open"),
+            },
         };
-        match self.threads.get(conversation) {
-            Some(open) if open.root == root => Ok(open.timeline.clone()),
-            _ => Err(anyhow!("that thread is no longer open")),
-        }
+        until_joined(timeline.room()).await;
+        Ok(timeline)
     }
 
     /// The timeline a notification's action works on: the conversation's,
@@ -1822,6 +1824,7 @@ impl Session {
             .add_mentions(matrix_sdk::ruma::events::Mentions::new())
             .with_relation(None);
         let timeline = self.notified_timeline(&to, None).await?;
+        until_joined(timeline.room()).await;
         timeline
             .send(content.into())
             .await
@@ -2179,6 +2182,25 @@ impl Session {
     }
 }
 
+/// How long a message waits for its room to be joined again.
+const JOINED_AGAIN: Duration = Duration::from_secs(5);
+
+/// Waits a little while a room the user writes in counts as one they are
+/// invited to. A sync answered before they accepted the invitation may arrive
+/// after, and the SDK takes its word until the next one. Until then it sends
+/// nothing there.
+async fn until_joined(room: &Room) {
+    let mut info = room.subscribe_info();
+    let joined =
+        async { while room.state() == RoomState::Invited && info.next().await.is_some() {} };
+    if anemo_core::rt::time::timeout(JOINED_AGAIN, joined)
+        .await
+        .is_err()
+    {
+        log::warn!("writing in a room that the user is still invited to");
+    }
+}
+
 /// The largest thumbnail sent with a picture, in pixels each way.
 const THUMBNAIL_SIZE: u32 = 800;
 
@@ -2218,6 +2240,8 @@ fn send_attachment(
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| name.clone());
+        // Again, as reading the file took a while.
+        until_joined(timeline.room()).await;
         let place = uploads
             .place(timeline.room(), bytes.len(), &mime, &config)
             .await;
