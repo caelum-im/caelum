@@ -99,19 +99,20 @@ fn top_space<'a>(account: &'a Account, chosen: &ConversationId) -> Option<&'a Sp
 
 /// The spaces inside `top`, once each.
 fn inner_spaces<'a>(account: &'a Account, top: &Space) -> Vec<&'a Space> {
+    let rooms: HashSet<&ConversationId> = top.rooms.iter().collect();
     let mut seen = HashSet::new();
     account
         .spaces
         .iter()
-        .filter(|s| s.level > 0 && top.rooms.contains(&s.id) && seen.insert(s.id.clone()))
+        .filter(|s| s.level > 0 && rooms.contains(&s.id) && seen.insert(&s.id))
         .collect()
 }
 
 /// Every joined room in `top`, its inner spaces' included.
-fn space_rooms(account: &Account, top: &Space) -> HashSet<ConversationId> {
-    let mut rooms: HashSet<ConversationId> = top.rooms.iter().cloned().collect();
+fn space_rooms<'a>(account: &'a Account, top: &'a Space) -> HashSet<&'a ConversationId> {
+    let mut rooms: HashSet<&ConversationId> = top.rooms.iter().collect();
     for inner in inner_spaces(account, top) {
-        rooms.extend(inner.rooms.iter().cloned());
+        rooms.extend(inner.rooms.iter());
     }
     rooms
 }
@@ -164,7 +165,7 @@ impl AnemoApp {
         let inner = top
             .map(|top| inner_spaces(account, top))
             .unwrap_or_default();
-        let in_view: Option<HashSet<ConversationId>> = top.map(|top| space_rooms(account, top));
+        let in_view: Option<HashSet<&ConversationId>> = top.map(|top| space_rooms(account, top));
         // The conversation list keeps its order: most recent first.
         let items: Vec<&Conversation> = account
             .conversations
@@ -227,6 +228,7 @@ impl AnemoApp {
                 );
             }
             Some(top) => {
+                let direct: HashSet<&ConversationId> = top.rooms.iter().collect();
                 let elsewhere: HashSet<&ConversationId> =
                     inner.iter().flat_map(|s| s.rooms.iter()).collect();
                 push(
@@ -234,17 +236,18 @@ impl AnemoApp {
                     "Rooms",
                     None,
                     ordinary()
-                        .filter(|c| top.rooms.contains(&c.id) && !elsewhere.contains(&c.id))
+                        .filter(|c| direct.contains(&c.id) && !elsewhere.contains(&c.id))
                         .collect(),
                 );
-                let mut listed: HashSet<ConversationId> = HashSet::new();
+                let mut listed: HashSet<&ConversationId> = HashSet::new();
                 for space in &inner {
+                    let rooms: HashSet<&ConversationId> = space.rooms.iter().collect();
                     push(
                         &mut rows,
                         &space.name,
                         None,
                         ordinary()
-                            .filter(|c| space.rooms.contains(&c.id) && listed.insert(c.id.clone()))
+                            .filter(|c| rooms.contains(&c.id) && listed.insert(&c.id))
                             .collect(),
                     );
                 }
@@ -294,8 +297,9 @@ impl AnemoApp {
         let top = chat.space.as_ref().and_then(|id| top_space(account, id));
         let tops: Vec<&Space> = account.spaces.iter().filter(|s| s.level == 0).collect();
         // Home's activity is what no space holds.
-        let in_spaces: HashSet<ConversationId> =
-            tops.iter().flat_map(|s| space_rooms(account, s)).collect();
+        let space_rooms: Vec<HashSet<&ConversationId>> =
+            tops.iter().map(|s| space_rooms(account, s)).collect();
+        let in_spaces: HashSet<&ConversationId> = space_rooms.iter().flatten().copied().collect();
         let mut home = Activity::default();
         for c in account.conversations.items() {
             if !in_spaces.contains(&c.id) {
@@ -328,13 +332,13 @@ impl AnemoApp {
         if !tops.is_empty() {
             rail = rail.child(rail_rule(palette));
         }
-        for space in tops {
+        for (space, rooms) in tops.into_iter().zip(space_rooms) {
             let mut activity = Activity::default();
-            let rooms = space_rooms(account, space);
-            for c in account.conversations.items() {
-                if rooms.contains(&c.id) {
-                    activity.add(c);
-                }
+            for c in rooms
+                .into_iter()
+                .filter_map(|id| account.conversations.get(id))
+            {
+                activity.add(c);
             }
             let image = account.avatar_image(space.avatar.as_deref());
             let face = match image {

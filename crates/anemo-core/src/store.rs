@@ -100,6 +100,12 @@ impl Timeline {
 #[derive(Default, Debug, Clone)]
 pub struct ConversationList {
     items: Vec<Conversation>,
+    /// Where each conversation is in `items`.
+    index: HashMap<ConversationId, usize>,
+}
+
+fn activity(conversation: &Conversation) -> i64 {
+    conversation.last_activity_ms.unwrap_or(0)
 }
 
 impl ConversationList {
@@ -108,33 +114,60 @@ impl ConversationList {
     }
 
     pub fn get(&self, id: &ConversationId) -> Option<&Conversation> {
-        self.items.iter().find(|c| &c.id == id)
+        self.index.get(id).map(|&ix| &self.items[ix])
     }
 
     pub fn reset(&mut self, items: Vec<Conversation>) {
         self.items = items;
-        self.sort();
+        // Stable sort: equal activity keeps the backend's order.
+        self.items.sort_by_key(|c| std::cmp::Reverse(activity(c)));
+        self.index.clear();
+        for (ix, conversation) in self.items.iter().enumerate() {
+            // Were one listed twice, the first would count.
+            self.index.entry(conversation.id.clone()).or_insert(ix);
+        }
     }
 
+    /// Adds a conversation or replaces it, and moves it to its place. Among
+    /// others with the same activity it stays on the side it came from.
     pub fn upsert(&mut self, conversation: Conversation) {
-        match self.items.iter_mut().find(|c| c.id == conversation.id) {
-            Some(existing) => *existing = conversation,
-            None => self.items.push(conversation),
+        let now = activity(&conversation);
+        let from = match self.index.get(&conversation.id) {
+            Some(&ix) => {
+                self.items[ix] = conversation;
+                ix
+            }
+            None => {
+                self.index.insert(conversation.id.clone(), self.items.len());
+                self.items.push(conversation);
+                self.items.len() - 1
+            }
+        };
+        let up = self.items[..from].partition_point(|c| activity(c) >= now);
+        if up < from {
+            self.items[up..=from].rotate_right(1);
+            self.reindex(up, from + 1);
+        } else {
+            let down = self.items[from + 1..].partition_point(|c| activity(c) > now);
+            self.items[from..=from + down].rotate_left(1);
+            self.reindex(from, from + down + 1);
         }
-        self.sort();
     }
 
     pub fn remove(&mut self, id: &ConversationId) {
-        self.items.retain(|c| &c.id != id);
+        if let Some(ix) = self.index.remove(id) {
+            self.items.remove(ix);
+            self.reindex(ix, self.items.len());
+        }
     }
 
-    fn sort(&mut self) {
-        // Stable sort: equal activity keeps the backend's order.
-        self.items.sort_by(|a, b| {
-            b.last_activity_ms
-                .unwrap_or(0)
-                .cmp(&a.last_activity_ms.unwrap_or(0))
-        });
+    /// Notes the new places of the conversations from `start` to `end`.
+    fn reindex(&mut self, start: usize, end: usize) {
+        for ix in start..end {
+            if let Some(at) = self.index.get_mut(&self.items[ix].id) {
+                *at = ix;
+            }
+        }
     }
 }
 
@@ -261,5 +294,35 @@ mod tests {
         list.upsert(a);
         assert_eq!(list.items()[0].id.0, "a");
         assert_eq!(list.items().len(), 2);
+    }
+
+    #[test]
+    fn conversations_are_found_wherever_they_move() {
+        let mut list = ConversationList::default();
+        let mut expected: Vec<Conversation> = Vec::new();
+        // The list has to agree with replacing in place and sorting stably.
+        for step in 0..400i64 {
+            let name = (step * 7 % 23).to_string();
+            if step % 11 == 10 {
+                let id = ConversationId(name);
+                list.remove(&id);
+                expected.retain(|c| c.id != id);
+            } else {
+                let mut c = Conversation::new(name.clone(), name, ConversationKind::Group);
+                c.last_activity_ms = (step % 5 != 0).then_some(step * 13 % 9);
+                match expected.iter_mut().find(|e| e.id == c.id) {
+                    Some(old) => *old = c.clone(),
+                    None => expected.push(c.clone()),
+                }
+                expected.sort_by_key(|c| std::cmp::Reverse(activity(c)));
+                list.upsert(c);
+            }
+            let ids = |all: &[Conversation]| all.iter().map(|c| c.id.clone()).collect::<Vec<_>>();
+            assert_eq!(ids(list.items()), ids(&expected), "step {step}");
+            for c in &expected {
+                assert_eq!(list.get(&c.id).map(|c| &c.id), Some(&c.id));
+            }
+        }
+        assert!(list.get(&ConversationId("gone".into())).is_none());
     }
 }
