@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use gpui::{
     AnyElement, App, Context, FocusHandle, InteractiveElement as _, IntoElement, ObjectFit,
-    ParentElement as _, RenderImage, SharedString, Styled as _, StyledImage as _, Window, div, img,
-    prelude::FluentBuilder as _,
+    ParentElement as _, RenderImage, SharedString, Styled as _, StyledImage as _, Task, Window,
+    div, img, prelude::FluentBuilder as _,
 };
 
 use super::AnemoApp;
@@ -44,12 +44,10 @@ impl AnemoApp {
         hooks: &PlatformHooks,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        let Some(view) = hooks.qr_scanner.as_ref().and_then(|s| s.view.as_ref()) else {
-            return;
-        };
+    ) -> Option<Task<()>> {
+        let view = hooks.qr_scanner.as_ref()?.view.as_ref()?;
         let shows = view.shows.clone();
-        cx.spawn_in(window, async move |this, cx| {
+        Some(cx.spawn_in(window, async move |this, cx| {
             while let Ok(shows) = shows.recv().await {
                 let alive =
                     this.update_in(cx, |this, window, cx| this.camera_shows(shows, window, cx));
@@ -57,8 +55,7 @@ impl AnemoApp {
                     break;
                 }
             }
-        })
-        .detach();
+        }))
     }
 
     pub(super) fn camera_shows(

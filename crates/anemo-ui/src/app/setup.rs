@@ -4,7 +4,8 @@ use std::collections::{HashMap, HashSet};
 
 use anemo_core::AccountId;
 use gpui::{
-    AppContext as _, Context, Entity, FollowMode, ListAlignment, ListState, Subscription, Window,
+    App, AppContext as _, Context, Entity, FollowMode, ListAlignment, ListState, Subscription,
+    Task, Window,
 };
 use gpui_base::input::{InputEvent, InputState, TextareaState};
 
@@ -164,8 +165,10 @@ impl AnemoApp {
         // Messages count as read only while the window has focus.
         let active = window.is_window_active();
         chat.update(cx, |chat, cx| chat.set_window_active(active, cx));
-        Self::follow_platform(&hooks, window, cx);
-        Self::follow_camera(&hooks, window, cx);
+        // They stop with this window: another may open after it, which then
+        // hears what the platform reports.
+        let mut tasks = Self::follow_platform(&hooks, window, cx);
+        tasks.extend(Self::follow_camera(&hooks, window, cx));
 
         let mut subscriptions = rooms.subscriptions(
             [&fields.contact, &fields.invite, &fields.create_invite],
@@ -203,8 +206,10 @@ impl AnemoApp {
         // too.
         cx.defer_in(window, |this: &mut Self, window, cx| {
             this.follow_composer(window, cx);
+            this.sync_timeline(cx);
             this.hooks.update_background(&this.chat, cx);
         });
+        cx.on_release(Self::window_closed).detach();
 
         let messages = MessageList::new(Self::new_message_list(&chat, cx));
         Self {
@@ -247,15 +252,21 @@ impl AnemoApp {
             focus: cx.focus_handle(),
             reorder: Default::default(),
             _subscriptions: subscriptions,
+            _tasks: tasks,
         }
     }
 
     /// Listens to what the platform reports: its Back button, push
     /// endpoints and notifications.
-    fn follow_platform(hooks: &PlatformHooks, window: &mut Window, cx: &mut Context<Self>) {
+    fn follow_platform(
+        hooks: &PlatformHooks,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<Task<()>> {
+        let mut tasks = Vec::new();
         if let Some(back) = &hooks.back {
             let requested = back.requested.clone();
-            cx.spawn_in(window, async move |this, cx| {
+            tasks.push(cx.spawn_in(window, async move |this, cx| {
                 while requested.recv().await.is_ok() {
                     if this
                         .update_in(cx, |this, window, cx| this.system_back(window, cx))
@@ -264,13 +275,12 @@ impl AnemoApp {
                         break;
                     }
                 }
-            })
-            .detach();
+            }));
         }
         // Endpoints go to their accounts' servers.
         if let Some(push) = &hooks.push {
             let endpoints = push.endpoints.clone();
-            cx.spawn(async move |this, cx| {
+            tasks.push(cx.spawn(async move |this, cx| {
                 while let Ok((account, endpoint)) = endpoints.recv().await {
                     let alive = this.update(cx, |this, cx| {
                         this.chat.read(cx).set_push(&AccountId(account), endpoint);
@@ -279,11 +289,10 @@ impl AnemoApp {
                         break;
                     }
                 }
-            })
-            .detach();
+            }));
         }
         if let Some(actions) = hooks.notification_actions.clone() {
-            cx.spawn_in(window, async move |this, cx| {
+            tasks.push(cx.spawn_in(window, async move |this, cx| {
                 while let Ok((tag, action)) = actions.recv().await {
                     let alive = this.update_in(cx, |this, window, cx| {
                         this.notification_action(&tag, action, window, cx)
@@ -292,9 +301,9 @@ impl AnemoApp {
                         break;
                     }
                 }
-            })
-            .detach();
+            }));
         }
+        tasks
     }
 
     /// Activating a notification opens its conversation; its buttons mark it
@@ -387,6 +396,24 @@ impl AnemoApp {
         )
     }
 
+    /// The window went, and Anemo may go on without it: nothing is left to
+    /// stop what plays, records or films.
+    fn window_closed(&mut self, cx: &mut App) {
+        if let Some(audio) = &self.hooks.audio {
+            self.media.end(&**audio);
+        }
+        if self.camera.is_some() {
+            self.close_camera();
+        }
+        let draft = self.composer_target.clone().map(|k| (k, self.written(cx)));
+        self.chat.update(cx, |chat, cx| {
+            if let Some((key, written)) = draft {
+                chat.set_draft(key, &written);
+            }
+            chat.set_window_active(false, cx);
+        });
+    }
+
     fn window_activated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let active = window.is_window_active();
         // The app may be closed while in the background.
@@ -473,22 +500,8 @@ impl AnemoApp {
             | ChatEvent::ContinueInBrowser(_)
             | ChatEvent::SignInCode(_)
             | ChatEvent::SignInQr(_) => {}
-            ChatEvent::Notify(account, notification) => {
-                if let Some(notifier) = self.hooks.notifier.clone() {
-                    let tag = anemo_core::notification_tag(
-                        account,
-                        &notification.conversation,
-                        notification.thread.as_deref(),
-                    );
-                    notifier.show(&tag, notification, cx);
-                }
-            }
-            ChatEvent::DismissNotification(account, conversation, thread) => {
-                if let Some(notifier) = self.hooks.notifier.clone() {
-                    let tag =
-                        anemo_core::notification_tag(account, conversation, thread.as_deref());
-                    notifier.dismiss(&tag, cx);
-                }
+            ChatEvent::Notify(..) | ChatEvent::DismissNotification(..) => {
+                self.hooks.clone().follow_notifications(event, cx)
             }
             ChatEvent::Arriving(path, file) => self.media_arriving(path, file, cx),
             ChatEvent::Saved(path) => self.saved(path.clone(), cx),

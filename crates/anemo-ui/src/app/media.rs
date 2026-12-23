@@ -68,6 +68,16 @@ impl MediaState {
     pub(super) fn recording(&self) -> bool {
         self.recording.is_some()
     }
+
+    /// Stops what plays and drops what is being recorded.
+    pub(super) fn end(&mut self, audio: &dyn crate::AudioDevice) {
+        if self.playing.take().is_some() {
+            audio.stop();
+        }
+        if self.recording.take().is_some() {
+            audio.cancel_recording();
+        }
+    }
 }
 
 /// A message in a conversation of an account.

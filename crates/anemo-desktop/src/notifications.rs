@@ -290,7 +290,7 @@ fn escape(text: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::io::{BufRead as _, BufReader};
     use std::process::{Command as Process, Stdio};
     use std::sync::Mutex;
@@ -389,10 +389,10 @@ mod tests {
     }
 
     /// A message bus of the test's own, away from the user's session.
-    struct Bus(std::process::Child);
+    pub(crate) struct Bus(std::process::Child);
 
     impl Bus {
-        fn start() -> Option<(Self, String)> {
+        pub(crate) fn start() -> Option<(Self, String)> {
             let mut daemon = Process::new("dbus-daemon")
                 .args(["--session", "--nofork", "--print-address=1"])
                 .stdout(Stdio::piped())

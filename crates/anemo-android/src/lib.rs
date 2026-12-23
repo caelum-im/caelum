@@ -513,6 +513,8 @@ mod android {
                 set: Arc::new(set_stay_connected),
                 ask_unrestricted: Arc::new(ask_unrestricted),
             }),
+            // `background` does this here.
+            running: None,
             save_download: Some(Arc::new(save_download)),
             push: Some(push_hooks()),
             audio: Some(Rc::new(crate::audio::AndroidAudio)),

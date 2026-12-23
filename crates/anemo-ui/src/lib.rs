@@ -13,6 +13,7 @@ mod images;
 pub mod ime;
 mod keys;
 mod login;
+mod main_window;
 mod mention;
 mod motion;
 mod rich;
@@ -26,11 +27,13 @@ pub mod zoom;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use anemo_core::{Notification, PushEndpoint, Storage, notification_tag};
-use gpui::{App, AppContext as _, Bounds, WindowBounds, WindowOptions, px, size};
+use anemo_core::{Notification, PushEndpoint};
+use gpui::App;
 
 pub use app::AnemoApp;
 pub use icons::Assets;
+pub(crate) use main_window::set_runs_on;
+pub use main_window::{open_main_window, prepare_main_window, show_main_window};
 pub use state::ChatState;
 
 #[cfg(feature = "demo")]
@@ -138,6 +141,8 @@ pub struct PlatformHooks {
     pub keep_alive: Option<Arc<dyn Fn(bool)>>,
     /// Staying connected while the app is closed (Android).
     pub background: Option<BackgroundHooks>,
+    /// Going on without a window, and starting by itself (the desktop).
+    pub running: Option<RunningHooks>,
     /// Puts a file saved at the path into the device's downloads under the
     /// name, and says where it went, where no dialog asks (Android).
     pub save_download: Option<DownloadSaver>,
@@ -407,6 +412,31 @@ pub struct BackgroundState {
     pub unrestricted: bool,
 }
 
+/// See [`PlatformHooks::running`]. The choices are the computer's, for all
+/// its accounts.
+#[derive(Clone)]
+pub struct RunningHooks {
+    pub state: Rc<dyn Fn() -> RunningState>,
+    /// Chooses whether Anemo goes on once its window closes. The errors are
+    /// for the user.
+    pub set_after_close: Rc<dyn Fn(bool) -> Result<(), String>>,
+    /// Chooses whether Anemo starts, without its window, when the user signs
+    /// in to the computer.
+    pub set_at_login: Rc<dyn Fn(bool) -> Result<(), String>>,
+    /// The window closed and Anemo goes on. Returns whether the user is yet
+    /// to be told so.
+    pub closed: Rc<dyn Fn() -> bool>,
+}
+
+/// What Anemo does on the desktop without its window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RunningState {
+    pub after_close: bool,
+    pub at_login: bool,
+    /// An icon brings the window back and quits: the tray's, or the Dock's.
+    pub icon: bool,
+}
+
 /// See [`PlatformHooks::save_download`].
 pub type DownloadSaver =
     Arc<dyn Fn(&std::path::Path, &str) -> Result<String, String> + Send + Sync>;
@@ -477,6 +507,36 @@ impl PlatformHooks {
             .is_some_and(|b| (b.state)().stay_connected)
     }
 
+    /// Whether Anemo goes on once its window closes (the desktop).
+    pub(crate) fn runs_on(&self) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|r| (r.state)().after_close)
+    }
+
+    /// Shows or removes the system notification that `event` is about, if it
+    /// is about one.
+    pub(crate) fn follow_notifications(&self, event: &state::ChatEvent, cx: &mut App) {
+        let Some(notifier) = &self.notifier else {
+            return;
+        };
+        match event {
+            state::ChatEvent::Notify(account, notification) => {
+                let tag = anemo_core::notification_tag(
+                    account,
+                    &notification.conversation,
+                    notification.thread.as_deref(),
+                );
+                notifier.show(&tag, notification, cx);
+            }
+            state::ChatEvent::DismissNotification(account, conversation, thread) => {
+                let tag = anemo_core::notification_tag(account, conversation, thread.as_deref());
+                notifier.dismiss(&tag, cx);
+            }
+            _ => {}
+        }
+    }
+
     pub fn keep_alive(&self, on: bool) {
         if let Some(keep_alive) = &self.keep_alive {
             keep_alive(on);
@@ -506,103 +566,4 @@ pub fn init(cx: &mut App) {
     app::bind_keys(cx);
     theme::apply(cx.window_appearance(), cx);
     theme::apply_ui_font(cx);
-}
-
-/// The window's own icon, which X11 shows when no desktop entry matches the
-/// window's class. Wayland has none: compositors find the icon through the
-/// desktop entry named after the app id (`scripts/install-linux.sh`).
-fn window_icon() -> Option<Arc<image::RgbaImage>> {
-    const PNG: &[u8] = include_bytes!("../../anemo-desktop/linux/icons/im.anemo.Anemo-128.png");
-    image::load_from_memory_with_format(PNG, image::ImageFormat::Png)
-        .inspect_err(|e| log::warn!("cannot decode the window icon: {e}"))
-        .ok()
-        .map(|icon| Arc::new(icon.into_rgba8()))
-}
-
-/// Opens the main window. `fullscreen` is for phones, where the system owns
-/// the window size. GPUI opens windows on a later tick: the task finishes
-/// once the window is open.
-pub fn open_main_window(
-    storage: Storage,
-    mut hooks: PlatformHooks,
-    fullscreen: bool,
-    cx: &mut App,
-) -> gpui::Task<anyhow::Result<()>> {
-    cx.set_app_identity(APP_ID, "Anemo");
-    if hooks.notifier.is_none() {
-        hooks.notifier = Some(Rc::new(GpuiNotifier));
-        let (actions_tx, actions) = async_channel::unbounded();
-        cx.on_system_notification_response(move |response, _| {
-            let action = match response.action_id.as_deref() {
-                Some(MARK_READ_ACTION) => NotificationAction::MarkRead,
-                Some(REPLY_ACTION) => NotificationAction::Compose,
-                _ => NotificationAction::Open,
-            };
-            actions_tx.try_send((response.tag.to_string(), action)).ok();
-        });
-        hooks.notification_actions = Some(actions);
-    }
-    let can_scan_qr = hooks.qr_scanner.is_some();
-    let chat = cx.new(|cx| ChatState::with_camera(storage, can_scan_qr, cx));
-    let options = if fullscreen {
-        WindowOptions {
-            window_bounds: None,
-            ..Default::default()
-        }
-    } else {
-        WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                None,
-                size(px(1100.), px(720.)),
-                cx,
-            ))),
-            window_min_size: Some(size(px(360.), px(480.))),
-            app_id: Some(APP_ID.into()),
-            icon: window_icon(),
-            titlebar: Some(gpui::TitlebarOptions {
-                title: Some("Anemo".into()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        }
-    };
-    zoom::handle_actions(chat.downgrade(), cx);
-    let shutdown_chat = chat.clone();
-    let quit_hooks = hooks.clone();
-    // GPUI waits up to its SHUTDOWN_TIMEOUT (200 ms) for this.
-    cx.on_app_quit(move |cx| {
-        // Notifications would outlive the app that opens their chats,
-        // unless its accounts go on in the background.
-        let stays = quit_hooks.stays_connected();
-        let notified = shutdown_chat.update(cx, |chat, _| chat.take_notified());
-        if let Some(notifier) = &quit_hooks.notifier
-            && !stays
-        {
-            for (account, conversation, thread) in notified {
-                notifier.dismiss(
-                    &notification_tag(&account, &conversation, thread.as_deref()),
-                    cx,
-                );
-            }
-        }
-        if !stays {
-            quit_hooks.keep_alive(false);
-        }
-        shutdown_chat.update(cx, |chat, _| chat.shutdown())
-    })
-    .detach();
-    // Everything in the window, overlays included, inherits the root's font.
-    let font = gpui_base::Theme::global(cx).tokens.typography.sans;
-    let window = cx.open_window(options, |window, cx| {
-        let view = cx.new(|cx| AnemoApp::new(chat, hooks, window, cx));
-        cx.new(|cx| gpui::Styled::font_family(gpui_base::Root::new(view, window, cx), font))
-    });
-    cx.spawn(async move |cx| {
-        window.await?;
-        cx.update(|cx| {
-            keys::install(cx);
-            cx.activate(true);
-        });
-        Ok(())
-    })
 }

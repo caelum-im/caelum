@@ -262,6 +262,12 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
   through their bookmarks (XEP-0492) and those of one-to-one chats with
   your other Anemo devices, and the default is every message in one-to-one chats and
   private group chats, and messages mentioning you in public rooms.
+- On the desktop, closing the window leaves Anemo running, so that messages
+  keep arriving. An icon in the tray (on macOS, the Dock's) opens the window
+  again, as does starting Anemo again. To quit, use the icon or **Quit
+  Anemo** in the account menu. **Account settings → While Anemo is closed** makes closing
+  the window quit instead, and starts Anemo, without its window, when you
+  sign in to the computer.
 - On Android, Anemo stays connected in the background while an account is
   signed in, through a foreground service with a silent "Connected"
   notification. It can stay connected after it is closed too, and after
@@ -368,8 +374,7 @@ open target/release/Anemo.app
 The script builds for the host Mac and signs the app locally with an ad hoc
 signature. For a development build, use `scripts/build-macos.sh --debug`
 and open `target/debug/Anemo.app`. Launch the bundle so macOS can identify
-Anemo for notifications and microphone access. Closing the window quits
-Anemo. Press Command-H to hide it and keep receiving messages.
+Anemo for notifications and microphone access.
 
 ### Windows
 
@@ -772,7 +777,9 @@ that expects a refusal there.
   streams be resumed (XEP-0198) for long enough.
   Until its battery limits are lifted, Doze may delay messages. Windows
   notifications are silent. On Wayland, clicking a notification may not
-  bring the window forward, as the compositor decides.
+  bring the window forward, as the compositor decides. A desktop without a tray, such as GNOME without an
+  extension, shows no icon for Anemo while its window is closed: start
+  Anemo again to open it.
 - **Media:** only one audio message plays at a time, while its
   conversation is open. A video plays while it downloads if it is an MP4
   file with its index at the start and was sent without encryption; others

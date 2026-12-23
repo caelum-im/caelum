@@ -2778,3 +2778,117 @@ fn the_camera_shows_over_the_window_until_it_closes(cx: &mut TestAppContext) {
     assert!(tell(&mut cx, CameraShows::Problem("It broke.".into())));
     assert!(!tell(&mut cx, CameraShows::Closed));
 }
+
+/// The window closes and opens again while the accounts go on, and what the
+/// user does with notifications meanwhile counts.
+#[gpui::test]
+fn the_app_goes_on_without_its_window(cx: &mut TestAppContext) {
+    use crate::{NotificationAction, Notifier, RunningHooks, RunningState};
+
+    #[derive(Default)]
+    struct Shown(std::cell::RefCell<Vec<String>>);
+    impl Notifier for Shown {
+        fn show(&self, _: &str, notification: &anemo_core::Notification, _: &mut gpui::App) {
+            self.0.borrow_mut().push(notification.title.clone());
+        }
+        fn dismiss(&self, tag: &str, _: &mut gpui::App) {
+            self.0
+                .borrow_mut()
+                .push(format!("no {}", tag.replace('\n', " ")));
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::new(dir.path(), false).unwrap();
+    let notifier = Rc::new(Shown::default());
+    let (answer, answers) = async_channel::unbounded();
+    let told = Rc::new(std::cell::Cell::new(false));
+    let hooks = PlatformHooks {
+        notifier: Some(notifier.clone()),
+        notification_actions: Some(answers),
+        running: Some(RunningHooks {
+            state: Rc::new(|| RunningState {
+                after_close: true,
+                ..Default::default()
+            }),
+            set_after_close: Rc::new(|_| Ok(())),
+            set_at_login: Rc::new(|_| Ok(())),
+            closed: Rc::new(move || !told.replace(true)),
+        }),
+        ..Default::default()
+    };
+    cx.update(|cx| {
+        crate::init(cx);
+        crate::open_main_window(storage, hooks, false, cx).detach();
+    });
+    cx.run_until_parked();
+    let window = cx.windows()[0];
+    let chat = cx.update(|cx| crate::main_window::chat(cx));
+    let bo = Conversation::new("bo@example.net", "Bo", ConversationKind::Direct);
+    let bo_id = bo.id.clone();
+    let (account, commands) = chat.update(cx, |chat, cx| {
+        chat.add_offline_account(
+            Protocol::Xmpp,
+            "me@example.net",
+            vec![BackendEvent::Room(RoomEvent::ConversationUpserted(bo))],
+            cx,
+        )
+    });
+    let notify = |cx: &mut TestAppContext| {
+        let said =
+            anemo_core::Notification::new(bo_id.clone(), "Bo", None, "Are you there?", false);
+        chat.update(cx, |_, cx| {
+            cx.emit(crate::state::ChatEvent::Notify(account.clone(), said))
+        });
+        cx.run_until_parked();
+        std::mem::take(&mut *notifier.0.borrow_mut())
+    };
+    cx.run_until_parked();
+    notifier.0.borrow_mut().clear();
+    assert_eq!(notify(cx), ["Bo"]);
+
+    chat.update(cx, |chat, cx| chat.set_window_active(true, cx));
+    window
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
+    assert!(cx.windows().is_empty());
+    assert_eq!(
+        std::mem::take(&mut *notifier.0.borrow_mut()),
+        ["Anemo is still running"]
+    );
+    let alone = std::iter::from_fn(|| commands.try_recv().ok())
+        .any(|c| matches!(c, BackendCommand::SetInForeground(false)));
+    assert!(alone, "nobody sees the messages");
+    assert_eq!(notify(cx), ["Bo"]);
+
+    let tag = anemo_core::notification_tag(&account, &bo_id, None);
+    answer
+        .try_send((tag.clone(), NotificationAction::MarkRead))
+        .unwrap();
+    cx.run_until_parked();
+    assert!(cx.windows().is_empty());
+    let read = std::iter::from_fn(|| commands.try_recv().ok()).any(|c| {
+        matches!(
+            c,
+            BackendCommand::Conversation(ConversationCommand::MarkNotificationRead { .. })
+        )
+    });
+    assert!(read);
+
+    // Opening it brings the window back with the conversation.
+    answer.try_send((tag, NotificationAction::Open)).unwrap();
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 1);
+    chat.read_with(cx, |chat, _| assert!(chat.is_open(&account, &bo_id)));
+    notifier.0.borrow_mut().clear();
+    assert_eq!(notify(cx), ["Bo"], "once, not from the old window too");
+
+    // The second time the user knows.
+    let window = cx.windows()[0];
+    window
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
+    assert!(notifier.0.borrow().is_empty());
+}

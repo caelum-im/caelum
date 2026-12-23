@@ -11,6 +11,8 @@ mod camera;
 mod instance;
 #[cfg(target_os = "linux")]
 mod notifications;
+mod running;
+mod tray;
 mod video;
 
 fn main() -> anyhow::Result<()> {
@@ -31,16 +33,27 @@ fn main() -> anyhow::Result<()> {
     };
 
     let shown = guard.shown.clone();
-    gpui_platform::application()
-        .with_quit_mode(gpui::QuitMode::LastWindowClosed)
-        .with_assets(anemo_ui::Assets)
-        .run(move |cx| {
-            anemo_ui::init(cx);
-            if cfg!(target_os = "macos") {
-                macos_menu(cx);
-            }
-            follow_reduced_motion(cx);
-            let window = anemo_ui::open_main_window(storage, hooks(), false, cx);
+    let hidden = std::env::args().any(|arg| arg == running::HIDDEN);
+    let app = gpui_platform::application().with_assets(anemo_ui::Assets);
+    // A click on the Dock's icon.
+    app.on_reopen(show);
+    app.run(move |cx| {
+        anemo_ui::init(cx);
+        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.bind_keys([gpui::KeyBinding::new("ctrl-q", Quit, None)]);
+        if cfg!(target_os = "macos") {
+            macos_menu(cx);
+        }
+        follow_reduced_motion(cx);
+        let (chosen_tx, chosen) = async_channel::unbounded();
+        let tray = std::rc::Rc::new(tray::Tray::new(chosen_tx));
+        let running = running::hooks(&root, tray);
+        let hidden = hidden && (running.state)().after_close;
+        let hooks = hooks(running);
+        if hidden {
+            anemo_ui::prepare_main_window(storage, hooks, cx);
+        } else {
+            let window = anemo_ui::open_main_window(storage, hooks, false, cx);
             cx.spawn(async move |cx| {
                 if let Err(e) = window.await {
                     log::error!("cannot open window: {e:#}");
@@ -48,51 +61,75 @@ fn main() -> anyhow::Result<()> {
                 }
             })
             .detach();
-            // A later launch shows this window instead of running twice.
-            cx.spawn(async move |cx| {
-                while shown.recv().await.is_ok() {
-                    cx.update(|cx| {
-                        for window in cx.windows() {
-                            let _ = window.update(cx, |_, window, _| window.activate_window());
-                        }
-                        cx.activate(true);
-                    });
-                }
-            })
-            .detach();
-        });
+        }
+        cx.spawn(async move |cx| {
+            while let Ok(chosen) = chosen.recv().await {
+                cx.update(|cx| match chosen {
+                    tray::Chosen::Open => show(cx),
+                    tray::Chosen::Quit => cx.quit(),
+                });
+            }
+        })
+        .detach();
+        // A later launch shows this window instead of running twice.
+        cx.spawn(async move |cx| {
+            while shown.recv().await.is_ok() {
+                cx.update(show);
+            }
+        })
+        .detach();
+    });
     drop(guard);
     Ok(())
 }
 
-gpui::actions!(anemo, [Hide, Quit]);
+/// Brings the window to the front, or opens it again.
+fn show(cx: &mut gpui::App) {
+    let shown = anemo_ui::show_main_window(cx);
+    cx.spawn(async move |_| {
+        if let Err(e) = shown.await {
+            log::error!("cannot open window: {e:#}");
+        }
+    })
+    .detach();
+}
+
+gpui::actions!(anemo, [Hide, CloseWindow, Quit]);
 
 fn macos_menu(cx: &mut gpui::App) {
     use gpui::{KeyBinding, Menu, MenuItem};
 
     cx.on_action(|_: &Hide, cx| cx.hide());
-    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(|_: &CloseWindow, cx| {
+        if let Some(window) = cx.active_window() {
+            // Not in the middle of the window's own handling of the key.
+            cx.defer(move |cx| {
+                let _ = window.update(cx, |_, window, _| window.remove_window());
+            });
+        }
+    });
     cx.bind_keys([
         KeyBinding::new("cmd-h", Hide, None),
         KeyBinding::new("cmd-q", Quit, None),
-        // Closing the sole window also ends the session.
-        KeyBinding::new("cmd-w", Quit, None),
+        KeyBinding::new("cmd-w", CloseWindow, None),
     ]);
     cx.set_menus([Menu::new("Anemo").items([
         MenuItem::action("Hide Anemo", Hide),
+        MenuItem::action("Close Window", CloseWindow),
         MenuItem::Separator,
         MenuItem::action("Quit Anemo", Quit),
     ])]);
 }
 
 /// Linux uses D-Bus. The UI uses GPUI notifications on Windows and macOS.
-fn hooks() -> anemo_ui::PlatformHooks {
+fn hooks(running: anemo_ui::RunningHooks) -> anemo_ui::PlatformHooks {
     let audio = std::rc::Rc::new(anemo_audio::Audio::new());
     #[allow(unused_mut)]
     let mut hooks = anemo_ui::PlatformHooks {
         audio: Some(std::rc::Rc::new(audio::DesktopAudio(audio.clone()))),
         video: Some(std::rc::Rc::new(video::DesktopVideo(audio))),
         qr_scanner: camera::scanner(),
+        running: Some(running),
         ..Default::default()
     };
     #[cfg(target_os = "linux")]

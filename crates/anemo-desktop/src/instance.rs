@@ -3,8 +3,8 @@
 //! every second, and would write the same stores at once.
 //!
 //! The first instance holds a lock on a file in the data directory. On Unix
-//! it also listens on a socket there, through which a later launch asks it
-//! to show its window before exiting.
+//! it also listens on a socket there, on Windows for an event named after it,
+//! through which a later launch asks it to show its window before exiting.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
@@ -76,7 +76,36 @@ fn ask_to_show(root: &Path) -> io::Result<()> {
     std::os::unix::net::UnixStream::connect(root.join(SOCKET_FILE))?.write_all(SHOW)
 }
 
-#[cfg(not(unix))]
+/// The event's name: every data directory has its own, in this user's
+/// session.
+#[cfg(windows)]
+fn event_name(root: &Path) -> windows::core::HSTRING {
+    use std::hash::{Hash as _, Hasher as _};
+    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_owned());
+    let mut hasher = std::hash::DefaultHasher::new();
+    root.hash(&mut hasher);
+    format!(r"Local\im.anemo.show.{:016x}", hasher.finish()).into()
+}
+
+#[cfg(windows)]
+fn ask_to_show(root: &Path) -> io::Result<()> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{EVENT_MODIFY_STATE, OpenEventW, SetEvent};
+    use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
+
+    // SAFETY: the handle is this function's, and closed once.
+    unsafe {
+        // The user started this process, which may so let the other one come
+        // to the front.
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let event = OpenEventW(EVENT_MODIFY_STATE, false, &event_name(root))?;
+        let set = SetEvent(event);
+        let _ = CloseHandle(event);
+        Ok(set?)
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn ask_to_show(_root: &Path) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -116,7 +145,29 @@ fn listen(root: &Path, shown: async_channel::Sender<()>) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(unix))]
+/// Answers later launches from a thread of its own.
+#[cfg(windows)]
+fn listen(root: &Path, shown: async_channel::Sender<()>) -> io::Result<()> {
+    use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+
+    // SAFETY: the handle stays open, for the thread, until the process ends.
+    let event = unsafe { CreateEventW(None, false, false, &event_name(root))? }.0 as usize;
+    std::thread::Builder::new()
+        .name("anemo-instance".into())
+        .spawn(move || {
+            let event = HANDLE(event as *mut std::ffi::c_void);
+            // SAFETY: as above.
+            while unsafe { WaitForSingleObject(event, INFINITE) } == WAIT_OBJECT_0 {
+                if shown.send_blocking(()).is_err() {
+                    return;
+                }
+            }
+        })?;
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
 fn listen(_root: &Path, _shown: async_channel::Sender<()>) -> io::Result<()> {
     Ok(())
 }
@@ -133,7 +184,7 @@ mod tests {
             panic!("the first claim must win");
         };
         assert!(matches!(claim(&root), Instance::Running));
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         assert_eq!(guard.shown.recv_blocking(), Ok(()));
         drop(guard);
         // Once the first ends, a new launch runs. Another test in this

@@ -248,6 +248,7 @@ pub struct AnemoApp {
     /// The conversation list's last order, so rows can move to new places.
     reorder: std::cell::RefCell<crate::motion::Reorder<anemo_core::ConversationId>>,
     _subscriptions: Vec<Subscription>,
+    _tasks: Vec<Task<()>>,
 }
 
 impl AnemoApp {

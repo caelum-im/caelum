@@ -292,6 +292,15 @@ impl AnemoApp {
             "Sign out…",
             self.menu_action(cx, |this, _, _| this.confirm_sign_out = true),
         ));
+        // Closing the window does not quit then.
+        if self.hooks.runs_on() {
+            items.push(MenuItem::action(
+                "menu-quit",
+                Icon::X,
+                "Quit Anemo",
+                self.menu_action(cx, |_, _, cx| cx.quit()),
+            ));
+        }
         items
     }
 

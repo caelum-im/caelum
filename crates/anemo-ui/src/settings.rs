@@ -33,6 +33,10 @@ enum KeyTransfer {
     Import(PathBuf),
 }
 
+/// The choices of [`SettingsPanel::render_running`].
+const RUN_ON: &str = "run-on";
+const RUN_AT_LOGIN: &str = "run-at-login";
+
 /// What the file of message keys is called, unless the user says otherwise.
 const KEY_FILE: &str = "anemo-keys.txt";
 
@@ -1781,6 +1785,109 @@ impl SettingsPanel {
         )
     }
 
+    /// What Anemo does without its window, on the desktop.
+    fn render_running(
+        &self,
+        state: crate::RunningState,
+        palette: &Palette,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let choices = |id: &'static str, title: &'static str, now: bool, rows: [_; 2]| {
+            let mut list = crate::widgets::radio_list();
+            for (value, label, meaning) in rows {
+                let on = now == value;
+                list = list.child(
+                    crate::widgets::radio_row(
+                        gpui::ElementId::Name(format!("{id}-{value}").into()),
+                        label,
+                        meaning,
+                        on,
+                        palette,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !on {
+                            this.set_running(id, value, cx);
+                        }
+                    })),
+                );
+            }
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .t_small()
+                        .text_color(palette.muted_foreground)
+                        .child(title),
+                )
+                .child(list)
+        };
+        let keeps = if state.icon {
+            "Messages keep arriving; its icon opens the window again, and quits"
+        } else {
+            "Messages keep arriving; starting Anemo again opens its window"
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(choices(
+                RUN_ON,
+                "When you close the window",
+                state.after_close,
+                [
+                    (true, "Keep running", keeps),
+                    (
+                        false,
+                        "Quit",
+                        "Messages arrive only while the window is open",
+                    ),
+                ],
+            ))
+            .child(choices(
+                RUN_AT_LOGIN,
+                "When you sign in to this computer",
+                state.at_login,
+                [
+                    (
+                        true,
+                        "Start Anemo",
+                        if state.after_close {
+                            "It starts without its window"
+                        } else {
+                            "It opens its window"
+                        },
+                    ),
+                    (false, "Do nothing", "You start Anemo yourself"),
+                ],
+            ))
+            .child(
+                div()
+                    .t_meta()
+                    .text_color(palette.muted_foreground)
+                    .child("Goes for all your accounts on this computer."),
+            )
+    }
+
+    fn set_running(&mut self, which: &str, on: bool, cx: &mut Context<Self>) {
+        let Some(running) = &self.hooks.running else {
+            return;
+        };
+        let set = match which {
+            RUN_ON => (running.set_after_close)(on),
+            _ => (running.set_at_login)(on),
+        };
+        crate::set_runs_on((running.state)().after_close, cx);
+        if let Err(e) = set {
+            self.chat.update(cx, |chat, cx| {
+                chat.error = Some(format!("Could not change that: {e}"));
+                cx.notify();
+            });
+        }
+        cx.notify();
+    }
+
     fn render_background(
         &self,
         state: crate::BackgroundState,
@@ -2293,6 +2400,15 @@ impl Render for SettingsPanel {
                 (
                     "While Anemo is closed",
                     self.render_background(state, &palette, cx),
+                ),
+            );
+        }
+        if let Some(running) = &self.hooks.running {
+            sections.insert(
+                1,
+                (
+                    "While Anemo is closed",
+                    self.render_running((running.state)(), &palette, cx),
                 ),
             );
         }
