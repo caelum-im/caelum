@@ -466,15 +466,8 @@ async fn build_client(server: &str, store_dir: &Path, passphrase: &str) -> Resul
     // than a verifier to ask, only those; otherwise reqwest asks the
     // platform's verifier.
     #[cfg(not(target_family = "wasm"))]
-    if let Some(trusted) = anemo_core::tls::trusted_certificates() {
-        builder = builder
-            .disable_built_in_root_certificates()
-            .add_root_certificates(
-                trusted
-                    .iter()
-                    .filter_map(|der| matrix_sdk::reqwest::Certificate::from_der(der).ok())
-                    .collect(),
-            );
+    if let Some(config) = anemo_core::tls::http_config() {
+        builder = builder.http_client(http_client(config)?);
     }
     #[cfg(not(target_family = "wasm"))]
     let builder = builder
@@ -524,6 +517,19 @@ async fn build_client(server: &str, store_dir: &Path, passphrase: &str) -> Resul
         .await
         .into_anyhow()
         .with_context(|| format!("cannot reach homeserver {server}"))
+}
+
+/// The HTTP client the SDK would make, with `config` for TLS, which it does
+/// not take. The SDK sets the timeout on each request.
+#[cfg(not(target_family = "wasm"))]
+fn http_client(config: impl std::any::Any) -> Result<matrix_sdk::reqwest::Client> {
+    Ok(matrix_sdk::reqwest::Client::builder()
+        .user_agent("matrix-rust-sdk")
+        .http2_keep_alive_interval(std::time::Duration::from_secs(10))
+        .http2_keep_alive_timeout(std::time::Duration::from_secs(5))
+        .http2_keep_alive_while_idle(true)
+        .tls_backend_preconfigured(config)
+        .build()?)
 }
 
 /// The passphrase that encrypts the local sqlite stores, created on first use.

@@ -13,8 +13,8 @@ import java.util.List;
  * The certificate authorities Android trusts, for the Rust side's TLS: the
  * system's, as Android updates them and without those the user turned off,
  * and those the user installed, so that servers with a private authority
- * work once its certificate is installed in the settings. Like Android's own
- * TLS stack, the Rust side then makes no revocation requests of its own.
+ * work once its certificate is installed in the settings. Which of their
+ * certificates were revoked, the Rust side finds out itself.
  * Called from Rust on any thread.
  */
 public final class TrustStore {

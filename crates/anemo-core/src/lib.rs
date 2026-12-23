@@ -24,6 +24,7 @@ pub mod rt;
 pub mod storage;
 pub mod store;
 mod tags;
+#[cfg(not(target_family = "wasm"))]
 pub mod tls;
 
 pub use arriving::{Arriving, Download, Part};

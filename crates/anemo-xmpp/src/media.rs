@@ -21,12 +21,8 @@ pub fn client() -> reqwest::Client {
         .connect_timeout(std::time::Duration::from_secs(20));
     // Trusts what the XMPP connection trusts: the authorities the platform
     // gives (Android), or else the platform's verifier.
-    let builder = match anemo_core::tls::trusted_certificates() {
-        Some(trusted) => builder.tls_certs_only(
-            trusted
-                .iter()
-                .filter_map(|der| reqwest::Certificate::from_der(der).ok()),
-        ),
+    let builder = match anemo_core::tls::http_config() {
+        Some(config) => builder.tls_backend_preconfigured(config),
         None => builder,
     };
     builder.build().unwrap_or_default()

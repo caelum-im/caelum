@@ -26,6 +26,12 @@ web-time.workspace = true
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "time", "fs"] }
 tempfile = "3"
+# Certificates and the lists of revoked ones (see tls.rs), with the versions
+# and the crypto library reqwest and tokio-xmpp use.
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["aws-lc-rs", "std"] }
+x509-cert = { version = "0.3", default-features = false, features = ["std"] }
 
 [target.'cfg(not(any(target_os = "android", target_family = "wasm")))'.dependencies]
 dirs = "6"
@@ -61,3 +67,7 @@ web-sys = { workspace = true, features = [
 
 [dev-dependencies]
 tempfile = "3"
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
+tokio = { workspace = true, features = ["net", "io-util", "macros", "rt"] }

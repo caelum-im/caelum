@@ -2970,27 +2970,14 @@ fn set_tls_config() {}
 /// (Android), or else the platform's verifier. Once per process.
 #[cfg(not(target_family = "wasm"))]
 fn set_tls_config() {
-    use tokio_xmpp::rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer};
     static SET: std::sync::Once = std::sync::Once::new();
     SET.call_once(|| {
-        let config = match anemo_core::tls::trusted_certificates() {
-            Some(trusted) => {
-                let mut roots = RootCertStore::empty();
-                let (_, unusable) = roots.add_parsable_certificates(
-                    trusted
-                        .iter()
-                        .map(|der| CertificateDer::from(der.as_slice())),
-                );
-                if unusable > 0 {
-                    log::info!("{unusable} trusted certificates are unusable");
-                }
-                ClientConfig::builder()
-                    .with_root_certificates(roots)
-                    .with_no_client_auth()
-            }
+        let config = match anemo_core::tls::client_config() {
+            Some(config) => config,
             #[cfg(not(target_os = "android"))]
             None => {
                 use rustls_platform_verifier::ConfigVerifierExt as _;
+                use tokio_xmpp::rustls::ClientConfig;
                 match ClientConfig::with_platform_verifier() {
                     Ok(config) => config,
                     Err(e) => {

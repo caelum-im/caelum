@@ -53,7 +53,7 @@ mod android {
         // Accounts running for a push stop before the UI starts them.
         crate::wake::ui_started();
         let _platform = jni::init_platform(&app);
-        load_trust_store();
+        load_trust_store(&data_dir);
         // Secrets are sealed with a key in the Android Keystore.
         let sealer = Arc::new(crate::keystore::KeystoreSealer);
         let storage = match Storage::sealed(data_dir.join("anemo"), sealer) {
@@ -708,7 +708,7 @@ mod android {
         let Some((files_dir, account, content)) = got else {
             return;
         };
-        load_trust_store();
+        load_trust_store(files_dir.as_ref());
         background(move || crate::wake::push(files_dir.into(), account, content));
     }
 
@@ -733,7 +733,7 @@ mod android {
         let Some(files_dir) = files_dir else {
             return;
         };
-        load_trust_store();
+        load_trust_store(files_dir.as_ref());
         background(move || crate::wake::stay(files_dir.into()));
     }
 
@@ -781,7 +781,7 @@ mod android {
                 return;
             }
         };
-        load_trust_store();
+        load_trust_store(files_dir.as_ref());
         background(move || crate::wake::answer(files_dir.into(), tag, action));
     }
 
@@ -814,7 +814,7 @@ mod android {
         let Some((files_dir, (account, endpoint))) = got else {
             return;
         };
-        load_trust_store();
+        load_trust_store(files_dir.as_ref());
         background(move || crate::wake::endpoint(files_dir.into(), account, endpoint));
     }
 
@@ -849,10 +849,12 @@ mod android {
 
     /// Has TLS trust the certificate authorities Android trusts, read once
     /// per process through `im.anemo.app.TrustStore`, before any
-    /// account connects. Needs the JNI helpers set up.
-    fn load_trust_store() {
+    /// account connects. The lists of certificates they revoked are kept in
+    /// the app's folder, `files_dir`. Needs the JNI helpers set up.
+    fn load_trust_store(files_dir: &std::path::Path) {
         static DONE: std::sync::Once = std::sync::Once::new();
         DONE.call_once(|| {
+            let lists = files_dir.join("revoked-certificates");
             let certificates = jni::with_env(|env| {
                 let class = jni::find_app_class(env, "im.anemo.app.TrustStore")?;
                 let array = env
@@ -883,12 +885,12 @@ mod android {
             match certificates {
                 Ok(certificates) => {
                     log::info!("trusting {} certificate authorities", certificates.len());
-                    anemo_core::tls::set_trusted_certificates(certificates);
+                    anemo_core::tls::trust(certificates, lists);
                 }
                 Err(e) => {
                     log::error!("cannot read the trusted certificates: {e}");
                     // Then nothing verifies, and connections fail.
-                    anemo_core::tls::set_trusted_certificates(Vec::new());
+                    anemo_core::tls::trust(Vec::new(), lists);
                 }
             }
         });

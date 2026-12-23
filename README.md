@@ -449,7 +449,9 @@ read once per process through `im.anemo.app.TrustStore`: the system's,
 less any the user turned off, and those the user installed. Elsewhere
 Anemo asks the platform's verifier (`rustls-platform-verifier`), which
 on Android is not used: it downloads revocation lists during the
-handshake, and those can be megabytes.
+handshake, and those can be megabytes. Anemo loads the lists of the
+certificates it meets after the handshake instead, once a day, and checks
+against those it has (`crates/anemo-core/src/tls/revocation.rs`).
 
 ### Web
 
@@ -787,9 +789,12 @@ that expects a refusal there.
 - **Android secrets:** the Keystore key does not leave the device. If the
   app's data is moved to another device, its accounts must sign in again.
 - **Android TLS:** Anemo trusts the certificate authorities Android
-  does, user-installed ones included, but does not check whether a
-  certificate was revoked (Android's own TLS checks only answers the server
-  staples to the handshake).
+  does, user-installed ones included. Whether a certificate was revoked is
+  checked against the lists its issuers publish, as they were up to a day
+  ago. The first connection to a server does not wait for them, so a
+  revoked certificate is refused from the second one on, and a connection
+  that is already open stays open. If a list cannot be loaded, the
+  certificate counts as good.
 - **Android composer:** Enter starts a new line, as in most phone chat
   apps; use the Send button to send.
 - **Android debug builds:** wgpu's debug object labels are switched off
