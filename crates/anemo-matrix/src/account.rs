@@ -27,6 +27,8 @@ use crate::Session;
 pub(crate) struct Settings {
     /// Read receipts go out as `m.read.private`.
     pub private_receipts: bool,
+    /// The whole history of all rooms loads in the background.
+    pub loads_history: bool,
 }
 
 impl Settings {
@@ -215,6 +217,15 @@ impl Session {
         let dir = self.ctx.storage.account_dir(&self.ctx.account)?;
         self.settings.save(&dir)?;
         self.ctx.events.send(AccountEvent::PrivateReceipts(private));
+        Ok(())
+    }
+
+    pub(crate) fn set_loads_history(&mut self, on: bool) -> Result<()> {
+        self.settings.loads_history = on;
+        let dir = self.ctx.storage.account_dir(&self.ctx.account)?;
+        self.settings.save(&dir)?;
+        self.load_history();
+        self.ctx.events.send(AccountEvent::LoadsHistory(on));
         Ok(())
     }
 

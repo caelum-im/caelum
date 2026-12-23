@@ -609,6 +609,10 @@ pub enum AccountCommand {
     SetPresence(OwnPresence),
     /// Keep read receipts to the user's own devices, or show them to all.
     SetPrivateReceipts(bool),
+    /// Load the whole history of all rooms in the background to search it,
+    /// or only the last months (where [`Capabilities::loads_history`](crate::Capabilities::loads_history));
+    /// answered by `LoadsHistory`.
+    SetLoadsHistory(bool),
     /// Set what notifies the user in conversations without a level of
     /// their own: those of two people if `direct`, else larger rooms. The
     /// level is every message or mentions only; answered by

@@ -109,7 +109,8 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     rooms.
   - Search, on the device, of about the last three months of your rooms
     and whatever else it has loaded, encrypted rooms included, and with
-    **Search older messages** back to the start of the room.
+    **Search older messages** back to the start of the room. A setting
+    loads the whole history of all rooms in the background instead.
   - Link previews come from your homeserver; in encrypted rooms only
     once you tap them, as the server learns the link.
   - Threads (MSC3440): replies in a thread stay out of the room's
@@ -736,17 +737,20 @@ that expects a refusal there.
   comparing emojis. In the browser, scanning needs a page served over
   HTTPS or from localhost.
 - **Matrix:** search reaches back about three months, less in very busy
-  rooms; further back you start it for one room at a time, and it takes as
-  long as loading the room's history does.
+  rooms. Further back you start it for one room at a time, or let Anemo load
+  the whole history of your rooms in the background, which takes data, space
+  and maybe days. Of a room with more than 100,000 messages (20,000 on
+  Android and in the browser) it loads the newest ones.
 - **XMPP:** public rooms cannot be encrypted, as OMEMO needs to know every
   member. The notification settings of one-to-one chats are shared only
-  with your other Anemo devices, as XMPP names no place for them. Searching public rooms reads the
-  service's list a page at a time, as XMPP has no search for them, so
-  on a service with thousands of rooms a search may stop short.
-  Your stickers show only as long as your server keeps the uploads, and
-  the order you put their packs in stays on this device. A search finds only the
-  encrypted messages that this device has read, and those read before
-  Anemo kept them for searching once they load again.
+  with your other Anemo devices, as XMPP names no place for them.
+  Searching public rooms reads the service's list a page at a time, as
+  XMPP has no search for them, so on a service with thousands of rooms a
+  search may stop short. Your stickers show only as long as your server
+  keeps the uploads, and the order you put their packs in stays on this
+  device. A search finds only the encrypted messages that this device has
+  read, and those read before Anemo kept them for searching once they load
+  again.
 - **Notifications:** without a UnifiedPush distributor there is no push:
   on Android, Anemo then offers to stay connected while it is closed, which
   uses more battery; otherwise notifications come only while it runs, and

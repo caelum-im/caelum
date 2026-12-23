@@ -188,6 +188,9 @@ pub struct Account {
     pub presence: Option<OwnPresence>,
     /// Read receipts go only to the user's own devices (Matrix).
     pub private_receipts: bool,
+    /// The whole history of its rooms loads in the background to be
+    /// searched (Matrix).
+    pub loads_history: bool,
     /// What notifies where a conversation does not say, once known, for
     /// accounts that can change it (Matrix).
     pub notify_defaults: Option<anemo_core::NotifyDefaults>,
@@ -839,6 +842,7 @@ impl ChatState {
             key_file: None,
             presence: None,
             private_receipts: false,
+            loads_history: false,
             notify_defaults: None,
             pinned: HashMap::new(),
             user_matches: None,
@@ -2859,6 +2863,7 @@ impl ChatState {
             key_file: None,
             presence: None,
             private_receipts: false,
+            loads_history: false,
             notify_defaults: None,
             pinned: HashMap::new(),
             user_matches: None,

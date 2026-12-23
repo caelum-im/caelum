@@ -140,7 +140,8 @@ impl Session {
         let own = self.client.user_id().context("no user id")?.to_owned();
         let events = self.ctx.events.clone();
         let retention = self.retention.borrow().clone();
-        let reach = *self.index_reach.borrow();
+        let note = self.history.borrow().note(room.room_id());
+        let note = note.unwrap_or_else(|| self.index_reach.borrow().note().to_owned());
         anemo_core::rt::spawn(async move {
             let (messages, error) = match search::search(&room, &query, &own).await {
                 Ok(mut messages) => {
@@ -153,7 +154,7 @@ impl Session {
                 conversation,
                 query,
                 messages,
-                note: Some(reach.note().into()),
+                note: Some(note),
                 error,
             });
         });

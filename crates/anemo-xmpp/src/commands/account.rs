@@ -36,6 +36,7 @@ impl Session {
             | AccountCommand::RenameDevice { .. }
             | AccountCommand::SignOutDevices { .. }
             | AccountCommand::SetPrivateReceipts(_)
+            | AccountCommand::SetLoadsHistory(_)
             | AccountCommand::SetNotifyDefault { .. }
             | AccountCommand::SetKeyword { .. }
             | AccountCommand::SetAllNotificationsOff(_)

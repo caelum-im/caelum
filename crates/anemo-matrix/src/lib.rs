@@ -16,6 +16,7 @@ mod commands;
 mod convert;
 mod crypto;
 mod error;
+mod history;
 mod html;
 mod identity;
 mod manage;
@@ -187,8 +188,9 @@ async fn connect(ctx: &BackendContext) -> Result<Client> {
         #[cfg(target_family = "wasm")]
         {
             web::delete_stores(&store_dir.to_string_lossy()).await?;
-            let _ =
-                anemo_core::fs::remove_file(search::marker(&storage.account_dir(&ctx.account)?));
+            let dir = storage.account_dir(&ctx.account)?;
+            let _ = anemo_core::fs::remove_file(search::marker(&dir));
+            let _ = anemo_core::fs::remove_file(history::file(&dir));
         }
     }
     let client = match &ctx.mode {
@@ -640,6 +642,12 @@ struct Session {
     /// How far back a search goes, and what extends that.
     index_reach: tokio::sync::watch::Receiver<search::Reach>,
     index_filling: Option<JoinHandle<()>>,
+    /// The rooms whose whole history is on this device, and what loads
+    /// that.
+    history: tokio::sync::watch::Receiver<history::Loaded>,
+    history_loading: Option<JoinHandle<()>>,
+    /// The rooms with a timeline.
+    open_rooms: tokio::sync::watch::Sender<HashSet<OwnedRoomId>>,
     /// Going on with a search through older history.
     searching_further: Option<JoinHandle<()>>,
 }
@@ -834,6 +842,9 @@ impl Session {
             retention_check,
             index_reach: tokio::sync::watch::channel(search::Reach::default()).1,
             index_filling: None,
+            history: tokio::sync::watch::channel(Default::default()).1,
+            history_loading: None,
+            open_rooms: Default::default(),
             searching_further: None,
         })
     }
@@ -863,6 +874,32 @@ impl Session {
             // Some of what loaded may have expired.
             check.notify_one();
         }));
+        self.load_history();
+    }
+
+    /// Starts loading the whole history of every room to search it, or
+    /// stops that, as the user chose.
+    pub(crate) fn load_history(&mut self) {
+        if let Some(loading) = self.history_loading.take() {
+            loading.abort();
+        }
+        let Ok(dir) = self.ctx.storage.account_dir(&self.ctx.account) else {
+            return;
+        };
+        let file = history::file(&dir);
+        // Kept when it is turned off: what is loaded stays.
+        let (loaded, history) = tokio::sync::watch::channel(history::before(&file));
+        self.history = history;
+        if self.settings.loads_history && self.index_filling.is_some() {
+            self.history_loading = Some(anemo_core::rt::spawn(history::load(
+                self.client.clone(),
+                file,
+                self.index_reach.clone(),
+                self.open_rooms.subscribe(),
+                loaded,
+                self.retention_check.clone(),
+            )));
+        }
     }
 
     async fn run(mut self) -> Result<()> {
@@ -879,6 +916,7 @@ impl Session {
         events.send(AccountEvent::PrivateReceipts(
             self.settings.private_receipts,
         ));
+        events.send(AccountEvent::LoadsHistory(self.settings.loads_history));
         account::follow_ignored(&self.client, events.clone());
         self.send_own_presence();
 
@@ -1233,6 +1271,8 @@ impl Session {
             .keys()
             .filter_map(|id| OwnedRoomId::try_from(id.0.as_str()).ok())
             .collect();
+        self.open_rooms
+            .send_replace(rooms.iter().cloned().collect());
         if let Some(room) = self.verification.as_ref().and_then(|f| f.request.room_id()) {
             rooms.push(room.to_owned());
         }
@@ -1628,6 +1668,9 @@ impl Session {
         self.stop_searching();
         if let Some(filling) = self.index_filling.take() {
             filling.abort();
+        }
+        if let Some(loading) = self.history_loading.take() {
+            loading.abort();
         }
         if let Some(flow) = self.verification.take() {
             flow.task.abort();

@@ -322,6 +322,8 @@ pub enum AccountEvent {
     /// Whether read receipts are private (`m.read.private`): others do not
     /// see how far the user read.
     PrivateReceipts(bool),
+    /// Whether the whole history of all rooms loads in the background.
+    LoadsHistory(bool),
     /// What notifies the user where a conversation does not say. Never
     /// sent for accounts whose defaults cannot be changed.
     NotifyDefaults(NotifyDefaults),

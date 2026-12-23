@@ -4318,6 +4318,72 @@ async fn a_search_goes_on_to_the_start_of_a_room() {
     second.stop().await;
 }
 
+/// With the setting on, a room's history loads to its start by itself.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ANEMO_TEST_HOMESERVER"]
+async fn whole_histories_load_to_be_searched() {
+    let hs = homeserver();
+    let user = unique("history");
+    register(&hs, &user).await;
+    let other = OtherDevice::sign_in(&hs, &user).await;
+    let mut create = create_room::v3::Request::new();
+    create.name = Some("Kitchen".into());
+    let room = other.client.create_room(create).await.unwrap();
+    let id = ConversationId(room.room_id().to_string());
+    let say = async |body: String| {
+        room.send(RoomMessageEventContent::text_plain(body))
+            .await
+            .unwrap();
+    };
+    say("Tomato soup".into()).await;
+    for n in 0..150 {
+        say(format!("filler {n}")).await;
+    }
+    let anemo = Anemo::sign_in(&hs, &user);
+    expect_listed(&anemo, "the room", &id, Some(&|_| true)).await;
+    // Started again, it believes it has the last months already.
+    let (dir, account) = anemo.stop_keeping_data().await;
+    let matrix = dir.path().join("accounts").join(&account.0).join("matrix");
+    let now = anemo_core::now_ms().to_string();
+    std::fs::write(matrix.join("search-filled"), now).unwrap();
+    let anemo = Anemo::restore(dir, account);
+    expect_listed(&anemo, "the room there", &id, Some(&|_| true)).await;
+    let search = async || {
+        anemo.handle.send(ConversationCommand::Search {
+            conversation: id.clone(),
+            query: "soup".into(),
+        });
+        anemo
+            .expect("an answer", |e| match e {
+                BackendEvent::Timeline(TimelineEvent::SearchResults { messages, note, .. }) => {
+                    Some((messages.len(), note.clone().unwrap()))
+                }
+                _ => None,
+            })
+            .await
+    };
+    let (found, note) = search().await;
+    assert!(
+        found == 0 && note.contains("three months"),
+        "{found}: {note}"
+    );
+    anemo.handle.send(AccountCommand::SetLoadsHistory(true));
+    anemo
+        .expect("the setting", |e| match e {
+            BackendEvent::Account(AccountEvent::LoadsHistory(true)) => Some(()),
+            _ => None,
+        })
+        .await;
+    tokio::time::timeout(STEP, async {
+        while search().await != (1, "Searched all messages of this chat.".into()) {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .expect("the history did not load");
+    anemo.stop().await;
+}
+
 /// The other device scans the QR code Anemo shows.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs ANEMO_TEST_HOMESERVER"]

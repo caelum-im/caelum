@@ -1332,6 +1332,49 @@ impl SettingsPanel {
         list
     }
 
+    /// How far back messages can be searched on this device.
+    fn render_search_depth(
+        &self,
+        account: &Account,
+        palette: &Palette,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let mut list = crate::widgets::radio_list();
+        for (value, label, meaning) in [
+            (
+                false,
+                "The last three months",
+                "Older messages are loaded when you ask for them in a search",
+            ),
+            (
+                true,
+                "Everything",
+                "Loads all older messages of your chats in the background. This can take days, \
+                 and uses data and space on this device",
+            ),
+        ] {
+            let on = account.loads_history == value;
+            list = list.child(
+                crate::widgets::radio_row(
+                    gpui::ElementId::Name(format!("history-{value}").into()),
+                    label,
+                    meaning,
+                    on,
+                    palette,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !on {
+                        this.send(
+                            BackendCommand::Account(AccountCommand::SetLoadsHistory(value)),
+                            cx,
+                        );
+                    }
+                })),
+            );
+        }
+        list
+    }
+
     /// What notifies where a chat has no setting of its own, and the words
     /// that always do.
     fn render_notifications(
@@ -2115,6 +2158,10 @@ impl Render for SettingsPanel {
                     self.render_profile(account, &palette, window, cx),
                 ),
                 ("Read receipts", self.render_privacy(account, &palette, cx)),
+                (
+                    "Message search",
+                    self.render_search_depth(account, &palette, cx),
+                ),
                 (
                     "Sessions",
                     self.render_sessions(account, &palette, window, cx),
