@@ -4,7 +4,7 @@
 
 use std::fmt;
 
-use crate::model::{ConversationId, Notification, format_duration};
+use crate::model::{ConversationId, KeyTrust, Notification, format_duration};
 use crate::tags::call_thread;
 
 /// A call's id: the protocol's own, which the other side knows too.
@@ -45,6 +45,18 @@ pub struct IceCandidate {
     /// The track it is for, by its name in the SDP, and by its place there.
     pub mid: Option<String>,
     pub line: Option<u32>,
+}
+
+/// What says that the other side's device is the one this side is connected
+/// to, rather than someone in between.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Voucher {
+    /// The device's own key, so no server can listen in. This is how far the
+    /// user trusts that key.
+    Key(KeyTrust),
+    /// Only the servers the call was arranged through, which could have put
+    /// themselves in between.
+    Servers,
 }
 
 /// Which half of an agreement a session description is.

@@ -60,7 +60,7 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     server's STUN and TURN servers where they cannot, encrypted from one to
     the other. On XMPP, OMEMO keeps the servers from listening in, with
     clients that have it, and the call says whether the other device is
-    verified.
+    verified. Without it, the call warns that the servers could listen in.
   - On Matrix, rooms have group calls too (MatrixRTC, as in Element Call),
     where your homeserver has a media server. A bar over the conversation
     says who is in one, with a button to join. What you say and show is

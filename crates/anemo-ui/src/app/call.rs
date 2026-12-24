@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anemo_core::{KeyTrust, format_duration};
+use anemo_core::{KeyTrust, Voucher, format_duration};
 use gpui::{
     AnyElement, App, Context, Entity, Hsla, InteractiveElement as _, IntoElement, ObjectFit,
     ParentElement as _, Render, RenderImage, Styled as _, StyledImage as _, Subscription, Task,
@@ -229,9 +229,16 @@ fn standing(call: &Current, cx: &App) -> String {
     }
 }
 
-/// What a key of the other side says of the call.
-fn vouched(trust: KeyTrust, palette: &Palette) -> (Icon, Hsla, &'static str) {
+/// What the user is told of who could listen in.
+fn vouched(by: Voucher, palette: &Palette) -> (Icon, Hsla, &'static str) {
     let quiet = palette.muted_foreground;
+    let trust = match by {
+        Voucher::Key(trust) => trust,
+        Voucher::Servers => {
+            let says = "Without OMEMO: servers could listen in";
+            return (Icon::ShieldAlert, palette.warning, says);
+        }
+    };
     match trust {
         KeyTrust::Verified => (Icon::ShieldCheck, palette.success, "Verified with OMEMO"),
         KeyTrust::Blind => (Icon::Lock, quiet, "Encrypted with OMEMO"),
@@ -413,6 +420,15 @@ impl CallView {
     fn render_bar(&self, palette: &Palette, cx: &Context<Self>) -> Option<AnyElement> {
         let call = self.chat.read(cx).calls.current.as_ref()?;
         let ink = palette.foreground;
+        // Only what is wrong: there is little room.
+        let warns = call
+            .vouched
+            .map(|by| vouched(by, palette))
+            .filter(|(shows, ..)| *shows == Icon::ShieldAlert);
+        let label = match &warns {
+            Some((.., says)) => format!("Show the call with {}. {says}", call.name),
+            None => format!("Show the call with {}", call.name),
+        };
         Some(
             div()
                 .flex()
@@ -425,7 +441,7 @@ impl CallView {
                 .border_color(palette.border)
                 .child(
                     crate::widgets::Button::new("call-show")
-                        .accessibility_label(format!("Show the call with {}", call.name))
+                        .accessibility_label(label)
                         .flex()
                         .flex_1()
                         .min_w_0()
@@ -456,7 +472,8 @@ impl CallView {
                                 .t_small()
                                 .text_color(palette.muted_foreground)
                                 .child(standing(call, cx)),
-                        ),
+                        )
+                        .children(warns.map(|(shows, ink, _)| icon(shows, 16., ink))),
                 )
                 .children(self.controls(32., palette, cx))
                 .into_any_element(),
@@ -585,7 +602,7 @@ impl CallView {
         let shows_theirs = alone && self.theirs.contains_key(&people[0].id);
         // It stands under the name already otherwise.
         let told = (shows_theirs || !alone).then(|| stands.clone());
-        let vouched = call.vouched.map(|trust| vouched(trust, palette));
+        let vouched = call.vouched.map(|by| vouched(by, palette));
         let tells = told.is_some() || vouched.is_some();
         let told = |centered: bool| {
             div()

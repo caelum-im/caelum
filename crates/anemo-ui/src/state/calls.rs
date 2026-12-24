@@ -9,7 +9,7 @@ use std::time::Duration;
 use anemo_call::View;
 use anemo_core::{
     AccountHandle, AccountId, CallCommand, CallEnd, CallEvent, CallId, CallMember, ConversationId,
-    ConversationKind, IncomingCall, KeyTrust, call_thread, called, notification_tag,
+    ConversationKind, IncomingCall, Voucher, call_thread, called, notification_tag,
 };
 use gpui::{Context, Task};
 use web_time::Instant;
@@ -136,8 +136,8 @@ pub struct Current {
     /// What the other side has on.
     their_sound: bool,
     their_pictures: bool,
-    /// How far the user trusts the key that says who it is with, if one does.
-    pub vouched: Option<KeyTrust>,
+    /// What says who it is with, once known, where the protocol tells.
+    pub vouched: Option<Voucher>,
     /// This side called.
     calls: bool,
     handle: AccountHandle,
@@ -621,9 +621,9 @@ impl ChatState {
                     ringing.sending = (sound, pictures);
                 }
             }
-            CallEvent::Vouched { call, trust } => {
+            CallEvent::Vouched { call, by } => {
                 if let Some(call) = self.current(&account, &call) {
-                    call.vouched = Some(trust);
+                    call.vouched = Some(by);
                 }
             }
             CallEvent::Join { call, room } => {
@@ -911,7 +911,7 @@ mod demo {
                 call.phase = Phase::On;
                 call.since = now.checked_sub(std::time::Duration::from_secs(83));
                 call.their_pictures = pictures;
-                call.vouched = Some(KeyTrust::Verified);
+                call.vouched = Some(Voucher::Key(anemo_core::KeyTrust::Verified));
                 if pictures {
                     call.camera = Shows::On;
                 }

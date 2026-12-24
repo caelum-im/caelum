@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use anemo_core::{
     CallDescription, CallEnd, CallEvent, CallId, ConversationId, IceCandidate, IceServer,
-    IncomingCall, KeyTrust, SdpKind,
+    IncomingCall, KeyTrust, SdpKind, Voucher,
 };
 use tokio_xmpp::jid::{BareJid, Jid};
 use tokio_xmpp::minidom::Element;
@@ -435,10 +435,12 @@ impl Calls {
     }
 
     fn tell_vouched(&mut self, id: &CallId) {
-        if let Some(trust) = self.calls[id].vouched {
-            let call = id.clone();
-            self.tell(CallEvent::Vouched { call, trust });
-        }
+        let by = match self.calls[id].vouched {
+            Some(trust) => Voucher::Key(trust),
+            None => Voucher::Servers,
+        };
+        let call = id.clone();
+        self.tell(CallEvent::Vouched { call, by });
     }
 
     fn tell_sending(&mut self, id: &CallId) {
@@ -1459,17 +1461,12 @@ mod tests {
         assert!(net.sides.iter().all(|(_, calls)| calls.calls.is_empty()));
     }
 
-    fn vouched(events: &[CallEvent]) -> bool {
-        let verified = |event: &CallEvent| {
-            matches!(
-                event,
-                CallEvent::Vouched {
-                    trust: KeyTrust::Verified,
-                    ..
-                }
-            )
+    fn vouched(events: &[CallEvent]) -> Vec<Voucher> {
+        let by = |event: &CallEvent| match event {
+            CallEvent::Vouched { by, .. } => Some(*by),
+            _ => None,
         };
-        events.iter().any(verified)
+        events.iter().filter_map(by).collect()
     }
 
     /// Two in a call whose devices have OMEMO.
@@ -1487,7 +1484,7 @@ mod tests {
         let id = sealed(&mut net);
         for side in [0, 1] {
             let events = net.events(side);
-            assert!(vouched(&events));
+            assert_eq!(vouched(&events), [Voucher::Key(KeyTrust::Verified)]);
             assert_eq!(described(&events).len(), 1);
         }
         net.describe(1, &id, SdpKind::Offer, BOTH);
@@ -1509,14 +1506,15 @@ mod tests {
     }
 
     #[test]
-    fn without_a_key_a_call_goes_on_and_says_nothing_of_it() {
+    fn without_a_key_a_call_goes_on_and_says_so() {
         let mut net = Net::two();
         net.keys = false;
         sealed(&mut net);
         for side in [0, 1] {
             let events = net.events(side);
             assert_eq!(described(&events).len(), 1);
-            assert!(!vouched(&events) && ended(&events).is_none());
+            assert_eq!(vouched(&events), [Voucher::Servers]);
+            assert!(ended(&events).is_none());
         }
         // Nor does it wait for one for long.
         let mut net = Net::two();

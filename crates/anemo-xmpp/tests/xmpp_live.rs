@@ -4782,8 +4782,8 @@ async fn two_people_call_each_other() {
     // Nobody's servers could have listened in.
     for phone in &phones[..2] {
         let vouched = |e: &anemo_core::CallEvent| {
-            let trust = anemo_core::KeyTrust::Blind;
-            matches!(e, anemo_core::CallEvent::Vouched { trust: t, .. } if *t == trust)
+            let key = anemo_core::Voucher::Key(KeyTrust::Blind);
+            matches!(e, anemo_core::CallEvent::Vouched { by, .. } if *by == key)
         };
         assert!(phone.events.iter().any(vouched), "{:?}", phone.events);
     }

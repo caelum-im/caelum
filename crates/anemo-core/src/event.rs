@@ -2,7 +2,7 @@
 
 use crate::call::{
     CallDescription, CallEnd, CallId, CallKey, CallMember, IceCandidate, IceServer, IncomingCall,
-    MediaRoom,
+    MediaRoom, Voucher,
 };
 use crate::model::*;
 
@@ -86,11 +86,11 @@ pub enum CallEvent {
         sound: bool,
         pictures: bool,
     },
-    /// The other side's own key says who this side is connected to, so no
-    /// server can listen in, and this is how far the user trusts that key.
+    /// What says who this side is connected to, where the protocol has keys
+    /// that can.
     Vouched {
         call: CallId,
-        trust: KeyTrust,
+        by: Voucher,
     },
     /// A group call this side started or accepted goes through this server.
     Join {
