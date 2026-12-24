@@ -452,6 +452,8 @@ pub struct BackgroundHooks {
     pub set: Arc<dyn Fn(bool)>,
     /// Asks the user to lift battery limits.
     pub ask_unrestricted: Arc<dyn Fn()>,
+    /// Asks the user to let the app see where the device is while closed.
+    pub ask_to_follow: Arc<dyn Fn()>,
 }
 
 /// How messages can arrive while the app is closed.
@@ -466,6 +468,11 @@ pub struct BackgroundState {
     pub push: bool,
     /// The system does not limit what the app does in the background.
     pub unrestricted: bool,
+    /// The system tells the app where the device is then, too.
+    pub follows: bool,
+    /// So accounts go on sharing the user's live location, whether or not
+    /// they stay connected.
+    pub shares: bool,
 }
 
 /// See [`PlatformHooks::running`]. The choices are the computer's, for all
@@ -556,11 +563,12 @@ impl PlatformHooks {
         });
     }
 
-    /// Whether the accounts go on without the window once the app closes.
+    /// Whether accounts go on without the window once the app closes.
     fn stays_connected(&self) -> bool {
-        self.background
-            .as_ref()
-            .is_some_and(|b| (b.state)().stay_connected)
+        self.background.as_ref().is_some_and(|b| {
+            let state = (b.state)();
+            state.stay_connected || state.shares
+        })
     }
 
     /// Whether Anemo goes on once its window closes (the desktop).

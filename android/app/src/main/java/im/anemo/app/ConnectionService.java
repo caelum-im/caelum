@@ -20,7 +20,9 @@ import android.util.Log;
  * Doze. Removing the app from the recent apps still quits it, unless the user
  * chose to stay connected ({@link StayConnected}): then Android starts the
  * service again in a new process, where the Rust library runs the accounts
- * without the UI until the app opens.
+ * without the UI until the app opens. So it does while the user shares their
+ * live location, if they allow that while the app is closed, for as long as
+ * they share it.
  *
  * <p>A push while the app does not run starts it too, to wake the app in the
  * background: the Rust library then runs the pushed account without the
@@ -83,6 +85,28 @@ public class ConnectionService extends Service {
         Push.nativeLoaded = true;
     }
 
+    /**
+     * Whether accounts go on once the app is closed: all of them, or those
+     * that share where the user is.
+     */
+    static boolean goesOn(Context context) {
+        if (StayConnected.isOn(context)) return true;
+        if (!Whereabouts.alsoClosed(context)) return false;
+        if (following) return true;
+        loadNative(context);
+        return nativeSharing(context, context.getFilesDir().getAbsolutePath());
+    }
+
+    /** Has the service find out anew whether it goes on. */
+    static void sharesChanged(Context context) {
+        if (instance == null) return;
+        try {
+            context.startForegroundService(new Intent(context, ConnectionService.class));
+        } catch (RuntimeException e) {
+            Log.w("anemo", "the live location may end with the app", e);
+        }
+    }
+
     /** Starts the accounts without the UI, to stay connected. */
     static void stay(Context context) {
         try {
@@ -124,6 +148,12 @@ public class ConnectionService extends Service {
         if (following == on) return;
         following = on;
         if (instance == null && !on) return;
+        if (instance != null && AnemoActivity.current() == null) {
+            // Android 12+ starts no service from the background, though this
+            // one runs.
+            instance.runInForeground(R.string.connected, R.string.connected_detail);
+            return;
+        }
         try {
             context.startForegroundService(new Intent(context, ConnectionService.class));
         } catch (RuntimeException e) {
@@ -172,7 +202,7 @@ public class ConnectionService extends Service {
         // Without the activity, the answer starts the account in the background.
         boolean answer = ACTION_ANSWER.equals(action);
         boolean answering = answer && AnemoActivity.current() == null;
-        boolean stay = StayConnected.isOn(this);
+        boolean stay = goesOn(this);
         // Staying connected, it goes on after what it does now.
         int title = stay ? R.string.connected
                 : wake ? R.string.checking
@@ -193,7 +223,7 @@ public class ConnectionService extends Service {
     }
 
     /**
-     * To stay connected, the accounts run without the UI when Android made
+     * To stay connected, or to share where the user is, the accounts run without the UI when Android made
      * the service without the activity: after the app was closed, or the
      * device started. This is where to begin, as Android 16 starts a sticky
      * service again without calling onStartCommand.
@@ -201,7 +231,7 @@ public class ConnectionService extends Service {
     @Override public void onCreate() {
         super.onCreate();
         instance = this;
-        if (AnemoActivity.current() != null || !StayConnected.isOn(this)) return;
+        if (AnemoActivity.current() != null || !goesOn(this)) return;
         runInForeground(R.string.connected, R.string.connected_detail);
         loadNative(this);
         nativeStay(this, getFilesDir().getAbsolutePath());
@@ -286,11 +316,10 @@ public class ConnectionService extends Service {
     }
 
     @Override public void onTaskRemoved(Intent rootIntent) {
-        // The app ends its process with the activity. To stay connected,
-        // Android starts this service again in a new one.
-        if (!StayConnected.isOn(this)) stopSelf();
+        // The app ends its process with the activity. To go on, Android
+        // starts this service again in a new one.
+        if (!goesOn(this)) stopSelf();
     }
-
 
     @Override public IBinder onBind(Intent intent) {
         return null;
@@ -300,6 +329,9 @@ public class ConnectionService extends Service {
             Context context, String filesDir, String account, byte[] content);
 
     private static native void nativeStay(Context context, String filesDir);
+
+    /** Whether an account shares where the user is now. */
+    private static native boolean nativeSharing(Context context, String filesDir);
 
     private static native void nativeAnswer(Context context, String filesDir,
             String tag, String kind, String reply);

@@ -52,6 +52,7 @@ mod android {
             log::error!("no internal data path");
             return;
         };
+        crate::wake::keep_files_in(&data_dir);
         // Accounts running for a push stop before the UI starts them.
         crate::wake::ui_started();
         let _platform = jni::init_platform(&app);
@@ -458,6 +459,8 @@ mod android {
             decided: state & 2 != 0,
             push: state & 4 != 0,
             unrestricted: state & 8 != 0,
+            follows: state & 16 != 0,
+            shares: state & 16 != 0 && crate::wake::shares(),
         }
     }
 
@@ -494,6 +497,18 @@ mod android {
         );
         if let Err(e) = result {
             log::warn!("asking to run without battery limits: {e}");
+        }
+    }
+
+    fn ask_to_follow() {
+        let result = call_static(
+            "im.anemo.app.Whereabouts",
+            ::jni::jni_str!("askAlsoClosed"),
+            ::jni::jni_sig!("()V"),
+            &[],
+        );
+        if let Err(e) = result {
+            log::warn!("asking to follow the device while closed: {e}");
         }
     }
 
@@ -541,6 +556,7 @@ mod android {
                 state: Arc::new(background_state),
                 set: Arc::new(set_stay_connected),
                 ask_unrestricted: Arc::new(ask_unrestricted),
+                ask_to_follow: Arc::new(ask_to_follow),
             }),
             // `background` does this here.
             running: None,
@@ -768,6 +784,29 @@ mod android {
         };
         load_trust_store(files_dir.as_ref());
         background(move || crate::wake::stay(files_dir.into()));
+    }
+
+    /// Called by `im.anemo.app.ConnectionService` to learn whether an
+    /// account shares where the user is.
+    #[unsafe(no_mangle)]
+    extern "system" fn Java_im_anemo_app_ConnectionService_nativeSharing<'local>(
+        mut env: ::jni::EnvUnowned<'local>,
+        _class: ::jni::objects::JClass<'local>,
+        context: ::jni::objects::JObject<'local>,
+        files_dir: ::jni::objects::JString<'local>,
+    ) -> ::jni::sys::jboolean {
+        init_logging();
+        jni::install_panic_hook();
+        let files_dir = env
+            .with_env(|env| -> ::jni::errors::Result<_> {
+                background_context(env, &context);
+                Ok(Some(files_dir.try_to_string(env)?))
+            })
+            .resolve::<::jni::errors::LogErrorAndDefault>();
+        files_dir.is_some_and(|files_dir| {
+            crate::wake::keep_files_in(files_dir.as_ref());
+            crate::wake::shares()
+        })
     }
 
     /// Called by `im.anemo.app.ConnectionService` when the user pressed

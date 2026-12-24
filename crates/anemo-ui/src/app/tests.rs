@@ -1529,6 +1529,19 @@ fn a_live_location_is_shared_for_a_while_and_stopped(cx: &mut TestAppContext) {
         until_ms: Some(1_900_000_000_000),
     };
     assert!(shares(&mut cx, vec![share(&conversation)]));
+    // Where the app can't look once closed, the notice offers to let it.
+    let mut background = crate::BackgroundState::default();
+    let mut begun = share(&conversation);
+    let ends = super::location::ends_with_the_app;
+    assert!(ends(&begun, &background));
+    background.follows = true;
+    assert!(!ends(&begun, &background));
+    background.follows = false;
+    begun.until_ms = None;
+    assert!(
+        !ends(&begun, &background),
+        "asking before it is known where"
+    );
     chat.update(&mut cx, |chat, _| chat.stop_live_location());
     assert!(!shares(
         &mut cx,
@@ -2130,6 +2143,7 @@ fn staying_connected_is_asked_once(cx: &mut TestAppContext) {
                 state.decided = true;
             }),
             ask_unrestricted: std::sync::Arc::new(|| {}),
+            ask_to_follow: std::sync::Arc::new(|| {}),
         }),
         ..Default::default()
     };

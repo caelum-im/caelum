@@ -6,13 +6,13 @@
 //! it goes on while the UI rests. What runs is kept on this device, without
 //! the places, to go on after a restart, or to end what could not be ended.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anemo_core::rt::{self, JoinHandle};
 use anemo_core::{
-    BackendContext, ConversationId, EventSink, Following, LiveShare, Location, LocationFollower,
-    TimelineEvent, now_ms,
+    AccountId, BackendContext, ConversationId, EventSink, Following, LiveShare, Location,
+    LocationFollower, Storage, TimelineEvent, now_ms,
 };
 use anyhow::{Result, bail};
 use matrix_sdk::config::RequestConfig;
@@ -47,6 +47,9 @@ const TICK: Duration = Duration::from_secs(5);
 const ANSWER: Duration = Duration::from_secs(20);
 /// How long signing out waits for the shares to end.
 const FAREWELL: Duration = Duration::from_secs(5);
+
+/// Where an account keeps its shares.
+const FILE: &str = "live-locations.json";
 
 /// Where the device was, and when.
 type Seen = (Location, i64);
@@ -192,6 +195,23 @@ enum Ask {
     Finish(oneshot::Sender<()>),
 }
 
+/// Until when an account that does not run shares where the user is, in
+/// milliseconds; `None` if it does not.
+pub fn live_share_until(storage: &Storage, account: &AccountId) -> Option<i64> {
+    let shares = kept(&storage.account_dir(account).ok()?.join(FILE));
+    let on = shares.iter().filter(|share| !share.ending);
+    let until = on.filter_map(Share::until_ms).max()?;
+    (until > now_ms()).then_some(until)
+}
+
+/// What an earlier session left.
+fn kept(file: &Path) -> Vec<Share> {
+    let bytes = anemo_core::fs::read(file).ok();
+    bytes
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
 /// The shares of an account.
 pub(crate) struct LiveLocations {
     asks: mpsc::UnboundedSender<Ask>,
@@ -203,12 +223,8 @@ impl LiveLocations {
     pub(crate) fn resume(client: Client, ctx: &BackendContext) -> Self {
         let (asks, asked) = mpsc::unbounded_channel();
         let file = ctx.storage.account_dir(&ctx.account).ok();
-        let file = file.map(|dir| dir.join("live-locations.json"));
-        let shares = file
-            .as_ref()
-            .and_then(|file| anemo_core::fs::read(file).ok())
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let file = file.map(|dir| dir.join(FILE));
+        let shares = file.as_deref().map(kept).unwrap_or_default();
         let sharing = Sharing {
             client,
             events: ctx.events.clone(),
@@ -634,6 +650,27 @@ mod tests {
         assert_eq!(share.due(Some(&here), 1_022_000), None);
         assert!(share.due(None, 1_021_000 + RETRY).is_some());
         assert!(!share.over(4_599_999) && share.over(4_600_000));
+    }
+
+    #[test]
+    fn an_account_that_does_not_run_still_shares() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path(), false).unwrap();
+        let account = AccountId("a".into());
+        assert_eq!(live_share_until(&storage, &account), None);
+        let keep = |share: Share| {
+            let file = storage.account_dir(&account).unwrap().join(FILE);
+            std::fs::write(file, serde_json::to_vec(&[share]).unwrap()).unwrap();
+            live_share_until(&storage, &account)
+        };
+        assert_eq!(keep(running()), None, "its time is up");
+        let now = now_ms();
+        let on = Share {
+            started: Some((owned_event_id!("$share"), now)),
+            ..running()
+        };
+        assert_eq!(keep(on.clone()), Some(now + 3_600_000));
+        assert_eq!(keep(Share { ending: true, ..on }), None);
     }
 
     #[test]

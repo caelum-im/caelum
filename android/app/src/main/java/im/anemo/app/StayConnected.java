@@ -31,6 +31,7 @@ public final class StayConnected extends BroadcastReceiver {
     private static final int DECIDED = 2;
     private static final int PUSH = 4;
     private static final int UNRESTRICTED = 8;
+    private static final int FOLLOWS = 16;
 
     static boolean isOn(Context context) {
         return preferences(context).getBoolean(KEY_ON, false);
@@ -38,8 +39,9 @@ public final class StayConnected extends BroadcastReceiver {
 
     /**
      * Whether staying connected is on, whether the user decided about it,
-     * whether a distributor can wake the app instead, and whether Android
-     * lets the app run in the background without limits. Called from Rust.
+     * whether a distributor can wake the app instead, whether Android lets
+     * the app run in the background without limits, and whether it tells the
+     * app where the device is then. Called from Rust.
      */
     public static int state() {
         Context context = AnemoActivity.appContext();
@@ -52,6 +54,7 @@ public final class StayConnected extends BroadcastReceiver {
         if (power.isIgnoringBatteryOptimizations(context.getPackageName())) {
             state |= UNRESTRICTED;
         }
+        if (Whereabouts.alsoClosed(context)) state |= FOLLOWS;
         return state;
     }
 
@@ -94,9 +97,11 @@ public final class StayConnected extends BroadcastReceiver {
                 && !Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)) {
             return;
         }
-        if (isOn(context)) {
-            ConnectionService.stay(context);
-        } else if (Intent.ACTION_BOOT_COMPLETED.equals(action)) {
+        boolean goesOn = ConnectionService.goesOn(context);
+        if (goesOn) ConnectionService.stay(context);
+        // Sharing where the user is, only the accounts that do so run.
+        if (isOn(context)) return;
+        if (Intent.ACTION_BOOT_COMPLETED.equals(action)) {
             for (String account : Push.accounts(context)) {
                 EndpointJob.scheduleCatchUp(context, account);
             }

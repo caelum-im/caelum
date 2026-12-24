@@ -43,6 +43,8 @@ mod uploads;
 #[cfg(target_family = "wasm")]
 mod web;
 
+pub use live_location::live_share_until;
+
 use crate::error::SdkResult as _;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};

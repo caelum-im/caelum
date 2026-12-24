@@ -10,17 +10,20 @@
 //!
 //! Where the user chose to stay connected while the app is closed, a
 //! background run starts every account and goes on until the UI starts.
+//! Otherwise it starts those that share the user's live location, where the
+//! user lets Anemo do that while closed, and goes on for as long as they do.
 
-use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anemo_core::{
     AccountEvent, AccountHandle, AccountId, BackendCommand, BackendEvent, BackendTask, CallCommand,
     CallEnd, CallEvent, CallId, Conversation, ConversationCommand, ConversationId, IncomingCall,
-    Protocol, PushEndpoint, RoomEvent, Runtime, StartMode, Storage, account_channels,
+    Protocol, PushEndpoint, RoomEvent, Runtime, StartMode, Storage, TimelineEvent,
+    account_channels, now_ms,
 };
 use anemo_ui::NotificationAction;
 
@@ -43,6 +46,39 @@ enum Next {
     Idle,
     /// An account that failed to start is due again.
     Restart(AccountId),
+}
+
+/// The app's folder, for what is asked before anything runs.
+static FILES: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn keep_files_in(dir: &Path) {
+    let _ = FILES.set(dir.to_owned());
+}
+
+fn storage(files_dir: &Path) -> anyhow::Result<Storage> {
+    Storage::sealed(
+        files_dir.join("anemo"),
+        Arc::new(crate::keystore::KeystoreSealer),
+    )
+}
+
+/// The accounts that share where the user is, and until when at most, in
+/// milliseconds.
+fn sharing(storage: &Storage) -> Vec<(AccountId, i64)> {
+    let accounts = storage.load_accounts().into_iter();
+    accounts
+        .filter(|account| account.protocol == Protocol::Matrix)
+        .filter_map(|account| {
+            let until = anemo_matrix::live_share_until(storage, &account.id)?;
+            Some((account.id, until))
+        })
+        .collect()
+}
+
+/// Whether any account shares where the user is.
+pub fn shares() -> bool {
+    let storage = FILES.get().map(|dir| storage(dir));
+    storage.is_some_and(|storage| storage.is_ok_and(|storage| !sharing(&storage).is_empty()))
 }
 
 struct State {
@@ -120,6 +156,10 @@ struct Background {
     accounts: HashMap<AccountId, (AccountHandle, BackendTask)>,
     /// When to stop, unless a push comes before; `None` to stay connected.
     until: Option<Arc<Mutex<Instant>>>,
+    /// The user lets Anemo see where the device is while it is closed.
+    follows: bool,
+    /// The accounts that run for long though nothing woke them.
+    lasting: HashSet<AccountId>,
     stop: async_channel::Sender<()>,
 }
 
@@ -137,17 +177,20 @@ impl Background {
                 log::warn!("woken for an unknown account");
                 return None;
             };
-            let (handle, ctx) = account_channels(
+            let (handle, mut ctx) = account_channels(
                 stored.id,
                 StartMode::Restore,
                 self.events.clone(),
                 self.storage.clone(),
             );
+            // Without leave the account would take the shares for refused, and
+            // end them, rather than go on once the app opens.
+            ctx.follow_location = self.follows.then(crate::location::follower);
             let task = match stored.protocol {
                 Protocol::Matrix => self.runtime.spawn(anemo_matrix::run(ctx)),
                 Protocol::Xmpp => self.runtime.spawn(anemo_xmpp::run(ctx)),
             };
-            if self.until.is_none() {
+            if self.lasting.contains(&id) {
                 // Nobody looks: what is not urgent may wait.
                 handle.send(BackendCommand::SetInForeground(false));
                 // As for a push: messages that waited on the server
@@ -253,7 +296,7 @@ pub fn answer(files_dir: PathBuf, tag: String, action: NotificationAction) {
 }
 
 /// Runs every account in the background until the UI starts, where the user
-/// chose to stay connected. Runs on a thread of its own, as [`push`] does.
+/// chose to stay connected, or those that share where the user is. Runs on a thread of its own, as [`push`] does.
 pub fn stay(files_dir: PathBuf) {
     in_background(files_dir, |_| {});
 }
@@ -311,49 +354,62 @@ fn in_background(files_dir: PathBuf, f: impl FnOnce(&mut Background)) -> bool {
 }
 
 fn start(files_dir: PathBuf) -> anyhow::Result<(Background, JoinHandle<()>)> {
-    let stay = crate::android::background_state().stay_connected;
+    let chosen = crate::android::background_state();
+    let stay = chosen.stay_connected;
     log::info!(
         "waking the accounts in the background{}",
         if stay { ", to stay connected" } else { "" }
     );
-    let sealer = Arc::new(crate::keystore::KeystoreSealer);
-    let storage = Storage::sealed(files_dir.join("anemo"), sealer)?;
+    let storage = storage(&files_dir)?;
     if stay && storage.load_accounts().is_empty() {
         anyhow::bail!("no account to connect");
     }
     let runtime = Runtime::new()?;
     let (events, received) = async_channel::unbounded();
     let (stop, stopped) = async_channel::bounded(1);
-    let until = (!stay).then(|| Arc::new(Mutex::new(Instant::now() + LINGER)));
+    let shared = match chosen.follows {
+        true => sharing(&storage),
+        false => Vec::new(),
+    };
+    let left = |(_, until): &(_, i64)| u64::try_from(until - now_ms()).unwrap_or_default();
+    let left = Duration::from_millis(shared.iter().map(left).max().unwrap_or_default());
+    let until = (!stay).then(|| Arc::new(Mutex::new(Instant::now() + left + LINGER)));
     let handle = runtime.handle();
     let thread_until = until.clone();
+    let accounts = storage.load_accounts().into_iter().map(|a| a.id);
+    let lasting: HashSet<AccountId> = match stay {
+        true => accounts.collect(),
+        false => shared.into_iter().map(|(account, _)| account).collect(),
+    };
+    let thread_lasting = lasting.clone();
     let thread = std::thread::Builder::new()
         .name("anemo-wake".into())
-        .spawn(move || run(handle, received, stopped, thread_until))?;
+        .spawn(move || run(handle, received, stopped, thread_until, thread_lasting))?;
     let mut background = Background {
         storage,
         runtime,
         events,
         accounts: HashMap::new(),
         until,
+        follows: chosen.follows,
+        lasting: lasting.clone(),
         stop,
     };
-    if stay {
-        for stored in background.storage.load_accounts() {
-            background.account(&stored.id.0);
-        }
+    for account in lasting {
+        background.account(&account.0);
     }
     Ok((background, thread))
 }
 
 /// Shows what the accounts notify until no push came for [`LINGER`], then
 /// stops them, unless the UI took them over first. Without `until`, only the
-/// UI ends it.
+/// UI ends it. The `lasting` accounts start again if that fails.
 fn run(
     runtime: tokio::runtime::Handle,
     events: async_channel::Receiver<(AccountId, BackendEvent)>,
     stop: async_channel::Receiver<()>,
     until: Option<Arc<Mutex<Instant>>>,
+    lasting: HashSet<AccountId>,
 ) {
     let mut rooms: HashMap<AccountId, HashMap<ConversationId, Conversation>> = HashMap::new();
     let left = || match &until {
@@ -366,6 +422,11 @@ fn run(
     // Accounts to start again, and how long they waited.
     let mut due: HashMap<AccountId, Instant> = HashMap::new();
     let mut waits: HashMap<AccountId, Duration> = HashMap::new();
+    // Those that share where the user is, unless all stay connected.
+    let mut sharing = match until {
+        Some(_) => lasting.clone(),
+        None => HashSet::new(),
+    };
     let background = loop {
         let next = runtime.block_on(async {
             loop {
@@ -400,7 +461,7 @@ fn run(
                         }
                         Ok((account, BackendEvent::LoginFailed(e))) => {
                             log::warn!("in the background: {e}");
-                            if until.is_none() {
+                            if lasting.contains(&account) {
                                 let wait = waits
                                     .get(&account)
                                     .map_or(RETRY.0, |last| (*last * 2).min(RETRY.1));
@@ -413,6 +474,19 @@ fn run(
                         }
                         Ok((_, BackendEvent::Error(e))) => {
                             log::warn!("in the background: {e}");
+                        }
+                        Ok((account, BackendEvent::Timeline(TimelineEvent::LiveShares(shares)))) => {
+                            let on = !shares.is_empty();
+                            let ended = !on && sharing.remove(&account) && sharing.is_empty();
+                            if on {
+                                sharing.insert(account);
+                            }
+                            // Sooner than they were to, perhaps on another
+                            // device. A call may still ring.
+                            if let Some(until) = until.as_ref().filter(|_| ended) {
+                                let mut until = until.lock().unwrap_or_else(|e| e.into_inner());
+                                *until = (*until).min(Instant::now() + RINGS);
+                            }
                         }
                         // Kept for the account's next registration.
                         Ok((account, BackendEvent::Account(AccountEvent::PushKey(key)))) => {

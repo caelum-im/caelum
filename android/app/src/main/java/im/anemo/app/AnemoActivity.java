@@ -9,6 +9,7 @@ import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.provider.Settings;
 import android.util.Log;
 import android.view.View;
 import android.view.WindowInsets;
@@ -73,6 +74,16 @@ public class AnemoActivity extends GpuiInputActivity {
                 Log.w("anemo", "no app opens web pages", e);
             }
         });
+    }
+
+    /** Opens what the system lets the user choose for this app. */
+    void openAppSettings() {
+        try {
+            startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.fromParts("package", getPackageName(), null)));
+        } catch (ActivityNotFoundException e) {
+            Log.w("anemo", "no settings for the app", e);
+        }
     }
 
     /** The application's context, for notifications and the service. */
@@ -148,6 +159,7 @@ public class AnemoActivity extends GpuiInputActivity {
             int request, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(request, permissions, results);
         if (request == Whereabouts.PERMISSION_REQUEST) Whereabouts.answered(this);
+        if (request == Whereabouts.CLOSED_REQUEST) Whereabouts.closedAnswered(this);
         if (request == Calls.PERMISSION_REQUEST) Calls.answered();
     }
 

@@ -7,9 +7,11 @@ import android.content.pm.PackageManager;
 import android.location.Location;
 import android.location.LocationListener;
 import android.location.LocationManager;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Log;
 
 /**
@@ -21,6 +23,7 @@ import android.util.Log;
  */
 public final class Whereabouts {
     static final int PERMISSION_REQUEST = 8;
+    static final int CLOSED_REQUEST = 10;
 
     /** Good enough to stop looking, in metres. */
     private static final float PRECISE = 30;
@@ -40,6 +43,9 @@ public final class Whereabouts {
     /** The app wants to follow the device. */
     private static boolean following;
     private static Trail trail;
+
+    /** An answer that comes sooner is not the user's, in milliseconds. */
+    private static final long UNASKED = 400;
 
     private static final String TURNED_OFF = "Location is turned off on this device.";
 
@@ -79,6 +85,45 @@ public final class Whereabouts {
     /** Called from Rust on any thread. */
     public static void unfollow() {
         MAIN.post(Whereabouts::stopTrail);
+    }
+
+    /**
+     * Whether Android tells where the device is while the app is closed too:
+     * the user has to allow that all the time.
+     */
+    static boolean alsoClosed(Context context) {
+        if (!allowed(context)) return false;
+        return Build.VERSION.SDK_INT < Build.VERSION_CODES.Q
+                || context.checkSelfPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+                        == PackageManager.PERMISSION_GRANTED;
+    }
+
+    /** When the user was asked to allow it all the time, in milliseconds. */
+    private static long closedAsked;
+
+    /**
+     * Asks the user to allow it all the time, which Android 11 and later do
+     * in their settings for the app. Called from Rust on any thread.
+     */
+    public static void askAlsoClosed() {
+        MAIN.post(() -> {
+            AnemoActivity activity = AnemoActivity.current();
+            if (activity == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return;
+            closedAsked = SystemClock.elapsedRealtime();
+            activity.requestPermissions(
+                    new String[] {Manifest.permission.ACCESS_BACKGROUND_LOCATION},
+                    CLOSED_REQUEST);
+        });
+    }
+
+    /** The user answered that, or Android did not ask again. */
+    static void closedAnswered(AnemoActivity activity) {
+        if (alsoClosed(activity)) {
+            ConnectionService.sharesChanged(activity.getApplicationContext());
+            StayConnected.askUnrestricted();
+        } else if (SystemClock.elapsedRealtime() - closedAsked < UNASKED) {
+            activity.openAppSettings();
+        }
     }
 
     private static void ask(AnemoActivity activity) {

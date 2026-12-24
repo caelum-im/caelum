@@ -121,7 +121,8 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     go for 15 minutes, an hour or eight. The conversation says so
     meanwhile, with a button to stop, and a pin marks it in the list. On
     Android it goes on while the app is in the background, whose
-    notification then says so. The room has to let you: often only its
+    notification then says so, and, if you allow that with **When closed
+    too**, once you closed the app. The room has to let you: often only its
     moderators may, until **Share a live location** in its permissions is
     set to 0.
   - Polls (MSC3381): start one from the attach button, vote, change your
@@ -838,11 +839,11 @@ cargo test -p anemo-camera -- --ignored
     in encrypted rooms need a browser that lets pages encrypt what they send
     (`RTCRtpScriptTransform` or `createEncodedStreams`), as current ones do.
   - **Android:** answering on a locked phone asks to unlock it first.
-- **Live locations:** sharing yours goes on only while Anemo runs. Closed
-  before the time is up, it leaves others with the last place, and goes on
-  when it opens again; staying connected on Android does not share where you
-  go. In the browser, the page has to stay open. On the desktop, Anemo does
-  not know where you are.
+- **Live locations:** on Android, sharing yours goes on once you close the
+  app only if you let Anemo know where you are "all the time". Otherwise,
+  and in the browser, where the page has to stay open, closing it early
+  leaves others with the last place, and sharing goes on when it opens
+  again. On the desktop, Anemo does not know where you are.
 - **Matrix:** search reaches back about three months, less in very busy
   rooms. Further back you start it for one room at a time, or let Anemo load
   the whole history of your rooms in the background, which takes data, space

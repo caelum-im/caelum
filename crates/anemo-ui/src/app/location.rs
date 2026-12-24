@@ -55,6 +55,15 @@ impl LocationDraft {
     }
 }
 
+/// Whether a share stops once the app closes, though the user could let it go
+/// on.
+pub(super) fn ends_with_the_app(
+    share: &anemo_core::LiveShare,
+    background: &crate::BackgroundState,
+) -> bool {
+    share.until_ms.is_some() && !background.follows
+}
+
 impl AnemoApp {
     /// Opens the editor to share a place.
     pub(super) fn start_location(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -156,13 +165,31 @@ impl AnemoApp {
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
         let share = self.chat.read(cx).open_live_share()?;
+        let background = self.hooks.background.as_ref();
+        let state = self.chat.read(cx).background.zip(background);
+        let ask = state.filter(|(state, _)| ends_with_the_app(share, state));
         let text = match share.until_ms {
             Some(until) => format!(
-                "You share your live location here until {}.",
-                format_time(until)
+                "You share your live location here until {}{}.",
+                format_time(until),
+                match ask {
+                    Some(_) => ", while Anemo is open",
+                    None => "",
+                }
             ),
             None => "Finding out where you are, to share that here…".to_owned(),
         };
+        let ask = ask.map(|(_, background)| {
+            let ask = background.ask_to_follow.clone();
+            button(
+                "live-when-closed",
+                "When closed too",
+                ButtonKind::Outline,
+                palette,
+                move |_, _, _| ask(),
+            )
+            .into_any_element()
+        });
         let stop = button(
             "live-stop",
             "Stop",
@@ -177,7 +204,7 @@ impl AnemoApp {
                 Tone::Action,
                 Icon::MapPin,
                 text,
-                vec![stop.into_any_element()],
+                ask.into_iter().chain([stop.into_any_element()]).collect(),
                 palette,
             )
             .into_any_element(),
