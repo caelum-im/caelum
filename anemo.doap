@@ -492,7 +492,7 @@
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0215.html"/>
         <xmpp:status>partial</xmpp:status>
         <xmpp:since>0.1.0</xmpp:since>
-        <xmpp:note xml:lang="en">STUN and TURN servers for calls; passwords are not asked for one service at a time</xmpp:note>
+        <xmpp:note xml:lang="en">STUN and TURN servers for calls, asked for as a call starts; what the server pushes later is not taken up</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>

@@ -17,6 +17,7 @@ use anyhow::{Context as _, Result, bail};
 use tokio_xmpp::Stanza;
 use tokio_xmpp::jid::{BareJid, Jid};
 use tokio_xmpp::minidom::Element;
+use tokio_xmpp::minidom::rxml::{Namespace, xml_ncname};
 use tokio_xmpp::parsers::delay::Delay;
 use tokio_xmpp::parsers::iq::Iq;
 use tokio_xmpp::parsers::message::{Id as MessageId, Message as XmppMessage, MessageType};
@@ -34,8 +35,12 @@ const NS_SERVICES: &str = "urn:xmpp:extdisco:2";
 /// Starts the ids of the messages that ask for a call, as they do in other
 /// clients.
 const PROPOSAL: &str = "jm-propose-";
-/// How long the server may take to say how to connect, in milliseconds.
+/// How long the server may take to say how to connect, passwords included,
+/// in milliseconds.
 const SERVERS: i64 = 5_000;
+
+/// How many passwords to ask for at most.
+const MOST_PASSWORDS: usize = 8;
 
 /// What clients that can take calls support.
 pub(crate) const FEATURES: [&str; 13] = [
@@ -55,14 +60,28 @@ pub(crate) const FEATURES: [&str; 13] = [
 ];
 
 pub(crate) enum CallIq {
-    /// How to connect for a call, asked for at a time.
-    Servers(CallId, i64),
+    /// How to connect for a call.
+    Servers(CallId),
+    /// The password of one of the servers for that.
+    Credentials(CallId),
     /// A request to the other device, by what it does.
     Request(CallId, String),
 }
 
+/// What the server said of how to connect for a call.
+struct Services {
+    /// When it was asked, in milliseconds.
+    asked: i64,
+    /// Its `<services/>`, once it is there.
+    known: Option<Element>,
+    /// How many passwords are still to come.
+    waits: usize,
+}
+
 pub(crate) struct CallSession {
     calls: jingle::Calls,
+    /// What calls wait for before they connect.
+    services: HashMap<CallId, Services>,
     pub(crate) iqs: HashMap<String, CallIq>,
     /// What came before the roster, which says who may ring.
     waiting: Vec<(Jid, Element, i64)>,
@@ -87,6 +106,7 @@ impl CallSession {
         });
         Self {
             calls: Default::default(),
+            services: HashMap::new(),
             iqs: HashMap::new(),
             waiting: waiting.collect(),
             asked: HashMap::new(),
@@ -101,9 +121,69 @@ impl CallSession {
     }
 }
 
+fn relays(service: &Element) -> bool {
+    service.is("service", NS_SERVICES) && matches!(service.attr("type"), Some("turn" | "turns"))
+}
+
+/// Whether a service takes only those with a password, and gave none.
+fn lacks_password(service: &Element) -> bool {
+    relays(service)
+        && matches!(service.attr("restricted"), Some("1" | "true"))
+        && !(service.attr("username").is_some() && service.attr("password").is_some())
+}
+
+/// What tells services of a server apart.
+fn address(service: &Element) -> [Option<&str>; 3] {
+    ["type", "host", "port"].map(|name| service.attr(name))
+}
+
+/// The requests for the passwords that the server gives out for one service
+/// at a time (XEP-0215 §3.3).
+fn password_requests(services: &Element) -> Vec<Element> {
+    let mut asked = Vec::new();
+    for service in services.children().filter(|s| lacks_password(s)) {
+        let of = address(service);
+        // One over UDP and one over TCP have the same.
+        if !asked.contains(&of) && asked.len() < MOST_PASSWORDS {
+            asked.push(of);
+        }
+    }
+    let request = |[kind, host, port]: [Option<&str>; 3]| {
+        let service = Element::builder("service", NS_SERVICES)
+            .attr(xml_ncname!("type").into(), kind)
+            .attr(xml_ncname!("host").into(), host)
+            .attr(xml_ncname!("port").into(), port);
+        Element::builder("credentials", NS_SERVICES)
+            .append(service)
+            .build()
+    };
+    asked.into_iter().map(request).collect()
+}
+
+/// Notes the passwords of a `<credentials/>` with the services they are for.
+fn add_passwords(services: &mut Element, answer: &Element) {
+    let given = answer.children().filter(|s| relays(s));
+    for given in given {
+        let [kind, host, port] = address(given);
+        for service in services.children_mut().filter(|s| lacks_password(s)) {
+            let of = address(service);
+            // It need not repeat the port.
+            if of[..2] != [kind, host] || (port.is_some() && of[2] != port) {
+                continue;
+            }
+            for name in [xml_ncname!("username"), xml_ncname!("password")] {
+                let value = given.attr(name.as_str());
+                service.set_attr(Namespace::NONE, name.into(), value);
+            }
+        }
+    }
+}
+
 /// The servers of a `<services/>` that calls are of use with.
 fn ice_servers(services: &Element) -> Vec<IceServer> {
-    let servers = services.children().filter(|s| s.is("service", NS_SERVICES));
+    let servers = services
+        .children()
+        .filter(|s| s.is("service", NS_SERVICES) && !lacks_password(s));
     servers
         .filter_map(|service| {
             let kind = service.attr("type")?;
@@ -291,16 +371,32 @@ impl Session {
                 }
             }
             Do::Servers(call) => {
-                let id = self.next_id("services");
-                self.calls
-                    .iqs
-                    .insert(id.clone(), CallIq::Servers(call, now_ms()));
-                let server = Jid::from(BareJid::from_parts(None, self.own.domain()));
+                let waits = Services {
+                    asked: now_ms(),
+                    known: None,
+                    waits: 0,
+                };
+                self.calls.services.insert(call.clone(), waits);
                 let services = Element::builder("services", NS_SERVICES).build();
-                self.send(iq_get(id, Some(server), services).into()).await?;
+                self.ask_services(services, CallIq::Servers(call)).await?;
             }
         }
         Ok(())
+    }
+
+    async fn ask_services(&mut self, request: Element, kind: CallIq) -> Result<()> {
+        let id = self.next_id("services");
+        self.calls.iqs.insert(id.clone(), kind);
+        let server = Jid::from(BareJid::from_parts(None, self.own.domain()));
+        self.send(iq_get(id, Some(server), request).into()).await
+    }
+
+    /// Has a call connect, with what the server said until now.
+    fn connect_call(&mut self, call: &CallId) {
+        if let Some(services) = self.calls.services.remove(call) {
+            let servers = services.known.as_ref().map(ice_servers);
+            self.calls.calls.servers(call, servers.unwrap_or_default());
+        }
     }
 
     fn seal_call(&mut self, request: &mut Element, to: &BareJid, device: u32) -> Result<()> {
@@ -438,15 +534,39 @@ impl Session {
         result: Result<Option<Element>, StanzaError>,
     ) -> Result<()> {
         match (kind, result) {
-            (CallIq::Servers(call, _), result) => {
-                let servers = match result {
-                    Ok(services) => services.as_ref().map(ice_servers).unwrap_or_default(),
-                    Err(e) => {
-                        log::info!("the server helps with no calls: {}", reason(&e));
-                        Vec::new()
+            (CallIq::Servers(call), result) => {
+                let known = result.unwrap_or_else(|e| {
+                    log::info!("the server helps with no calls: {}", reason(&e));
+                    None
+                });
+                // Otherwise it took too long.
+                if let Some(services) = self.calls.services.get_mut(&call) {
+                    let requests = known.as_ref().map(password_requests).unwrap_or_default();
+                    services.known = known;
+                    services.waits = requests.len();
+                    if requests.is_empty() {
+                        self.connect_call(&call);
                     }
-                };
-                self.calls.calls.servers(&call, servers);
+                    for request in requests {
+                        let kind = CallIq::Credentials(call.clone());
+                        self.ask_services(request, kind).await?;
+                    }
+                }
+            }
+            (CallIq::Credentials(call), result) => {
+                if let Some(services) = self.calls.services.get_mut(&call) {
+                    services.waits = services.waits.saturating_sub(1);
+                    match (&mut services.known, result) {
+                        (Some(known), Ok(Some(answer))) => add_passwords(known, &answer),
+                        (_, Err(e)) => {
+                            log::info!("the server gives no password: {}", reason(&e));
+                        }
+                        _ => {}
+                    }
+                    if services.waits == 0 {
+                        self.connect_call(&call);
+                    }
+                }
             }
             (CallIq::Request(call, action), Ok(_)) => self.calls.calls.taken(&call, &action),
             (CallIq::Request(call, action), Err(e)) => {
@@ -472,14 +592,11 @@ impl Session {
             self.calls.network = Leaving::default();
         }
         let now = now_ms();
-        let late = self.calls.iqs.extract_if(
-            |_, kind| matches!(kind, CallIq::Servers(_, asked) if *asked + SERVERS < now),
-        );
-        let late: Vec<CallIq> = late.map(|(_, kind)| kind).collect();
-        for kind in late {
-            if let CallIq::Servers(call, _) = kind {
-                self.calls.calls.servers(&call, Vec::new());
-            }
+        let services = self.calls.services.iter();
+        let late = services.filter(|(_, services)| services.asked + SERVERS < now);
+        let late: Vec<CallId> = late.map(|(call, _)| call.clone()).collect();
+        for call in late {
+            self.connect_call(&call);
         }
         self.calls.calls.on_time(now);
         self.carry_out_calls().await?;
@@ -525,5 +642,61 @@ mod tests {
         );
         assert_eq!(servers[0].username, "");
         assert_eq!(servers[1].credential, "p");
+    }
+    #[test]
+    fn passwords_come_for_one_service_at_a_time() {
+        let mut services: Element = "<services xmlns='urn:xmpp:extdisco:2'>\
+             <service type='stun' host='s.example' port='3478' restricted='1'/>\
+             <service type='turn' host='t.example' port='3478' transport='udp' restricted='1'/>\
+             <service type='turn' host='t.example' port='3478' transport='tcp' \
+              restricted='true'/>\
+             <service type='turns' host='t.example' port='5349' restricted='1'/>\
+             <service type='turn' host='given.example' username='u' password='p' \
+              restricted='1'/>\
+             <service type='turn' host='anyone.example'/>\
+             </services>"
+            .parse()
+            .unwrap();
+        let requests = password_requests(&services);
+        let asked: Vec<_> = requests
+            .iter()
+            .map(|r| address(r.children().next().unwrap()))
+            .collect();
+        assert_eq!(
+            asked,
+            [
+                [Some("turn"), Some("t.example"), Some("3478")],
+                [Some("turns"), Some("t.example"), Some("5349")],
+            ]
+        );
+        let users = |services: &Element| -> Vec<(String, String)> {
+            let servers = ice_servers(services).into_iter();
+            servers.map(|s| (s.urls[0].clone(), s.username)).collect()
+        };
+        let known = [
+            ("stun:s.example:3478".to_owned(), String::new()),
+            ("turn:given.example".to_owned(), "u".to_owned()),
+            ("turn:anyone.example".to_owned(), String::new()),
+        ];
+        assert_eq!(users(&services), known, "without one it is of no use");
+
+        // Without the port, as the specification lets it.
+        let answer: Element = "<credentials xmlns='urn:xmpp:extdisco:2'>\
+             <service type='turn' host='t.example' username='new' password='secret'/>\
+             </credentials>"
+            .parse()
+            .unwrap();
+        add_passwords(&mut services, &answer);
+        let users = users(&services);
+        assert_eq!(users.len(), 5);
+        assert_eq!(
+            users[1],
+            ("turn:t.example:3478?transport=udp".into(), "new".into())
+        );
+        assert_eq!(
+            users[2],
+            ("turn:t.example:3478?transport=tcp".into(), "new".into())
+        );
+        assert_eq!(users[3].1, "u", "one that has a password keeps it");
     }
 }

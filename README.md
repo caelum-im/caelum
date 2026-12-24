@@ -832,9 +832,7 @@ cargo test -p anemo-camera -- --ignored
     Element X cannot answer. People who are in a call by a sticky event alone
     (MSC4354) are seen only if your homeserver supports those.
   - **XMPP:** there are no group calls. Only people on your contact list can
-    ring you, as a call tells the other side your network address. TURN
-    servers that give out their passwords only when asked for one service at
-    a time are not used.
+    ring you, as a call tells the other side your network address.
   - **Web:** a call can be declined from its notification only while a tab
     of Anemo is open; otherwise the notification opens Anemo. Group calls
     in encrypted rooms need a browser that lets pages encrypt what they send
