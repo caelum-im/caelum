@@ -2,13 +2,14 @@
 //! between the UI and the other side's device, over Jingle.
 
 mod jingle;
+mod record;
 mod sdp;
 
 use std::collections::HashMap;
 
 use anemo_core::{
     AccountId, CallCommand, CallEnd, CallEvent, CallId, ConversationId, IceServer, RingingCalls,
-    Storage, now_ms,
+    Storage, net::Leaving, now_ms,
 };
 use anyhow::{Result, bail};
 use tokio_xmpp::Stanza;
@@ -20,6 +21,7 @@ use tokio_xmpp::parsers::message::{Id as MessageId, Message as XmppMessage, Mess
 use tokio_xmpp::parsers::stanza_error::{DefinedCondition, ErrorType, StanzaError};
 
 use self::jingle::{Caller, Do, Refusal};
+pub(crate) use self::record::{CallSaid, is_about_call, said};
 pub(crate) use self::sdp::NS_JINGLE;
 use crate::parse::{Envelope, Unwrapped};
 use crate::{Session, hint, iq_get, iq_set, pm, reason, result_to};
@@ -52,7 +54,7 @@ pub(crate) const FEATURES: [&str; 13] = [
 pub(crate) enum CallIq {
     /// How to connect for a call, asked for at a time.
     Servers(CallId, i64),
-    /// A request to the other device, by its action.
+    /// A request to the other device, by what it does.
     Request(CallId, String),
 }
 
@@ -64,6 +66,11 @@ pub(crate) struct CallSession {
     /// What asks for the calls that ring, for the next run.
     asked: HashMap<CallId, Asked>,
     ringing: RingingCalls,
+    /// The networks the device is in while there are calls.
+    network: Leaving,
+    /// Calls that did not ring here, of which the user is to be told if
+    /// nobody took them.
+    unheard: Vec<record::Unheard>,
 }
 
 /// A message that asks for a call: from whom, what, and when.
@@ -81,7 +88,13 @@ impl CallSession {
             waiting: waiting.collect(),
             asked: HashMap::new(),
             ringing,
+            network: Leaving::default(),
+            unheard: Vec::new(),
         }
+    }
+
+    pub(crate) fn are_any(&self) -> bool {
+        self.calls.are_any()
     }
 }
 
@@ -231,6 +244,7 @@ impl Session {
     async fn carry_out_call(&mut self, one: Do) -> Result<()> {
         match one {
             Do::Tell(event) => {
+                self.keep_call_event(&event);
                 self.ctx.events.send(event);
             }
             Do::Message { to, payload } => {
@@ -241,11 +255,12 @@ impl Session {
                 let mut message = XmppMessage::new_with_type(MessageType::Chat, Some(to));
                 message.id = Some(MessageId(id));
                 message.payloads = vec![payload, hint("store")];
+                self.keep_call(record::sent(message.clone()), None, Some(false));
                 self.send(message.into()).await?;
             }
             Do::Ask { call, to, payload } => {
                 let id = self.next_id("jingle");
-                let action = payload.attr("action").unwrap_or_default().to_owned();
+                let action = jingle::request_name(&payload).to_owned();
                 self.calls
                     .iqs
                     .insert(id.clone(), CallIq::Request(call, action));
@@ -378,7 +393,7 @@ impl Session {
                 };
                 self.calls.calls.servers(&call, servers);
             }
-            (CallIq::Request(..), Ok(_)) => {}
+            (CallIq::Request(call, action), Ok(_)) => self.calls.calls.taken(&call, &action),
             (CallIq::Request(call, action), Err(e)) => {
                 self.calls.calls.refused(&call, &action, reason(&e));
             }
@@ -386,8 +401,21 @@ impl Session {
         self.carry_out_calls().await
     }
 
+    /// Connects anew once the device left a network: a call that goes on in
+    /// another one cannot wait for the old connection to show that it is
+    /// dead.
+    pub(crate) fn follow_network(&mut self) {
+        if self.calls.network.has_left() {
+            log::info!("xmpp: the device left a network during a call; connecting again");
+            self.client.reconnect();
+        }
+    }
+
     /// Ends what took too long.
     pub(crate) async fn calls_on_time(&mut self) -> Result<()> {
+        if !self.calls.are_any() {
+            self.calls.network = Leaving::default();
+        }
         let now = now_ms();
         let late = self.calls.iqs.extract_if(
             |_, kind| matches!(kind, CallIq::Servers(_, asked) if *asked + SERVERS < now),
@@ -399,7 +427,8 @@ impl Session {
             }
         }
         self.calls.calls.on_time(now);
-        self.carry_out_calls().await
+        self.carry_out_calls().await?;
+        self.tell_unheard_calls().await
     }
 
     /// Ends the calls there are, for the other sides too.

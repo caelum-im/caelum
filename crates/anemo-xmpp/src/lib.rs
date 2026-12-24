@@ -507,6 +507,7 @@ impl Session {
         self.load_pack_order();
         self.load_follows();
         let mut tick = anemo_core::rt::time::interval(Duration::from_secs(5));
+        let mut look = anemo_core::rt::time::interval(Duration::from_secs(1));
         loop {
             tokio::select! {
                 _ = tick.tick() => {
@@ -520,6 +521,7 @@ impl Session {
                     self.save_omemo_history();
                     self.save_seen();
                 }
+                _ = look.tick(), if self.calls.are_any() => self.follow_network(),
                 event = self.client.next() => {
                     let Some(event) = event else { break };
                     match self.handle_event(event).await {
@@ -648,6 +650,13 @@ impl Session {
                     self.restore_session(saved);
                     self.push_stream_started();
                     self.on_resumed_stream().await?;
+                } else if self.calls.are_any() {
+                    // ejabberd replays what was sent to this device, but
+                    // not the copies of what the user's other devices sent,
+                    // such as that one of them took the call. The archive
+                    // has that.
+                    self.catch_up.stream_started();
+                    self.catch_up().await?;
                 }
             }
             // The connection dropped (see `Connection`). Sign-in failures
@@ -908,7 +917,11 @@ impl Session {
             }
             archive_query = Some(query.conversation.clone());
         }
-        if archive_query.is_none() && self.on_call_message(&unwrapped).await? {
+        if calls::is_about_call(&unwrapped.message.payloads) {
+            if archive_query.is_none() {
+                self.on_call_message(&unwrapped).await?;
+            }
+            self.keep_call(unwrapped, archive_query.as_ref(), missed);
             return Ok(());
         }
         let live =
@@ -1086,7 +1099,10 @@ impl Session {
             if deleted && message.own {
                 self.uploads.remove(&message.id);
             }
-            if (deleted || message.edited) && self.latest.get(&conversation) == Some(&message.id) {
+            let call = matches!(message.kind, anemo_core::MessageKind::Call(_));
+            if (deleted || message.edited || call)
+                && self.latest.get(&conversation) == Some(&message.id)
+            {
                 self.touch_conversation(&conversation, group, message, false, false);
             }
         }
@@ -2347,7 +2363,10 @@ impl Session {
             .ok_or_else(|| anyhow!("that message is no longer loaded"))?;
         if matches!(
             message.kind,
-            MessageKind::Redacted | MessageKind::Undecryptable | MessageKind::Unsupported
+            MessageKind::Redacted
+                | MessageKind::Undecryptable
+                | MessageKind::Unsupported
+                | MessageKind::Call(_)
         ) {
             anyhow::bail!("that message cannot be forwarded");
         }
@@ -3218,7 +3237,7 @@ mod tests {
             .unwrap();
     }
 
-    fn test_session() -> (
+    pub(crate) fn test_session() -> (
         tempfile::TempDir,
         Session,
         async_channel::Receiver<(AccountId, BackendEvent)>,

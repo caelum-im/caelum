@@ -1196,7 +1196,7 @@ index 0000000..da83db2
 +    }
 +}
 diff --git a/src/stanzastream/connected.rs b/src/stanzastream/connected.rs
-index f9648f4..3e237de 100644
+index f9648f4..0706872 100644
 --- a/src/stanzastream/connected.rs
 +++ b/src/stanzastream/connected.rs
 @@ -84,7 +84,7 @@ pub(super) enum ConnectedState {
@@ -1217,7 +1217,7 @@ index f9648f4..3e237de 100644
      },
  
      /// The remote side closed the stream.
-@@ -148,10 +148,15 @@ impl ConnectedState {
+@@ -148,10 +148,24 @@ impl ConnectedState {
          *self = Self::SendStreamError {
              stream_error: Some(stream_error),
              io_error: None,
@@ -1231,10 +1231,19 @@ index f9648f4..3e237de 100644
 +        matches!(self, Self::Ready { .. })
 +    }
 +
++    /// Take the transport for lost, as after an I/O error (Anemo patch).
++    pub(super) fn lose(&mut self) {
++        if let Self::Ready { sm_state, .. } = self {
++            let sm_state = sm_state.take();
++            let error = io::Error::new(io::ErrorKind::NotConnected, "the network changed");
++            self.to_failed_state(error, sm_state);
++        }
++    }
++
      fn to_failed_state(&mut self, error: io::Error, sm_state: Option<SmState>) {
          *self = Self::Failed {
              error: Some(error),
-@@ -400,10 +405,15 @@ impl ConnectedState {
+@@ -400,10 +414,15 @@ impl ConnectedState {
                          sm_state,
                          bound_jid,
                      }) => {
@@ -1250,7 +1259,7 @@ index f9648f4..3e237de 100644
                          })))
                      }
                      Break(NegotiationResult::StreamResumed { sm_state }) => {
-@@ -517,7 +527,7 @@ impl ConnectedState {
+@@ -517,7 +536,7 @@ impl ConnectedState {
                          *self = Self::LocalShutdown {
                              rx_state: RxShutdownState::AwaitingFooter,
                              tx_closed: false,
@@ -1259,7 +1268,7 @@ index f9648f4..3e237de 100644
                          };
                          return Poll::Ready(Some(ConnectedEvent::LocalShutdownRequested));
                      }
-@@ -588,6 +598,22 @@ impl ConnectedState {
+@@ -588,6 +607,22 @@ impl ConnectedState {
                          Poll::Ready(None)
                      }
  
@@ -1282,7 +1291,7 @@ index f9648f4..3e237de 100644
                      Ok(FallibleStreamElement::Ok(other)) => {
                          log::warn!(
                              "Received unsupported stream element: {other:?}. Emitting stream error.",
-@@ -684,7 +710,7 @@ impl ConnectedState {
+@@ -684,7 +719,7 @@ impl ConnectedState {
                      *self = Self::LocalShutdown {
                          rx_state: RxShutdownState::AwaitingFooter,
                          tx_closed: false,
@@ -1291,7 +1300,7 @@ index f9648f4..3e237de 100644
                      };
                  }
  
-@@ -700,7 +726,7 @@ impl ConnectedState {
+@@ -700,7 +735,7 @@ impl ConnectedState {
                      *self = Self::LocalShutdown {
                          rx_state: RxShutdownState::AwaitingFooter,
                          tx_closed: false,
@@ -1300,7 +1309,7 @@ index f9648f4..3e237de 100644
                      };
                  }
  
-@@ -823,7 +849,7 @@ impl ConnectedState {
+@@ -823,7 +858,7 @@ impl ConnectedState {
          }
  
          *self = Self::SendStreamError {
@@ -1310,7 +1319,7 @@ index f9648f4..3e237de 100644
              io_error: None,
          };
 diff --git a/src/stanzastream/mod.rs b/src/stanzastream/mod.rs
-index 91fb5c5..0d9c760 100644
+index 91fb5c5..c566cce 100644
 --- a/src/stanzastream/mod.rs
 +++ b/src/stanzastream/mod.rs
 @@ -30,13 +30,15 @@ use core::time::Duration;
@@ -1322,7 +1331,7 @@ index 91fb5c5..0d9c760 100644
  use tokio::sync::Mutex;
 -use tokio::sync::{mpsc, oneshot};
 -use xmpp_parsers::{jid::Jid, stream_features::StreamFeatures};
-+use tokio::sync::{mpsc, oneshot, watch};
++use tokio::sync::{mpsc, oneshot, watch, Notify};
 +use xmpp_parsers::{jid::Jid, stream_error::ReceivedStreamError, stream_features::StreamFeatures};
  
  use crate::connect::ServerConnector;
@@ -1367,7 +1376,7 @@ index 91fb5c5..0d9c760 100644
      /// The stream was reestablished **without** loss of state.
      ///
      /// This is merely informative. Potentially useful to prolong timeouts.
-@@ -91,11 +105,31 @@ pub enum Event {
+@@ -91,11 +105,33 @@ pub enum Event {
      Stanza(Stanza),
  }
  
@@ -1396,10 +1405,12 @@ index 91fb5c5..0d9c760 100644
 +    inactive: watch::Sender<bool>,
 +    /// Leave the stream to the peer to resume instead of closing it.
 +    hibernate: Arc<AtomicBool>,
++    /// The transport is lost, which it does not know itself.
++    lost: Arc<Notify>,
  }
  
  impl StanzaStream {
-@@ -124,12 +158,32 @@ impl StanzaStream {
+@@ -124,12 +160,32 @@ impl StanzaStream {
          timeouts: Timeouts,
          queue_depth: usize,
      ) -> Self {
@@ -1434,7 +1445,7 @@ index 91fb5c5..0d9c760 100644
                      const MAX_DELAY: Duration = Duration::new(30, 0);
                      let mut delay = Duration::new(1, 0);
                      loop {
-@@ -138,17 +192,20 @@ impl StanzaStream {
+@@ -138,17 +194,20 @@ impl StanzaStream {
                              server.clone(),
                              jid.clone(),
                              password.clone(),
@@ -1456,7 +1467,7 @@ index 91fb5c5..0d9c760 100644
                                  }) else {
                                      // Send succeeded, we're done here.
                                      return;
-@@ -160,7 +217,7 @@ impl StanzaStream {
+@@ -160,7 +219,7 @@ impl StanzaStream {
                                  // We don't care whether that works, though, we
                                  // just want to release the resources after a
                                  // defined amount of time.
@@ -1465,7 +1476,7 @@ index 91fb5c5..0d9c760 100644
                                      LOCAL_SHUTDOWN_TIMEOUT,
                                      <XmppStream as SinkExt<&Stanza>>::close(&mut conn.stream),
                                  )
-@@ -170,7 +227,7 @@ impl StanzaStream {
+@@ -170,7 +229,7 @@ impl StanzaStream {
                              Err(e) => {
                                  // TODO: auth errors should probably be fatal??
                                  log::error!("Failed to connect: {}. Retrying in {:?}.", e, delay);
@@ -1474,7 +1485,7 @@ index 91fb5c5..0d9c760 100644
                                  delay *= 2;
                                  if delay > MAX_DELAY {
                                      delay = MAX_DELAY;
-@@ -181,7 +238,7 @@ impl StanzaStream {
+@@ -181,7 +240,7 @@ impl StanzaStream {
                  });
              },
          );
@@ -1483,7 +1494,7 @@ index 91fb5c5..0d9c760 100644
      }
  
      /// Create a new stanza stream.
-@@ -214,14 +271,57 @@ impl StanzaStream {
+@@ -214,14 +273,67 @@ impl StanzaStream {
      /// full for example because of a slow server, you can still receive
      /// data).
      pub fn new(
@@ -1505,6 +1516,7 @@ index 91fb5c5..0d9c760 100644
 +    ) -> Self {
 +        let (inactive, inactive_rx) = watch::channel(false);
 +        let hibernate = Arc::new(AtomicBool::new(false));
++        let lost = Arc::new(Notify::new());
          // c2f = core to frontend, f2c = frontend to core
 -        let (f2c_tx, c2f_rx) = StanzaStreamWorker::spawn(connector, queue_depth);
 +        let (f2c_tx, c2f_rx) = StanzaStreamWorker::spawn(
@@ -1513,12 +1525,14 @@ index 91fb5c5..0d9c760 100644
 +            sm_state,
 +            inactive_rx,
 +            hibernate.clone(),
++            lost.clone(),
 +        );
          Self {
              tx: f2c_tx,
              rx: c2f_rx,
 +            inactive,
 +            hibernate,
++            lost,
 +        }
 +    }
 +
@@ -1527,6 +1541,13 @@ index 91fb5c5..0d9c760 100644
 +    /// patch). Inactive, the peer holds back what is not urgent.
 +    pub fn set_inactive(&self, inactive: bool) {
 +        self.inactive.send_replace(inactive);
++    }
++
++    /// Connect again at once, and resume the stream where the peer lets us
++    /// (Anemo patch). For when the device left the network the transport
++    /// goes over, which may otherwise show only after minutes.
++    pub fn reconnect(&self) {
++        self.lost.notify_one();
 +    }
 +
 +    /// Stop using the stream without closing it, so that the peer keeps
@@ -1766,7 +1787,7 @@ index c9a3771..6dd3e85 100644
                  Ok(()) => (),
                  Err(_) => {
 diff --git a/src/stanzastream/worker.rs b/src/stanzastream/worker.rs
-index a214bf4..e7e0486 100644
+index a214bf4..d38dcb5 100644
 --- a/src/stanzastream/worker.rs
 +++ b/src/stanzastream/worker.rs
 @@ -9,31 +9,33 @@ use core::pin::Pin;
@@ -1782,7 +1803,7 @@ index a214bf4..e7e0486 100644
 -    sync::{mpsc, oneshot},
 -    time::Instant,
 -};
-+use tokio::sync::{mpsc, oneshot, watch};
++use tokio::sync::{mpsc, oneshot, watch, Notify};
 +
 +// Anemo patch: timers that also run in the browser.
 +use crate::rt::time::Instant;
@@ -1880,7 +1901,7 @@ index a214bf4..e7e0486 100644
                                          stream,
                                          REMOTE_SHUTDOWN_TIMEOUT,
                                      ));
-@@ -404,14 +424,34 @@ pub(super) fn parse_error_to_stream_error(e: xso::error::Error) -> StreamError {
+@@ -404,14 +424,36 @@ pub(super) fn parse_error_to_stream_error(e: xso::error::Error) -> StreamError {
      StreamError::new(condition, "en", e.to_string())
  }
  
@@ -1908,6 +1929,8 @@ index a214bf4..e7e0486 100644
 +    inactive_told: Option<bool>,
 +    /// Leave the stream to the peer instead of closing it.
 +    hibernate: Arc<AtomicBool>,
++    /// The frontend knows that the transport is lost.
++    lost: Arc<Notify>,
  }
  
 +/// How long hibernation may take to write out what is left.
@@ -1916,7 +1939,7 @@ index a214bf4..e7e0486 100644
  macro_rules! send_or_break {
      ($value:expr => $permit:ident in $ch:expr, $txq:expr => $stream:expr$(,)?) => {
          if let Some(permit) = $permit.take() {
-@@ -435,13 +475,14 @@ macro_rules! send_or_break {
+@@ -435,13 +477,15 @@ macro_rules! send_or_break {
  
  impl StanzaStreamWorker {
      pub fn spawn(
@@ -1928,6 +1951,7 @@ index a214bf4..e7e0486 100644
 +        sm_state: Option<SmState>,
 +        inactive: watch::Receiver<bool>,
 +        hibernate: Arc<AtomicBool>,
++        lost: Arc<Notify>,
      ) -> (mpsc::Sender<QueueEntry>, mpsc::Receiver<Event>) {
          let (conn_tx, conn_rx) = oneshot::channel();
 -        reconnector(None, conn_tx);
@@ -1935,7 +1959,7 @@ index a214bf4..e7e0486 100644
          // c2f = core to frontend
          let (c2f_tx, c2f_rx) = mpsc::channel(queue_depth);
          // f2c = frontend to core
-@@ -451,15 +492,68 @@ impl StanzaStreamWorker {
+@@ -451,15 +495,69 @@ impl StanzaStreamWorker {
              frontend_tx: c2f_tx,
              stream: WorkerStream::Connecting {
                  slot: conn_rx,
@@ -1947,6 +1971,7 @@ index a214bf4..e7e0486 100644
 +            inactive,
 +            inactive_told: None,
 +            hibernate,
++            lost,
          };
 -        tokio::spawn(async move { worker.run().await });
 +        crate::rt::spawn(async move { worker.run().await });
@@ -2006,13 +2031,18 @@ index a214bf4..e7e0486 100644
      pub async fn run(&mut self) {
          // TODO: consider moving this into SmState somehow, i.e. run a kind
          // of fake stream management exploiting the sequentiality requirement
-@@ -480,8 +574,14 @@ impl StanzaStreamWorker {
+@@ -480,8 +578,19 @@ impl StanzaStreamWorker {
          // service stream writes in parallel (putting backpressure on the
          // sender while not blocking writes on our end).
          let mut permit = None;
 +        let mut inactive_open = true;
          loop {
              tokio::select! {
++                () = self.lost.notified() => {
++                    if let WorkerStream::Connected { substate, .. } = &mut self.stream {
++                        substate.lose();
++                    }
++                }
 +                changed = self.inactive.changed(), if inactive_open => match changed {
 +                    Ok(()) => Self::tell_inactive(&mut self.stream, &mut self.inactive, &mut self.inactive_told, false).await,
 +                    // The frontend is gone; the stream closes soon.
@@ -2021,7 +2051,7 @@ index a214bf4..e7e0486 100644
                  new_permit = self.frontend_tx.reserve(), if permit.is_none() && !self.frontend_tx.is_closed() => match new_permit {
                      Ok(new_permit) => permit = Some(new_permit),
                      // Receiver side dropped… That is stream closure, so we
-@@ -494,11 +594,32 @@ impl StanzaStreamWorker {
+@@ -494,11 +603,32 @@ impl StanzaStreamWorker {
                          break;
                      };
                      match ev {
@@ -2058,7 +2088,7 @@ index a214bf4..e7e0486 100644
                              send_or_break!(
                                  Event::Stream(StreamEvent::Suspended) => permit in self.frontend_tx,
                                  self.transmit_queue => self.stream,
-@@ -512,12 +633,35 @@ impl StanzaStreamWorker {
+@@ -512,12 +642,35 @@ impl StanzaStreamWorker {
                                  log::debug!("Immediately aborting reconnect because the frontend is gone.");
                                  break;
                              }
@@ -2099,7 +2129,7 @@ index a214bf4..e7e0486 100644
                          WorkerEvent::Stanza(stanza) => send_or_break!(
                              Event::Stanza(stanza) => permit in self.frontend_tx,
                              self.transmit_queue => self.stream,
-@@ -552,6 +696,30 @@ impl StanzaStreamWorker {
+@@ -552,6 +705,30 @@ impl StanzaStreamWorker {
                  },
              }
          }
@@ -2130,7 +2160,7 @@ index a214bf4..e7e0486 100644
          match self.stream.close().await {
              Ok(()) => log::debug!("Stream closed successfully"),
              Err(e) => log::debug!("Stream closure failed: {e}"),
-@@ -561,7 +729,7 @@ impl StanzaStreamWorker {
+@@ -561,7 +738,7 @@ impl StanzaStreamWorker {
  
  async fn shutdown_stream_by_remote_choice(mut stream: XmppStream, timeout: Duration) {
      let deadline = Instant::now() + timeout;
@@ -2139,7 +2169,7 @@ index a214bf4..e7e0486 100644
          deadline,
          <XmppStream as SinkExt<&Stanza>>::close(&mut stream),
      )
-@@ -575,7 +743,7 @@ async fn shutdown_stream_by_remote_choice(mut stream: XmppStream, timeout: Durat
+@@ -575,7 +752,7 @@ async fn shutdown_stream_by_remote_choice(mut stream: XmppStream, timeout: Durat
              return;
          }
      }

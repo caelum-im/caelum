@@ -19,6 +19,7 @@ pub mod links;
 pub mod markup;
 pub mod media;
 pub mod model;
+pub mod net;
 mod notifications;
 mod passphrase;
 mod ringing;
@@ -35,8 +36,8 @@ pub use backend::{
     unsupported,
 };
 pub use call::{
-    CallDescription, CallEnd, CallId, CallKey, CallMember, IceCandidate, IceServer, IncomingCall,
-    MediaRoom, SdpKind,
+    CallCourse, CallDescription, CallEnd, CallId, CallKey, CallMember, CallOutcome, CallRecord,
+    IceCandidate, IceServer, IncomingCall, MediaRoom, SdpKind,
 };
 pub use command::{
     AccountCommand, BackendCommand, CallCommand, ConversationCommand, EncryptionCommand,

@@ -109,6 +109,12 @@ struct Session {
     own: Own,
     /// An offer waits for its answer.
     offered: bool,
+    /// It is to start over, and may be lost with the network. Another one is
+    /// as good.
+    restarting: bool,
+    /// The other side takes each track over a connection of its own, as those
+    /// do that know nothing of starting over.
+    apart: bool,
     connected: bool,
     /// This side can send pictures without another offer.
     sends_pictures: bool,
@@ -153,6 +159,8 @@ async fn run(
         first: setup.offers,
         own,
         offered: false,
+        restarting: false,
+        apart: false,
         connected: false,
         sends_pictures: false,
     };
@@ -218,6 +226,8 @@ impl Session {
                     return;
                 }
                 self.offered = false;
+                self.restarting = false;
+                self.apart = !description.sdp.contains("a=group:BUNDLE");
                 self.peer.send(Input::Remote {
                     kind: description.kind,
                     sdp: description.sdp,
@@ -298,6 +308,13 @@ impl Session {
                 self.emit(Event::Connected);
             }
             peer::Event::Interrupted => self.emit(Event::Interrupted),
+            // What was offered already has to be answered first.
+            peer::Event::Stuck => {
+                if (!self.offered || self.restarting) && !self.apart {
+                    (self.offered, self.restarting) = (true, true);
+                    self.peer.send(Input::Restart);
+                }
+            }
             peer::Event::Ended(why) => self.emit(Event::Ended(Some(why))),
         }
     }

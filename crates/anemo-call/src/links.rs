@@ -208,6 +208,17 @@ impl Links {
         self.send(MAIN, Input::Offer(tracks));
     }
 
+    /// Offers to start over looking for a way to the other side, and says
+    /// whether it did. Those who take each track over a connection of its own
+    /// do not know of that: with them the new addresses have to do.
+    pub fn restart(&self) -> bool {
+        let together = self.apart != Some(true);
+        if together {
+            self.send(MAIN, Input::Restart);
+        }
+        together
+    }
+
     /// What the other side offers or answers.
     pub fn describe(&mut self, description: CallDescription) {
         let CallDescription { kind, sdp } = description;

@@ -40,7 +40,7 @@ impl CallDevice for DesktopCalls {
                 })?;
                 Ok(Box::new(Camera(camera)))
             })),
-            loopback: false,
+            network: Default::default(),
             relayed: false,
         }
     }

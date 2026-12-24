@@ -3,6 +3,7 @@
 
 mod legacy;
 mod presence;
+mod record;
 mod rtc;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -29,6 +30,7 @@ use crate::error::SdkResult as _;
 use crate::push;
 use legacy::Told;
 use presence::Presence;
+pub(crate) use record::{Records, events, rang, started};
 use rtc::{Found, Notice, Transport};
 
 /// Events about calls older than this are history.
@@ -73,6 +75,8 @@ pub(crate) struct Calls {
     pub(crate) rooms: watch::Receiver<HashSet<OwnedRoomId>>,
     client: Client,
     handlers: Vec<EventHandlerHandle>,
+    /// Listens to the sticky events.
+    sticky: JoinHandle<()>,
     task: JoinHandle<()>,
 }
 
@@ -165,6 +169,10 @@ impl Calls {
                 async {}
             },
         );
+        let came = asks.clone();
+        let sticky = rt::spawn(presence::watch(client.clone(), move |room| {
+            came.send(Ask::Members(room)).is_ok()
+        }));
         let (rooms, watched) = watch::channel(HashSet::new());
         let (outgoing, to_send) = mpsc::unbounded_channel();
         rt::spawn(send_all(client.clone(), to_send, asks.clone()));
@@ -188,6 +196,7 @@ impl Calls {
             rooms: watched,
             client,
             handlers: vec![timeline, state, keys],
+            sticky,
             task: rt::spawn(calling.run(asked)),
         })
     }
@@ -201,6 +210,7 @@ impl Calls {
         for handler in &self.handlers {
             self.client.remove_event_handler(handler.clone());
         }
+        self.sticky.abort();
         let (done, finished) = oneshot::channel();
         let _ = self.asks.send(Ask::Finish(done));
         if rt::time::timeout(FAREWELL, finished).await.is_err() {
@@ -660,7 +670,7 @@ async fn others(room: &Room) -> Result<Vec<OwnedUserId>> {
 }
 
 /// Whether anyone calling there means the user.
-async fn between_two(room: &Room) -> bool {
+pub(crate) async fn between_two(room: &Room) -> bool {
     room.is_public() != Some(true)
         && (room.joined_members_count() <= 2 || room.is_direct().await.unwrap_or(false))
 }

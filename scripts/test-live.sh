@@ -245,7 +245,7 @@ tls_private_key_path: /data/tls.key"
 enable_registration: true
 enable_registration_without_verification: true
 app_service_config_files: [/data/service.yaml]
-experimental_features: {msc4143_enabled: true, msc4502_enabled: true, msc4512_enabled: true}
+experimental_features: {msc4143_enabled: true, msc4354_enabled: true, msc4502_enabled: true, msc4512_enabled: true}
 matrix_rtc:
   transports: [$transport]
   advertise_msc4195_stable: true

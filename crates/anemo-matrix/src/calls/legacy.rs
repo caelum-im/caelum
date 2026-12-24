@@ -212,7 +212,7 @@ fn stream_names(sdp: &str) -> Vec<String> {
 }
 
 /// Whether a description has pictures.
-fn has_pictures(sdp: &str) -> bool {
+pub(super) fn has_pictures(sdp: &str) -> bool {
     sdp.lines().any(|line| {
         line.strip_prefix("m=video ")
             .is_some_and(|rest| !rest.starts_with("0 "))

@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use futures::{ready, SinkExt, StreamExt};
 
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch, Notify};
 
 // Anemo patch: timers that also run in the browser.
 use crate::rt::time::Instant;
@@ -447,6 +447,8 @@ pub(super) struct StanzaStreamWorker {
     inactive_told: Option<bool>,
     /// Leave the stream to the peer instead of closing it.
     hibernate: Arc<AtomicBool>,
+    /// The frontend knows that the transport is lost.
+    lost: Arc<Notify>,
 }
 
 /// How long hibernation may take to write out what is left.
@@ -480,6 +482,7 @@ impl StanzaStreamWorker {
         sm_state: Option<SmState>,
         inactive: watch::Receiver<bool>,
         hibernate: Arc<AtomicBool>,
+        lost: Arc<Notify>,
     ) -> (mpsc::Sender<QueueEntry>, mpsc::Receiver<Event>) {
         let (conn_tx, conn_rx) = oneshot::channel();
         reconnector(resumption(&sm_state), conn_tx);
@@ -499,6 +502,7 @@ impl StanzaStreamWorker {
             inactive,
             inactive_told: None,
             hibernate,
+            lost,
         };
         crate::rt::spawn(async move { worker.run().await });
         (f2c_tx, c2f_rx)
@@ -577,6 +581,11 @@ impl StanzaStreamWorker {
         let mut inactive_open = true;
         loop {
             tokio::select! {
+                () = self.lost.notified() => {
+                    if let WorkerStream::Connected { substate, .. } = &mut self.stream {
+                        substate.lose();
+                    }
+                }
                 changed = self.inactive.changed(), if inactive_open => match changed {
                     Ok(()) => Self::tell_inactive(&mut self.stream, &mut self.inactive, &mut self.inactive_told, false).await,
                     // The frontend is gone; the stream closes soon.

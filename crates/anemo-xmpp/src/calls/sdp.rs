@@ -56,6 +56,23 @@ pub struct Content {
     refused: bool,
 }
 
+/// What two sides that look for each other know each other by.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Credentials {
+    pub ufrag: String,
+    pub pwd: String,
+}
+
+impl Credentials {
+    /// Those of a `<transport/>`.
+    pub fn of(transport: &Element) -> Option<Self> {
+        Some(Self {
+            ufrag: attr(transport, "ufrag")?.to_owned(),
+            pwd: attr(transport, "pwd")?.to_owned(),
+        })
+    }
+}
+
 /// A word of a line: not empty, and nothing that ends the word or the line.
 fn word(value: &str) -> Option<&str> {
     let clean = !value.is_empty() && !value.contains(|c: char| c.is_whitespace() || c.is_control());
@@ -118,8 +135,40 @@ impl Content {
             .build()
     }
 
-    /// Only how it is reached, by one more address.
-    pub fn with_candidate(&self, candidate: Element) -> Element {
+    /// What the two sides use to find each other, if it is of use in SDP.
+    pub fn credentials(&self) -> Option<Credentials> {
+        Credentials::of(&self.transport)
+    }
+
+    /// Who greets whom, as its side said.
+    pub fn setup(&self) -> Option<&str> {
+        attr(self.transport.get_child("fingerprint", NS_DTLS)?, "setup")
+    }
+
+    /// Has the two sides look for each other anew, from no addresses on.
+    pub fn restart(&mut self, with: &Credentials, setup: Option<&str>) {
+        let mut transport = Element::builder("transport", NS_ICE)
+            .attr(xml_ncname!("ufrag").into(), with.ufrag.as_str())
+            .attr(xml_ncname!("pwd").into(), with.pwd.as_str());
+        if let Some(fingerprint) = self.transport.get_child("fingerprint", NS_DTLS) {
+            let of = |name| fingerprint.attr(name);
+            transport = transport.append(
+                Element::builder("fingerprint", NS_DTLS)
+                    .attr(xml_ncname!("hash").into(), of("hash"))
+                    .attr(xml_ncname!("setup").into(), setup.or(of("setup")))
+                    .append(fingerprint.text()),
+            );
+        }
+        self.transport = transport.build();
+    }
+
+    pub fn candidates(&self) -> impl Iterator<Item = &Element> {
+        let children = self.transport.children();
+        children.filter(|c| c.is("candidate", NS_ICE))
+    }
+
+    /// Only how it is reached, by these addresses more.
+    pub fn with_candidates(&self, candidates: impl IntoIterator<Item = Element>) -> Element {
         let mut transport = Element::builder("transport", NS_ICE);
         for (name, value) in [
             (xml_ncname!("ufrag"), self.transport.attr("ufrag")),
@@ -128,7 +177,7 @@ impl Content {
             transport = transport.attr(name.into(), value);
         }
         self.shell()
-            .append(transport.append(candidate).build())
+            .append(transport.append_all(candidates).build())
             .build()
     }
 }

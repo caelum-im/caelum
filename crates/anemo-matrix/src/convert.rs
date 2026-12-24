@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use anemo_core::markup::Rich;
 use anemo_core::{
-    Attachment, AttachmentKind, Conversation, ConversationKind, IdentityTrust, Invite, Location,
-    Message, MessageKind, MessageState, PeerIdentity, Poll, PollAnswer, Reaction, Reader,
+    Attachment, AttachmentKind, CallRecord, Conversation, ConversationKind, IdentityTrust, Invite,
+    Location, Message, MessageKind, MessageState, PeerIdentity, Poll, PollAnswer, Reaction, Reader,
     ReplyPreview, ThreadSummary, WAVEFORM_MAX,
 };
 use matrix_sdk::encryption::identities::UserIdentity;
@@ -421,7 +421,15 @@ pub fn unnamed_readers(
 /// not show (date dividers, read markers, state events).
 pub fn message(item: &TimelineItem, own: &UserId) -> Option<Message> {
     let event = item.as_event()?;
-    let (kind, body, edited, attachment) = content(event.content())?;
+    let (kind, body, edited, attachment) = match call(event) {
+        Some(call) => (
+            MessageKind::Call(call),
+            call.text(event.is_own()),
+            false,
+            None,
+        ),
+        None => content(event.content())?,
+    };
     let poll = event
         .content()
         .as_msglike()
@@ -473,6 +481,17 @@ pub fn message(item: &TimelineItem, own: &UserId) -> Option<Message> {
         formatted: formatted(event.content()),
         read_by: Vec::new(),
     })
+}
+
+/// The call an event starts. How it went is for [`crate::calls::Records`]
+/// to say.
+fn call(event: &EventTimelineItem) -> Option<CallRecord> {
+    match event.content() {
+        TimelineItemContent::CallInvite | TimelineItemContent::RtcNotification { .. } => {
+            crate::calls::started(event.original_json()?)
+        }
+        _ => None,
+    }
 }
 
 /// The place a message shares, if it says one that Anemo can read.

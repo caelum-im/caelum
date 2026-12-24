@@ -157,6 +157,15 @@ impl ConnectedState {
         matches!(self, Self::Ready { .. })
     }
 
+    /// Take the transport for lost, as after an I/O error (Anemo patch).
+    pub(super) fn lose(&mut self) {
+        if let Self::Ready { sm_state, .. } = self {
+            let sm_state = sm_state.take();
+            let error = io::Error::new(io::ErrorKind::NotConnected, "the network changed");
+            self.to_failed_state(error, sm_state);
+        }
+    }
+
     fn to_failed_state(&mut self, error: io::Error, sm_state: Option<SmState>) {
         *self = Self::Failed {
             error: Some(error),

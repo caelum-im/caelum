@@ -29,7 +29,7 @@ use matrix_sdk::ruma::{OwnedEventId, OwnedRoomId, RoomId, UserId};
 use matrix_sdk::{Client, Room, RoomState};
 
 use crate::error::SdkResult as _;
-use crate::{convert, media};
+use crate::{convert, media, missed};
 
 /// Events older than this before the session started notify no one: they
 /// were sent while the app was closed, and their rooms show them as unread.
@@ -428,7 +428,15 @@ pub async fn describe_event(
     if event.sender() == own || i64::from(event.origin_server_ts().0) < since_ms {
         return None;
     }
-    let text = event_text(&event)?;
+    // One that still rings does so by itself (see `calls`).
+    let missed = crate::calls::rang(raw);
+    if missed.is_some() && !missed::unanswered(room, &event, own).await {
+        return None;
+    }
+    let text = match missed {
+        Some(call) => call.text(false),
+        None => event_text(&event)?,
+    };
     let (sender, avatar) = member_profile(room, event.sender()).await;
     let direct = room.direct_targets_length() > 0;
     let title = room_name(room).unwrap_or_else(|| sender.clone());
@@ -440,6 +448,9 @@ pub async fn describe_event(
         told.mention,
     )
     .with_avatar(avatar);
+    if missed.is_some() {
+        notification = notification.open_only();
+    }
     notification.sound = told.sound;
     notification.thread =
         matrix_sdk_common::serde_helpers::extract_thread_root(raw).map(|id| id.to_string());

@@ -4,8 +4,8 @@
 use std::rc::Rc;
 
 use anemo_core::{
-    Attachment, AttachmentKind, ConversationKind, DeviceTrust, Features, Message, MessageKind,
-    MessageState, Reader, ReplyPreview, ThreadSummary, format_size,
+    Attachment, AttachmentKind, CallOutcome, CallRecord, ConversationKind, DeviceTrust, Features,
+    Message, MessageKind, MessageState, Reader, ReplyPreview, ThreadSummary, format_size,
 };
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -311,6 +311,10 @@ impl AnemoApp {
         let place = message
             .place()
             .map(|place| self.render_place(message, &place, palette, cx));
+        let call = match message.kind {
+            MessageKind::Call(call) => Some(render_past_call(message, call, palette)),
+            _ => None,
+        };
         let link = self.render_link_preview(message, palette, cx);
         // Attachments keep their own width rather than the row's.
         let mut attachments = Vec::new();
@@ -330,6 +334,7 @@ impl AnemoApp {
         let show_body = poll.is_none()
             && place.is_none()
             && !undecryptable
+            && call.is_none()
             && (has_text || message.attachment.is_none());
         let tail = self.render_message_tail(message, palette, cx);
         // Short text puts the edit mark right after its words;
@@ -349,6 +354,7 @@ impl AnemoApp {
             .children(attachments)
             .children(poll)
             .children(place)
+            .children(call)
             .when(undecryptable, |d| {
                 d.child(self.render_unreadable(message, palette, cx))
             })
@@ -1300,7 +1306,35 @@ fn stands_out_in_clear(message: &Message) -> bool {
         && message.state != MessageState::Sending
         && !matches!(
             message.kind,
-            MessageKind::Redacted | MessageKind::Undecryptable
+            MessageKind::Redacted | MessageKind::Undecryptable | MessageKind::Call(_)
+        )
+}
+
+/// A call that someone made, and how it went.
+fn render_past_call(message: &Message, call: CallRecord, palette: &Palette) -> gpui::Div {
+    let missed = call.outcome == CallOutcome::Unanswered && !message.own;
+    let color = match missed {
+        true => palette.destructive,
+        false => palette.muted_foreground,
+    };
+    let sign = match (call.outcome, call.video, message.own) {
+        (CallOutcome::Declined, ..) => Icon::PhoneOff,
+        (CallOutcome::Unanswered, _, false) => Icon::PhoneMissed,
+        (_, true, _) => Icon::Video,
+        (_, false, true) => Icon::PhoneOutgoing,
+        (_, false, false) => Icon::PhoneIncoming,
+    };
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .t_body()
+        .child(icon(sign, 16., color))
+        .child(
+            div()
+                .min_w_0()
+                .text_color(palette.muted_foreground)
+                .child(message.body.clone()),
         )
 }
 
@@ -1451,6 +1485,12 @@ mod tests {
         assert!(!stands_out_in_clear(&message));
         message.kind = MessageKind::Text;
         message.encrypted = true;
+        assert!(!stands_out_in_clear(&message));
+        message.encrypted = false;
+        message.kind = MessageKind::Call(CallRecord {
+            video: false,
+            outcome: CallOutcome::Declined,
+        });
         assert!(!stands_out_in_clear(&message));
     }
 }

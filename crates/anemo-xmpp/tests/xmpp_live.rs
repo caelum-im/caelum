@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use anemo_call::testing::{Phone, call_each_other};
+use anemo_call::testing::{Phone, call_each_other, calls_are_kept};
 use anemo_core::{
     AccountCommand, AccountEvent, AccountHandle, AccountId, BackendCommand, BackendEvent,
     ContactStatus, Conversation, ConversationCommand, ConversationDetails, ConversationId,
@@ -4646,6 +4646,14 @@ async fn two_people_call_each_other() {
         .each_ref()
         .map(|d| Phone::new(d.handle.clone(), d.events.clone()));
     call_each_other(&mut phones, conversation(&bob), conversation(&ann)).await;
+    let [ann_app, bob_app, _] = &devices;
+    calls_are_kept(&ann_app.handle, &ann_app.events, conversation(&bob)).await;
+    calls_are_kept(&bob_app.handle, &bob_app.events, conversation(&ann)).await;
+    // The archive has it all for a device that was not there.
+    let new = Anemo::sign_in(&server, &bob);
+    new.online().await;
+    calls_are_kept(&new.handle, &new.events, conversation(&ann)).await;
+    new.shutdown().await;
     for device in devices {
         device.shutdown().await;
     }

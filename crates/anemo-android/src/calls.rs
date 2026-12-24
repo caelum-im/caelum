@@ -105,7 +105,7 @@ impl CallDevice for AndroidCalls {
                 cancels_echo: call_bool(SOUND, ::jni::jni_str!("cancelsEcho")),
             }),
             camera: Some(Arc::new(|| Ok(Box::new(Film::open()?)))),
-            loopback: false,
+            network: Default::default(),
             relayed: false,
         }
     }

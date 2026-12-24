@@ -18,8 +18,8 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
 > **Status: early MVP.** Text chat and media work on both networks, with
 > end-to-end encryption: on Matrix with verification of devices and people
 > and with recovery, on XMPP with OMEMO. Voice and video calls are new, and
-> have been tried between Anemo's own apps only. See the compatibility lists
-> below.
+> have been tried with Element Web, Element X, Dino and Conversations. See
+> the compatibility lists below.
 
 ## Features
 
@@ -52,7 +52,9 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
   while you read elsewhere, and can fill the window. Mute yourself, turn
   your camera on or off, and on a phone change between its cameras and turn
   the loudspeaker on. The devices take out echo and noise, and send
-  smaller pictures where the connection is slow.
+  smaller pictures where the connection is slow. A call goes on when you
+  leave the Wi-Fi, and its conversation says how each one went: how long you
+  talked, or that you missed it.
   - Two people's devices connect to each other where they can, through the
     server's STUN and TURN servers where they cannot, encrypted from one to
     the other.
@@ -813,21 +815,20 @@ cargo test -p anemo-camera -- --ignored
 - **Matrix encryption:** in the browser, scanning a QR code needs a page
   served over HTTPS or from localhost. On Linux, the cameras of some newer
   laptops, made for libcamera, need PipeWire with its libcamera plugin.
-- **Calls:** so far they have been tried between Anemo in the browser and on
-  Android, and in tests against real servers, but not with other clients. A
-  call does not move to another network: where a phone changes from Wi-Fi to
-  mobile data, it ends unless the way it took still works.
+- **Calls:** they have been tried with Element Web, Element X, Dino and
+  Conversations, besides Anemo itself. A call goes on when the device moves
+  to another network, such as from Wi-Fi to mobile data, after a few seconds
+  without sound; with Dino only if the other side can still be reached the
+  way it was, or by an address found since, as Dino does not start over.
   Anemo cannot share its screen, though it shows one that others share as
-  their picture. Calls leave no trace in the conversation, besides the
-  notification of a missed one, and one that rang and ended while Anemo was
-  not connected gives no notice if that was more than a minute and a half
-  ago.
+  their picture. How long a past call took is left out of the conversation
+  where the other client does not say when it ended.
   - **Matrix:** where your homeserver has a media server, calls between two
     go through it as well, as in Element X, so someone whose client has only
     the older calls (`m.call.invite`) does not ring. For them, and where there
     is no media server, one-to-one chats offer legacy calls as well, which
     Element X cannot answer. People who are in a call by a sticky event alone
-    (MSC4354) are not seen.
+    (MSC4354) are seen only if your homeserver supports those.
   - **XMPP:** there are no group calls. Only people on your contact list can
     ring you, as a call tells the other side your network address. TURN
     servers that give out their passwords only when asked for one service at
@@ -902,8 +903,7 @@ cargo test -p anemo-camera -- --ignored
   says. They come only while the browser runs, which on phones is up to the
   system. Browsers without service workers or push, and some private
   windows, notify only while a tab is open. Safari on iPhone and iPad gives
-  push only to web apps on the Home Screen; Anemo can be added there, but
-  that has not been tried on a device. Push has been tried in Firefox only.
+  push only to web apps on the Home Screen, where Anemo can be added.
   Unless you set a passphrase, passwords, tokens and store keys are kept
   unencrypted in the site's IndexedDB, where anyone with the browser
   profile can read them. The passphrase does not cover the addresses of

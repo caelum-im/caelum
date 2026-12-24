@@ -14,7 +14,9 @@
 //! fallback (XEP-0428), which is cut from the body. Messages may name the
 //! thread they are in (XEP-0201).
 
-use anemo_core::{Attachment, AttachmentKind, Message, MessageKind, MessageState, now_ms};
+use anemo_core::{
+    Attachment, AttachmentKind, CallOutcome, CallRecord, Message, MessageKind, MessageState, now_ms,
+};
 use tokio_xmpp::jid::BareJid;
 use tokio_xmpp::minidom::Element;
 use tokio_xmpp::parsers::carbons;
@@ -30,6 +32,7 @@ use tokio_xmpp::parsers::reactions::Reactions;
 use tokio_xmpp::parsers::receipts;
 use tokio_xmpp::parsers::stanza_id::{OriginId, StanzaId};
 
+use crate::calls::{self, CallSaid};
 use crate::sharing::{self, Described, Received, Remote};
 use crate::spoiler::Text;
 use crate::stickers::{self, PackRef};
@@ -202,6 +205,8 @@ pub enum Action {
         target: String,
         file: Option<String>,
     },
+    /// Says what became of the call `target` (XEP-0353).
+    Call { target: String, said: CallSaid },
 }
 
 /// The message a reply answers (XEP-0461).
@@ -232,7 +237,15 @@ pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
         forwarded_delay,
     } = unwrapped;
     let body = message.get_best_body_cloned(vec![]).map(|(_, b)| b);
-    let mut action = action(&message.payloads);
+    let called = calls::said(&message.payloads);
+    let mut action = match &called {
+        Some((_, CallSaid::Proposed { .. })) => Action::New,
+        Some((id, said)) => Action::Call {
+            target: id.clone(),
+            said: *said,
+        },
+        None => action(&message.payloads),
+    };
     let attached = match action {
         Action::New => sharing::attached(&message.payloads),
         _ => None,
@@ -245,7 +258,7 @@ pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
     let body = match (&action, body) {
         (Action::Moderation { .. }, _) => moderation_reason(&message.payloads).unwrap_or_default(),
         (Action::Retraction { .. } | Action::Reactions { .. }, _) => String::new(),
-        _ if tombstone => String::new(),
+        _ if tombstone || called.is_some() => String::new(),
         (_, Some(body)) => body,
         (_, None) if attached.is_some() || sharing::shares(&message.payloads) => String::new(),
         (_, None) => return None,
@@ -294,6 +307,14 @@ pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
         Action::New if tombstone => Text {
             kind: MessageKind::Redacted,
             body: "Message deleted".to_owned(),
+            formatted: None,
+        },
+        Action::New if let Some((_, CallSaid::Proposed { video })) = called => Text {
+            kind: MessageKind::Call(CallRecord {
+                video,
+                outcome: CallOutcome::Unknown,
+            }),
+            body,
             formatted: None,
         },
         Action::New | Action::Correction { .. } => Text::received(&message.payloads, body),
@@ -412,7 +433,10 @@ pub fn parse(unwrapped: Unwrapped, cx: &ParseContext<'_>) -> Option<Parsed> {
         None
     };
     let attribute_id = message.id.as_ref().map(|i| i.0.clone());
-    let id = origin_id
+    // What a call's other messages know it by.
+    let call_id = called.map(|(id, _)| id).filter(|_| action == Action::New);
+    let id = call_id
+        .or(origin_id)
         .or(stanza_id)
         .or(archive_result_id)
         .or_else(|| attribute_id.clone())

@@ -11,9 +11,10 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{
     MediaStream, MediaStreamTrack, RtcBundlePolicy, RtcConfiguration, RtcIceCandidateInit,
-    RtcIceServer, RtcPeerConnection, RtcPeerConnectionIceEvent, RtcPeerConnectionState,
-    RtcRtpReceiver, RtcRtpSender, RtcRtpTransceiver, RtcRtpTransceiverDirection,
-    RtcRtpTransceiverInit, RtcSdpType, RtcSessionDescriptionInit, RtcSignalingState, RtcTrackEvent,
+    RtcIceServer, RtcOfferOptions, RtcPeerConnection, RtcPeerConnectionIceEvent,
+    RtcPeerConnectionState, RtcRtpReceiver, RtcRtpSender, RtcRtpTransceiver,
+    RtcRtpTransceiverDirection, RtcRtpTransceiverInit, RtcSdpType, RtcSessionDescriptionInit,
+    RtcSignalingState, RtcTrackEvent,
 };
 use web_time::{Duration, Instant};
 
@@ -25,13 +26,21 @@ use crate::{IceCandidate, IceServer, Kind, SdpKind};
 /// How long the two sides may look for a way to each other, and how long a
 /// lost one may take to come back.
 const CONNECT_WITHIN: Duration = Duration::from_secs(30);
-const RETURN_WITHIN: Duration = Duration::from_secs(25);
+const RETURN_WITHIN: Duration = Duration::from_secs(40);
+/// How long a lost way may come back by itself before the two sides are to
+/// start over looking for one, and how long that may take before they are to
+/// do so again.
+const STUCK_AFTER: Duration = Duration::from_secs(2);
+const STUCK_AGAIN: Duration = Duration::from_secs(8);
 
 /// What to do with a connection.
 pub enum Input {
     /// Offers to send these, and to receive them if it is a call between
     /// two.
     Offer(&'static [Kind]),
+    /// Offers to start over looking for a way to each other (an ICE
+    /// restart), with all else as it is.
+    Restart,
     /// How the other side is to know the track that is offered next.
     Name(Kind, String),
     Remote {
@@ -68,6 +77,8 @@ pub enum Event {
     Connected,
     /// Nothing arrives; it may come back.
     Interrupted,
+    /// It did not come back by itself. Said again for as long as that is so.
+    Stuck,
     /// It is over, with why.
     Ended(String),
 }
@@ -128,6 +139,8 @@ struct Connection {
     known: bool,
     /// Until when it has to connect, or to come back.
     until: Option<Instant>,
+    /// When to say that it does not come back by itself.
+    stuck_at: Option<Instant>,
     connected: bool,
     /// The browser calls them for as long as there is the connection.
     _on_candidate: Closure<dyn FnMut(RtcPeerConnectionIceEvent)>,
@@ -143,7 +156,8 @@ async fn run(
     let (sender, mut happens) = mpsc::unbounded_channel();
     let mut connection = Connection::new(config, events.clone(), sender).map_err(error)?;
     loop {
-        let until = connection.until;
+        let until = [connection.until, connection.stuck_at];
+        let until = until.into_iter().flatten().min();
         tokio::select! {
             input = todo.recv() => match input {
                 Some(input) => connection.carry_out(input).await?,
@@ -158,7 +172,7 @@ async fn run(
                     }
                     None => std::future::pending().await,
                 }
-            } => connection.give_up()?,
+            } => connection.on_time()?,
         }
     }
 }
@@ -278,6 +292,7 @@ impl Connection {
             early: Vec::new(),
             known: false,
             until: None,
+            stuck_at: None,
             connected: false,
             _on_candidate: on_candidate,
             _on_state: on_state,
@@ -299,6 +314,7 @@ impl Connection {
     async fn carry_out(&mut self, input: Input) -> Result<()> {
         match input {
             Input::Offer(kinds) => self.offer(kinds).await.map_err(error),
+            Input::Restart => self.restart().await.map_err(error),
             Input::Name(kind, name) => {
                 self.names.insert(kind, name);
                 Ok(())
@@ -339,6 +355,14 @@ impl Connection {
             self.open(*kind).await?;
         }
         let offer = JsFuture::from(self.browser.create_offer()).await?;
+        self.describe(SdpKind::Offer, &offer).await
+    }
+
+    async fn restart(&mut self) -> Result<(), JsValue> {
+        let options = RtcOfferOptions::new();
+        options.set_ice_restart(true);
+        let offer = self.browser.create_offer_with_rtc_offer_options(&options);
+        let offer = JsFuture::from(offer).await?;
         self.describe(SdpKind::Offer, &offer).await
     }
 
@@ -433,6 +457,10 @@ impl Connection {
                 .await
                 .map_err(error)?;
         }
+        // A new start is to have the time it needs.
+        if self.stuck_at.is_some() {
+            self.stuck_at = Some(Instant::now() + STUCK_AGAIN);
+        }
         if !self.known {
             self.known = true;
             self.until = Some(Instant::now() + CONNECT_WITHIN);
@@ -494,15 +522,36 @@ impl Connection {
                 RtcPeerConnectionState::Connected => {
                     self.connected = true;
                     self.until = None;
+                    self.stuck_at = None;
                     self.emit(Event::Connected);
                 }
-                RtcPeerConnectionState::Disconnected if self.connected => {
-                    self.until = Some(Instant::now() + RETURN_WITHIN);
-                    self.emit(Event::Interrupted);
+                // The browser may skip the first, and give up on what a new
+                // start can still find.
+                RtcPeerConnectionState::Disconnected | RtcPeerConnectionState::Failed
+                    if self.connected =>
+                {
+                    if self.until.is_none() {
+                        let now = Instant::now();
+                        self.until = Some(now + RETURN_WITHIN);
+                        self.stuck_at = Some(now + STUCK_AFTER);
+                        self.emit(Event::Interrupted);
+                    }
                 }
                 RtcPeerConnectionState::Failed => return self.give_up(),
                 _ => {}
             },
+        }
+        Ok(())
+    }
+
+    fn on_time(&mut self) -> Result<()> {
+        let now = Instant::now();
+        if self.until.is_some_and(|at| at <= now) {
+            return self.give_up();
+        }
+        if self.stuck_at.is_some_and(|at| at <= now) {
+            self.stuck_at = Some(now + STUCK_AGAIN);
+            self.emit(Event::Stuck);
         }
         Ok(())
     }

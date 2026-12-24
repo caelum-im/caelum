@@ -33,7 +33,7 @@ use futures::{SinkExt, Stream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch, Notify};
 use xmpp_parsers::{jid::Jid, stream_error::ReceivedStreamError, stream_features::StreamFeatures};
 
 use crate::connect::ServerConnector;
@@ -130,6 +130,8 @@ pub struct StanzaStream {
     inactive: watch::Sender<bool>,
     /// Leave the stream to the peer to resume instead of closing it.
     hibernate: Arc<AtomicBool>,
+    /// The transport is lost, which it does not know itself.
+    lost: Arc<Notify>,
 }
 
 impl StanzaStream {
@@ -288,6 +290,7 @@ impl StanzaStream {
     ) -> Self {
         let (inactive, inactive_rx) = watch::channel(false);
         let hibernate = Arc::new(AtomicBool::new(false));
+        let lost = Arc::new(Notify::new());
         // c2f = core to frontend, f2c = frontend to core
         let (f2c_tx, c2f_rx) = StanzaStreamWorker::spawn(
             connector,
@@ -295,12 +298,14 @@ impl StanzaStream {
             sm_state,
             inactive_rx,
             hibernate.clone(),
+            lost.clone(),
         );
         Self {
             tx: f2c_tx,
             rx: c2f_rx,
             inactive,
             hibernate,
+            lost,
         }
     }
 
@@ -309,6 +314,13 @@ impl StanzaStream {
     /// patch). Inactive, the peer holds back what is not urgent.
     pub fn set_inactive(&self, inactive: bool) {
         self.inactive.send_replace(inactive);
+    }
+
+    /// Connect again at once, and resume the stream where the peer lets us
+    /// (Anemo patch). For when the device left the network the transport
+    /// goes over, which may otherwise show only after minutes.
+    pub fn reconnect(&self) {
+        self.lost.notify_one();
     }
 
     /// Stop using the stream without closing it, so that the peer keeps

@@ -2,10 +2,10 @@
 //! this device at, and time. It carries encoded sound and pictures, and
 //! knows nothing of what they hold.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
-use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -33,7 +33,15 @@ const DATAGRAM: usize = 2048;
 /// How long the two sides may look for a way to each other, and how long a
 /// lost one may take to come back.
 const CONNECT_WITHIN: Duration = Duration::from_secs(30);
-const RETURN_WITHIN: Duration = Duration::from_secs(25);
+const RETURN_WITHIN: Duration = Duration::from_secs(40);
+/// How long a lost way may come back by itself before the two sides are to
+/// start over looking for one, and how long that may take before they are to
+/// do so again.
+const STUCK_AFTER: Duration = Duration::from_secs(3);
+const STUCK_AGAIN: Duration = Duration::from_secs(8);
+/// How often this device's addresses are looked at. No system tells of
+/// changes in the same way.
+const LOOK_AROUND: Duration = Duration::from_secs(1);
 /// What a video starts at, until it is known how much gets through.
 const FIRST_BITRATE: u64 = 600_000;
 /// Sound louder than this, in decibels below the loudest there can be,
@@ -75,6 +83,9 @@ pub enum Input {
     /// Offer these tracks, besides the ones there are; answered by
     /// [`Event::Description`].
     Offer(Vec<NewTrack>),
+    /// Offer to start over looking for a way to each other (an ICE restart),
+    /// with all else as it is.
+    Restart,
     /// What the other side offers, answered by [`Event::Description`], or
     /// its answer.
     Remote {
@@ -143,6 +154,8 @@ pub enum Event {
     Connected,
     /// Nothing arrives; it may come back.
     Interrupted,
+    /// It did not come back by itself. Said again for as long as that is so.
+    Stuck,
     Frame(Frame),
     /// The other side wants a picture that needs none before it.
     KeyframeWanted(Mid),
@@ -152,12 +165,37 @@ pub enum Event {
     Ended(Option<String>),
 }
 
+/// Where this device can be reached.
+#[derive(Clone, Default)]
+pub enum Network {
+    /// At the addresses it has.
+    #[default]
+    Whole,
+    /// At these, which are its own: for tests.
+    Within(Arc<Mutex<Vec<IpAddr>>>),
+}
+
+impl Network {
+    pub fn loopback() -> Self {
+        Self::Within(Arc::new(Mutex::new(vec![Ipv4Addr::LOCALHOST.into()])))
+    }
+
+    /// The addresses now, unless they cannot be told.
+    fn addresses(&self) -> Option<Vec<IpAddr>> {
+        match self {
+            Self::Whole => anemo_core::net::addresses(),
+            Self::Within(these) => {
+                Some(these.lock().unwrap_or_else(PoisonError::into_inner).clone())
+            }
+        }
+    }
+}
+
 /// How to connect.
 #[derive(Clone, Default)]
 pub struct Config {
     pub servers: Vec<IceServer>,
-    /// Only this device: for tests.
-    pub loopback: bool,
+    pub network: Network,
     /// Only through a TURN server.
     pub relayed: bool,
     /// Its own if there is none.
@@ -227,17 +265,18 @@ enum Arrived {
         relay: usize,
         why: String,
     },
-    /// A STUN server's name was looked up.
-    StunServer(SocketAddr),
+    /// The name of this URL's STUN server was looked up.
+    StunServer(usize, SocketAddr),
     /// A TURN server is reached this way.
     TurnServer {
         username: String,
         password: String,
         route: Route,
         relay: usize,
+        url: usize,
     },
-    /// A look-up came to nothing.
-    NoServer(String),
+    /// A look-up of this URL came to nothing.
+    NoServer(usize, String),
 }
 
 /// How a TURN server is reached.
@@ -254,11 +293,21 @@ enum Route {
 struct Relay {
     turn: Turn,
     route: Route,
+    /// Which of the URLs it is reached by.
+    url: usize,
+    since: Instant,
 }
 
 struct Socket {
     socket: Arc<UdpSocket>,
     address: SocketAddr,
+    reader: tokio::task::AbortHandle,
+}
+
+impl Drop for Socket {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
 }
 
 /// A question to a STUN server for the address it sees.
@@ -273,13 +322,20 @@ struct Asked {
 struct Task {
     rtc: Rtc,
     events: mpsc::UnboundedSender<Event>,
-    sockets: Vec<Socket>,
+    network: Network,
+    servers: Vec<(ServerUrl, IceServer)>,
+    sockets: BTreeMap<usize, Socket>,
+    /// This device's addresses that are in use, each with the one of its own
+    /// that it goes by.
+    own: Vec<(IpAddr, Candidate)>,
     arrived: mpsc::UnboundedReceiver<Arrived>,
     arrive: mpsc::UnboundedSender<Arrived>,
     asked: HashMap<Transaction, Asked>,
     relays: HashMap<usize, Relay>,
-    /// Look-ups on their way.
-    looking: usize,
+    /// What the next socket or relay goes by.
+    next: usize,
+    /// The URLs whose look-ups are on their way.
+    looking: HashSet<usize>,
     gathered: bool,
     relayed: bool,
     controls: bool,
@@ -296,6 +352,13 @@ struct Task {
     /// The other side is known, so the two look for each other.
     looking_since: Option<Instant>,
     lost_since: Option<Instant>,
+    /// Whoever listens knows that it is lost.
+    told_lost: bool,
+    /// When to say that it does not come back by itself.
+    stuck_at: Option<Instant>,
+    /// The two sides agreed on how to look for each other, and are to have
+    /// the time for it until then.
+    patient_until: Option<Instant>,
     connected: bool,
 }
 
@@ -313,37 +376,29 @@ impl Task {
                 .set_local_ice_credentials(identity.credentials)
                 .set_dtls_cert(identity.certificate);
         }
-        let mut rtc = builder.build(Instant::now());
         let (arrive, arrived) = mpsc::unbounded_channel();
-        let mut sockets = Vec::new();
-        for address in addresses(config.loopback) {
-            let socket = match UdpSocket::bind(SocketAddr::new(address, 0)).await {
-                Ok(socket) => Arc::new(socket),
-                Err(e) => {
-                    log::debug!("call: cannot use one of the device's addresses: {e}");
-                    continue;
+        let mut servers = Vec::new();
+        for server in config.servers {
+            for url in &server.urls {
+                match ServerUrl::parse(url) {
+                    Some(url) => servers.push((url, server.clone())),
+                    None => log::debug!("call: a server address Anemo does not know"),
                 }
-            };
-            let address = socket.local_addr()?;
-            if !config.relayed {
-                rtc.add_local_candidate(Candidate::host(address, "udp")?);
             }
-            let ix = sockets.len();
-            tokio::spawn(read(socket.clone(), ix, arrive.clone()));
-            sockets.push(Socket { socket, address });
-        }
-        if sockets.is_empty() {
-            bail!("this device is not connected to a network");
         }
         let mut task = Self {
-            rtc,
+            rtc: builder.build(Instant::now()),
             events,
-            sockets,
+            network: config.network,
+            servers,
+            sockets: BTreeMap::new(),
+            own: Vec::new(),
             arrived,
             arrive,
             asked: HashMap::new(),
             relays: HashMap::new(),
-            looking: 0,
+            next: 0,
+            looking: HashSet::new(),
             gathered: false,
             relayed: config.relayed,
             controls: config.controls,
@@ -355,36 +410,127 @@ impl Task {
             tracks: HashMap::new(),
             looking_since: None,
             lost_since: None,
+            told_lost: false,
+            stuck_at: None,
+            patient_until: None,
             connected: false,
         };
-        task.gather(config);
+        task.look_around().await;
+        if task.sockets.is_empty() {
+            bail!("this device is not connected to a network");
+        }
         Ok(task)
     }
 
-    /// Looks the servers up, each on its own, as one may be slow.
-    fn gather(&mut self, config: Config) {
-        let local: Vec<SocketAddr> = self.sockets.iter().map(|s| s.address).collect();
-        let mut relay = 0;
-        for server in config.servers {
-            for url in &server.urls {
-                let Some(url) = ServerUrl::parse(url) else {
-                    log::debug!("call: a server address Anemo does not know");
-                    continue;
-                };
-                self.looking += 1;
-                relay += 1;
-                let (arrive, local) = (self.arrive.clone(), local.clone());
-                let server = server.clone();
-                tokio::spawn(async move {
-                    let found = find(url, server, &local, relay, &arrive).await;
-                    let _ =
-                        arrive.send(found.unwrap_or_else(|e| Arrived::NoServer(format!("{e:#}"))));
-                });
+    /// Finds out which addresses this device has now: with those that are
+    /// new it can be reached at once, and what went by those that are gone
+    /// is of no use any more.
+    async fn look_around(&mut self) {
+        let Some(there) = self.network.addresses() else {
+            return;
+        };
+        let gone: Vec<IpAddr> = self
+            .sockets
+            .values()
+            .map(|socket| socket.address.ip())
+            .filter(|ip| !there.contains(ip))
+            .collect();
+        if !gone.is_empty() {
+            log::debug!("call: the device lost {} of its addresses", gone.len());
+            self.leave(&gone);
+        }
+        let mut found = false;
+        for address in there {
+            if self.sockets.values().any(|s| s.address.ip() == address) {
+                continue;
             }
+            let bound = async {
+                let socket = Arc::new(UdpSocket::bind(SocketAddr::new(address, 0)).await?);
+                let address = socket.local_addr()?;
+                io::Result::Ok((socket, address))
+            };
+            let (socket, address) = match bound.await {
+                Ok(bound) => bound,
+                Err(e) => {
+                    log::debug!("call: cannot use one of the device's addresses: {e}");
+                    continue;
+                }
+            };
+            self.next += 1;
+            let reader = tokio::spawn(read(socket.clone(), self.next, self.arrive.clone()));
+            let socket = Socket {
+                socket,
+                address,
+                reader: reader.abort_handle(),
+            };
+            self.sockets.insert(self.next, socket);
+            if let Ok(candidate) = Candidate::host(address, "udp") {
+                self.found(address, candidate);
+            }
+            found = true;
+        }
+        if found {
+            self.gather();
+        }
+    }
+
+    /// Stops using what went by these addresses of the device.
+    fn leave(&mut self, gone: &[IpAddr]) {
+        self.sockets
+            .retain(|_, socket| !gone.contains(&socket.address.ip()));
+        let sockets = &self.sockets;
+        self.asked
+            .retain(|_, asked| sockets.contains_key(&asked.socket));
+        self.relays.retain(|_, relay| match &relay.route {
+            Route::Udp { socket, .. } => sockets.contains_key(socket),
+            Route::Stream { local, .. } => !gone.contains(&local.ip()),
+        });
+        self.forget(|local, _| gone.contains(&local));
+    }
+
+    fn drop_relay(&mut self, ix: usize) {
+        self.relays.remove(&ix);
+        let there: Vec<_> = self.relays.values().map(|r| r.turn.relayed()).collect();
+        self.forget(|_, candidate| {
+            candidate.kind() == CandidateKind::Relayed && !there.contains(&Some(candidate.addr()))
+        });
+    }
+
+    /// Has no more packets go by some of this device's addresses.
+    fn forget(&mut self, which: impl Fn(IpAddr, &Candidate) -> bool) {
+        for (_, candidate) in self.own.extract_if(.., |(local, c)| which(*local, c)) {
+            self.rtc.direct_api().invalidate_candidate(&candidate);
+        }
+    }
+
+    /// Looks the servers up, each on its own, as one may be slow. A relay
+    /// there already is enough, but every new address may be seen as
+    /// another one from outside.
+    fn gather(&mut self) {
+        let local: Vec<(usize, SocketAddr)> = self
+            .sockets
+            .iter()
+            .map(|(ix, s)| (*ix, s.address))
+            .collect();
+        for (ix, (url, server)) in self.servers.iter().enumerate() {
+            let relayed = self.relays.values().any(|relay| relay.url == ix);
+            if relayed || !self.looking.insert(ix) {
+                continue;
+            }
+            self.next += 1;
+            let (relay, arrive, local) = (self.next, self.arrive.clone(), local.clone());
+            let (url, server) = (url.clone(), server.clone());
+            tokio::spawn(async move {
+                let found = find(url, server, &local, (ix, relay), &arrive).await;
+                let _ =
+                    arrive.send(found.unwrap_or_else(|e| Arrived::NoServer(ix, format!("{e:#}"))));
+            });
         }
     }
 
     async fn run(mut self, mut inputs: mpsc::UnboundedReceiver<Input>) -> Result<()> {
+        let mut look = tokio::time::interval(LOOK_AROUND);
+        look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             let deadline = self.drain()?;
             self.flush_relays();
@@ -407,6 +553,7 @@ impl Task {
                     Some(input) => self.input(input)?,
                 },
                 Some(arrived) = self.arrived.recv() => self.arrived(arrived)?,
+                _ = look.tick() => self.look_around().await,
                 () = tokio::time::sleep_until(deadline.max(now).into()) => self.on_time()?,
             }
         }
@@ -430,7 +577,7 @@ impl Task {
     }
 
     fn transmit(&mut self, from: SocketAddr, to: SocketAddr, data: &[u8]) {
-        if let Some(socket) = self.sockets.iter().find(|s| s.address == from) {
+        if let Some(socket) = self.sockets.values().find(|s| s.address == from) {
             send_to(&socket.socket, data, to);
         } else if let Some(relay) = self
             .relays
@@ -446,7 +593,9 @@ impl Task {
             while let Some(message) = relay.turn.transmit() {
                 match &relay.route {
                     Route::Udp { socket, server } => {
-                        send_to(&self.sockets[*socket].socket, &message, *server);
+                        if let Some(socket) = self.sockets.get(socket) {
+                            send_to(&socket.socket, &message, *server);
+                        }
                     }
                     Route::Stream { messages, .. } => {
                         let _ = messages.send(message);
@@ -460,21 +609,28 @@ impl Task {
         match event {
             RtcEvent::Connected => {
                 self.connected = true;
-                self.lost_since = None;
+                self.found_again();
                 self.emit(Event::Connected);
             }
-            RtcEvent::IceConnectionStateChange(state) => match state {
-                IceConnectionState::Disconnected if self.connected => {
-                    self.lost_since.get_or_insert_with(Instant::now);
-                    self.emit(Event::Interrupted);
+            RtcEvent::IceConnectionStateChange(state) if self.connected => match state {
+                IceConnectionState::Connected | IceConnectionState::Completed => {
+                    let told = self.told_lost;
+                    self.found_again();
+                    if told {
+                        self.emit(Event::Connected);
+                    }
                 }
-                IceConnectionState::Connected | IceConnectionState::Completed
-                    if self.lost_since.take().is_some() =>
-                {
-                    self.emit(Event::Connected);
+                // There may be another way, or a new one is looked for while
+                // the old one still works for the other side: worth telling
+                // only if it takes a while.
+                IceConnectionState::Checking => self.lost(),
+                IceConnectionState::Disconnected => {
+                    self.lost();
+                    self.tell_lost();
                 }
-                _ => {}
+                IceConnectionState::New => {}
             },
+            RtcEvent::IceConnectionStateChange(_) => {}
             RtcEvent::MediaAdded(added) => self.note_track(added.mid),
             RtcEvent::MediaChanged(changed) => {
                 self.tracks.remove(&changed.mid);
@@ -510,6 +666,34 @@ impl Task {
             }
             _ => {}
         }
+    }
+
+    fn lost(&mut self) {
+        if self.lost_since.is_none() {
+            let now = Instant::now();
+            self.lost_since = Some(now);
+            self.stuck_at = Some(now + STUCK_AFTER).max(self.patient_until);
+        }
+    }
+
+    /// Gives a new start the time it needs.
+    fn start_over(&mut self) {
+        self.patient_until = Some(Instant::now() + STUCK_AGAIN);
+        self.stuck_at = self
+            .stuck_at
+            .max(self.patient_until.filter(|_| self.stuck_at.is_some()));
+    }
+
+    fn tell_lost(&mut self) {
+        if !std::mem::replace(&mut self.told_lost, true) {
+            self.emit(Event::Interrupted);
+        }
+    }
+
+    fn found_again(&mut self) {
+        self.lost_since = None;
+        self.stuck_at = None;
+        self.told_lost = false;
     }
 
     /// Tells of a track once per direction.
@@ -564,6 +748,27 @@ impl Task {
                 self.pending = Some(pending);
                 self.describe(SdpKind::Offer, offer.to_sdp_string());
             }
+            Input::Restart => {
+                // Relays from before it was lost did not help.
+                let old: Vec<usize> = self
+                    .relays
+                    .iter()
+                    .filter(|(_, relay)| self.lost_since.is_some_and(|at| relay.since < at))
+                    .map(|(ix, _)| *ix)
+                    .collect();
+                for ix in old {
+                    self.drop_relay(ix);
+                }
+                let mut change = self.rtc.sdp_api();
+                change.ice_restart(true);
+                let Some((offer, pending)) = change.apply() else {
+                    return Ok(());
+                };
+                self.pending = Some(pending);
+                self.describe(SdpKind::Offer, offer.to_sdp_string());
+                self.gathered = false;
+                self.gather();
+            }
             Input::Remote {
                 kind: SdpKind::Offer,
                 sdp,
@@ -573,6 +778,7 @@ impl Task {
                 // Theirs stands where both offer at once.
                 self.pending = None;
                 let answer = self.rtc.sdp_api().accept_offer(offer)?;
+                self.start_over();
                 if self.controls {
                     self.rtc.direct_api().set_ice_controlling(true);
                 }
@@ -597,6 +803,7 @@ impl Task {
                 let answer = SdpAnswer::from_sdp_string(&sdp)
                     .map_err(|e| anyhow!("the other side's answer makes no sense: {e}"))?;
                 self.rtc.sdp_api().accept_answer(pending, answer)?;
+                self.start_over();
                 self.looking_since.get_or_insert_with(Instant::now);
                 for id in std::mem::take(&mut self.offered) {
                     self.note_track(id);
@@ -679,15 +886,17 @@ impl Task {
         self.waiting.clear();
     }
 
-    /// Adds an address of this device, and tells the other side.
-    fn found(&mut self, candidate: Candidate) {
+    /// Adds an address of this device, which goes by its `local` one, and
+    /// tells the other side.
+    fn found(&mut self, local: SocketAddr, candidate: Candidate) {
         if self.relayed && candidate.kind() != CandidateKind::Relayed {
             return;
         }
         let line = candidate.to_sdp_string();
-        if self.rtc.add_local_candidate(candidate).is_none() {
+        if self.rtc.add_local_candidate(candidate.clone()).is_none() {
             return;
         }
+        self.own.push((local.ip(), candidate));
         if self.described {
             self.emit(Event::Candidate(IceCandidate {
                 candidate: line,
@@ -709,11 +918,11 @@ impl Task {
             Arrived::Relayed { relay, data } => self.relayed(relay, &data)?,
             Arrived::RelayLost { relay, why } => {
                 log::debug!("call: the connection to a TURN server is gone: {why}");
-                self.relays.remove(&relay);
+                self.drop_relay(relay);
             }
-            Arrived::StunServer(server) => {
-                self.looking -= 1;
-                for (ix, socket) in self.sockets.iter().enumerate() {
+            Arrived::StunServer(url, server) => {
+                self.looking.remove(&url);
+                for (ix, socket) in &self.sockets {
                     if socket.address.is_ipv4() != server.is_ipv4() {
                         continue;
                     }
@@ -723,7 +932,7 @@ impl Task {
                     self.asked.insert(
                         id,
                         Asked {
-                            socket: ix,
+                            socket: *ix,
                             server,
                             again: Instant::now() + STUN_AGAIN,
                             tries: 1,
@@ -737,13 +946,27 @@ impl Task {
                 password,
                 route,
                 relay,
+                url,
             } => {
-                self.looking -= 1;
-                let turn = Turn::new(username, password, Instant::now());
-                self.relays.insert(relay, Relay { turn, route });
+                self.looking.remove(&url);
+                // The address it was to be reached from may be gone since.
+                if let Route::Udp { socket, .. } = &route
+                    && !self.sockets.contains_key(socket)
+                {
+                    self.gather();
+                    return Ok(());
+                }
+                let since = Instant::now();
+                let relay_there = Relay {
+                    turn: Turn::new(username, password, since),
+                    route,
+                    url,
+                    since,
+                };
+                self.relays.insert(relay, relay_there);
             }
-            Arrived::NoServer(why) => {
-                self.looking -= 1;
+            Arrived::NoServer(url, why) => {
+                self.looking.remove(&url);
                 log::debug!("call: a server cannot be used: {why}");
             }
         }
@@ -751,6 +974,9 @@ impl Task {
     }
 
     fn packet(&mut self, socket: usize, from: SocketAddr, data: &[u8]) -> Result<()> {
+        let Some(to) = self.sockets.get(&socket).map(|s| s.address) else {
+            return Ok(());
+        };
         let relay = self.relays.iter().find_map(|(ix, r)| match &r.route {
             Route::Udp { socket: s, server } if *s == socket && *server == from => Some(*ix),
             _ => None,
@@ -765,7 +991,9 @@ impl Task {
             && let Some(message) = Message::parse(data)
             && let Some(asked) = self.asked.remove(&message.transaction)
         {
-            let base = self.sockets[asked.socket].address;
+            let Some(base) = self.sockets.get(&asked.socket).map(|s| s.address) else {
+                return Ok(());
+            };
             let seen = message
                 .address(stun::XOR_MAPPED_ADDRESS)
                 .or_else(|| message.address(stun::MAPPED_ADDRESS));
@@ -773,11 +1001,10 @@ impl Task {
             if let Some(seen) = seen.filter(|seen| *seen != base)
                 && let Ok(candidate) = Candidate::server_reflexive(seen, base, "udp")
             {
-                self.found(candidate);
+                self.found(base, candidate);
             }
             return Ok(());
         }
-        let to = self.sockets[socket].address;
         self.feed(from, to, data)
     }
 
@@ -807,20 +1034,23 @@ impl Task {
             return Ok(());
         };
         let local = match &relay.route {
-            Route::Udp { socket, .. } => self.sockets[*socket].address,
+            Route::Udp { socket, .. } => match self.sockets.get(socket) {
+                Some(socket) => socket.address,
+                None => return Ok(()),
+            },
             Route::Stream { local, .. } => *local,
         };
         let relayed = relay.turn.relayed();
         match relay.turn.receive(data, Instant::now()) {
             Ok(Some(turn::Event::Ready { relayed, mapped })) => {
                 if let Ok(candidate) = Candidate::relayed(relayed, local, "udp") {
-                    self.found(candidate);
+                    self.found(local, candidate);
                 }
                 if matches!(self.relays[&ix].route, Route::Udp { .. })
                     && let Some(mapped) = mapped.filter(|m| *m != local)
                     && let Ok(candidate) = Candidate::server_reflexive(mapped, local, "udp")
                 {
-                    self.found(candidate);
+                    self.found(local, candidate);
                 }
             }
             Ok(Some(turn::Event::Data { from, data })) => {
@@ -831,7 +1061,7 @@ impl Task {
             Ok(None) => {}
             Err(e) => {
                 log::warn!("call: {e:#}");
-                self.relays.remove(&ix);
+                self.drop_relay(ix);
             }
         }
         Ok(())
@@ -841,7 +1071,7 @@ impl Task {
         let relays_ready = self.relays.values().all(|r| r.turn.relayed().is_some());
         if !self.gathered
             && self.described
-            && self.looking == 0
+            && self.looking.is_empty()
             && self.asked.is_empty()
             && relays_ready
         {
@@ -862,6 +1092,7 @@ impl Task {
             .chain(self.relays.values().filter_map(|r| r.turn.deadline()))
             .chain(connect)
             .chain(lost)
+            .chain(self.stuck_at)
     }
 
     fn on_time(&mut self) -> Result<()> {
@@ -873,6 +1104,17 @@ impl Task {
         if late(self.lost_since, RETURN_WITHIN) {
             bail!("the connection was lost");
         }
+        if self.stuck_at.is_some_and(|at| at <= now) {
+            self.tell_lost();
+            // Without an address there is nothing to start over with.
+            self.stuck_at = Some(match self.sockets.is_empty() {
+                true => now + LOOK_AROUND,
+                false => now + STUCK_AGAIN,
+            });
+            if !self.sockets.is_empty() {
+                self.emit(Event::Stuck);
+            }
+        }
         self.asked.retain(|_, asked| {
             if asked.again > now {
                 return true;
@@ -882,17 +1124,21 @@ impl Task {
             if asked.tries > STUN_TRIES {
                 return false;
             }
-            send_to(
-                &self.sockets[asked.socket].socket,
-                &asked.bytes,
-                asked.server,
-            );
+            if let Some(socket) = self.sockets.get(&asked.socket) {
+                send_to(&socket.socket, &asked.bytes, asked.server);
+            }
             true
         });
-        self.relays.retain(|_, relay| {
-            let on = relay.turn.on_time(now);
-            on.inspect_err(|e| log::warn!("call: {e:#}")).is_ok()
-        });
+        let mut over = Vec::new();
+        for (ix, relay) in &mut self.relays {
+            if let Err(e) = relay.turn.on_time(now) {
+                log::warn!("call: {e:#}");
+                over.push(*ix);
+            }
+        }
+        for ix in over {
+            self.drop_relay(ix);
+        }
         self.rtc.handle_input(RtcInput::Timeout(now))?;
         Ok(())
     }
@@ -907,17 +1153,6 @@ impl Task {
             relay.turn.close();
         }
         self.flush_relays();
-    }
-}
-
-impl Drop for Task {
-    fn drop(&mut self) {
-        // The readers hold the sockets; their channel closing ends them at
-        // the next packet, and this wakes them now.
-        self.arrived.close();
-        for socket in &self.sockets {
-            send_to(&socket.socket, &[], socket.address);
-        }
     }
 }
 
@@ -982,7 +1217,7 @@ fn send_to(socket: &UdpSocket, data: &[u8], to: SocketAddr) {
 
 async fn read(socket: Arc<UdpSocket>, ix: usize, arrive: mpsc::UnboundedSender<Arrived>) {
     let mut buffer = [0; DATAGRAM];
-    while !arrive.is_closed() {
+    loop {
         match socket.recv_from(&mut buffer).await {
             Ok((length, from)) => {
                 let packet = Arrived::Packet {
@@ -1004,35 +1239,9 @@ async fn read(socket: Arc<UdpSocket>, ix: usize, arrive: mpsc::UnboundedSender<A
     }
 }
 
-/// The device's addresses that others may reach.
-fn addresses(loopback: bool) -> Vec<IpAddr> {
-    if loopback {
-        return vec![IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)];
-    }
-    let interfaces = match if_addrs::get_if_addrs() {
-        Ok(interfaces) => interfaces,
-        Err(e) => {
-            log::warn!("call: cannot list the network's addresses: {e}");
-            return Vec::new();
-        }
-    };
-    let mut addresses: Vec<IpAddr> = interfaces
-        .into_iter()
-        .map(|i| i.ip())
-        .filter(|ip| match ip {
-            IpAddr::V4(ip) => !ip.is_loopback() && !ip.is_link_local(),
-            // Link-local ones need a zone, which candidates cannot say.
-            IpAddr::V6(ip) => !ip.is_loopback() && !ip.is_unicast_link_local(),
-        })
-        .collect();
-    addresses.sort();
-    addresses.dedup();
-    addresses
-}
-
 /// A server's address as `stun:`, `turn:` and `turns:` give it (RFC 7064,
 /// RFC 7065).
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct ServerUrl {
     relays: bool,
     tls: bool,
@@ -1078,12 +1287,13 @@ impl ServerUrl {
     }
 }
 
-/// Looks a server up and, where it takes one, opens a stream to it.
+/// Looks up the server of the URL `at` and, where it takes one, opens a stream
+/// to it.
 async fn find(
     url: ServerUrl,
     server: IceServer,
-    local: &[SocketAddr],
-    relay: usize,
+    local: &[(usize, SocketAddr)],
+    (at, relay): (usize, usize),
     arrive: &mpsc::UnboundedSender<Arrived>,
 ) -> Result<Arrived> {
     let addresses: Vec<SocketAddr> = tokio::net::lookup_host((url.host.as_str(), url.port))
@@ -1096,8 +1306,8 @@ async fn find(
         let (socket, server) = addresses
             .iter()
             .find_map(|to| {
-                let socket = local.iter().position(|l| l.is_ipv4() == to.is_ipv4())?;
-                Some((socket, *to))
+                let same = |(_, l): &&(usize, SocketAddr)| l.is_ipv4() == to.is_ipv4();
+                Some((local.iter().find(same)?.0, *to))
             })
             .context("this device does not reach its address")?;
         return Ok(if url.relays {
@@ -1106,9 +1316,10 @@ async fn find(
                 password,
                 route: Route::Udp { socket, server },
                 relay,
+                url: at,
             }
         } else {
-            Arrived::StunServer(server)
+            Arrived::StunServer(at, server)
         });
     }
     if !url.relays {
@@ -1134,6 +1345,7 @@ async fn find(
         password,
         route: Route::Stream { local, messages },
         relay,
+        url: at,
     })
 }
 
@@ -1244,7 +1456,7 @@ mod tests {
     #[tokio::test]
     async fn two_sides_connect_and_carry_frames() {
         let config = Config {
-            loopback: true,
+            network: Network::loopback(),
             ..Config::default()
         };
         let (caller, mut from_caller) = Peer::start(config.clone());

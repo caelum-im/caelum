@@ -26,6 +26,8 @@ web-time.workspace = true
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "time", "fs"] }
 tempfile = "3"
+# The addresses of this device.
+if-addrs = "0.16"
 # Certificates and the lists of revoked ones (see tls.rs), with the versions
 # and the crypto library reqwest and tokio-xmpp use.
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2"] }

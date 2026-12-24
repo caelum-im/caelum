@@ -484,7 +484,7 @@
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0176.html"/>
         <xmpp:status>partial</xmpp:status>
         <xmpp:since>0.1.0</xmpp:since>
-        <xmpp:note xml:lang="en">ICE does not restart when the network changes</xmpp:note>
+        <xmpp:note xml:lang="en">ICE restarts when the network changes, except with Dino</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>

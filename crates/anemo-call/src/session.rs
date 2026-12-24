@@ -10,7 +10,7 @@ use async_channel::Sender;
 use tokio::sync::mpsc;
 
 use crate::links::{Links, MAIN, Track};
-use crate::peer::{self, Input, Peer};
+use crate::peer::{self, Input, Network, Peer};
 use crate::picture::{Arrived, Film, MOST_BITRATE, OpenCamera, Screen};
 use crate::sound::{self, Sound};
 use crate::{CallDescription, Event, IceCandidate, Kind, SdpKind, Setup, View};
@@ -26,8 +26,7 @@ pub struct Devices {
     pub sound: Arc<dyn sound::Devices>,
     /// None where there is no camera to use.
     pub camera: Option<OpenCamera>,
-    /// Only this device: for tests.
-    pub loopback: bool,
+    pub network: Network,
     /// Only through a TURN server.
     pub relayed: bool,
 }
@@ -144,6 +143,9 @@ struct Session {
     outlet: Arc<Outlet>,
     /// An offer waits for its answer.
     offered: bool,
+    /// It is to start over, and may be lost with the network. Another one is
+    /// as good.
+    restarting: bool,
     /// The connections that are.
     connected: HashSet<usize>,
     /// Where the sound goes, and where it is going already.
@@ -161,7 +163,7 @@ async fn run(
 ) {
     let links = Links::start(peer::Config {
         servers: setup.servers,
-        loopback: devices.loopback,
+        network: devices.network.clone(),
         relayed: devices.relayed,
         ..peer::Config::default()
     });
@@ -179,6 +181,7 @@ async fn run(
         failed,
         outlet: Arc::default(),
         offered: false,
+        restarting: false,
         connected: HashSet::new(),
         voice: None,
         speaking: None,
@@ -248,6 +251,7 @@ impl Session {
                     return;
                 }
                 self.offered = false;
+                self.restarting = false;
                 self.links.describe(description);
             }
             Do::Candidates(candidates) => {
@@ -382,6 +386,10 @@ impl Session {
         match event {
             peer::Event::Description { kind, sdp } => {
                 self.emit(Event::Description(CallDescription { kind, sdp }));
+                // The camera's may have given way to what this answers.
+                if kind == SdpKind::Answer {
+                    self.offer_pictures();
+                }
             }
             peer::Event::Candidate(candidate) => self.emit(Event::Candidates {
                 candidates: vec![candidate],
@@ -425,6 +433,13 @@ impl Session {
             }
             peer::Event::Interrupted if link == MAIN => self.emit(Event::Interrupted),
             peer::Event::Interrupted => {}
+            peer::Event::Stuck => {
+                // What was offered already has to be answered first.
+                if link == MAIN && (!self.offered || self.restarting) {
+                    self.restarting = self.links.restart();
+                    self.offered |= self.restarting;
+                }
+            }
             peer::Event::Frame(frame) => match frame.kind {
                 Kind::Audio => {
                     if let Some(sound) = &*lock(&self.shared.sound) {
@@ -639,5 +654,96 @@ mod tests {
             .await
             .expect("pictures both ways within 30 seconds");
         assert_eq!(descriptions, [(0, SdpKind::Offer), (1, SdpKind::Answer)]);
+    }
+
+    /// Someone goes from one network to another, and the talk goes on: at
+    /// once where the other side can be told of the new address, with
+    /// connections of their own too, and by starting over where both moved
+    /// and no address gets through.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_goes_on_in_another_network() {
+        for (unbundled, both) in [(false, false), (true, false), (false, true)] {
+            moves(unbundled, both).await;
+        }
+    }
+
+    async fn moves(unbundled: bool, both: bool) {
+        let _ = env_logger::builder().is_test(true).try_init();
+        let ears: [Arc<Mutex<f32>>; 2] = Default::default();
+        let (events, happened): (Vec<_>, Vec<_>) =
+            [async_channel::unbounded(), async_channel::unbounded()]
+                .into_iter()
+                .unzip();
+        let places = [1, 2].map(|host| Arc::new(Mutex::new(vec![[127, 0, 0, host].into()])));
+        let calls = [0, 1].map(|side: usize| {
+            let setup = Setup {
+                servers: Vec::new(),
+                offers: side == 0,
+                sound: true,
+                pictures: false,
+            };
+            let devices = Devices {
+                network: Network::Within(places[side].clone()),
+                ..devices(ears[side].clone())
+            };
+            let (call, running) = Call::new(devices, setup, events[side].clone());
+            tokio::spawn(running);
+            call
+        });
+        let mut moved = false;
+        let mut lost = [false; 2];
+        let mut offers = 0;
+        let mut tick = tokio::time::interval(Duration::from_millis(50));
+        let talk = async {
+            loop {
+                let (from, event) = tokio::select! {
+                    Ok(event) = happened[0].recv() => (0, event),
+                    Ok(event) = happened[1].recv() => (1, event),
+                    _ = tick.tick() => {
+                        let heard = ears.iter().all(|e| *lock(e) > 0.1);
+                        if heard && moved && lost == [false; 2] {
+                            return;
+                        }
+                        if heard && !moved {
+                            moved = true;
+                            // For a moment there is no network at all.
+                            for side in 0..=usize::from(both) {
+                                lost[side] = true;
+                                lock(&places[side]).clear();
+                                let place = places[side].clone();
+                                tokio::spawn(async move {
+                                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                                    let host = 3 + side as u8;
+                                    lock(&place).push([127, 0, 0, host].into());
+                                });
+                            }
+                        }
+                        continue;
+                    }
+                };
+                let other = &calls[1 - from];
+                match event {
+                    Event::Description(description) => {
+                        offers += usize::from(description.kind == SdpKind::Offer);
+                        other.describe(match unbundled {
+                            true => apart(description),
+                            false => description,
+                        });
+                    }
+                    Event::Candidates { .. } if moved && both => {}
+                    Event::Candidates { candidates, .. } => other.add_candidates(candidates),
+                    Event::Connected if moved => {
+                        lost[from] = false;
+                        *lock(&ears[from]) = 0.;
+                    }
+                    Event::Ended(why) => panic!("{from} ended: {why:?}"),
+                    _ => {}
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), talk)
+            .await
+            .expect("they talk again within 30 seconds");
+        assert_eq!(offers > 1, both, "{offers} offers");
     }
 }

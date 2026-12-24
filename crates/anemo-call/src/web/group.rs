@@ -634,6 +634,8 @@ impl Session {
                 }
                 return;
             }
+            // Media servers may not take up a connection from elsewhere.
+            peer::Event::Stuck => return self.lost(ix, "the connection was lost".into()),
             peer::Event::Ended(why) => return self.lost(ix, why),
             peer::Event::AllCandidates | peer::Event::Agreed { .. } => {}
         }

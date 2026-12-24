@@ -13,11 +13,15 @@ use tokio_xmpp::jid::{BareJid, Jid};
 use tokio_xmpp::minidom::Element;
 use tokio_xmpp::minidom::rxml::xml_ncname;
 
-use super::sdp::{self, Content, NS_ICE, NS_JINGLE, NS_RTP, Role};
+use super::sdp::{self, Content, Credentials, NS_ICE, NS_JINGLE, NS_RTP, Role};
 
 pub const NS_MESSAGE: &str = "urn:xmpp:jingle-message:0";
 const NS_INFO: &str = "urn:xmpp:jingle:apps:rtp:info:1";
 const NS_ERRORS: &str = "urn:xmpp:jingle:errors:1";
+
+/// What a request that offers to start over goes by here (see
+/// [`request_name`]).
+const RESTART: &str = "ice-restart";
 
 /// How long the other side rings, in milliseconds.
 const RING: i64 = 60_000;
@@ -98,6 +102,17 @@ enum Stage {
     On,
 }
 
+/// This side offered to start over looking for a way to the other.
+struct Restarting {
+    /// Its contents before, should that come to nothing.
+    before: Vec<Content>,
+    /// The other side knows of it.
+    taken: bool,
+    /// This side's addresses until then, and which contents they are for:
+    /// they would make an answer of the offer.
+    held: Vec<(usize, Element)>,
+}
+
 struct Call {
     role: Role,
     stage: Stage,
@@ -116,6 +131,11 @@ struct Call {
     /// Contents that this side, or the other, just added.
     adding: Vec<String>,
     asked: Vec<String>,
+    /// Either side starts over looking for a way to the other.
+    restarting: Option<Restarting>,
+    asked_restart: bool,
+    /// Whether the other side greets, once that is settled.
+    their_setup: Option<&'static str>,
     /// The UI knows how to connect.
     connecting: bool,
     /// Their addresses from before.
@@ -140,6 +160,9 @@ impl Call {
             order: Vec::new(),
             adding: Vec::new(),
             asked: Vec::new(),
+            restarting: None,
+            asked_restart: false,
+            their_setup: None,
             connecting: false,
             found: Vec::new(),
             sound: true,
@@ -155,6 +178,36 @@ impl Call {
         self.theirs
             .sort_by_key(|c| order.iter().position(|name| *name == c.name));
         sdp::to_sdp(&self.theirs, self.role.other(), self.bundled)
+    }
+
+    /// Whether this side waits for an answer to what it offered.
+    fn offers(&self) -> bool {
+        self.restarting.is_some() || !self.adding.is_empty()
+    }
+
+    /// Takes back what this side offered: the other side's offer stands.
+    fn give_way(&mut self) {
+        if let Some(restarting) = self.restarting.take() {
+            self.ours = restarting.before;
+        }
+        let lost = std::mem::take(&mut self.adding);
+        self.ours.retain(|c| !lost.contains(&c.name));
+        self.order.retain(|name| !lost.contains(name));
+    }
+
+    /// What the other side is to be found by from now on, if a request says
+    /// something new of that. Who takes each content over a connection of its
+    /// own has several, and does not start over.
+    fn new_credentials(&self, request: &Element) -> Option<Credentials> {
+        if !self.bundled || self.stage != Stage::On {
+            return None;
+        }
+        let mut transports = request
+            .children()
+            .filter_map(|content| content.get_child("transport", NS_ICE));
+        let new = Credentials::of(transports.next()?)?;
+        let known = |content: &Content| content.credentials().as_ref() == Some(&new);
+        (!self.theirs.iter().any(known)).then_some(new)
     }
 
     fn note(&mut self, contents: &[Content]) {
@@ -190,6 +243,22 @@ fn tie_break(name: &str, id: &CallId) -> Element {
         .build()
 }
 
+fn has_candidates(request: &Element) -> bool {
+    let mut transports = request
+        .children()
+        .filter_map(|content| content.get_child("transport", NS_ICE));
+    transports.any(|transport| transport.has_child("candidate", NS_ICE))
+}
+
+/// What a request does. One that tells how this side is found, but not
+/// where, offers to start over, as in Conversations.
+pub(super) fn request_name(request: &Element) -> &str {
+    match request.attr("action").unwrap_or_default() {
+        "transport-info" if !has_candidates(request) => RESTART,
+        action => action,
+    }
+}
+
 /// The contents of a Jingle request that are sound or pictures.
 fn contents(jingle: &Element) -> Vec<Content> {
     jingle
@@ -216,6 +285,10 @@ impl Calls {
 
     pub fn ids(&self) -> Vec<CallId> {
         self.calls.keys().cloned().collect()
+    }
+
+    pub fn are_any(&self) -> bool {
+        !self.calls.is_empty()
     }
 
     /// Whether this call rings here.
@@ -436,6 +509,10 @@ impl Calls {
             (SdpKind::Offer, true) if role == Role::Initiator => self.initiate(id, now),
             (SdpKind::Answer, true) if role == Role::Responder => {
                 call.stage = Stage::On;
+                call.their_setup = match call.ours.first().and_then(Content::setup) {
+                    Some("active") => Some("passive"),
+                    _ => Some("active"),
+                };
                 let accept = Self::whole(id, "session-accept", &call.ours, call.bundled);
                 self.ask(id, accept);
                 self.say_sending(id);
@@ -443,6 +520,36 @@ impl Calls {
             (SdpKind::Offer, false) if !new.is_empty() => {
                 call.adding = new.iter().map(|c| c.name.clone()).collect();
                 self.ask(id, Self::whole(id, "content-add", &new, false));
+            }
+            (SdpKind::Offer, false) => {
+                let new = said.first().and_then(Content::credentials);
+                let known = call.ours.first().and_then(Content::credentials);
+                if let Some(new) = new.filter(|new| Some(new) != known.as_ref())
+                    && call.bundled
+                    && call.stage == Stage::On
+                {
+                    self.offer_restart(id, &new, &said[0]);
+                }
+            }
+            (SdpKind::Answer, false) if std::mem::take(&mut call.asked_restart) => {
+                let Some(new) = said.first().and_then(Content::credentials) else {
+                    return;
+                };
+                for content in &mut call.ours {
+                    content.restart(&new, None);
+                }
+                let found: Vec<Element> = said[0].candidates().cloned().collect();
+                // Without any it would be another offer. The next one found
+                // is an answer as well.
+                if !found.is_empty() {
+                    let mut info = jingle(id, "transport-info");
+                    let mut found = Some(found);
+                    for content in &call.ours {
+                        let found = found.take().unwrap_or_default();
+                        info = info.append(content.with_candidates(found));
+                    }
+                    self.ask(id, info.build());
+                }
             }
             (SdpKind::Answer, false) => {
                 let asked = std::mem::take(&mut call.asked);
@@ -456,6 +563,61 @@ impl Calls {
             }
             _ => {}
         }
+    }
+
+    /// Offers to start over looking for a way to the other side.
+    fn offer_restart(&mut self, id: &CallId, new: &Credentials, said: &Content) {
+        let call = self.calls.get_mut(id).expect("the call is there");
+        let before = match call.restarting.take() {
+            Some(earlier) => earlier.before,
+            None => call.ours.clone(),
+        };
+        for content in &mut call.ours {
+            content.restart(new, None);
+        }
+        let info = jingle(id, "transport-info")
+            .append_all(call.ours.iter().map(|c| c.with_candidates([])))
+            .build();
+        call.restarting = Some(Restarting {
+            before,
+            taken: false,
+            held: said.candidates().map(|c| (0, c.clone())).collect(),
+        });
+        self.ask(id, info);
+    }
+
+    /// A request arrived at the other device.
+    pub fn taken(&mut self, id: &CallId, request: &str) {
+        let call = self.calls.get_mut(id).filter(|_| request == RESTART);
+        let Some(restarting) = call.and_then(|call| call.restarting.as_mut()) else {
+            return;
+        };
+        restarting.taken = true;
+        for (at, candidate) in std::mem::take(&mut restarting.held) {
+            self.tell_candidate(id, at, candidate);
+        }
+    }
+
+    fn tell_candidate(&mut self, id: &CallId, content: usize, candidate: Element) {
+        let content = &self.calls[id].ours[content];
+        let info = jingle(id, "transport-info").append(content.with_candidates([candidate]));
+        self.ask(id, info.build());
+    }
+
+    /// The other side offers to start over looking for a way to this one.
+    fn restart_asked(&mut self, id: &CallId, new: &Credentials) -> Result<(), Refusal> {
+        let call = self.calls.get_mut(id).expect("the call was found");
+        if call.offers() && call.role == Role::Initiator {
+            return Err(Refusal::TieBreak);
+        }
+        call.give_way();
+        for content in &mut call.theirs {
+            content.restart(new, Some("actpass"));
+        }
+        call.asked_restart = true;
+        let sdp = call.their_sdp().ok_or(Refusal::Bad)?;
+        self.described(id, SdpKind::Offer, sdp);
+        Ok(())
     }
 
     /// A request with contents, `bundled` if it says that they share one
@@ -497,17 +659,21 @@ impl Calls {
             let Some(content) = call.ours.get_mut(at) else {
                 continue;
             };
-            if call.session {
-                let payload = jingle(id, "transport-info")
-                    .append(content.with_candidate(element))
-                    .build();
-                self.todo.push(Do::Ask {
-                    call: id.clone(),
-                    to: call.peer.clone(),
-                    payload,
-                });
-            } else {
+            if !call.session {
                 content.transport.append_child(element);
+                continue;
+            }
+            match call.restarting.as_mut().filter(|r| !r.taken) {
+                Some(restarting) => restarting.held.push((at, element)),
+                None => {
+                    let info = jingle(id, "transport-info");
+                    let info = info.append(content.with_candidates([element]));
+                    self.todo.push(Do::Ask {
+                        call: id.clone(),
+                        to: call.peer.clone(),
+                        payload: info.build(),
+                    });
+                }
             }
         }
     }
@@ -701,6 +867,10 @@ impl Calls {
                 call.stage = Stage::On;
                 call.bundled = bundled;
                 call.their_pictures = contents.iter().any(Content::is_video);
+                call.their_setup = match contents[0].setup() {
+                    Some("passive") => Some("passive"),
+                    _ => Some("active"),
+                };
                 call.theirs = contents;
                 self.answered(&id)?;
                 self.tell_sending(&id);
@@ -722,6 +892,19 @@ impl Calls {
                 self.end(&id, reason);
             }
             "transport-info" => {
+                if let Some(new) = call.new_credentials(request) {
+                    if !has_candidates(request) {
+                        return self.restart_asked(&id, &new);
+                    }
+                    // Else they are of a start that is over.
+                    if call.restarting.take().is_some() {
+                        for content in &mut call.theirs {
+                            content.restart(&new, None);
+                        }
+                        self.answered(&id)?;
+                    }
+                }
+                let call = self.calls.get_mut(&id).expect("the call was found");
                 let found: Vec<IceCandidate> = request
                     .children()
                     .filter(|c| c.is("content", NS_JINGLE))
@@ -752,13 +935,11 @@ impl Calls {
                 }
             }
             "content-add" if call.stage == Stage::On => {
-                if !call.adding.is_empty() {
+                if call.offers() {
                     if call.role == Role::Initiator {
                         return Err(Refusal::TieBreak);
                     }
-                    let lost = std::mem::take(&mut call.adding);
-                    call.ours.retain(|c| !lost.contains(&c.name));
-                    call.order.retain(|name| !lost.contains(name));
+                    call.give_way();
                 }
                 let known = |c: &Content| call.order.contains(&c.name);
                 if contents.is_empty() || contents.iter().any(known) {
@@ -821,7 +1002,12 @@ impl Calls {
     /// Tells the UI the other side's answer.
     fn answered(&mut self, id: &CallId) -> Result<(), Refusal> {
         let call = self.calls.get_mut(id).expect("the call was found");
-        let sdp = call.their_sdp().ok_or(Refusal::Bad)?;
+        let mut sdp = call.their_sdp().ok_or(Refusal::Bad)?;
+        // What they said when they offered leaves it to this side, which an
+        // answer cannot.
+        if let Some(setup) = call.their_setup {
+            sdp = sdp.replace("a=setup:actpass", &format!("a=setup:{setup}"));
+        }
         let found = std::mem::take(&mut call.found);
         self.described(id, SdpKind::Answer, sdp);
         self.tell_found(id, found);
@@ -899,6 +1085,13 @@ impl Calls {
                 let refused = std::mem::take(&mut call.adding);
                 call.ours.retain(|c| !refused.contains(&c.name));
                 call.order.retain(|name| !refused.contains(name));
+            }
+            // As above.
+            RESTART => {
+                log::info!("xmpp call: the other side does not start over: {why}");
+                if let Some(restarting) = call.restarting.take_if(|r| !r.taken) {
+                    call.ours = restarting.before;
+                }
             }
             _ => log::debug!("xmpp call: {action} was refused: {why}"),
         }
@@ -987,12 +1180,14 @@ mod tests {
                     }
                 }
                 Do::Ask { call, to, payload } => {
-                    let action = payload.attr("action").unwrap().to_owned();
+                    let action = request_name(&payload).to_owned();
                     self.sent.push((side, action.clone()));
                     let other = self.sides.iter_mut().find(|(jid, _)| *jid == to).unwrap();
                     if let Err(refusal) = other.1.asked(who, &payload, 0) {
                         let why = format!("{refusal:?}");
                         self.sides[side].1.refused(&call, &action, why);
+                    } else {
+                        self.sides[side].1.taken(&call, &action);
                     }
                 }
             }
@@ -1147,6 +1342,97 @@ mod tests {
             matches!(&net.events(0)[..], [CallEvent::Described { description, .. }]
             if description.sdp.contains("m=video 0 "))
         );
+    }
+
+    /// What a side says once it looks for the other anew.
+    fn restart(kind: SdpKind, by: &str) -> CallDescription {
+        let sdp = sdp(SOUND).replace("ice-ufrag:u", &format!("ice-ufrag:{by}"));
+        let setup = match kind {
+            SdpKind::Offer => "actpass",
+            SdpKind::Answer => "passive",
+        };
+        CallDescription {
+            kind,
+            sdp: sdp.replace("actpass", setup)
+                + &format!("a=candidate:{by} 1 udp 1 192.0.2.1 5000 typ host\r\n"),
+        }
+    }
+
+    fn last_sdp(events: &[CallEvent]) -> &str {
+        let mut sdps = events.iter().rev().filter_map(|event| match event {
+            CallEvent::Described { description, .. } => Some(&*description.sdp),
+            _ => None,
+        });
+        sdps.next().expect("a description")
+    }
+
+    #[test]
+    fn either_side_starts_over() {
+        for side in [0, 1] {
+            let mut net = Net::two();
+            let id = net.talking();
+            net.sent.clear();
+            net.events(0);
+            net.events(1);
+            net.sides[side]
+                .1
+                .describe(&id, restart(SdpKind::Offer, "new"), 0);
+            net.sides[side].1.add_candidates(&id, found("late"));
+            net.settle();
+            let events = net.events(1 - side);
+            assert_eq!(described(&events), [(SdpKind::Offer, 1)]);
+            let offer = last_sdp(&events);
+            assert!(offer.contains("a=ice-ufrag:new\r\n") && !offer.contains("a=candidate"));
+            assert!(offer.contains("a=setup:actpass"));
+            let told = events
+                .iter()
+                .filter(|e| matches!(e, CallEvent::Candidates { .. }));
+            assert_eq!(told.count(), 2);
+
+            net.sides[1 - side]
+                .1
+                .describe(&id, restart(SdpKind::Answer, "theirs"), 0);
+            net.settle();
+            let events = net.events(side);
+            assert_eq!(described(&events), [(SdpKind::Answer, 1)]);
+            let answer = last_sdp(&events);
+            assert!(answer.contains("a=ice-ufrag:theirs\r\n"));
+            assert!(!answer.contains("a=setup:actpass"));
+            assert!(matches!(
+                events.last(),
+                Some(CallEvent::Candidates { candidates, .. }) if candidates.len() == 1
+            ));
+            assert!(
+                net.sent
+                    .iter()
+                    .all(|(_, what)| { [RESTART, "transport-info"].contains(&what.as_str()) })
+            );
+            // What is found later is as good.
+            net.sides[side].1.add_candidates(&id, found("later"));
+            net.settle();
+            assert_eq!(net.events(1 - side).len(), 1);
+        }
+    }
+
+    #[test]
+    fn both_start_over_at_once() {
+        let mut net = Net::two();
+        let id = net.talking();
+        net.events(0);
+        net.events(1);
+        for (side, name) in [(1, "b"), (0, "a")] {
+            let offer = restart(SdpKind::Offer, name);
+            net.sides[side].1.describe(&id, offer, 0);
+        }
+        net.settle();
+        assert_eq!(described(&net.events(0)), []);
+        let events = net.events(1);
+        assert_eq!(described(&events), [(SdpKind::Offer, 1)]);
+        assert!(last_sdp(&events).contains("a=ice-ufrag:a\r\n"));
+        let answer = restart(SdpKind::Answer, "c");
+        net.sides[1].1.describe(&id, answer, 0);
+        net.settle();
+        assert_eq!(described(&net.events(0)), [(SdpKind::Answer, 1)]);
     }
 
     /// Dino has a connection for each content, and does not say otherwise.

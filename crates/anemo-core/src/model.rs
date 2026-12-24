@@ -4,6 +4,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::call::CallRecord;
+
 /// The chat protocol an account speaks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -1050,6 +1052,9 @@ pub enum MessageKind {
     Redacted,
     /// Content the client cannot display (media, polls, stickers, ...).
     Unsupported,
+    /// Someone called. The body says how that went, for all that shows a
+    /// message's text.
+    Call(CallRecord),
 }
 
 #[derive(Clone, Debug, PartialEq)]

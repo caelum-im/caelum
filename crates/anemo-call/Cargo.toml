@@ -30,8 +30,6 @@ tokio = { workspace = true, features = ["net", "time", "io-util", "rt-multi-thre
 # WebRTC without a network of its own: ICE, DTLS, SRTP, RTP and SDP. The
 # cryptography is the one rustls uses here.
 str0m = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
-# The addresses of this device, to offer them to the other side.
-if-addrs = "0.16"
 # The socket to a LiveKit server, as in anemo-xmpp.
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 futures-util.workspace = true
@@ -95,6 +93,7 @@ web-sys = { workspace = true, features = [
     "RtcIceCandidate",
     "RtcIceCandidateInit",
     "RtcIceServer",
+    "RtcOfferOptions",
     "RtcPeerConnection",
     "RtcPeerConnectionIceEvent",
     "RtcPeerConnectionState",

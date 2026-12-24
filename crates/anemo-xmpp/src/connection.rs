@@ -105,6 +105,12 @@ impl Connection {
         })
     }
 
+    /// Leaves a connection that went over a network the device is no longer
+    /// in, and resumes the stream over another one.
+    pub fn reconnect(&self) {
+        self.stream.reconnect();
+    }
+
     /// Asks the server to hold back what is not urgent (XEP-0352), or not.
     pub fn set_inactive(&self, inactive: bool) {
         self.stream.set_inactive(inactive);

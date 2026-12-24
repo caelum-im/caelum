@@ -1,18 +1,20 @@
 //! A microphone, speakers and a camera that are not there, and someone who
 //! takes calls with them, for tests over real servers.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anemo_core::{
-    AccountHandle, AccountId, BackendEvent, CallCommand, CallEnd, CallEvent, CallId, ConversationId,
+    AccountHandle, AccountId, BackendEvent, CallCommand, CallEnd, CallEvent, CallId, CallOutcome,
+    CallRecord, ConversationCommand, ConversationId, Message, MessageKind, TimelineEvent,
 };
 use async_channel::Receiver;
 
 use crate::picture::{Camera, I420};
 use crate::sound::{self, Io, Open, Opened};
-use crate::{Call, Devices, Event, Group, GroupSetup, Setup, View};
+use crate::{Call, Devices, Event, Group, GroupSetup, Network, Setup, View};
 
 /// The loudest that the speakers played.
 pub type Ears = Arc<Mutex<f32>>;
@@ -78,7 +80,7 @@ pub fn devices(ears: Ears) -> Devices {
     Devices {
         sound: Arc::new(Hum(ears)),
         camera: Some(Arc::new(|| Ok(Box::new(Red)))),
-        loopback: true,
+        network: Network::loopback(),
         relayed: false,
     }
 }
@@ -378,4 +380,58 @@ pub async fn call_each_other(phones: &mut [Phone; 3], bob: ConversationId, ann: 
     until("ringing back", phones, |p| p[0].rings()).await;
     phones[0].decline();
     until("no", phones, |p| p[1].ended() == Some(&CallEnd::Declined)).await;
+}
+
+/// Opens a conversation after [`call_each_other`] and waits until it says how
+/// the two calls went.
+pub async fn calls_are_kept(
+    account: &AccountHandle,
+    events: &Receiver<(AccountId, BackendEvent)>,
+    conversation: ConversationId,
+) {
+    let mut shown: BTreeMap<String, Message> = BTreeMap::new();
+    // It may be open already, and say nothing new.
+    account.send(ConversationCommand::CloseConversation(conversation.clone()));
+    account.send(ConversationCommand::OpenConversation(conversation.clone()));
+    let kept = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let (_, event) = events.recv().await.expect("the account goes on");
+            let messages = match event {
+                BackendEvent::Timeline(TimelineEvent::TimelineReset {
+                    conversation: of,
+                    messages,
+                }) if of == conversation => {
+                    shown.clear();
+                    messages
+                }
+                BackendEvent::Timeline(TimelineEvent::MessagesUpserted {
+                    conversation: of,
+                    messages,
+                }) if of == conversation => messages,
+                _ => continue,
+            };
+            shown.extend(messages.into_iter().map(|m| (m.id.clone(), m)));
+            let mut calls: Vec<(i64, CallRecord)> = shown
+                .values()
+                .filter_map(|m| match m.kind {
+                    MessageKind::Call(call) => Some((m.timestamp_ms, call)),
+                    _ => None,
+                })
+                .collect();
+            calls.sort_by_key(|(at, _)| *at);
+            let outcomes: Vec<CallOutcome> = calls.iter().map(|(_, c)| c.outcome).collect();
+            if matches!(
+                outcomes[..],
+                [
+                    CallOutcome::Taken { lasted: Some(1..) },
+                    CallOutcome::Declined
+                ]
+            ) {
+                return;
+            }
+        }
+    });
+    let kept = kept.await;
+    let shown: Vec<_> = shown.values().map(|m| (&m.body, m.kind)).collect();
+    assert!(kept.is_ok(), "the calls are not kept: {shown:#?}");
 }

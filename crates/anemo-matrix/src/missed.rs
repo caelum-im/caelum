@@ -15,6 +15,7 @@ use anemo_core::rt::time::Instant;
 use matrix_sdk::Room;
 use matrix_sdk::deserialized_responses::TimelineEvent;
 use matrix_sdk::room::MessagesOptions;
+use matrix_sdk::ruma::events::AnySyncTimelineEvent;
 use matrix_sdk::ruma::events::receipt::{ReceiptThread, ReceiptType};
 use matrix_sdk::ruma::{OwnedEventId, OwnedRoomId, UInt, UserId};
 
@@ -159,6 +160,19 @@ pub async fn notify_missed(
     for (id, notification) in found.into_iter().rev() {
         if notified.first_time(&id) {
             notifier.send(&room.client(), notification);
+        }
+    }
+}
+
+/// Whether the user neither took nor declined a call with any device, nor saw
+/// that it rang.
+pub async fn unanswered(room: &Room, call: &AnySyncTimelineEvent, own: &UserId) -> bool {
+    let before = i64::from(call.origin_server_ts().0) - 1;
+    match unread_since(room, before, own).await {
+        Ok(unread) => unread.iter().any(|(id, _)| id == call.event_id()),
+        Err(e) => {
+            log::warn!("whether a call was missed: {e}");
+            true
         }
     }
 }

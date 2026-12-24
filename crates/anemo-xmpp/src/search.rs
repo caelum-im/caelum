@@ -205,7 +205,10 @@ impl Session {
             Action::Correction { target } => (target, Change::Correct(&parsed.message)),
             Action::Retraction { target } => (target, Change::Delete),
             Action::Moderation { target } => (target, Change::Moderate),
-            Action::New | Action::Reactions { .. } | Action::Source { .. } => return,
+            Action::New
+            | Action::Reactions { .. }
+            | Action::Source { .. }
+            | Action::Call { .. } => return,
         };
         if self.timelines.get(&parsed.conversation, target).is_none() {
             for index in [&mut self.search.index, &mut self.threads.index] {

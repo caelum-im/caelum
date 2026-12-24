@@ -17,9 +17,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use anemo_core::markup::Rich;
-use anemo_core::{Message, MessageKind, MessageState, Reaction, Reader, ReplyPreview};
+use anemo_core::{
+    CallCourse, CallOutcome, CallRecord, Message, MessageKind, MessageState, Reaction, Reader,
+    ReplyPreview, now_ms,
+};
 use tokio_xmpp::jid::BareJid;
 
+use crate::calls::CallSaid;
 use crate::index::Known;
 use crate::parse::{Action, Parsed, ReplyRef};
 use crate::sharing::{Described, Remote};
@@ -122,6 +126,8 @@ struct Record {
     corrected_at: i64,
     /// Each person's reactions, in the order they first reacted.
     reactions: Vec<Reacted>,
+    /// How the call went, if it is one.
+    call: CallCourse,
 }
 
 /// A message that shows as part of another.
@@ -159,7 +165,8 @@ impl Timelines {
                     Action::Correction { target }
                     | Action::Retraction { target }
                     | Action::Moderation { target }
-                    | Action::Reactions { target, .. } => target.clone(),
+                    | Action::Reactions { target, .. }
+                    | Action::Call { target, .. } => target.clone(),
                     Action::New | Action::Source { .. } => unreachable!(),
                 };
                 let waiting = Waiting {
@@ -411,8 +418,29 @@ impl Timelines {
             .records
             .values()
             .filter(|r| !r.message.own && r.message.timestamp_ms > read)
+            .filter(|r| match r.shown().kind {
+                MessageKind::Call(call) => call.outcome == CallOutcome::Unanswered,
+                _ => true,
+            })
             .count();
         Some(unread as u64)
+    }
+
+    /// The conversation with a call.
+    pub fn with_call(&self, id: &str) -> Option<&BareJid> {
+        let is_call = |r: &Record| matches!(r.message.kind, MessageKind::Call(_));
+        let mut all = self.conversations.iter();
+        all.find(|(_, c)| c.records.get(id).is_some_and(is_call))
+            .map(|(jid, _)| jid)
+    }
+
+    /// A call as it shows now, and how it went.
+    pub fn call(&self, conversation: &BareJid, id: &str) -> Option<(Message, CallOutcome)> {
+        let message = self.record(conversation, id)?.shown();
+        match message.kind {
+            MessageKind::Call(call) => Some((message, call.outcome)),
+            _ => None,
+        }
     }
 
     fn record(&self, conversation: &BareJid, id: &str) -> Option<&Record> {
@@ -426,6 +454,19 @@ impl Record {
     /// Whether it is by `author`.
     fn sent_by(&self, author: &Author) -> bool {
         author.is(&self.message.sender_id, self.occupant_id.as_deref())
+    }
+
+    /// The message itself as it shows now: what is said of a call changes
+    /// with time.
+    fn shown(&self) -> Message {
+        let mut message = self.message.clone();
+        if let MessageKind::Call(CallRecord { video, .. }) = message.kind {
+            let outcome = self.call.outcome(message.timestamp_ms, now_ms());
+            let call = CallRecord { video, outcome };
+            message.body = call.text(message.own);
+            message.kind = MessageKind::Call(call);
+        }
+        message
     }
 
     fn remove_files(&mut self) {
@@ -526,6 +567,7 @@ impl Conversation {
                 links: Vec::new(),
                 corrected_at: i64::MIN,
                 reactions: Vec::new(),
+                call: CallCourse::default(),
             },
         );
         for i in &ids {
@@ -764,6 +806,20 @@ impl Conversation {
                 }
                 record.reactions.retain(|r| !r.keys.is_empty());
             }
+            Action::Call { said, .. } => {
+                if !matches!(record.message.kind, MessageKind::Call(_)) {
+                    return false;
+                }
+                let before = record.call;
+                match said {
+                    CallSaid::Taken => record.call.taken_at(action.at),
+                    CallSaid::Over => record.call.over_at(action.at),
+                    CallSaid::Declined => record.call.declined = true,
+                    CallSaid::Replaced => record.call.replaced = true,
+                    CallSaid::Proposed { .. } => {}
+                }
+                return record.call != before;
+            }
             Action::New | Action::Source { .. } => return false,
         }
         true
@@ -790,7 +846,7 @@ impl Conversation {
     /// The message as the UI shows it.
     fn render(&self, id: &str) -> Message {
         let record = &self.records[id];
-        let mut message = record.message.clone();
+        let mut message = record.shown();
         message.reactions = Vec::new();
         for reacted in &record.reactions {
             for key in &reacted.keys {

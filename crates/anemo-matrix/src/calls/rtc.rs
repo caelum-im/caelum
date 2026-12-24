@@ -1,6 +1,6 @@
 //! Calls through media servers (MatrixRTC with LiveKit): what to do as people
 //! come and go. Everyone in a call says so in the room's state (MSC3401 and
-//! MSC4143), sends to their own homeserver's media server and receives from
+//! MSC4143) or with a sticky event (MSC4354), sends to their own homeserver's media server and receives from
 //! those of the others (MSC4195), and tells the others' devices the key to
 //! what they send. This does nothing itself, so it can be tested; [`super`]
 //! and [`super::presence`] carry it out.
@@ -20,9 +20,9 @@ use sha2::{Digest as _, Sha256};
 /// The one call of a room, where servers and devices ask which one.
 pub(super) const SLOT: &str = "m.call#ROOM";
 pub(super) const NOTICE: &str = "org.matrix.msc4075.rtc.notification";
-const NOTICE_STABLE: &str = "m.rtc.notification";
+pub(super) const NOTICE_STABLE: &str = "m.rtc.notification";
 pub(super) const DECLINE: &str = "org.matrix.msc4310.rtc.decline";
-const DECLINE_STABLE: &str = "m.rtc.decline";
+pub(super) const DECLINE_STABLE: &str = "m.rtc.decline";
 pub(super) const KEYS: &str = "io.element.call.encryption_keys";
 pub(super) const KEYS_STABLE: &str = "m.rtc.encryption_key";
 
@@ -119,6 +119,9 @@ pub(super) struct Member {
     /// Since when, and until when at most.
     pub since: i64,
     pub until: i64,
+    /// It said so with a sticky event, which it sends anew from time to time
+    /// for as long as it is there.
+    pub sticky: bool,
     pub transport: Option<Transport>,
 }
 
@@ -148,6 +151,43 @@ impl Member {
             avatar: None,
             since,
             until: since.saturating_add(expires),
+            sticky: false,
+            transport: offered.and_then(|offered| Transport::choose(offered, sender)),
+        })
+    }
+
+    /// Reads what a device says with a sticky event (MSC4143 and MSC4354),
+    /// which counts `until` then.
+    pub fn read_sticky(content: &Value, sender: &UserId, at: i64, until: i64) -> Option<Self> {
+        let slot = content["slot_id"].as_str()?;
+        // The second is from before the slot had a name.
+        if content["application"]["type"] != "m.call" || ![SLOT, "m.call#"].contains(&slot) {
+            return None;
+        }
+        let member = &content["member"];
+        // Who left says so without the rest.
+        if member["membership"].as_str().is_some_and(|m| m != "join") {
+            return None;
+        }
+        let of = |names: [&str; 2]| names.into_iter().find_map(|name| member[name].as_str());
+        // Nobody speaks for others.
+        if of(["user_id", "claimed_user_id"])? != sender.as_str() {
+            return None;
+        }
+        let transports = [
+            &content["transports"]["published"],
+            &content["rtc_transports"],
+        ];
+        let offered = transports.into_iter().find_map(Value::as_array);
+        Some(Self {
+            user: sender.to_owned(),
+            device: of(["device_id", "claimed_device_id"])?.to_owned(),
+            id: member["id"].as_str()?.to_owned(),
+            name: String::new(),
+            avatar: None,
+            since: at,
+            until,
+            sticky: true,
             transport: offered.and_then(|offered| Transport::choose(offered, sender)),
         })
     }
@@ -782,6 +822,17 @@ impl Calls {
     /// Who is in the call of a room now.
     pub fn members(&mut self, room: &OwnedRoomId, mut members: Vec<Member>, now: i64) {
         members.retain(|member| member.until > now);
+        // Saying it anew is no new coming.
+        let before = self.rooms.get(room).map_or(&[][..], |before| before);
+        for member in members.iter_mut().filter(|member| member.sticky) {
+            let same = |b: &&Member| {
+                b.sticky
+                    && (&b.user, &b.device, &b.id) == (&member.user, &member.device, &member.id)
+            };
+            if let Some(before) = before.iter().find(same) {
+                member.since = before.since;
+            }
+        }
         members.sort_by(|a, b| (a.since, &a.user, &a.device).cmp(&(b.since, &b.user, &b.device)));
         let before = match members.is_empty() {
             true => self.rooms.remove(room),
@@ -866,6 +917,7 @@ impl Calls {
             avatar: None,
             since: now,
             until: i64::MAX,
+            sticky: false,
             transport: call.own.clone(),
         };
         let own_name = (self.rooms.get(&room).into_iter().flatten())
@@ -1700,6 +1752,60 @@ mod tests {
         // printf '["@bob:other.org","@bob:other.org:PHONE"]' | sha256sum
         assert_eq!(member.identities(), [BOB_HASH]);
         assert_eq!(Member::read(&json!({}), &user(BOB), 0), None);
+    }
+
+    #[test]
+    fn who_says_so_with_a_sticky_event_is_there_too() {
+        // As Element Call writes it, with a member id of its own each time.
+        let content = json!({
+            "application": { "type": "m.call", "intent": "video" },
+            "slot_id": SLOT,
+            "transports": {
+                "published": [{ "type": "m.livekit", "url": "wss://sfu.other.org" }],
+                "can_subscribe": ["m.livekit"],
+            },
+            "member": {
+                "user_id": BOB, "device_id": "PHONE", "id": "4f1c", "membership": "join",
+            },
+            "msc4354_sticky_key": "4f1c",
+        });
+        let read = |content: &Value, at| Member::read_sticky(content, &user(BOB), at, at + 3600);
+        let bob = read(&content, 100).unwrap();
+        assert_eq!((&*bob.device, &*bob.id, bob.until), ("PHONE", "4f1c", 3700));
+        let transport = bob.transport.clone().unwrap();
+        assert_eq!(transport.server_name.unwrap(), "other.org");
+
+        // As it was written before.
+        let older = json!({
+            "application": { "type": "m.call" },
+            "slot_id": SLOT,
+            "rtc_transports": [{
+                "type": "livekit", "livekit_service_url": "https://jwt.other.org",
+            }],
+            "member": { "claimed_user_id": BOB, "claimed_device_id": "PHONE", "id": "4f1c" },
+            "msc4354_sticky_key": "4f1c",
+        });
+        let member = read(&older, 100).unwrap();
+        assert_eq!(member.identities(), ["@bob:other.org:PHONE"]);
+
+        let mut gone = content.clone();
+        gone["member"] = json!({ "id": "4f1c", "membership": "leave" });
+        assert_eq!(read(&gone, 100), None);
+        let mut other = content.clone();
+        other["member"]["user_id"] = json!(CAT);
+        assert_eq!(read(&other, 100), None, "nobody speaks for others");
+        let mut elsewhere = content.clone();
+        elsewhere["slot_id"] = json!("m.call#breakout");
+        assert_eq!(read(&elsewhere, 100), None);
+
+        // Saying so again does not make them new.
+        let mut calls = calls();
+        calls.members(&room(), vec![bob], 200);
+        calls.members(&room(), vec![read(&content, 3000).unwrap()], 3000);
+        let [member] = &calls.rooms[&room()][..] else {
+            panic!("one member");
+        };
+        assert_eq!((member.since, member.until), (100, 6600));
     }
 
     const BOB_HASH: &str = "TtFacTljU0PeXeiCO5l0yb+Fr96GzowEBIDSd7DWXeI";

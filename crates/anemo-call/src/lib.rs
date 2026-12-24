@@ -34,6 +34,8 @@ mod web;
 #[cfg(not(target_family = "wasm"))]
 pub use group::Group;
 #[cfg(not(target_family = "wasm"))]
+pub use peer::Network;
+#[cfg(not(target_family = "wasm"))]
 pub use session::{Call, Devices};
 pub use view::Picture;
 #[cfg(not(target_family = "wasm"))]

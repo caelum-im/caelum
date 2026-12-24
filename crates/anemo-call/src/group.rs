@@ -534,7 +534,7 @@ impl Session {
                     let start = |side| {
                         let (peer, mut events) = Peer::start(peer::Config {
                             servers: servers.clone(),
-                            loopback: self.devices.loopback,
+                            network: self.devices.network.clone(),
                             relayed: self.devices.relayed,
                             ..peer::Config::default()
                         });
@@ -720,6 +720,8 @@ impl Session {
                     film.set_bitrate(rate.saturating_sub(SOUND_BITRATE));
                 }
             }
+            // Media servers may not take up a connection from elsewhere.
+            peer::Event::Stuck => return self.lost(ix, "the connection was lost".into()),
             peer::Event::Ended(why) => {
                 let why = why.unwrap_or_else(|| "the media server closed a connection".into());
                 return self.lost(ix, why);

@@ -1513,19 +1513,16 @@ impl Session {
                 conversation: conversation.clone(),
                 users: Vec::new(),
             });
-            // Who read up to where, by their names in the room.
-            let mut readers = HashMap::new();
-            let mut converted = convert::Converted::default();
-            name_readers(&room, &items, &own, &mut readers).await;
-            events.send(timeline_reset(
-                &conversation,
-                &items,
-                &own,
-                &readers,
-                &mut converted,
-                &retention.borrow(),
-                &waiting.borrow(),
-            ));
+            let mut shown = Shown {
+                conversation: conversation.clone(),
+                own,
+                readers: HashMap::new(),
+                converted: convert::Converted::default(),
+                calls: calls::Records::new(calls::between_two(&room).await),
+            };
+            let mut about_calls = box_stream(calls::events(&room).await);
+            name_readers(&room, &items, &shown.own, &mut shown.readers).await;
+            events.send(shown.reset(&items, &retention.borrow(), &waiting.borrow()));
             fetch_replies(&fetcher, &items, &mut fetched);
             loop {
                 tokio::select! {
@@ -1534,8 +1531,8 @@ impl Session {
                         for diff in diffs {
                             diff.apply(&mut items);
                         }
-                        name_readers(&room, &items, &own, &mut readers).await;
-                        if !events.send(timeline_reset(&conversation, &items, &own, &readers, &mut converted, &retention.borrow(), &waiting.borrow())) {
+                        name_readers(&room, &items, &shown.own, &mut shown.readers).await;
+                        if !events.send(shown.reset(&items, &retention.borrow(), &waiting.borrow())) {
                             break;
                         }
                         fetch_replies(&fetcher, &items, &mut fetched);
@@ -1543,14 +1540,24 @@ impl Session {
                     // Messages expired.
                     Ok(()) = retention.changed() => {
                         let current = retention.borrow_and_update().clone();
-                        if !events.send(timeline_reset(&conversation, &items, &own, &readers, &mut converted, &current, &waiting.borrow())) {
+                        if !events.send(shown.reset(&items, &current, &waiting.borrow())) {
                             break;
                         }
                     }
                     // A file is uploaded, or about to be.
                     Ok(()) = waiting.changed() => {
                         let current = waiting.borrow_and_update().clone();
-                        if !events.send(timeline_reset(&conversation, &items, &own, &readers, &mut converted, &retention.borrow(), &current)) {
+                        if !events.send(shown.reset(&items, &retention.borrow(), &current)) {
+                            break;
+                        }
+                    }
+                    // Something may have become of a call.
+                    Some(came) = about_calls.next() => {
+                        let mut news = false;
+                        for event in &came {
+                            news |= shown.calls.learn(event);
+                        }
+                        if news && !events.send(shown.reset(&items, &retention.borrow(), &waiting.borrow())) {
                             break;
                         }
                     }
@@ -2373,22 +2380,34 @@ async fn name_readers(
     }
 }
 
-fn timeline_reset(
-    conversation: &ConversationId,
-    items: &Vector<Arc<TimelineItem>>,
-    own: &UserId,
-    readers: &HashMap<OwnedUserId, Reader>,
-    converted: &mut convert::Converted,
-    retention: &retention::Retention,
-    waiting: &uploads::Waiting,
-) -> TimelineEvent {
-    let items: Vec<Arc<TimelineItem>> = items.iter().cloned().collect();
-    let mut messages = convert::messages(&items, own, readers, converted);
-    waiting.mark(&items, &mut messages);
-    retention.keep_current(&mut messages);
-    TimelineEvent::TimelineReset {
-        conversation: conversation.clone(),
-        messages,
+/// What an open timeline is shown with.
+struct Shown {
+    conversation: ConversationId,
+    own: OwnedUserId,
+    /// Who read up to where, by their names in the room.
+    readers: HashMap<OwnedUserId, Reader>,
+    converted: convert::Converted,
+    /// What became of calls does not show by itself, so the timeline does
+    /// not have it.
+    calls: calls::Records,
+}
+
+impl Shown {
+    fn reset(
+        &mut self,
+        items: &Vector<Arc<TimelineItem>>,
+        retention: &retention::Retention,
+        waiting: &uploads::Waiting,
+    ) -> TimelineEvent {
+        let items: Vec<Arc<TimelineItem>> = items.iter().cloned().collect();
+        let mut messages = convert::messages(&items, &self.own, &self.readers, &mut self.converted);
+        self.calls.tell(&mut messages, anemo_core::now_ms());
+        waiting.mark(&items, &mut messages);
+        retention.keep_current(&mut messages);
+        TimelineEvent::TimelineReset {
+            conversation: self.conversation.clone(),
+            messages,
+        }
     }
 }
 

@@ -4,7 +4,7 @@
 
 use std::fmt;
 
-use crate::model::{ConversationId, Notification};
+use crate::model::{ConversationId, Notification, format_duration};
 use crate::tags::call_thread;
 
 /// A call's id: the protocol's own, which the other side knows too.
@@ -79,6 +79,87 @@ pub enum CallEnd {
     Failed(String),
 }
 
+/// How a call went, as its conversation keeps it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CallRecord {
+    pub video: bool,
+    pub outcome: CallOutcome,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallOutcome {
+    /// It rings, or nobody said what became of it.
+    Unknown,
+    /// Someone took it. How long they talked, in milliseconds, once it is
+    /// over and if both ends of it are known.
+    Taken {
+        lasted: Option<u64>,
+    },
+    Declined,
+    /// It rang for nothing.
+    Unanswered,
+}
+
+impl CallRecord {
+    /// What the conversation says of it. `own` if the user called.
+    pub fn text(&self, own: bool) -> String {
+        let (capital, small) = match self.video {
+            true => ("Video call", "video call"),
+            false => ("Voice call", "call"),
+        };
+        match self.outcome {
+            CallOutcome::Unknown | CallOutcome::Taken { lasted: None } => capital.to_owned(),
+            CallOutcome::Taken { lasted: Some(ms) } => {
+                format!("{capital}, {}", format_duration(ms))
+            }
+            CallOutcome::Declined => format!("Declined {small}"),
+            CallOutcome::Unanswered if own => format!("Unanswered {small}"),
+            CallOutcome::Unanswered => format!("Missed {small}"),
+        }
+    }
+}
+
+/// What is known of how a call went, in the order it was learned, which need
+/// not be that in which it happened. All times are in milliseconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CallCourse {
+    /// When someone took it.
+    pub taken: Option<i64>,
+    pub declined: bool,
+    /// When it was over, whether or not anyone took it.
+    pub over: Option<i64>,
+    /// Both called each other at once, and the other call went on instead.
+    pub replaced: bool,
+}
+
+impl CallCourse {
+    /// How long a call rings at most, wherever it does.
+    pub const RINGS: i64 = 90_000;
+
+    pub fn taken_at(&mut self, at: i64) {
+        self.taken = Some(self.taken.map_or(at, |known| known.min(at)));
+    }
+
+    /// Both sides may say so, the first of them when it was.
+    pub fn over_at(&mut self, at: i64) {
+        self.over = Some(self.over.map_or(at, |known| known.min(at)));
+    }
+
+    /// How a call made at `called` went, as of `now`.
+    pub fn outcome(&self, called: i64, now: i64) -> CallOutcome {
+        match (self.taken, self.over) {
+            _ if self.replaced => CallOutcome::Unknown,
+            (Some(taken), over) => CallOutcome::Taken {
+                lasted: over.and_then(|over| u64::try_from(over - taken).ok()),
+            },
+            _ if self.declined => CallOutcome::Declined,
+            (None, Some(_)) => CallOutcome::Unanswered,
+            (None, None) if now - called > Self::RINGS => CallOutcome::Unanswered,
+            (None, None) => CallOutcome::Unknown,
+        }
+    }
+}
+
 /// Someone who calls.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IncomingCall {
@@ -115,13 +196,20 @@ impl IncomingCall {
 
     /// Says that it rang for nothing. `name` is the conversation's.
     pub fn missed(&self, name: Option<String>) -> Notification {
-        let missed = match self.video {
-            true => "Missed video call",
-            false => "Missed call",
+        let missed = CallRecord {
+            video: self.video,
+            outcome: CallOutcome::Unanswered,
         };
         let sender = self.group.then(|| self.from.clone());
         let title = name.unwrap_or_else(|| self.from.clone());
-        Notification::new(self.conversation.clone(), title, sender, missed, false).open_only()
+        Notification::new(
+            self.conversation.clone(),
+            title,
+            sender,
+            &missed.text(false),
+            false,
+        )
+        .open_only()
     }
 }
 
@@ -178,5 +266,40 @@ impl fmt::Debug for CallKey {
         f.debug_struct("CallKey")
             .field("index", &self.index)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn says(course: CallCourse, now: i64) -> String {
+        let outcome = course.outcome(1_000, now);
+        let video = false;
+        CallRecord { video, outcome }.text(false)
+    }
+
+    #[test]
+    fn a_call_says_how_it_went() {
+        let mut course = CallCourse::default();
+        assert_eq!(says(course, 2_000), "Voice call");
+        assert_eq!(says(course, 100_000), "Missed call");
+        course.over_at(20_000);
+        assert_eq!(says(course, 21_000), "Missed call");
+        // What came before may be learned later.
+        course.taken_at(5_000);
+        course.over_at(20_400);
+        assert_eq!(says(course, 100_000), "Voice call, 0:15");
+        let declined = CallCourse {
+            declined: true,
+            over: Some(3_000),
+            ..Default::default()
+        };
+        assert_eq!(says(declined, 4_000), "Declined call");
+        let record = CallRecord {
+            video: true,
+            outcome: CallOutcome::Unanswered,
+        };
+        assert_eq!(record.text(true), "Unanswered video call");
     }
 }

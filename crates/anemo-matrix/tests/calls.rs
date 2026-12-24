@@ -10,7 +10,7 @@ mod common;
 
 use std::time::Duration;
 
-use anemo_call::testing::{Phone, call_each_other, until};
+use anemo_call::testing::{Phone, call_each_other, calls_are_kept, until};
 use anemo_core::{
     AccountCommand, AccountId, BackendEvent, CallEvent, ConversationCommand, ConversationId,
     LoginRequest, MessageCommand, Protocol, RoomCommand, RoomEvent, StartMode,
@@ -149,7 +149,10 @@ async fn two_people_call_each_other() {
     reads(&laptop, &ann, &room).await;
     let mut phones = [ann.phone(), bob.phone(), laptop.phone()];
     phones.iter_mut().for_each(|phone| phone.legacy = true);
-    call_each_other(&mut phones, room.clone(), room).await;
+    call_each_other(&mut phones, room.clone(), room.clone()).await;
+    for person in [&ann, &bob, &laptop] {
+        calls_are_kept(&person.anemo.handle, &person.anemo.events, room.clone()).await;
+    }
     for person in [ann, bob, laptop] {
         person.anemo.stop().await;
     }
@@ -174,12 +177,102 @@ async fn two_people_call_each_other_through_a_media_server() {
         let laptop = Person::sign_in_at(&server, &name, false).await;
         reads(&laptop, &ann, &room).await;
         let mut phones = [ann.phone(), bob.phone(), laptop.phone()];
-        call_each_other(&mut phones, room.clone(), room).await;
+        call_each_other(&mut phones, room.clone(), room.clone()).await;
+        for person in [&ann, &bob, &laptop] {
+            calls_are_kept(&person.anemo.handle, &person.anemo.events, room.clone()).await;
+        }
         for phone in &phones {
             let direct = |e: &CallEvent| matches!(e, CallEvent::Connect { .. });
             assert!(!phone.events.iter().any(direct));
         }
         for person in [ann, bob, laptop] {
+            person.anemo.stop().await;
+        }
+    }
+}
+
+/// Another app of `user`, which says with sticky events alone that it is in
+/// the call of a room.
+struct Other {
+    http: reqwest::Client,
+    server: String,
+    token: String,
+    user: String,
+    device: String,
+}
+
+impl Other {
+    async fn sign_in(server: &str, user: &str) -> Self {
+        let http = reqwest::Client::new();
+        let login = serde_json::json!({
+            "type": "m.login.password", "password": PASSWORD,
+            "identifier": { "type": "m.id.user", "user": user },
+        });
+        let answer = http
+            .post(format!("{server}/_matrix/client/v3/login"))
+            .body(login.to_string());
+        let answer = answer.send().await.unwrap().error_for_status().unwrap();
+        let answer: serde_json::Value = answer.json().await.unwrap();
+        Self {
+            http,
+            server: server.to_owned(),
+            token: answer["access_token"].as_str().unwrap().to_owned(),
+            user: user.to_owned(),
+            device: answer["device_id"].as_str().unwrap().to_owned(),
+        }
+    }
+
+    async fn says(&self, room: &ConversationId, membership: &str) {
+        let content = serde_json::json!({
+            "slot_id": "m.call#ROOM",
+            "application": { "type": "m.call", "m.call.intent": "audio" },
+            "member": {
+                "id": self.device, "user_id": self.user, "device_id": self.device,
+                "membership": membership,
+            },
+            "transports": {
+                "published": [{ "type": "m.livekit", "url": "wss://sfu.example.org" }],
+                "can_subscribe": ["m.livekit"],
+            },
+            "msc4354_sticky_key": self.device,
+        });
+        let (server, transaction) = (&self.server, unique("sticky"));
+        let room = room.0.replace('!', "%21").replace(':', "%3A");
+        let lasts = "org.matrix.msc4354.sticky_duration_ms=600000";
+        let path = format!("rooms/{room}/send/m.rtc.member/{transaction}?{lasts}");
+        let sent = self
+            .http
+            .put(format!("{server}/_matrix/client/v3/{path}"))
+            .bearer_auth(&self.token)
+            .body(content.to_string());
+        let sent = sent.send().await.unwrap();
+        assert!(sent.status().is_success(), "{}", sent.text().await.unwrap());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a homeserver with a media server"]
+async fn who_says_so_with_sticky_events_is_in_the_call() {
+    for server in with_media_servers() {
+        let ann = Person::sign_in_at(&server, &unique("ann"), true).await;
+        let bob = Person::sign_in_at(&server, &unique("bob"), true).await;
+        let room = chat(&ann, &bob).await;
+        let other = Other::sign_in(&server, &bob.user).await;
+        let there = |wanted: usize| {
+            let room = room.clone();
+            move |e: &BackendEvent| match e {
+                BackendEvent::Call(CallEvent::Ongoing {
+                    conversation,
+                    names,
+                }) if *conversation == room && names.len() == wanted => Some(()),
+                _ => None,
+            }
+        };
+        other.says(&room, "join").await;
+        ann.anemo.expect("word of the call", there(1)).await;
+        other.says(&room, "leave").await;
+        ann.anemo.expect("the end of it", there(0)).await;
+        for person in [ann, bob] {
             person.anemo.stop().await;
         }
     }

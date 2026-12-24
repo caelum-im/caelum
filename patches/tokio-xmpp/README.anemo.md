@@ -61,6 +61,12 @@ off the server without end:
   error of our own and reconnected after silently. After a `conflict` the
   stream does not reconnect: it fails what is sent until it is closed.
 
+One more keeps calls going when the device moves to another network:
+
+- `StanzaStream::reconnect` drops the connection and resumes the stream over
+  a new one at once. The old connection would only show that it is dead once
+  its timeouts pass.
+
 One more signs in faster, in as few round trips as the server allows:
 
 - `client/sasl2.rs` signs in with SASL2 (XEP-0388) where the server offers

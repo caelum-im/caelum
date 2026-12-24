@@ -2,11 +2,14 @@
 //! the call of a room, saying so for this device for as long as it is there,
 //! tokens for media servers, and telling other devices keys.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use anemo_core::now_ms;
 use anemo_core::rt;
 use anyhow::{Context as _, Result, bail};
+use futures_util::StreamExt as _;
+use futures_util::stream::SelectAll;
 use matrix_sdk::config::RequestConfig;
 use matrix_sdk::deserialized_responses::{EncryptionInfo, RawAnySyncOrStrippedState};
 use matrix_sdk::ruma::api::client::delayed_events::update_delayed_event::{
@@ -17,11 +20,13 @@ use matrix_sdk::ruma::api::error::ErrorKind;
 use matrix_sdk::ruma::events::StateEventType;
 use matrix_sdk::ruma::events::room::member::MembershipState;
 use matrix_sdk::ruma::serde::Raw;
-use matrix_sdk::ruma::{DeviceId, OwnedEventId, OwnedUserId, RoomId, UserId};
+use matrix_sdk::ruma::{DeviceId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId};
 use matrix_sdk::{Client, HttpError, Room};
+use matrix_sdk_base::sticky::StickyEvent;
 use matrix_sdk_crypto::CollectStrategy;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::oneshot;
 
 use super::rtc::{self, Found, KEYS, KEYS_STABLE, MEMBERSHIP_LASTS, Member, Told, Transport};
@@ -29,11 +34,18 @@ use super::{between_two, others};
 use crate::error::SdkResult as _;
 
 pub(super) const MEMBER: &str = "org.matrix.msc3401.call.member";
+pub(super) const MEMBER_STABLE: &str = "m.call.member";
+/// The same as sticky events have it.
+pub(super) const STICKY_MEMBER: [&str; 2] = ["m.rtc.member", "org.matrix.msc4143.rtc.member"];
 
 /// After how long without a sign of life the homeserver says that this
-/// device left, and how often it gives one.
-const GONE_AFTER: Duration = Duration::from_secs(8);
+/// device left, and how often it gives one. The first has to be long enough
+/// to go from one network to another, as a call between two is over for the
+/// other side then.
+const GONE_AFTER: Duration = Duration::from_secs(20);
 const SIGN_OF_LIFE: Duration = Duration::from_secs(5);
+/// How soon to give another one that did not get through.
+const SIGN_AGAIN: Duration = Duration::from_secs(1);
 /// How long one sign of life may take.
 const SIGN_TIMEOUT: Duration = Duration::from_secs(4);
 /// How often to say anew how long this device may be in the call.
@@ -56,18 +68,21 @@ pub(super) async fn members(room: &Room) -> Vec<Member> {
             return Vec::new();
         }
     };
-    let mut found: Vec<Member> = Vec::new();
-    for event in events {
+    let in_state = events.into_iter().filter_map(|event| {
         let RawAnySyncOrStrippedState::Sync(raw) = event else {
-            continue;
+            return None;
         };
-        let Ok(event) = raw.deserialize_as_unchecked::<Envelope>() else {
-            continue;
-        };
-        let Some(mut member) = Member::read(&event.content, &event.sender, event.origin_server_ts)
-        else {
-            continue;
-        };
+        let event = raw.deserialize_as_unchecked::<Envelope>().ok()?;
+        Member::read(&event.content, &event.sender, event.origin_server_ts)
+    });
+    let sticky = room.sticky_events().live().into_iter().filter(is_member);
+    let sticky = sticky.filter_map(|one| {
+        let event = one.raw().deserialize_as_unchecked::<Envelope>().ok()?;
+        let until = i64::from(one.expires_at.0);
+        Member::read_sticky(&event.content, &event.sender, event.origin_server_ts, until)
+    });
+    let mut found: Vec<Member> = Vec::new();
+    for mut member in in_state.chain(sticky) {
         member.name = member.user.localpart().to_owned();
         if let Ok(Some(known)) = room.get_member_no_sync(&member.user).await {
             if *known.membership() != MembershipState::Join {
@@ -76,16 +91,87 @@ pub(super) async fn members(room: &Room) -> Vec<Member> {
             member.name = known.name().to_owned();
             member.avatar = known.avatar_url().map(ToString::to_string);
         }
-        // Some rooms let state be kept under two names.
+        // Some rooms let state be kept under two names, and who uses sticky
+        // events may have used state before.
         let same =
             |other: &&mut Member| (&other.user, &other.device) == (&member.user, &member.device);
         match found.iter_mut().find(same) {
-            Some(other) if other.since < member.since => *other = member,
+            Some(other) if (other.sticky, other.since) < (member.sticky, member.since) => {
+                *other = member;
+            }
             Some(_) => {}
             None => found.push(member),
         }
     }
     found
+}
+
+fn is_member(event: &StickyEvent) -> bool {
+    STICKY_MEMBER.contains(&event.key.event_type.to_string().as_str())
+}
+
+/// Says in which room the sticky events that tell of calls change, for as long
+/// as someone listens.
+pub(super) async fn watch(client: Client, changed: impl Fn(OwnedRoomId) -> bool) {
+    let mut updates = client.subscribe_to_all_room_updates();
+    let mut watched = HashSet::new();
+    let mut changes = SelectAll::new();
+    let rooms: Vec<Room> = client.joined_rooms();
+    let mut new: Vec<OwnedRoomId> = rooms.iter().map(|r| r.room_id().to_owned()).collect();
+    loop {
+        for id in new.drain(..) {
+            if watched.contains(&id) {
+                continue;
+            }
+            let Some(room) = client.get_room(&id) else {
+                continue;
+            };
+            let sticky = room.sticky_events();
+            let listening = sticky.subscribe();
+            // What came before that.
+            if sticky.live().iter().any(is_member) && !changed(id.clone()) {
+                return;
+            }
+            watched.insert(id.clone());
+            changes.push(Box::pin(futures_util::stream::unfold(
+                (id, listening),
+                |(id, mut listening)| async move {
+                    loop {
+                        let of_use = match listening.recv().await {
+                            Ok(update) => {
+                                let there = update.added.iter().chain(&update.updated);
+                                let gone = update.removed.iter().map(|gone| &gone.key);
+                                let mut keys = there.map(|event| &event.key).chain(gone);
+                                keys.any(|key| {
+                                    STICKY_MEMBER.contains(&key.event_type.to_string().as_str())
+                                })
+                            }
+                            Err(RecvError::Lagged(_)) => true,
+                            Err(RecvError::Closed) => return None,
+                        };
+                        if of_use {
+                            return Some((id.clone(), (id, listening)));
+                        }
+                    }
+                },
+            )));
+        }
+        tokio::select! {
+            Some(id) = changes.next() => {
+                if !changed(id) {
+                    return;
+                }
+            }
+            update = updates.recv() => match update {
+                Ok(update) => new.extend(update.joined.into_keys()),
+                Err(RecvError::Lagged(_)) => {
+                    let rooms = client.joined_rooms();
+                    new.extend(rooms.iter().map(|room| room.room_id().to_owned()));
+                }
+                Err(RecvError::Closed) => return,
+            },
+        }
+    }
 }
 
 /// What there is for a call in a room.
@@ -348,10 +434,16 @@ impl Keeper {
         let ok = event.is_ok();
         entered(event);
         if ok {
+            let mut pause = SIGN_OF_LIFE;
             loop {
                 tokio::select! {
                     _ = &mut leaving => break,
-                    () = rt::time::sleep(SIGN_OF_LIFE) => self.go_on().await,
+                    () = rt::time::sleep(pause) => {
+                        pause = match self.go_on().await {
+                            true => SIGN_OF_LIFE,
+                            false => SIGN_AGAIN,
+                        };
+                    }
                 }
             }
         }
@@ -375,8 +467,9 @@ impl Keeper {
         Ok(sent.event_id)
     }
 
-    async fn go_on(&mut self) {
-        let mut there = true;
+    /// Gives a sign of life, and says whether it got through.
+    async fn go_on(&mut self) -> bool {
+        let (mut there, mut through) = (true, true);
         if let Some(id) = &self.leave {
             match update(&self.room.client(), id, UpdateAction::Restart).await {
                 Ok(()) => {}
@@ -386,7 +479,10 @@ impl Keeper {
                     self.schedule_leave().await;
                     there = false;
                 }
-                Err(e) => log::info!("call: no sign of life: {e}"),
+                Err(e) => {
+                    log::info!("call: no sign of life: {e}");
+                    through = false;
+                }
             }
         }
         let said = if !there {
@@ -402,6 +498,7 @@ impl Keeper {
         if let Err(e) = said {
             log::warn!("call: saying that this device is still there: {e:#}");
         }
+        through
     }
 
     /// Has the homeserver say that this device left, some time after it
