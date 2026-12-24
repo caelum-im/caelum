@@ -56,7 +56,7 @@ stop() {
   local name
   for name in "${started[@]}"; do
     "${podman[@]}" logs "$name" >"$dir/$name.log" 2>&1 || true
-    "${podman[@]}" rm -f "$name" >/dev/null 2>&1 || true
+    "${podman[@]}" rm -f -v "$name" >/dev/null 2>&1 || true
   done
   [ -n "${ANEMO_LIVE_DIR:-}" ] || rm -rf "$dir"
 }
