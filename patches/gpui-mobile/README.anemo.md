@@ -11,7 +11,7 @@ copy through `[patch."https://github.com/itsbalamurali/gpui-mobile"]`, so it
 must stay at the rev the workspace pins (see the GPUI pins in `Cargo.toml`).
 
 Every change is in `patches/gpui-mobile.patch`, which `scripts/vendor.py` checks and
-applies. Besides leaving out `components`, there are two.
+applies. Besides leaving out `components`, there are three.
 
 ## Text fields after the app was in the background
 
@@ -51,3 +51,15 @@ runs each raw contact through it before GPUI sees it:
 The tracker's unit tests are in `src/pinch.rs`. This crate is not a
 workspace member, so `cargo test -p gpui-mobile` does not run them. Drop this
 patch when GPUI's recognizer sends pinches for touch.
+
+## Volume and media keys
+
+`process_input_events` (`src/android/jni.rs`) told Android that every key but
+an unused Back was handled. Android changes the volume only when the app
+leaves the key unhandled, so the volume buttons did nothing while Anemo was
+open; the play and pause keys of a headset were lost the same way.
+`key_falls_through_to_activity` now leaves both to Android. Upstream's
+`GpuiActivity.dispatchKeyEvent` means to do this, but a `NativeActivity`'s
+keys reach the native input queue before that method.
+
+Drop this patch when upstream leaves these keys unhandled.

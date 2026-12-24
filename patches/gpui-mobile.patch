@@ -1,3 +1,92 @@
+diff --git a/src/android/jni.rs b/src/android/jni.rs
+index 3c1cc2b..4a54cba 100644
+--- a/src/android/jni.rs
++++ b/src/android/jni.rs
+@@ -93,11 +93,16 @@ static BACK_DOWN_CONSUMED: AtomicBool = AtomicBool::new(false);
+ 
+ /// Who answers a key event: GPUI or the Activity.
+ ///
+-/// Every key stays with GPUI except Back when nothing in the app consumed it:
+-/// that one falls through so the Activity leaves the app as Android expects.
++/// The volume and media keys always go to the Activity, because Android only
++/// acts on them when the app leaves them unhandled. Every other key stays with
++/// GPUI except Back when nothing in the app consumed it: that one falls through
++/// so the Activity leaves the app as Android expects.
+ /// The Activity only acts when it sees both halves of the press, so the key-up
+ /// follows what happened to its key-down.
+ fn key_falls_through_to_activity(key_code: i32, is_down: bool, consumed_by_gpui: bool) -> bool {
++    if super::keyboard::is_system_audio_key(key_code) {
++        return true;
++    }
+     if key_code != super::keyboard::AKEYCODE_BACK {
+         return false;
+     }
+@@ -2022,6 +2027,22 @@ mod tests {
+         assert!(!key_falls_through_to_activity(66, false, false));
+     }
+ 
++    #[test]
++    fn volume_and_media_keys_fall_through() {
++        use super::super::keyboard::*;
++
++        for key in [
++            AKEYCODE_VOLUME_UP,
++            AKEYCODE_VOLUME_DOWN,
++            AKEYCODE_VOLUME_MUTE,
++            AKEYCODE_HEADSETHOOK,
++            AKEYCODE_MEDIA_PLAY_PAUSE,
++        ] {
++            assert!(key_falls_through_to_activity(key, true, false));
++            assert!(key_falls_through_to_activity(key, false, false));
++        }
++    }
++
+     #[test]
+     fn java_vm_returns_null_before_init() {
+         // Before android_main is called, java_vm() should return null.
+diff --git a/src/android/keyboard.rs b/src/android/keyboard.rs
+index 0f17a72..96aad34 100644
+--- a/src/android/keyboard.rs
++++ b/src/android/keyboard.rs
+@@ -155,6 +155,13 @@ pub const AKEYCODE_VOLUME_UP: i32 = 24;
+ pub const AKEYCODE_VOLUME_DOWN: i32 = 25;
+ pub const AKEYCODE_VOLUME_MUTE: i32 = 164;
+ pub const AKEYCODE_MENU: i32 = 82;
++pub const AKEYCODE_HEADSETHOOK: i32 = 79;
++pub const AKEYCODE_MEDIA_PLAY_PAUSE: i32 = 85;
++pub const AKEYCODE_MEDIA_STOP: i32 = 86;
++pub const AKEYCODE_MEDIA_NEXT: i32 = 87;
++pub const AKEYCODE_MEDIA_PREVIOUS: i32 = 88;
++pub const AKEYCODE_MEDIA_PLAY: i32 = 126;
++pub const AKEYCODE_MEDIA_PAUSE: i32 = 127;
+ 
+ // ── Android key actions ──────────────────────────────────────────────────────
+ 
+@@ -183,6 +190,24 @@ pub fn android_meta_caps_lock(meta_state: i32) -> bool {
+     meta_state & AMETA_CAPS_LOCK_ON != 0
+ }
+ 
++/// Whether Android itself acts on this key: it changes the volume or controls
++/// what is playing. GPUI has no name for these keys.
++pub fn is_system_audio_key(key_code: i32) -> bool {
++    matches!(
++        key_code,
++        AKEYCODE_VOLUME_UP
++            | AKEYCODE_VOLUME_DOWN
++            | AKEYCODE_VOLUME_MUTE
++            | AKEYCODE_HEADSETHOOK
++            | AKEYCODE_MEDIA_PLAY_PAUSE
++            | AKEYCODE_MEDIA_STOP
++            | AKEYCODE_MEDIA_NEXT
++            | AKEYCODE_MEDIA_PREVIOUS
++            | AKEYCODE_MEDIA_PLAY
++            | AKEYCODE_MEDIA_PAUSE
++    )
++}
++
+ /// Convert an Android key code to a GPUI key name string.
+ ///
+ /// Returns `None` for key codes that should be ignored (e.g. pure modifier
 diff --git a/src/android/window.rs b/src/android/window.rs
 index 9af99a0..b863913 100644
 --- a/src/android/window.rs
