@@ -349,8 +349,8 @@ impl Calling {
     }
 
     fn carry_out(&mut self) {
-        // Those of media servers come first, as they may turn out to be calls
-        // between two.
+        // Those of media servers come first, as they may turn out to be
+        // legacy ones.
         let mut told = Vec::new();
         for one in self.rtc.take() {
             match one {
@@ -435,23 +435,7 @@ impl Calling {
                     let _ = asks.send(Ask::Found(call, said(found)));
                 });
             }
-            rtc::Do::Direct {
-                call,
-                room,
-                others: 1,
-                video,
-            } => {
-                told.push(CallEvent::OlderKind(call.clone()));
-                self.calls.start(call, room, None, video);
-            }
-            rtc::Do::Direct { call, .. } => {
-                let why =
-                    "Your server has no media server, which calls between more than two need.";
-                told.push(CallEvent::Ended {
-                    call,
-                    reason: CallEnd::Failed(why.to_owned()),
-                });
-            }
+            rtc::Do::Direct { call, room, video } => self.calls.start(call, room, None, video),
             rtc::Do::Token {
                 call,
                 room,
@@ -558,8 +542,9 @@ impl Calling {
                 call,
                 conversation,
                 video,
+                legacy,
             } => match OwnedRoomId::try_from(conversation.0.as_str()) {
-                Ok(room) => self.rtc.start(call, room, video),
+                Ok(room) => self.rtc.start(call, room, video, legacy),
                 Err(e) => {
                     self.events.send(CallEvent::Ended {
                         call,

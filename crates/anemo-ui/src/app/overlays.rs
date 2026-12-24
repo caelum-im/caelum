@@ -351,6 +351,37 @@ impl AnemoApp {
         items
     }
 
+    pub(super) fn call_menu(&self, cx: &Context<Self>) -> Vec<MenuItem> {
+        let item = |id: &'static str, shows, label: &'static str, video, legacy| {
+            let call = self.menu_action(cx, move |this, _, cx| this.call(video, legacy, cx));
+            MenuItem::action(id, shows, label, call)
+        };
+        let mut items = vec![
+            item("call-voice", Icon::Phone, "Voice call", false, false),
+            item("call-video", Icon::Video, "Video call", true, false),
+        ];
+        if self.chat.read(cx).offers_legacy_calls() {
+            items.extend([
+                MenuItem::Separator,
+                item(
+                    "call-legacy-voice",
+                    Icon::Phone,
+                    "Legacy voice call",
+                    false,
+                    true,
+                ),
+                item(
+                    "call-legacy-video",
+                    Icon::Video,
+                    "Legacy video call",
+                    true,
+                    true,
+                ),
+            ]);
+        }
+        items
+    }
+
     fn room_menu(&self, narrow: bool, cx: &Context<Self>) -> Vec<MenuItem> {
         let chat = self.chat.read(cx);
         let mut items = Vec::new();
@@ -375,14 +406,6 @@ impl AnemoApp {
                 }
             }),
         ));
-        if narrow && self.offers_calls(cx) {
-            items.push(MenuItem::action(
-                "menu-video-call",
-                Icon::Video,
-                "Video call",
-                self.menu_action(cx, |this, _, cx| this.call(true, cx)),
-            ));
-        }
         if narrow && account.protocol.features().threads && chat.thread.is_none() {
             items.push(MenuItem::action(
                 "menu-threads",
@@ -495,6 +518,7 @@ impl AnemoApp {
                 let protocol = self.chat.read(cx).active()?.protocol;
                 self.new_chat_menu(protocol, cx)
             }
+            MenuKind::Call => self.call_menu(cx),
             MenuKind::Room => self.room_menu(narrow, cx),
             MenuKind::Message => self.message_menu(cx),
             MenuKind::Attach => {

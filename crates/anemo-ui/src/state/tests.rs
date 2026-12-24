@@ -1503,14 +1503,14 @@ fn calls_ring_are_answered_and_replace_each_other(cx: &mut TestAppContext) {
         comes(chat, "c", None, cx);
         assert_eq!(bell.0.borrow().last().unwrap(), "quiet");
         chat.decline_call(&call("c"), cx);
-        chat.start_call(false, cx);
+        chat.start_call(false, false, cx);
         assert_eq!(sent(), [CallCommand::Decline(call("c"))], "one at a time");
         chat.hang_up(cx);
         assert!(chat.calls.current.is_none());
         assert_eq!(sent().len(), 1);
 
         // Both call each other at once.
-        chat.start_call(false, cx);
+        chat.start_call(false, false, cx);
         let own = chat.calls.current.as_ref().unwrap().id.0.clone();
         chat.set_muted(true, cx);
         sent();
@@ -1544,7 +1544,7 @@ fn calls_ring_are_answered_and_replace_each_other(cx: &mut TestAppContext) {
 
         // Signing out ends all of it.
         comes(chat, "e", None, cx);
-        chat.start_call(false, cx);
+        chat.start_call(false, false, cx);
         chat.remove_account(&id, cx);
         assert!(chat.calls.current.is_none() && chat.calls.ringing.is_empty());
         assert_eq!(bell.0.borrow().last().unwrap(), "quiet");
@@ -1562,8 +1562,8 @@ fn calls_ring_are_answered_and_replace_each_other(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn an_older_kind_of_call_warns_until_it_is_answered(cx: &mut TestAppContext) {
-    use anemo_core::{CallDescription, CallEvent, SdpKind};
+fn the_chosen_kind_of_call_is_started(cx: &mut TestAppContext) {
+    use anemo_core::CallCommand;
 
     let dir = tempfile::tempdir().unwrap();
     let storage = Storage::new(dir.path(), false).unwrap();
@@ -1571,32 +1571,21 @@ fn an_older_kind_of_call_warns_until_it_is_answered(cx: &mut TestAppContext) {
     let ann = ConversationId("!ann:example.org".into());
     chat.update(cx, |chat, cx| {
         let known = vec![listed(&ann.0)];
-        let (id, _commands) =
+        let (_, commands) =
             chat.add_offline_account(Protocol::Matrix, "@me:example.org", known, cx);
         chat.set_call_device(Some(Rc::new(Bell::default())));
         chat.open_conversation(ann, cx);
-        chat.start_call(false, cx);
-        let current = |chat: &ChatState| {
-            let call = chat.calls.current.as_ref().unwrap();
-            (call.id.clone(), call.problem())
-        };
-        let (call, problem) = current(chat);
-        assert_eq!(problem, None);
-        let older = CallEvent::OlderKind(call.clone());
-        chat.apply(id.clone(), BackendEvent::Call(older), cx);
-        assert!(current(chat).1.unwrap().contains("older kind of call"));
-        let ringing = CallEvent::Ringing(call.clone());
-        chat.apply(id.clone(), BackendEvent::Call(ringing), cx);
-        assert!(current(chat).1.is_some());
-        let answer = CallEvent::Described {
-            call,
-            description: CallDescription {
-                kind: SdpKind::Answer,
-                sdp: String::new(),
-            },
-        };
-        chat.apply(id.clone(), BackendEvent::Call(answer), cx);
-        assert_eq!(current(chat).1, None);
+        for kind in [(false, false), (true, false), (false, true), (true, true)] {
+            chat.start_call(kind.0, kind.1, cx);
+            let started = std::iter::from_fn(|| commands.try_recv().ok()).find_map(|c| match c {
+                BackendCommand::Call(CallCommand::Start { video, legacy, .. }) => {
+                    Some((video, legacy))
+                }
+                _ => None,
+            });
+            assert_eq!(started, Some(kind));
+            chat.hang_up(cx);
+        }
     });
 }
 
@@ -1649,7 +1638,7 @@ fn a_group_call_is_joined_and_goes_on_alone(cx: &mut TestAppContext) {
         assert_eq!(chat.ongoing_call(), ["ann"]);
 
         // Joined, it is offered no more.
-        chat.start_call(false, cx);
+        chat.start_call(false, false, cx);
         assert!(chat.ongoing_call().is_empty());
         let call = std::iter::from_fn(|| commands.try_recv().ok())
             .find_map(|command| match command {
@@ -1689,7 +1678,7 @@ fn a_group_call_is_joined_and_goes_on_alone(cx: &mut TestAppContext) {
 
         // Between two it only starts once the other one is there.
         chat.open_conversation(ann.clone(), cx);
-        chat.start_call(false, cx);
+        chat.start_call(false, false, cx);
         let call = chat.calls.current.as_ref().unwrap().id.clone();
         say(
             chat,
@@ -1809,7 +1798,9 @@ async fn two_people_talk_and_see_each_other(cx: &mut TestAppContext) {
     let phase = |chat: &ChatState| chat.calls.current.as_ref().map(|c| c.phase);
 
     // Bo answers before the offer comes, which backends wait for.
-    sides[0].0.update(cx, |chat, cx| chat.start_call(false, cx));
+    sides[0]
+        .0
+        .update(cx, |chat, cx| chat.start_call(false, false, cx));
     let call = std::iter::from_fn(|| sides[0].2.try_recv().ok())
         .find_map(|command| match command {
             BackendCommand::Call(CallCommand::Start { call, .. }) => Some(call),

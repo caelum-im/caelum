@@ -55,6 +55,8 @@ enum Security {
     SpaceRooms,
     /// Not a prompt: a room's details beside it.
     RoomInfo,
+    /// Not a prompt: the kinds of call to a person.
+    CallMenu,
     /// Not a prompt: the open room's menu.
     RoomMenu,
     /// Not a prompt: the conversation switcher.
@@ -519,6 +521,24 @@ const SHOTS: &[Shot] = &[
         security: Security::Camera,
     },
     Shot {
+        name: "call-menu",
+        width: 1100.,
+        height: 700.,
+        dark: false,
+        demo: true,
+        open: false,
+        security: Security::CallMenu,
+    },
+    Shot {
+        name: "phone-call-menu",
+        width: 390.,
+        height: 800.,
+        dark: true,
+        demo: true,
+        open: false,
+        security: Security::CallMenu,
+    },
+    Shot {
         name: "call",
         width: 1100.,
         height: 700.,
@@ -646,6 +666,7 @@ fn security_events(security: Security) -> Vec<BackendEvent> {
         // The member list shows beside the room on wide windows.
         Security::None
         | Security::RoomInfo
+        | Security::CallMenu
         | Security::RoomMenu
         | Security::Leave
         | Security::Settings => anemo_ui::demo::design_details(),
@@ -838,6 +859,18 @@ fn main() -> anyhow::Result<()> {
                 for event in anemo_ui::demo::design_details() {
                     chat.update(cx, |chat, cx| chat.demo_event(Protocol::Matrix, event, cx));
                 }
+            }
+            if shot.security == Security::CallMenu {
+                let ana = anemo_ui::demo::ana().id;
+                // Before the search and the menu.
+                let at = gpui::Bounds::new(
+                    gpui::point(px(shot.width - 112.), px(8.)),
+                    size(px(32.), px(32.)),
+                );
+                view.update(cx, |view, cx| {
+                    view.demo_open(ana, cx);
+                    view.demo_call_menu(at, cx)
+                });
             }
             if shot.security == Security::RoomMenu {
                 let at = gpui::Bounds::new(

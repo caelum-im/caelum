@@ -148,9 +148,8 @@ async fn two_people_call_each_other() {
     let laptop = Person::sign_in(&name, false).await;
     reads(&laptop, &ann, &room).await;
     let mut phones = [ann.phone(), bob.phone(), laptop.phone()];
+    phones.iter_mut().for_each(|phone| phone.legacy = true);
     call_each_other(&mut phones, room.clone(), room).await;
-    let older = |e: &CallEvent| matches!(e, CallEvent::OlderKind(_));
-    assert!(phones[0].events.iter().any(older), "no warning");
     for person in [ann, bob, laptop] {
         person.anemo.stop().await;
     }
@@ -177,8 +176,7 @@ async fn two_people_call_each_other_through_a_media_server() {
         let mut phones = [ann.phone(), bob.phone(), laptop.phone()];
         call_each_other(&mut phones, room.clone(), room).await;
         for phone in &phones {
-            let direct =
-                |e: &CallEvent| matches!(e, CallEvent::Connect { .. } | CallEvent::OlderKind(_));
+            let direct = |e: &CallEvent| matches!(e, CallEvent::Connect { .. });
             assert!(!phone.events.iter().any(direct));
         }
         for person in [ann, bob, laptop] {

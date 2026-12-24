@@ -63,6 +63,9 @@ pub enum CallCommand {
         call: CallId,
         conversation: ConversationId,
         video: bool,
+        /// Call by the older calls between two (see
+        /// [`crate::Capabilities::legacy_calls`]).
+        legacy: bool,
     },
     /// Take an incoming call.
     Accept(CallId),

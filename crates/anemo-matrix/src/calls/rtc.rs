@@ -243,6 +243,9 @@ pub(super) struct Found {
     pub others: usize,
     /// It is a chat between two.
     pub two: bool,
+    /// It is marked as a chat with someone, where the user can choose a legacy
+    /// call.
+    pub direct: bool,
     /// The user may say in the room's state that they are in a call.
     pub may: bool,
     pub encrypted: bool,
@@ -296,7 +299,6 @@ pub(super) enum Do {
     Direct {
         call: CallId,
         room: OwnedRoomId,
-        others: usize,
         video: bool,
     },
     /// Ask for a token for a media server, answered by [`Calls::token`].
@@ -380,6 +382,8 @@ struct Call {
     room: OwnedRoomId,
     stage: Stage,
     video: bool,
+    /// The user chose to call without a media server.
+    legacy: bool,
     /// The other side called.
     incoming: bool,
     /// The room is a chat between two, so the call is over once the other
@@ -409,6 +413,7 @@ impl Call {
             room,
             stage,
             video,
+            legacy: false,
             incoming: matches!(stage, Stage::Ringing { .. }),
             two: false,
             encrypted: true,
@@ -519,13 +524,14 @@ impl Calls {
     }
 
     /// The user calls, or joins the call that goes on.
-    pub fn start(&mut self, id: CallId, room: OwnedRoomId, video: bool) {
+    pub fn start(&mut self, id: CallId, room: OwnedRoomId, video: bool, legacy: bool) {
         // Joining what rings is taking it.
         let ringing = self.in_room(&room, |call| matches!(call.stage, Stage::Ringing { .. }));
         for ringing in ringing {
             self.end(&ringing, CallEnd::Elsewhere);
         }
-        let call = Call::new(room.clone(), Stage::Preparing, video);
+        let mut call = Call::new(room.clone(), Stage::Preparing, video);
+        call.legacy = legacy;
         self.calls.insert(id.clone(), call);
         self.todo.push(Do::Find { call: id, room });
     }
@@ -585,6 +591,19 @@ impl Calls {
         if found.others == 0 {
             return self.fail(id, "Nobody else is in this chat.");
         }
+        if call.legacy {
+            if found.others > 1 {
+                return self.fail(id, "Legacy calls are only between two.");
+            }
+            let (room, video) = (call.room.clone(), call.video);
+            self.calls.remove(id);
+            self.todo.push(Do::Direct {
+                call: id.clone(),
+                room,
+                video,
+            });
+            return;
+        }
         let (own, device) = (&self.own, &self.device);
         let there: Vec<&Member> = (self.rooms.get(&call.room).into_iter().flatten())
             .filter(|member| member.user != *own || member.device != *device)
@@ -592,7 +611,11 @@ impl Calls {
         // Where the user's homeserver has none, another member's does.
         let transport =
             (found.transport).or_else(|| there.iter().find_map(|member| member.transport.clone()));
-        let goes_on = call.incoming || !there.is_empty();
+        // Whoever is called can be called otherwise.
+        let hint = match !call.incoming && there.is_empty() && found.direct && found.others == 1 {
+            true => " A legacy call may work.",
+            false => "",
+        };
         match transport {
             Some(transport) if found.may => {
                 call.two = found.two;
@@ -600,18 +623,11 @@ impl Calls {
                 call.own = Some(transport.clone());
                 self.ask(id, transport, true);
             }
-            _ if !goes_on => {
-                let (room, video) = (call.room.clone(), call.video);
-                self.calls.remove(id);
-                self.todo.push(Do::Direct {
-                    call: id.clone(),
-                    room,
-                    others: found.others,
-                    video,
-                });
-            }
-            Some(_) => self.fail(id, "This room does not let you join calls."),
-            None => self.fail(id, "Your server has no media server for calls."),
+            Some(_) => self.fail(id, &format!("This room does not let you join calls.{hint}")),
+            None => self.fail(
+                id,
+                &format!("Your server has no media server for calls.{hint}"),
+            ),
         }
     }
 
@@ -1260,6 +1276,7 @@ mod tests {
         Found {
             others,
             two: others == 1,
+            direct: others == 1,
             may: true,
             encrypted: true,
             transport: Some(transport(ANN)),
@@ -1346,7 +1363,7 @@ mod tests {
     #[test]
     fn a_call_between_two_rings_and_ends_with_the_other() {
         let mut calls = calls();
-        calls.start(call(), room(), true);
+        calls.start(call(), room(), true, false);
         let find = Do::Find {
             call: call(),
             room: room(),
@@ -1389,7 +1406,7 @@ mod tests {
     fn nobody_answers_or_declines() {
         for declines in [false, true] {
             let mut calls = calls();
-            calls.start(call(), room(), false);
+            calls.start(call(), room(), false, false);
             enter(&mut calls, &call(), 1, 0);
             calls.rang(&call(), Ok(event("ring")));
             if declines {
@@ -1413,7 +1430,7 @@ mod tests {
     #[test]
     fn a_group_is_told_and_stays() {
         let mut calls = calls();
-        calls.start(call(), room(), false);
+        calls.start(call(), room(), false, false);
         let done = enter(&mut calls, &call(), 3, 0);
         let notice = sent(&done, NOTICE).unwrap();
         assert_eq!(notice["notification_type"], "notification");
@@ -1426,7 +1443,7 @@ mod tests {
         calls.hang_up(&call());
         calls.members(&room(), vec![member(BOB, 300_000)], 300_000);
         calls.take();
-        calls.start(call(), room(), false);
+        calls.start(call(), room(), false, false);
         let done = enter(&mut calls, &call(), 3, 300_000);
         assert_eq!(sent(&done, NOTICE), None);
     }
@@ -1510,7 +1527,7 @@ mod tests {
     #[test]
     fn keys_follow_who_is_there() {
         let mut calls = calls();
-        calls.start(call(), room(), false);
+        calls.start(call(), room(), false, false);
         enter(&mut calls, &call(), 3, 0);
         let there = |people: &[(&str, i64)]| -> Vec<Member> {
             let mut members = vec![member(ANN, 0)];
@@ -1550,7 +1567,7 @@ mod tests {
     #[test]
     fn keys_wait_for_who_they_are_of() {
         let mut calls = calls();
-        calls.start(call(), room(), false);
+        calls.start(call(), room(), false, false);
         enter(&mut calls, &call(), 3, 0);
         let content = json!({
             "room_id": ROOM,
@@ -1580,26 +1597,47 @@ mod tests {
     }
 
     #[test]
-    fn without_a_media_server_two_connect_directly() {
-        for (others, may, offered) in [(1, true, None), (1, false, Some(transport(ANN)))] {
-            let mut calls = calls();
-            calls.start(call(), room(), true);
+    fn the_user_chooses_the_kind_of_call() {
+        // A legacy one goes without the media server there is.
+        let mut calls = calls();
+        calls.start(call(), room(), true, true);
+        calls.take();
+        calls.found(&call(), Ok(found(1)));
+        let direct = Do::Direct {
+            call: call(),
+            room: room(),
+            video: true,
+        };
+        assert_eq!(calls.take(), [direct]);
+        assert!(!calls.has(&call()));
+        calls.start(call(), room(), true, true);
+        calls.take();
+        calls.found(&call(), Ok(found(2)));
+        assert!(matches!(ended(&calls.take()), Some(CallEnd::Failed(_))));
+        // Any other does not become one, but says that it may work.
+        for (others, may, offered) in [
+            (1, true, None),
+            (1, false, Some(transport(ANN))),
+            (2, true, None),
+        ] {
+            calls.start(call(), room(), true, false);
             calls.take();
             let mut found = found(others);
             (found.may, found.transport) = (may, offered);
             calls.found(&call(), Ok(found));
-            let direct = Do::Direct {
-                call: call(),
-                room: room(),
-                others,
-                video: true,
+            let done = calls.take();
+            let Some(CallEnd::Failed(why)) = ended(&done) else {
+                panic!("it goes on: {done:?}");
             };
-            assert_eq!(calls.take(), [direct]);
+            assert_eq!(why.contains("legacy call"), others == 1);
         }
-        // Someone else's does as well.
+    }
+
+    #[test]
+    fn another_members_media_server_does() {
         let mut calls = calls();
         calls.members(&room(), vec![member(BOB, 0)], 0);
-        calls.start(call(), room(), true);
+        calls.start(call(), room(), true, false);
         calls.take();
         let mut found = found(1);
         found.transport = None;

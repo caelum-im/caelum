@@ -179,6 +179,12 @@ impl AnemoApp {
         self.toggle_details(window, cx);
     }
 
+    /// Opens the menu of the call button, drawn at `at`.
+    pub fn demo_call_menu(&mut self, at: Bounds<Pixels>, cx: &mut Context<Self>) {
+        self.chat.update(cx, |chat, _| chat.demo_call_device());
+        self.toggle_menu(MenuKind::Call, at, cx);
+    }
+
     /// Opens the open conversation's menu, as if its button, drawn at `at`,
     /// were clicked.
     pub fn demo_room_menu(&mut self, at: Bounds<Pixels>, cx: &mut Context<Self>) {

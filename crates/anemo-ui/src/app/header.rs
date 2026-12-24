@@ -137,21 +137,22 @@ impl AnemoApp {
                 ))
             })
             .when(!in_thread && self.offers_calls(cx), |d| {
-                let call = |id, shows, label, video| {
+                let mark = crate::widgets::Anchor::default();
+                let anchor = mark.clone();
+                d.child(
                     icon_button_in(
-                        id,
-                        shows,
+                        "call",
+                        Icon::Phone,
                         18.,
                         palette.muted_foreground,
-                        label,
+                        "Call",
                         palette,
-                        cx.listener(move |this, _, _, cx| this.call(video, cx)),
+                        cx.listener(move |this, _, _, cx| {
+                            this.toggle_menu(MenuKind::Call, anchor.bounds(), cx)
+                        }),
                     )
-                };
-                let voice = call("call", Icon::Phone, "Voice call", false);
-                // On a phone the menu has the other.
-                let video = (!narrow).then(|| call("call-video", Icon::Video, "Video call", true));
-                d.child(voice).children(video)
+                    .child(mark.mark()),
+                )
             })
             .when(!narrow && features.threads && !in_thread && !pending, |d| {
                 d.child(icon_button_in(

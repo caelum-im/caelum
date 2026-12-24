@@ -111,6 +111,7 @@ pub(super) async fn find(room: &Room) -> Result<Found> {
     Ok(Found {
         others: others?.len(),
         two: between_two(room).await,
+        direct: room.direct_targets_length() > 0,
         may: levels.user_can_send_state(own, StateEventType::CallMember),
         encrypted: encryption.into_anyhow()?.is_encrypted(),
         transport,

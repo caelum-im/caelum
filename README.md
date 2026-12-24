@@ -45,8 +45,8 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
 - Spoilers: write `||like this||` to hide text until readers tap it. XMPP
   hides a message as a whole, with what you write before the marks as the
   hint.
-- **Voice and video calls**, from the handset and the camera in a
-  conversation's header (on a phone, the video call is in its menu).
+- **Voice and video calls**, from the handset in a conversation's
+  header, which asks what kind of call.
   Whoever calls rings on all of your devices until you answer or decline on
   one. The call shows over its conversation, or as a bar over the others
   while you read elsewhere, and can fill the window. Mute yourself, turn
@@ -824,9 +824,9 @@ cargo test -p anemo-camera -- --ignored
   ago.
   - **Matrix:** where your homeserver has a media server, calls between two
     go through it as well, as in Element X, so someone whose client has only
-    the older calls (`m.call.invite`) does not ring. Without one, there are
-    only calls between two, of the older kind, which Element X cannot answer:
-    the call says so until someone does. People who are in a call by a sticky event alone
+    the older calls (`m.call.invite`) does not ring. For them, and where there
+    is no media server, one-to-one chats offer legacy calls as well, which
+    Element X cannot answer. People who are in a call by a sticky event alone
     (MSC4354) are not seen.
   - **XMPP:** there are no group calls. Only people on your contact list can
     ring you, as a call tells the other side your network address. TURN

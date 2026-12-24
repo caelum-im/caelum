@@ -803,7 +803,7 @@ impl AnemoApp {
                 "Join",
                 ButtonKind::Primary,
                 palette,
-                cx.listener(|this, _, _, cx| this.call(false, cx)),
+                cx.listener(|this, _, _, cx| this.call(false, false, cx)),
             )
             .into_any_element()
         });
@@ -970,9 +970,10 @@ impl AnemoApp {
     }
 
     /// Calls who the open conversation is with.
-    pub(super) fn call(&mut self, video: bool, cx: &mut Context<Self>) {
+    pub(super) fn call(&mut self, video: bool, legacy: bool, cx: &mut Context<Self>) {
         self.stop_audio(cx);
-        self.chat.update(cx, |chat, cx| chat.start_call(video, cx));
+        self.chat
+            .update(cx, |chat, cx| chat.start_call(video, legacy, cx));
     }
 
     /// Whether the open conversation offers to call.

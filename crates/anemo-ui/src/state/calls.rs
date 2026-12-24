@@ -50,10 +50,6 @@ enum Answer {
 /// the account has to connect.
 const EXPECTED_WITHIN: Duration = Duration::from_secs(20);
 
-/// Why someone may not answer.
-const OLDER_KIND: &str = "This is an older kind of call. Newer apps such as Element X \
-                          cannot answer it.";
-
 /// How far a call got.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -130,8 +126,6 @@ pub struct Current {
     their_pictures: bool,
     /// This side called.
     calls: bool,
-    /// It is of the kind newer Matrix clients cannot answer.
-    older_kind: bool,
     handle: AccountHandle,
     engine: Option<Engine>,
     /// The connection to a server works, whoever else is there.
@@ -167,10 +161,7 @@ impl Current {
 
     /// What does not work, for the user.
     pub fn problem(&self) -> Option<String> {
-        let engine = self.engine.as_ref().and_then(Engine::problem);
-        // Once they answered, their app can.
-        let waits = matches!(self.phase, Phase::Calling | Phase::Ringing);
-        engine.or_else(|| (self.older_kind && waits).then(|| OLDER_KIND.to_owned()))
+        self.engine.as_ref()?.problem()
     }
 
     /// It goes on once this side is connected, and someone else is there.
@@ -211,6 +202,15 @@ impl ChatState {
             && (!group || account.protocol.capabilities().group_calls)
     }
 
+    /// Whether the user can also choose the older kind of call there.
+    pub fn offers_legacy_calls(&self) -> bool {
+        let open = self.active_conversation.as_ref();
+        let open = self.active().zip(open);
+        let open = open.and_then(|(account, id)| account.conversations.get(id));
+        open.is_some_and(|open| open.kind == ConversationKind::Direct)
+            && self.capabilities().legacy_calls
+    }
+
     /// Who is in the call that goes on in the open conversation, unless the
     /// user is in it with this device.
     pub fn ongoing_call(&self) -> &[String] {
@@ -232,7 +232,7 @@ impl ChatState {
 
     /// Calls those of the open conversation, or joins the call that goes on
     /// there.
-    pub fn start_call(&mut self, video: bool, cx: &mut Context<Self>) {
+    pub fn start_call(&mut self, video: bool, legacy: bool, cx: &mut Context<Self>) {
         let (Some(account), Some(conversation)) = (
             self.active_account.clone(),
             self.active_conversation.clone(),
@@ -249,6 +249,7 @@ impl ChatState {
                 call: id,
                 conversation,
                 video,
+                legacy,
             });
         }
     }
@@ -288,7 +289,6 @@ impl ChatState {
             their_sound: true,
             their_pictures: false,
             calls,
-            older_kind: false,
             handle,
             engine: None,
             connected: false,
@@ -532,11 +532,6 @@ impl ChatState {
                     && call.phase == Phase::Calling
                 {
                     call.phase = Phase::Ringing;
-                }
-            }
-            CallEvent::OlderKind(id) => {
-                if let Some(call) = self.current(&account, &id) {
-                    call.older_kind = true;
                 }
             }
             CallEvent::Connect { call: id, servers } => {
@@ -851,7 +846,7 @@ mod demo {
         /// Has the open conversation in a call.
         pub(crate) fn demo_call(&mut self, pictures: bool, cx: &mut Context<Self>) {
             self.demo_call_device();
-            self.start_call(false, cx);
+            self.start_call(false, false, cx);
             let now = cx.background_executor().now();
             if let Some(call) = &mut self.calls.current {
                 call.phase = Phase::On;

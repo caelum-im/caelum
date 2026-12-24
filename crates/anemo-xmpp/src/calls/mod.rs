@@ -170,6 +170,7 @@ impl Session {
                 call,
                 conversation,
                 video,
+                ..
             } => match self.callee(&conversation) {
                 Ok(to) => self.calls.calls.start(call, to, video, now),
                 Err(e) => {

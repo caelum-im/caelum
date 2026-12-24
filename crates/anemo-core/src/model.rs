@@ -69,6 +69,7 @@ impl Protocol {
                 searches_further: true,
                 loads_history: true,
                 group_calls: true,
+                legacy_calls: true,
             },
             Protocol::Xmpp => Capabilities {
                 user_directory: true,
@@ -104,6 +105,7 @@ impl Protocol {
                 searches_further: false,
                 loads_history: false,
                 group_calls: false,
+                legacy_calls: false,
             },
         }
     }
@@ -183,6 +185,9 @@ pub struct Capabilities {
     pub loads_history: bool,
     /// More than two can call each other.
     pub group_calls: bool,
+    /// Two can also call each other by an older kind of call, for clients that
+    /// have no other: `m.call.invite`.
+    pub legacy_calls: bool,
 }
 
 impl Capabilities {
@@ -221,6 +226,7 @@ impl Capabilities {
         searches_further: false,
         loads_history: false,
         group_calls: false,
+        legacy_calls: false,
     };
 }
 

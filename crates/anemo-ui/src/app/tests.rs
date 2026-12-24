@@ -2161,15 +2161,65 @@ fn staying_connected_is_asked_once(cx: &mut TestAppContext) {
 
 /// The labels of the open message menu.
 fn menu_labels(app: &Entity<AnemoApp>, cx: &mut VisualTestContext) -> Vec<String> {
-    app.update(cx, |app, cx| {
-        app.message_menu(cx)
-            .into_iter()
-            .filter_map(|item| match item {
-                crate::widgets::MenuItem::Action { label, .. } => Some(label.to_string()),
-                _ => None,
-            })
-            .collect()
-    })
+    app.update(cx, |app, cx| labels(app.message_menu(cx)))
+}
+
+fn labels(items: Vec<crate::widgets::MenuItem>) -> Vec<String> {
+    items
+        .into_iter()
+        .filter_map(|item| match item {
+            crate::widgets::MenuItem::Action { label, .. } => Some(label.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[gpui::test]
+fn the_call_button_offers_what_works_there(cx: &mut TestAppContext) {
+    let (mut cx, app, chat, _rx, _dir, _id) = chat_fixture(cx);
+    let modern = ["Voice call", "Video call"];
+    let all = [
+        "Voice call",
+        "Video call",
+        "Legacy voice call",
+        "Legacy video call",
+    ];
+    use ConversationKind::{Direct, Group};
+    for (protocol, address, id, kind, offered) in [
+        (
+            Protocol::Matrix,
+            "@ann:example.org",
+            "!bob:example.org",
+            Direct,
+            &all[..],
+        ),
+        (
+            Protocol::Matrix,
+            "@cat:example.org",
+            "!all:example.org",
+            Group,
+            &modern,
+        ),
+        (
+            Protocol::Xmpp,
+            "ann@example.net",
+            "bob@example.net",
+            Direct,
+            &modern,
+        ),
+    ] {
+        let with = Conversation::new(id, "Bob", kind);
+        let open = with.id.clone();
+        let upserted = BackendEvent::Room(RoomEvent::ConversationUpserted(with));
+        chat.update(&mut cx, |chat, cx| {
+            let (account, _) = chat.add_offline_account(protocol, address, vec![upserted], cx);
+            chat.select_account(account, cx);
+        });
+        app.update(&mut cx, |app, cx| {
+            app.open_conversation(open, cx);
+            assert_eq!(labels(app.call_menu(cx)), offered);
+        });
+    }
 }
 
 #[gpui::test]

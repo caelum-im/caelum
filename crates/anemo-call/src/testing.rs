@@ -93,6 +93,8 @@ pub struct Phone {
     pub events: Vec<CallEvent>,
     pub relayed: bool,
     pub id: Option<CallId>,
+    /// It calls by the older kind of call.
+    pub legacy: bool,
     /// This side called.
     calls: bool,
     call: Option<(Talk, Receiver<Event>)>,
@@ -112,6 +114,7 @@ impl Phone {
             events: Vec::new(),
             relayed: false,
             id: None,
+            legacy: false,
             calls: false,
             call: None,
             ears: Ears::default(),
@@ -126,6 +129,7 @@ impl Phone {
             call,
             conversation,
             video: false,
+            legacy: self.legacy,
         });
     }
 

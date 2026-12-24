@@ -75,6 +75,8 @@ enum MenuKind {
     Account,
     /// Ways to start a conversation.
     NewChat,
+    /// The kinds of call to the open conversation.
+    Call,
     /// The open conversation's actions.
     Room,
     /// A message's actions, for [`AnemoApp::selected`].
