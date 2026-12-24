@@ -780,6 +780,130 @@ async fn the_next_run_signs_in_with_a_token_and_catches_up() {
     }
 }
 
+/// A way to the server that can drop its connections, as when the device
+/// changes networks. New ones go through at once.
+struct Link {
+    address: String,
+    drops: tokio::sync::watch::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Link {
+    async fn to(server: &Server) -> Self {
+        let target = server.address.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let (drops, dropped) = tokio::sync::watch::channel(());
+        let task = tokio::spawn(async move {
+            while let Ok((mut near, _)) = listener.accept().await {
+                let (target, mut dropped) = (target.clone(), dropped.clone());
+                dropped.mark_unchanged();
+                tokio::spawn(async move {
+                    let mut far = tokio::net::TcpStream::connect(&target).await.unwrap();
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut near, &mut far) => {}
+                        _ = dropped.changed() => {}
+                    }
+                });
+            }
+        });
+        Self {
+            address,
+            drops,
+            task,
+        }
+    }
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// A connection that drops for a moment resumes its stream. What another
+/// device of the user sends while it does is there then, of which ejabberd
+/// loses the copy, and what the server does replay does not count twice.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a test XMPP server; see the module docs"]
+async fn a_dropout_misses_nothing_from_other_devices() {
+    let mut server = server();
+    if server.address.contains("://") {
+        // The link carries plain TCP only.
+        return;
+    }
+    let alice_jid = server.register("alice").await;
+    let bob_jid = server.register("bob").await;
+    server.befriend(&alice_jid, &bob_jid).await;
+    let tablet = Anemo::sign_in(&server, &alice_jid);
+    let bob = Anemo::sign_in(&server, &bob_jid);
+    let link = Link::to(&server).await;
+    server.address = link.address.clone();
+    let phone = Anemo::sign_in(&server, &alice_jid);
+    for session in [&phone, &tablet, &bob] {
+        session.online().await;
+    }
+    for session in [&phone, &tablet] {
+        session
+            .contact("Bob online", &bob_jid, |c| {
+                c.presence == Some(Presence::Online)
+            })
+            .await;
+    }
+    // The others need not learn the phone's keys first.
+    for (session, peer) in [(&bob, &alice_jid), (&tablet, &bob_jid)] {
+        session.open(peer);
+        session
+            .security("encryption", peer, |s| s.available && s.enabled)
+            .await;
+        session.send(EncryptionCommand::SetEncryption {
+            conversation: conversation(peer),
+            enabled: false,
+        });
+        session
+            .security("encryption off", peer, |s| !s.enabled)
+            .await;
+    }
+    bob.say(&alice_jid, "Are you there?");
+    for session in [&phone, &tablet] {
+        session
+            .message("the question", &bob_jid, |m| m.body == "Are you there?")
+            .await;
+    }
+
+    for round in 1..=6 {
+        link.drops.send_replace(());
+        // Resuming takes ejabberd about a second.
+        tokio::time::sleep(Duration::from_millis(150 * round)).await;
+        let (question, answer) = (format!("Now? {round}"), format!("In {round}"));
+        bob.say(&alice_jid, &question);
+        tablet.say(&bob_jid, &answer);
+        let (mut asked, mut answered) = (false, false);
+        phone
+            .expect("both messages", |e| {
+                if let BackendEvent::Timeline(TimelineEvent::MessagesUpserted {
+                    messages, ..
+                }) = e
+                {
+                    asked |= messages.iter().any(|m| m.body == question && !m.own);
+                    answered |= messages.iter().any(|m| m.body == answer && m.own);
+                }
+                (asked && answered).then_some(())
+            })
+            .await;
+    }
+    bob.say(&alice_jid, "Good");
+    phone
+        .contact("each of Bob's messages unread once", &bob_jid, |c| {
+            assert!(c.unread <= 8, "{} unread", c.unread);
+            c.unread == 8 && c.last_message.as_deref() == Some("Good")
+        })
+        .await;
+    for session in [phone, tablet, bob] {
+        session.shutdown().await;
+    }
+}
+
 /// Two sessions of one account on one device bind the same resource, as
 /// two copies of Anemo on the same data would. The one pushed off says so
 /// and stays off, instead of pushing the other off in turn every second.

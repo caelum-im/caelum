@@ -649,12 +649,9 @@ impl Session {
                     log::info!("resumed the session left to the server");
                     self.restore_session(saved);
                     self.push_stream_started();
+                    self.catch_up.stream_started();
                     self.on_resumed_stream().await?;
-                } else if self.calls.are_any() {
-                    // ejabberd replays what was sent to this device, but
-                    // not the copies of what the user's other devices sent,
-                    // such as that one of them took the call. The archive
-                    // has that.
+                } else {
                     self.catch_up.stream_started();
                     self.catch_up().await?;
                 }
@@ -864,10 +861,12 @@ impl Session {
         {
             return Ok(());
         }
-        if self.on_invitation(&message).await?
-            || self.on_ask_to_write(&message)
-            || self.on_room_notice(&message).await?
-        {
+        if self.on_invitation(&message).await? {
+            // Or catching up brings it back after it was answered.
+            self.catch_up.came(&message, &self.own);
+            return Ok(());
+        }
+        if self.on_ask_to_write(&message) || self.on_room_notice(&message).await? {
             return Ok(());
         }
         let unwrapped = parse::unwrap(message, &self.own);
@@ -2932,7 +2931,16 @@ impl Session {
 
     fn next_id(&mut self, prefix: &str) -> String {
         self.counter += 1;
-        format!("anemo-{prefix}-{:x}-{}", now_ms(), self.counter)
+        // Another device may send at the same moment, and of two messages
+        // with the same id one is taken for a copy.
+        let mut random = [0u8; 8];
+        let _ = getrandom::fill(&mut random);
+        format!(
+            "anemo-{prefix}-{:x}-{}-{:016x}",
+            now_ms(),
+            self.counter,
+            u64::from_le_bytes(random)
+        )
     }
 }
 

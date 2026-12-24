@@ -4,9 +4,13 @@
 //! A session bound with Bind 2 (XEP-0386) gets no offline messages: the
 //! server drops them, as the archive has them too. Even without Bind 2, the
 //! archive alone has what the user's other clients received and sent
-//! meanwhile. So each new stream asks for all that came after the last
-//! message seen here, whose archive id is kept with the account. Until one
-//! is known, Bind 2 is not used, and offline messages come as ever.
+//! meanwhile. A resumed stream (XEP-0198) can lack some of that as well:
+//! ejabberd replays what came while the client was away, but loses the
+//! carbons (XEP-0280) of what comes while the stream resumes, which takes it
+//! about a second. So each new or resumed stream asks for all that came
+//! after the last message seen here, whose archive id is kept with the
+//! account. Until one is known, Bind 2 is not used, and offline messages
+//! come as ever.
 //!
 //! What the user read elsewhere (XEP-0490), or answered, does not count as
 //! unread. Group chats have archives of their own and are not part of this.
@@ -45,7 +49,7 @@ pub struct CatchUp {
     unsaved: bool,
     /// Whether the next stream may use Bind 2: once `seen` is known.
     bind: Arc<AtomicBool>,
-    /// The stream is new, and what was missed not asked for yet.
+    /// The stream is new or resumed, and what was missed not asked for yet.
     due: bool,
     query: Option<Query>,
     /// What the query found so far, by archive id.
@@ -101,7 +105,7 @@ impl CatchUp {
         }
     }
 
-    /// A new stream started: what came before it is due.
+    /// A stream started or resumed: what came before it is due.
     pub fn stream_started(&mut self) {
         self.due = true;
         self.query = None;
@@ -116,6 +120,16 @@ impl CatchUp {
     /// A message the query found.
     pub fn found(&mut self, id: String, message: Unwrapped) {
         self.found.push((id, message));
+    }
+
+    /// Forgets the last message that came live if the query found it too:
+    /// what it found after that one is newer still.
+    fn compare_newer(&mut self) {
+        if let Some(newer) = &self.newer
+            && self.found.iter().any(|(id, _)| id == newer)
+        {
+            self.newer = None;
+        }
     }
 
     /// Notes a message that came by itself, by the id the account's archive
@@ -171,7 +185,7 @@ fn read<T>(
 }
 
 impl Session {
-    /// Asks for what was missed, if the stream is new.
+    /// Asks for what was missed, if the stream is new or resumed.
     pub(crate) async fn catch_up(&mut self) -> Result<()> {
         if !std::mem::take(&mut self.catch_up.due) {
             return Ok(());
@@ -232,6 +246,7 @@ impl Session {
                 return Ok(());
             }
         };
+        self.catch_up.compare_newer();
         let last = self.catch_up.found.last().map(|(id, _)| id.clone());
         let complete = kind != Kind::Missed || last.is_none() || fin.is_none_or(|f| f.complete);
         if !complete && self.catch_up.found.len() < ROUND {
@@ -383,5 +398,17 @@ mod tests {
         catch_up.came(&message(own.as_str()), &own);
         assert_eq!(catch_up.seen.as_deref(), Some("5"));
         assert_eq!(catch_up.newer.as_deref(), Some("7"));
+
+        // Nor may it take back what was found after it.
+        let found = |id: &str| {
+            let message = message(own.as_str());
+            (id.to_owned(), crate::parse::unwrap(message, &own))
+        };
+        catch_up.found = vec![found("6")];
+        catch_up.compare_newer();
+        assert_eq!(catch_up.newer.as_deref(), Some("7"));
+        catch_up.found = vec![found("6"), found("7"), found("8")];
+        catch_up.compare_newer();
+        assert_eq!(catch_up.newer, None);
     }
 }
