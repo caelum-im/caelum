@@ -514,6 +514,7 @@
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0320.html"/>
         <xmpp:status>complete</xmpp:status>
         <xmpp:since>0.1.0</xmpp:since>
+        <xmpp:note xml:lang="en">The fingerprints are protected with OMEMO, as in Conversations and Dino</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>

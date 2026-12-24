@@ -595,6 +595,14 @@ impl Omemo {
             .is_some_and(|c| c.session_version(device).is_some())
     }
 
+    /// Whether something can be encrypted for a device of `jid` in this
+    /// version, listed or not.
+    pub fn has_session_in(&self, version: Version, jid: &str, device: u32) -> bool {
+        let contact = self.state.contacts.get(jid);
+        let device = contact.and_then(|c| c.devices.get(&device));
+        device.is_some_and(|d| d.session(version).current().is_some())
+    }
+
     /// Starts a session with a device from its bundle.
     pub fn build_session(&mut self, jid: &str, device: u32, bundle: &Bundle) -> Result<(), Error> {
         let signed = match (bundle.version, &bundle.identity_ed25519) {

@@ -4779,6 +4779,14 @@ async fn two_people_call_each_other() {
         .each_ref()
         .map(|d| Phone::new(d.handle.clone(), d.events.clone()));
     call_each_other(&mut phones, conversation(&bob), conversation(&ann)).await;
+    // Nobody's servers could have listened in.
+    for phone in &phones[..2] {
+        let vouched = |e: &anemo_core::CallEvent| {
+            let trust = anemo_core::KeyTrust::Blind;
+            matches!(e, anemo_core::CallEvent::Vouched { trust: t, .. } if *t == trust)
+        };
+        assert!(phone.events.iter().any(vouched), "{:?}", phone.events);
+    }
     let [ann_app, bob_app, _] = &devices;
     calls_are_kept(&ann_app.handle, &ann_app.events, conversation(&bob)).await;
     calls_are_kept(&bob_app.handle, &bob_app.events, conversation(&ann)).await;

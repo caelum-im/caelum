@@ -1499,6 +1499,13 @@ fn calls_ring_are_answered_and_replace_each_other(cx: &mut TestAppContext) {
         );
         assert_eq!(chat.in_call()[0].name, "juliet@example.net");
         assert!(chat.in_call()[0].pictures, "said while it rang");
+        let vouched = CallEvent::Vouched {
+            call: call("b"),
+            trust: KeyTrust::Verified,
+        };
+        chat.apply(id.clone(), BackendEvent::Call(vouched), cx);
+        let current = chat.calls.current.as_ref().unwrap();
+        assert_eq!(current.vouched, Some(KeyTrust::Verified));
         // Another shows, without a ring.
         comes(chat, "c", None, cx);
         assert_eq!(bell.0.borrow().last().unwrap(), "quiet");

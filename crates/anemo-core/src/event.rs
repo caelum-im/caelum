@@ -86,6 +86,12 @@ pub enum CallEvent {
         sound: bool,
         pictures: bool,
     },
+    /// The other side's own key says who this side is connected to, so no
+    /// server can listen in, and this is how far the user trusts that key.
+    Vouched {
+        call: CallId,
+        trust: KeyTrust,
+    },
     /// A group call this side started or accepted goes through this server.
     Join {
         call: CallId,
@@ -123,6 +129,7 @@ impl CallEvent {
             | Self::Described { call, .. }
             | Self::Candidates { call, .. }
             | Self::Sending { call, .. }
+            | Self::Vouched { call, .. }
             | Self::Join { call, .. }
             | Self::Key { call, .. }
             | Self::Members { call, .. }

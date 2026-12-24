@@ -4,6 +4,7 @@
 mod jingle;
 mod record;
 mod sdp;
+mod seal;
 
 use std::collections::HashMap;
 
@@ -11,7 +12,8 @@ use anemo_core::{
     AccountId, CallCommand, CallEnd, CallEvent, CallId, ConversationId, IceServer, RingingCalls,
     Storage, net::Leaving, now_ms,
 };
-use anyhow::{Result, bail};
+use anemo_omemo::Version;
+use anyhow::{Context as _, Result, bail};
 use tokio_xmpp::Stanza;
 use tokio_xmpp::jid::{BareJid, Jid};
 use tokio_xmpp::minidom::Element;
@@ -23,6 +25,7 @@ use tokio_xmpp::parsers::stanza_error::{DefinedCondition, ErrorType, StanzaError
 use self::jingle::{Caller, Do, Refusal};
 pub(crate) use self::record::{CallSaid, is_about_call, said};
 pub(crate) use self::sdp::NS_JINGLE;
+use self::seal::Seal;
 use crate::parse::{Envelope, Unwrapped};
 use crate::{Session, hint, iq_get, iq_set, pm, reason, result_to};
 
@@ -176,6 +179,7 @@ fn refusal(why: Refusal) -> StanzaError {
 
 impl Session {
     pub(crate) async fn call_command(&mut self, command: CallCommand) -> Result<()> {
+        let device = self.e2e.omemo.as_ref().map(|omemo| omemo.device_id());
         let calls = &mut self.calls.calls;
         let now = now_ms();
         match command {
@@ -193,7 +197,7 @@ impl Session {
                     });
                 }
             },
-            CallCommand::Accept(call) => calls.accept(&call, now),
+            CallCommand::Accept(call) => calls.accept(&call, device, now),
             CallCommand::Decline(call) => calls.decline(&call),
             CallCommand::Describe { call, description } => calls.describe(&call, description, now),
             CallCommand::Candidates {
@@ -258,13 +262,33 @@ impl Session {
                 self.keep_call(record::sent(message.clone()), None, Some(false));
                 self.send(message.into()).await?;
             }
-            Do::Ask { call, to, payload } => {
+            Do::Ask {
+                call,
+                to,
+                mut payload,
+                seal,
+            } => {
+                if let Some(device) = seal
+                    && let Err(e) = self.seal_call(&mut payload, &to.to_bare(), device)
+                {
+                    log::warn!("xmpp call: cannot protect the fingerprints: {e:#}");
+                    self.calls.calls.unsealed(&call);
+                    return Ok(());
+                }
                 let id = self.next_id("jingle");
                 let action = jingle::request_name(&payload).to_owned();
                 self.calls
                     .iqs
                     .insert(id.clone(), CallIq::Request(call, action));
                 self.send(iq_set(id, Some(to), payload).into()).await?;
+            }
+            Do::Key { call, of, device } => {
+                let known = self.e2e.omemo.as_ref();
+                let known = known.map(|o| o.has_session_in(Version::Legacy, of.as_str(), device));
+                match known {
+                    Some(false) => self.fetch_legacy_bundle(&of, device).await?,
+                    known => self.calls.calls.key(&call, known.is_some(), now_ms()),
+                }
             }
             Do::Servers(call) => {
                 let id = self.next_id("services");
@@ -277,6 +301,24 @@ impl Session {
             }
         }
         Ok(())
+    }
+
+    fn seal_call(&mut self, request: &mut Element, to: &BareJid, device: u32) -> Result<()> {
+        let omemo = self.e2e.omemo.as_mut().context("OMEMO is unavailable")?;
+        seal::seal(request, omemo, to, device)
+    }
+
+    /// The key of someone's device came, or does not.
+    pub(crate) async fn call_key_came(
+        &mut self,
+        of: &BareJid,
+        device: u32,
+        usable: bool,
+    ) -> Result<()> {
+        for call in self.calls.calls.wait_for_key(of, device) {
+            self.calls.calls.key(&call, usable, now_ms());
+        }
+        self.carry_out_calls().await
     }
 
     /// Handles a message about a call. Returns whether it was one.
@@ -356,8 +398,21 @@ impl Session {
     }
 
     /// Answers a request about a session.
-    pub(crate) async fn on_jingle(&mut self, from: Jid, id: String, asked: Element) -> Result<()> {
+    pub(crate) async fn on_jingle(
+        &mut self,
+        from: Jid,
+        id: String,
+        mut asked: Element,
+    ) -> Result<()> {
         let person = from.to_bare();
+        // Strangers use up none of this side's keys.
+        let (seal, republish) = match self.subscriptions.contains_key(&person) {
+            true => seal::open(&mut asked, self.e2e.omemo.as_mut(), &person),
+            false => (Seal::Open, false),
+        };
+        if republish {
+            self.publish_bundles().await?;
+        }
         let name = self.contact_name(&person);
         let who = Caller {
             from: &from,
@@ -365,7 +420,7 @@ impl Session {
             known: self.subscriptions.contains_key(&person),
             near: self.shares_presence(&person),
         };
-        let answer: Stanza = match self.calls.calls.asked(who, &asked, now_ms()) {
+        let answer: Stanza = match self.calls.calls.asked(who, &asked, seal, now_ms()) {
             Ok(()) => result_to(Some(from), id),
             Err(why) => {
                 let action = asked.attr("action").unwrap_or_default();

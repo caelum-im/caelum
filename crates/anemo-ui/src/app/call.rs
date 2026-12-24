@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anemo_core::format_duration;
+use anemo_core::{KeyTrust, format_duration};
 use gpui::{
     AnyElement, App, Context, Entity, Hsla, InteractiveElement as _, IntoElement, ObjectFit,
     ParentElement as _, Render, RenderImage, Styled as _, StyledImage as _, Subscription, Task,
@@ -225,6 +225,20 @@ fn standing(call: &Current, cx: &App) -> String {
         Phase::Connecting => "Connecting…".into(),
         Phase::Interrupted => "Connection lost. Waiting for it to come back…".into(),
         Phase::On => format_duration(elapsed(call, cx).map_or(0, |t| t.as_millis() as u64)),
+    }
+}
+
+/// What a key of the other side says of the call.
+fn vouched(trust: KeyTrust, palette: &Palette) -> (Icon, Hsla, &'static str) {
+    let quiet = palette.muted_foreground;
+    match trust {
+        KeyTrust::Verified => (Icon::ShieldCheck, palette.success, "Verified with OMEMO"),
+        KeyTrust::Blind => (Icon::Lock, quiet, "Encrypted with OMEMO"),
+        KeyTrust::Undecided | KeyTrust::Untrusted => (
+            Icon::ShieldAlert,
+            palette.warning,
+            "From a device you do not trust",
+        ),
     }
 }
 
@@ -535,6 +549,27 @@ impl CallView {
         let shows_theirs = alone && self.theirs.contains_key(&people[0].id);
         // It stands under the name already otherwise.
         let told = (shows_theirs || !alone).then(|| stands.clone());
+        let vouched = call.vouched.map(|trust| vouched(trust, palette));
+        let tells = told.is_some() || vouched.is_some();
+        let told = |centered: bool| {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .t_small()
+                .text_color(palette.muted_foreground)
+                .when(centered, |d| d.flex_none().justify_center())
+                .children(told.clone().map(|told| div().flex_none().child(told)))
+                .children(vouched.map(|(shows, ink, says)| {
+                    div()
+                        .flex()
+                        .min_w_0()
+                        .items_center()
+                        .gap_1()
+                        .child(icon(shows, 14., ink))
+                        .child(div().min_w_0().truncate().child(says))
+                }))
+        };
         let rows = people.chunks(columns.max(1)).map(|row| {
             div()
                 .flex()
@@ -644,14 +679,7 @@ impl CallView {
                         .child(problem)
                 }))
                 // Beside the buttons there is no room.
-                .children(told.clone().filter(|_| self.narrow).map(|told| {
-                    div()
-                        .flex_none()
-                        .text_center()
-                        .t_small()
-                        .text_color(palette.muted_foreground)
-                        .child(told)
-                }))
+                .when(tells && self.narrow, |d| d.child(told(true)))
                 .child(
                     div()
                         .flex()
@@ -662,10 +690,7 @@ impl CallView {
                                 .flex_1()
                                 .min_w_0()
                                 .pl_2()
-                                .truncate()
-                                .t_small()
-                                .text_color(palette.muted_foreground)
-                                .children(told.filter(|_| !self.narrow)),
+                                .when(tells && !self.narrow, |d| d.child(told(false))),
                         )
                         .children(self.controls(button, palette, cx))
                         .child(div().flex().flex_1().justify_end().child(resize)),

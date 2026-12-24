@@ -166,7 +166,7 @@ fn from_hex(hex: &str) -> Option<[u8; 32]> {
     bytes.try_into().ok()
 }
 
-fn trust_to_core(trust: Trust) -> KeyTrust {
+pub(crate) fn trust_to_core(trust: Trust) -> KeyTrust {
     match trust {
         Trust::Undecided => KeyTrust::Undecided,
         Trust::Blind => KeyTrust::Blind,
@@ -542,6 +542,18 @@ impl Session {
         };
         self.send_iq(id, iq, OmemoIq::DeviceList(jid.clone(), version, pushes))
             .await
+    }
+
+    /// Asks for the legacy bundle of a device, unless it is on its way.
+    pub(crate) async fn fetch_legacy_bundle(&mut self, jid: &BareJid, device: u32) -> Result<()> {
+        let mut iqs = self.e2e.iqs.values();
+        let asked = iqs.any(
+            |iq| matches!(iq, OmemoIq::Bundle(j, Version::Legacy, d) if j == jid && *d == device),
+        );
+        if asked {
+            return Ok(());
+        }
+        self.fetch_bundle(jid, Version::Legacy, device).await
     }
 
     async fn fetch_bundle(&mut self, jid: &BareJid, version: Version, device: u32) -> Result<()> {
@@ -968,6 +980,7 @@ impl Session {
                     }
                     Ok(omemo.build_session(jid.as_str(), device, &bundle)?)
                 });
+                let usable = built.is_ok();
                 match built {
                     Ok(()) => self.security_changed(&jid),
                     Err(e) => {
@@ -978,6 +991,9 @@ impl Session {
                     }
                 }
                 self.pump_queue().await?;
+                if version == Version::Legacy {
+                    self.call_key_came(&jid, device, usable).await?;
+                }
             }
             OmemoIq::Publish {
                 node,

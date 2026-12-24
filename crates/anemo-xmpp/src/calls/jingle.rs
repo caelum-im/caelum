@@ -7,13 +7,14 @@ use std::collections::HashMap;
 
 use anemo_core::{
     CallDescription, CallEnd, CallEvent, CallId, ConversationId, IceCandidate, IceServer,
-    IncomingCall, SdpKind,
+    IncomingCall, KeyTrust, SdpKind,
 };
 use tokio_xmpp::jid::{BareJid, Jid};
 use tokio_xmpp::minidom::Element;
 use tokio_xmpp::minidom::rxml::xml_ncname;
 
 use super::sdp::{self, Content, Credentials, NS_ICE, NS_JINGLE, NS_RTP, Role};
+use super::seal::{self, Seal};
 
 pub const NS_MESSAGE: &str = "urn:xmpp:jingle-message:0";
 const NS_INFO: &str = "urn:xmpp:jingle:apps:rtp:info:1";
@@ -29,6 +30,12 @@ const RING: i64 = 60_000;
 const RING_HERE: i64 = 90_000;
 /// How long the two devices may take to agree once someone answered.
 const AGREE: i64 = 30_000;
+/// How long the key of the other side's OMEMO device may take to come.
+const KEY: i64 = 5_000;
+
+/// What the user is told where OMEMO should have protected a fingerprint.
+const NOT_SEALED: &str = "The call was ended, as its encryption could not be checked: \
+     someone between the two sides may have wanted to listen in.";
 
 /// What is to be done.
 #[derive(Debug, Clone, PartialEq)]
@@ -44,6 +51,15 @@ pub(super) enum Do {
         call: CallId,
         to: Jid,
         payload: Element,
+        /// The OMEMO device its fingerprints are to be encrypted for.
+        seal: Option<u32>,
+    },
+    /// See that something can be encrypted for the other side's OMEMO
+    /// device, answered by [`Calls::key`].
+    Key {
+        call: CallId,
+        of: BareJid,
+        device: u32,
     },
     /// Ask the server how to connect, answered by [`Calls::servers`].
     Servers(CallId),
@@ -122,6 +138,13 @@ struct Call {
     announced: bool,
     /// The session is there for both.
     session: bool,
+    /// The OMEMO device of the other side, which protects the fingerprints
+    /// of both: from then on, none goes or is taken without.
+    sealed_for: Option<u32>,
+    /// Until when the session waits for that device's key.
+    key_until: Option<i64>,
+    /// How far the user trusts the device that the fingerprints came from.
+    vouched: Option<KeyTrust>,
     /// The other side takes all contents over one connection.
     bundled: bool,
     ours: Vec<Content>,
@@ -154,6 +177,9 @@ impl Call {
             peer,
             announced: true,
             session: false,
+            sealed_for: None,
+            key_until: None,
+            vouched: None,
             bundled: true,
             ours: Vec::new(),
             theirs: Vec::new(),
@@ -312,6 +338,7 @@ impl Calls {
                 call: id.clone(),
                 to: call.peer.clone(),
                 payload,
+                seal: call.sealed_for,
             });
         }
     }
@@ -346,7 +373,8 @@ impl Calls {
         self.todo.push(Do::Servers(id));
     }
 
-    pub fn accept(&mut self, id: &CallId, now: i64) {
+    /// The user takes the call. `device` is this side's for OMEMO.
+    pub fn accept(&mut self, id: &CallId, device: Option<u32>, now: i64) {
         let Some(call) = self.calls.get_mut(id) else {
             return;
         };
@@ -356,7 +384,8 @@ impl Calls {
         call.stage = Stage::Agreeing { until: now + AGREE };
         if call.announced {
             let to = call.peer.clone();
-            self.message(to, word("proceed", id).build());
+            let proceed = word("proceed", id).append_all(device.map(seal::device_element));
+            self.message(to, proceed.build());
         }
         self.todo.push(Do::Servers(id.clone()));
     }
@@ -386,6 +415,7 @@ impl Calls {
         };
         let found = std::mem::take(&mut call.found);
         self.described(id, SdpKind::Offer, sdp);
+        self.tell_vouched(id);
         self.tell_sending(id);
         self.tell_found(id, found);
     }
@@ -401,6 +431,13 @@ impl Calls {
         if !candidates.is_empty() {
             let call = id.clone();
             self.tell(CallEvent::Candidates { call, candidates });
+        }
+    }
+
+    fn tell_vouched(&mut self, id: &CallId) {
+        if let Some(trust) = self.calls[id].vouched {
+            let call = id.clone();
+            self.tell(CallEvent::Vouched { call, trust });
         }
     }
 
@@ -478,7 +515,12 @@ impl Calls {
     }
 
     fn fail(&mut self, id: &CallId, why: &str) {
-        self.say_goodbye(id, "failed-application");
+        self.fail_for(id, "failed-application", why);
+    }
+
+    /// Ends the call, for a reason of Jingle's.
+    fn fail_for(&mut self, id: &CallId, reason: &str, why: &str) {
+        self.say_goodbye(id, reason);
         self.tell(CallEvent::Ended {
             call: id.clone(),
             reason: CallEnd::Failed(why.to_owned()),
@@ -637,13 +679,50 @@ impl Calls {
     /// Starts the session, once someone answered and the offer is there.
     fn initiate(&mut self, id: &CallId, now: i64) {
         let call = self.calls.get_mut(id).expect("the call is there");
-        if call.ours.is_empty() || call.session || !matches!(call.stage, Stage::Agreeing { .. }) {
+        let ready = !call.ours.is_empty()
+            && !call.session
+            && call.key_until.is_none()
+            && matches!(call.stage, Stage::Agreeing { .. });
+        if !ready {
             return;
         }
         call.session = true;
         call.stage = Stage::Agreeing { until: now + AGREE };
         let initiate = Self::whole(id, "session-initiate", &call.ours, true);
         self.ask(id, initiate);
+    }
+
+    /// The answer to [`Do::Key`]. Without the key, the fingerprints go
+    /// unprotected, as those of a side without OMEMO do.
+    pub fn key(&mut self, id: &CallId, usable: bool, now: i64) {
+        let Some(call) = self.calls.get_mut(id) else {
+            return;
+        };
+        if call.key_until.take().is_none() {
+            return;
+        }
+        if !usable {
+            call.sealed_for = None;
+        }
+        self.initiate(id, now);
+    }
+
+    /// Those who wait for the key of this device.
+    pub fn wait_for_key(&self, of: &BareJid, device: u32) -> Vec<CallId> {
+        let waiting = self.calls.iter().filter(|(_, call)| {
+            call.key_until.is_some()
+                && call.sealed_for == Some(device)
+                && call.peer.to_bare() == *of
+        });
+        waiting.map(|(id, _)| id.clone()).collect()
+    }
+
+    /// The fingerprints of a request could not be protected.
+    pub fn unsealed(&mut self, id: &CallId) {
+        if self.calls.contains_key(id) {
+            let why = "The call could not be protected with OMEMO.";
+            self.fail_for(id, "security-error", why);
+        }
     }
 
     pub fn add_candidates(&mut self, id: &CallId, found: Vec<IceCandidate>) {
@@ -672,6 +751,8 @@ impl Calls {
                         call: id.clone(),
                         to: call.peer.clone(),
                         payload: info.build(),
+                        // It has no fingerprint.
+                        seal: None,
                     });
                 }
             }
@@ -729,7 +810,7 @@ impl Calls {
                 Stage::Proposed { until } if until <= now => {
                     self.say_goodbye(&id, "cancel");
                     self.tell(CallEvent::Ended {
-                        call: id,
+                        call: id.clone(),
                         reason: CallEnd::NoAnswer,
                     });
                 }
@@ -738,6 +819,11 @@ impl Calls {
                     self.fail(&id, "The other side's device stopped answering.");
                 }
                 _ => {}
+            }
+            let call = self.calls.get(&id);
+            if call.is_some_and(|c| c.key_until.is_some_and(|until| until <= now)) {
+                log::info!("xmpp call: the key of the other side's device did not come");
+                self.key(&id, false, now);
             }
         }
     }
@@ -780,6 +866,17 @@ impl Calls {
             "proceed" if proposed => {
                 call.peer = who.from.clone();
                 call.stage = Stage::Agreeing { until: now + AGREE };
+                if let Some(device) = seal::device_of(said) {
+                    call.sealed_for = Some(device);
+                    call.key_until = Some(now + KEY);
+                    let of = who.from.to_bare();
+                    self.todo.push(Do::Key {
+                        call: id,
+                        of,
+                        device,
+                    });
+                    return;
+                }
                 self.initiate(&id, now);
             }
             // The other call goes on instead (see `proposed`).
@@ -845,19 +942,45 @@ impl Calls {
         }));
     }
 
-    /// A request of a session came. If it is refused, the sender is to be
-    /// told so, and otherwise that it came.
-    pub fn asked(&mut self, who: Caller<'_>, request: &Element, now: i64) -> Result<(), Refusal> {
+    /// Checks that the fingerprints of a request are as well protected as
+    /// those before. Returns whether they are.
+    fn is_as_sealed(call: &mut Call, seal: Seal) -> bool {
+        match (seal, call.sealed_for) {
+            (Seal::Open, None) => true,
+            (Seal::By { device, trust }, before) if before.is_none_or(|b| b == device) => {
+                call.sealed_for = Some(device);
+                call.vouched = Some(trust);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// A request of a session came, whose fingerprints were protected as
+    /// `seal` says. If it is refused, the sender is to be told so, and
+    /// otherwise that it came.
+    pub fn asked(
+        &mut self,
+        who: Caller<'_>,
+        request: &Element,
+        seal: Seal,
+        now: i64,
+    ) -> Result<(), Refusal> {
         let id = CallId(request.attr("sid").ok_or(Refusal::Bad)?.to_owned());
         let action = request.attr("action").ok_or(Refusal::Bad)?;
         let contents = contents(request);
         let bundled = sdp::is_bundled(request);
         if action == "session-initiate" {
-            return self.offered(id, who, contents, bundled, now);
+            return self.offered(id, who, contents, bundled, seal, now);
         }
         let call = self.calls.get_mut(&id).ok_or(Refusal::Unknown)?;
         if call.peer != *who.from {
             return Err(Refusal::Unknown);
+        }
+        let describes = matches!(action, "session-accept" | "content-add" | "content-accept");
+        if describes && call.session && !Self::is_as_sealed(call, seal) {
+            self.fail_for(&id, "security-error", NOT_SEALED);
+            return Ok(());
         }
         match action {
             "session-accept" if call.role == Role::Initiator && call.session => {
@@ -873,6 +996,7 @@ impl Calls {
                 };
                 call.theirs = contents;
                 self.answered(&id)?;
+                self.tell_vouched(&id);
                 self.tell_sending(&id);
                 self.say_sending(&id);
             }
@@ -887,6 +1011,9 @@ impl Calls {
                     Some("success" | "cancel" | "gone" | "timeout" | "expired") | None => {
                         CallEnd::HungUp
                     }
+                    Some("security-error") => CallEnd::Failed(
+                        "The other side could not check that nobody listens in.".into(),
+                    ),
                     Some(_) => CallEnd::Failed("The call failed on the other side.".into()),
                 };
                 self.end(&id, reason);
@@ -1020,6 +1147,7 @@ impl Calls {
         who: Caller<'_>,
         contents: Vec<Content>,
         bundled: bool,
+        seal: Seal,
         now: i64,
     ) -> Result<(), Refusal> {
         if contents.is_empty() {
@@ -1036,6 +1164,10 @@ impl Calls {
                     return Err(Refusal::Unknown);
                 }
                 call.session = true;
+                if !Self::is_as_sealed(call, seal) {
+                    self.fail_for(&id, "security-error", NOT_SEALED);
+                    return Ok(());
+                }
                 call.bundled = bundled;
                 call.note(&contents);
                 call.their_pictures = video;
@@ -1053,6 +1185,9 @@ impl Calls {
                 let mut call = Call::new(Role::Responder, stage, who.from.clone(), false);
                 call.announced = false;
                 call.session = true;
+                if !Self::is_as_sealed(&mut call, seal) {
+                    return Err(Refusal::Bad);
+                }
                 call.bundled = bundled;
                 call.note(&contents);
                 call.their_pictures = video;
@@ -1124,6 +1259,15 @@ mod tests {
         /// The kinds of what was sent, and by whom.
         sent: Vec<(usize, String)>,
         known: bool,
+        /// Whether a side's OMEMO key is there for the others.
+        keys: bool,
+        /// A server takes this from what it passes on.
+        strips: bool,
+    }
+
+    /// The OMEMO device of a side.
+    fn omemo(side: usize) -> u32 {
+        side as u32 + 1
     }
 
     impl Net {
@@ -1136,6 +1280,8 @@ mod tests {
                 events: vec![Vec::new(); devices.len()],
                 sent: Vec::new(),
                 known: true,
+                keys: true,
+                strips: false,
             }
         }
 
@@ -1179,11 +1325,27 @@ mod tests {
                         }
                     }
                 }
-                Do::Ask { call, to, payload } => {
+                Do::Key { call, .. } => {
+                    let keys = self.keys;
+                    self.sides[side].1.key(&call, keys, 0);
+                }
+                Do::Ask {
+                    call,
+                    to,
+                    payload,
+                    seal,
+                } => {
+                    let seal = match seal.filter(|_| !self.strips) {
+                        Some(_) => Seal::By {
+                            device: omemo(side),
+                            trust: KeyTrust::Verified,
+                        },
+                        None => Seal::Open,
+                    };
                     let action = request_name(&payload).to_owned();
                     self.sent.push((side, action.clone()));
                     let other = self.sides.iter_mut().find(|(jid, _)| *jid == to).unwrap();
-                    if let Err(refusal) = other.1.asked(who, &payload, 0) {
+                    if let Err(refusal) = other.1.asked(who, &payload, seal, 0) {
                         let why = format!("{refusal:?}");
                         self.sides[side].1.refused(&call, &action, why);
                     } else {
@@ -1216,7 +1378,7 @@ mod tests {
         /// A call that both took.
         fn talking(&mut self) -> CallId {
             let id = self.call(0, "bob@x.org", "a");
-            self.sides[1].1.accept(&id, 0);
+            self.sides[1].1.accept(&id, None, 0);
             self.settle();
             self.describe(1, &id, SdpKind::Answer, SOUND);
             id
@@ -1259,7 +1421,7 @@ mod tests {
         assert!(net.events(0).contains(&CallEvent::Ringing(id.clone())));
         assert!(matches!(&net.events(1)[..], [CallEvent::Incoming(call)]
             if call.from == "ann" && call.conversation.0 == "ann@x.org" && !call.video));
-        net.sides[1].1.accept(&id, 0);
+        net.sides[1].1.accept(&id, None, 0);
         net.settle();
         net.sides[0].1.add_candidates(&id, found("late"));
         net.settle();
@@ -1295,6 +1457,117 @@ mod tests {
         net.settle();
         assert_eq!(ended(&net.events(0)), Some(&CallEnd::HungUp));
         assert!(net.sides.iter().all(|(_, calls)| calls.calls.is_empty()));
+    }
+
+    fn vouched(events: &[CallEvent]) -> bool {
+        let verified = |event: &CallEvent| {
+            matches!(
+                event,
+                CallEvent::Vouched {
+                    trust: KeyTrust::Verified,
+                    ..
+                }
+            )
+        };
+        events.iter().any(verified)
+    }
+
+    /// Two in a call whose devices have OMEMO.
+    fn sealed(net: &mut Net) -> CallId {
+        let id = net.call(0, "bob@x.org", "a");
+        net.sides[1].1.accept(&id, Some(omemo(1)), 0);
+        net.settle();
+        net.describe(1, &id, SdpKind::Answer, SOUND);
+        id
+    }
+
+    #[test]
+    fn omemo_vouches_for_both_sides() {
+        let mut net = Net::two();
+        let id = sealed(&mut net);
+        for side in [0, 1] {
+            let events = net.events(side);
+            assert!(vouched(&events));
+            assert_eq!(described(&events).len(), 1);
+        }
+        net.describe(1, &id, SdpKind::Offer, BOTH);
+        net.describe(0, &id, SdpKind::Answer, BOTH);
+        assert_eq!(described(&net.events(0)), [(SdpKind::Offer, 2)]);
+        assert_eq!(described(&net.events(1)), [(SdpKind::Answer, 2)]);
+
+        // Pictures that a server added, or took the protection from.
+        net.strips = true;
+        net.describe(
+            1,
+            &id,
+            SdpKind::Offer,
+            &[("0", "audio"), ("1", "video"), ("2", "video")],
+        );
+        for side in [0, 1] {
+            assert!(matches!(ended(&net.events(side)), Some(CallEnd::Failed(_))));
+        }
+    }
+
+    #[test]
+    fn without_a_key_a_call_goes_on_and_says_nothing_of_it() {
+        let mut net = Net::two();
+        net.keys = false;
+        sealed(&mut net);
+        for side in [0, 1] {
+            let events = net.events(side);
+            assert_eq!(described(&events).len(), 1);
+            assert!(!vouched(&events) && ended(&events).is_none());
+        }
+        // Nor does it wait for one for long.
+        let mut net = Net::two();
+        let id = net.call(0, "bob@x.org", "a");
+        let from = Jid::new("bob@x.org/b").unwrap();
+        let who = Caller {
+            from: &from,
+            name: "Bob",
+            known: true,
+            near: true,
+        };
+        let proceed = word("proceed", &id).append(seal::device_element(7)).build();
+        let ann = &mut net.sides[0].1;
+        ann.heard(who, false, &proceed, 0, 0);
+        assert!(matches!(&ann.take()[..], [Do::Key { device: 7, .. }]));
+        assert_eq!(ann.wait_for_key(&from.to_bare(), 7), [id]);
+        ann.on_time(KEY);
+        assert!(matches!(&ann.take()[..], [Do::Ask { seal: None, .. }]));
+    }
+
+    #[test]
+    fn an_answer_has_to_be_as_protected_as_the_offer() {
+        let answers = [
+            Seal::Open,
+            Seal::Broken,
+            Seal::By {
+                device: 9,
+                trust: KeyTrust::Verified,
+            },
+        ];
+        for seal in answers {
+            let mut net = Net::two();
+            let id = net.call(0, "bob@x.org", "a");
+            net.sides[1].1.accept(&id, Some(omemo(1)), 0);
+            net.settle();
+            net.events(0);
+            let answer = sdp::from_sdp(&sdp(SOUND), Role::Responder, |_| Role::Initiator);
+            let accept = Calls::whole(&id, "session-accept", &answer, true);
+            let from = Jid::new("bob@x.org/b").unwrap();
+            let who = Caller {
+                from: &from,
+                name: "Bob",
+                known: true,
+                near: true,
+            };
+            net.sides[0].1.asked(who, &accept, seal, 0).unwrap();
+            net.settle();
+            let events = net.events(0);
+            assert_eq!(described(&events), []);
+            assert!(matches!(ended(&events), Some(CallEnd::Failed(_))));
+        }
     }
 
     #[test]
@@ -1336,7 +1609,7 @@ mod tests {
             near: true,
         };
         let no = jingle(&id, "content-reject").build();
-        net.sides[0].1.asked(who, &no, 0).unwrap();
+        net.sides[0].1.asked(who, &no, Seal::Open, 0).unwrap();
         net.settle();
         assert!(
             matches!(&net.events(0)[..], [CallEvent::Described { description, .. }]
@@ -1453,7 +1726,7 @@ mod tests {
             let ann = &mut net.sides[0].1;
             ann.heard(who, false, &word("proceed", &id).build(), 0, 0);
             ann.take();
-            ann.asked(who, &accept, 0).unwrap();
+            ann.asked(who, &accept, Seal::Open, 0).unwrap();
             assert!(matches!(&ann.take()[..], [
                 Do::Tell(CallEvent::Described { description, .. }), ..
             ] if description.sdp.contains("a=group:BUNDLE 0\r\n") == bundles));
@@ -1486,7 +1759,7 @@ mod tests {
     fn all_devices_ring_until_one_answers() {
         let mut net = Net::new(&["ann@x.org/a", "bob@x.org/phone", "bob@x.org/laptop"]);
         let id = net.call(0, "bob@x.org", "a");
-        net.sides[1].1.accept(&id, 0);
+        net.sides[1].1.accept(&id, None, 0);
         net.settle();
         assert_eq!(ended(&net.events(2)), Some(&CallEnd::Elsewhere));
         assert_eq!(described(&net.events(1)), [(SdpKind::Offer, 1)]);
@@ -1508,7 +1781,7 @@ mod tests {
         assert_eq!(ended(&net.events(1)), Some(&CallEnd::Missed));
 
         let id = net.call(0, "bob@x.org", "b");
-        net.sides[1].1.accept(&id, 0);
+        net.sides[1].1.accept(&id, None, 0);
         net.sides[1].1.take();
         net.sides[1].1.on_time(AGREE);
         net.settle();
@@ -1572,7 +1845,7 @@ mod tests {
                 .any(|e| matches!(e, CallEvent::Incoming(_)))
         );
         net.describe(1, &ids[1], SdpKind::Offer, SOUND);
-        net.sides[0].1.accept(&ids[1], 0);
+        net.sides[0].1.accept(&ids[1], None, 0);
         net.settle();
         net.describe(0, &ids[1], SdpKind::Answer, SOUND);
         assert_eq!(described(&net.events(1)), [(SdpKind::Answer, 1)]);
@@ -1592,14 +1865,17 @@ mod tests {
             near: false,
         };
         let bob = &mut net.sides[1].1;
-        assert_eq!(bob.asked(who, &request, 0), Err(Refusal::NotAllowed));
+        assert_eq!(
+            bob.asked(who, &request, Seal::Open, 0),
+            Err(Refusal::NotAllowed)
+        );
         (who.known, who.near) = (true, true);
-        assert_eq!(bob.asked(who, &request, 0), Ok(()));
+        assert_eq!(bob.asked(who, &request, Seal::Open, 0), Ok(()));
         assert!(matches!(&bob.take()[..], [
             Do::Ask { .. },
             Do::Tell(CallEvent::Incoming(call)),
         ] if call.video));
-        bob.accept(&id, 0);
+        bob.accept(&id, None, 0);
         assert_eq!(
             bob.take(),
             [Do::Servers(id.clone())],
@@ -1609,6 +1885,6 @@ mod tests {
         assert!(matches!(&bob.take()[..], [Do::Ask { payload, .. }]
             if payload.attr("action") == Some("session-terminate")));
         let end = jingle(&id, "session-terminate").build();
-        assert_eq!(bob.asked(who, &end, 0), Err(Refusal::Unknown));
+        assert_eq!(bob.asked(who, &end, Seal::Open, 0), Err(Refusal::Unknown));
     }
 }
