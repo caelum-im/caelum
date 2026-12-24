@@ -14,9 +14,11 @@ use crate::livekit::crypt::Keys;
 use crate::livekit::room::{self, Room, Side};
 use crate::livekit::socket;
 use crate::peer::{self, Input, NewTrack, Peer};
-use crate::picture::{Arrived, Film, MOST_BITRATE, Screen};
+use crate::picture::{Arrived, Film, Filmed, MOST_BITRATE, Screen, Subject};
 use crate::sound::{Sound, Voice};
-use crate::{CallKey, Devices, Event, GroupSetup, Kind, MediaRoom, Participant, SdpKind, View};
+use crate::{
+    CallKey, Devices, Event, GroupSetup, Kind, Layer, MediaRoom, Participant, SdpKind, Source, View,
+};
 
 /// What the sound needs, of the bits a second that get through.
 const SOUND_BITRATE: u64 = 60_000;
@@ -30,6 +32,7 @@ enum Do {
     Key(CallKey),
     Sound(bool),
     Camera(bool),
+    Screen(bool),
 }
 
 /// What a connection to a server brings.
@@ -39,7 +42,7 @@ enum Came {
     Peer(Side, peer::Event),
 }
 
-/// Where this device's sound or pictures go, once they can.
+/// Where one of the things this device sends goes, once it can.
 #[derive(Default)]
 struct Outlet {
     to: Mutex<Option<(Peer, Mid)>>,
@@ -51,15 +54,28 @@ struct Outlets {
     encrypted: AtomicBool,
     keys: Mutex<Keys>,
     sound: Outlet,
-    pictures: Outlet,
+    camera: Outlet,
+    screen: Outlet,
 }
 
 impl Outlets {
-    fn send(&self, kind: Kind, time: u64, loudness: Option<i8>, data: Vec<u8>) {
-        let outlet = match kind {
-            Kind::Audio => &self.sound,
-            Kind::Video => &self.pictures,
-        };
+    fn of(&self, source: Source) -> &Outlet {
+        match source {
+            Source::Microphone => &self.sound,
+            Source::Camera => &self.camera,
+            Source::Screen => &self.screen,
+        }
+    }
+
+    fn send(
+        &self,
+        source: Source,
+        time: u64,
+        layer: Option<Layer>,
+        loudness: Option<i8>,
+        data: Vec<u8>,
+    ) {
+        let outlet = self.of(source);
         if outlet.off.load(Ordering::Relaxed) {
             return;
         }
@@ -68,12 +84,13 @@ impl Outlets {
         };
         // Nothing goes out in the clear while the key is still to come.
         let data = match self.encrypted.load(Ordering::Relaxed) {
-            true => lock(&self.keys).lock(kind, &data),
+            true => lock(&self.keys).lock(source.kind(), &data),
             false => Some(data),
         };
         if let Some(data) = data {
             peer.send(Input::Write {
                 track,
+                layer,
                 time,
                 loudness,
                 data,
@@ -140,7 +157,13 @@ impl Group {
         self.send(Do::Camera(on));
     }
 
-    /// What the user's camera sees.
+    /// Shares a screen the user chooses, besides the camera's pictures, or
+    /// no longer, answered by [`Event::Screen`].
+    pub fn set_screen(&self, on: bool) {
+        self.send(Do::Screen(on));
+    }
+
+    /// What the user shows: their screen, or what the camera sees.
     pub fn own(&self) -> &Arc<View> {
         &self.shared.own
     }
@@ -210,8 +233,17 @@ struct Session {
     sound: bool,
     camera: bool,
     film: Option<Film>,
-    /// The camera's failures.
-    failed: mpsc::UnboundedSender<String>,
+    /// The user's screen from when they are asked which, and whether they
+    /// chose one.
+    screen: Option<Film>,
+    sharing: bool,
+    /// How many bits a second get through, once that is known.
+    bitrate: Option<u64>,
+    /// The number of the latest film.
+    films: u64,
+    /// Those of the camera's and the screen's.
+    numbers: (u64, u64),
+    filmed: mpsc::UnboundedSender<(Source, u64, Filmed)>,
     links: Vec<Link>,
     came: mpsc::UnboundedSender<(usize, u64, Came)>,
     voices: Voice,
@@ -225,7 +257,7 @@ async fn run(
     shared: Arc<Shared>,
     mut todo: mpsc::UnboundedReceiver<Do>,
 ) {
-    let (failed, mut failures) = mpsc::unbounded_channel();
+    let (filmed, mut films) = mpsc::unbounded_channel();
     let (came, mut comes) = mpsc::unbounded_channel();
     let mut session = Session {
         devices,
@@ -235,13 +267,19 @@ async fn run(
             encrypted: true.into(),
             keys: Mutex::default(),
             sound: Outlet::default(),
-            pictures: Outlet::default(),
+            camera: Outlet::default(),
+            screen: Outlet::default(),
         }),
         started: Instant::now(),
         sound: setup.sound,
         camera: false,
         film: None,
-        failed,
+        screen: None,
+        sharing: false,
+        bitrate: None,
+        films: 0,
+        numbers: (0, 0),
+        filmed,
         links: Vec::new(),
         came,
         voices: 0,
@@ -267,10 +305,8 @@ async fn run(
                     session.came(link, came);
                 }
             }
-            Some(why) = failures.recv() => {
-                session.film = None;
-                session.set_camera(false);
-                session.emit(Event::Camera(Err(why)));
+            Some((source, number, filmed)) = films.recv() => {
+                session.filmed(source, number, filmed);
             }
             () = async {
                 match deadline {
@@ -286,6 +322,7 @@ async fn run(
         session.close(link);
     }
     session.film = None;
+    session.screen = None;
     lock(&session.shared.sound).take();
 }
 
@@ -304,8 +341,8 @@ impl Session {
                     keys.set_own(key.index, &key.key);
                     drop(keys);
                     // Those who had no key yet see nothing before that.
-                    if let Some(film) = &self.film {
-                        film.want_keyframe();
+                    for film in [&self.film, &self.screen].into_iter().flatten() {
+                        film.want_keyframe(None);
                     }
                 } else {
                     keys.set(&key.identity, key.index, &key.key);
@@ -317,33 +354,38 @@ impl Session {
                 if let Some(sound) = &*lock(&self.shared.sound) {
                     sound.set_muted(!on);
                 }
-                self.publish(Kind::Audio, !on);
+                self.publish(Source::Microphone, !on);
             }
             Do::Camera(on) => {
                 self.set_camera(on);
                 self.emit(Event::Camera(Ok(self.camera)));
             }
+            Do::Screen(true) => self.start_screen(),
+            Do::Screen(false) => {
+                self.end_screen();
+                self.emit(Event::Screen(Ok(false)));
+            }
         }
     }
 
     /// Tells the server this device sends to what it sends.
-    fn publish(&mut self, kind: Kind, muted: bool) {
+    fn publish(&mut self, source: Source, muted: bool) {
         for link in 0..self.links.len() {
             if self.links[link].media.sends {
-                self.links[link].room.publish(kind, muted);
+                self.links[link].room.publish(source, muted);
                 self.do_all(link);
             }
         }
     }
 
     fn set_camera(&mut self, on: bool) {
-        self.outlets.pictures.off.store(!on, Ordering::Relaxed);
+        self.outlets.camera.off.store(!on, Ordering::Relaxed);
         if !on {
             let was_on = std::mem::take(&mut self.camera);
             self.film = None;
-            self.desire(0);
+            self.share_out();
             if was_on {
-                self.publish(Kind::Video, true);
+                self.publish(Source::Camera, true);
             }
             return;
         }
@@ -354,32 +396,135 @@ impl Session {
             self.emit(Event::Camera(Err("There is no camera to use.".into())));
             return;
         };
-        let (outlets, failed) = (self.outlets.clone(), self.failed.clone());
-        let film = Film::start(
-            open,
-            self.started,
-            self.shared.own.clone(),
-            move |encoded| outlets.send(Kind::Video, encoded.time, None, encoded.data),
-            move |why| {
-                let _ = failed.send(why);
-            },
-        );
+        let film = self.start_film(Subject::LayeredCamera(open));
         match film {
             Ok(film) => {
                 self.film = Some(film);
                 self.camera = true;
-                self.desire(MOST_BITRATE);
-                self.publish(Kind::Video, false);
+                self.share_out();
+                self.publish(Source::Camera, false);
             }
-            Err(e) => self.emit(Event::Camera(Err(format!("{e:#}")))),
+            Err(why) => self.emit(Event::Camera(Err(why))),
         }
     }
 
-    fn desire(&self, bitrate: u64) {
+    /// Has pictures go out from now on, or once the user chose a screen.
+    fn start_film(&mut self, subject: Subject) -> Result<Film, String> {
+        self.films += 1;
+        let number = self.films;
+        let source = match subject {
+            Subject::Screen(_) => {
+                self.numbers.1 = number;
+                Source::Screen
+            }
+            _ => {
+                self.numbers.0 = number;
+                Source::Camera
+            }
+        };
+        let (outlets, tell) = (self.outlets.clone(), self.filmed.clone());
+        let film = Film::start(
+            subject,
+            self.started,
+            self.shared.own.clone(),
+            move |one| outlets.send(source, one.time, one.layer, None, one.data),
+            move |filmed| {
+                let _ = tell.send((source, number, filmed));
+            },
+        );
+        film.map_err(|e| format!("{e:#}"))
+    }
+
+    fn start_screen(&mut self) {
+        if self.screen.is_some() {
+            return;
+        }
+        let film = match self.devices.screen.clone() {
+            Some(open) => self.start_film(Subject::Screen(open)),
+            None => Err("Anemo cannot share a screen here.".into()),
+        };
+        match film {
+            Ok(film) => self.screen = Some(film),
+            Err(why) => self.emit(Event::Screen(Err(why))),
+        }
+    }
+
+    fn end_screen(&mut self) {
+        self.screen = None;
+        self.outlets.screen.off.store(true, Ordering::Relaxed);
+        if std::mem::take(&mut self.sharing) {
+            self.publish(Source::Screen, true);
+        }
+        self.share_out();
+    }
+
+    fn filmed(&mut self, source: Source, number: u64, filmed: Filmed) {
+        let latest = match source {
+            Source::Screen => self.numbers.1,
+            _ => self.numbers.0,
+        };
+        if number != latest {
+            return;
+        }
+        match (source, filmed) {
+            (Source::Screen, Filmed::Began) if self.screen.is_some() => {
+                self.sharing = true;
+                self.outlets.screen.off.store(false, Ordering::Relaxed);
+                self.share_out();
+                self.publish(Source::Screen, false);
+                self.emit(Event::Screen(Ok(true)));
+            }
+            (Source::Screen, Filmed::Over(why)) if self.screen.is_some() => {
+                self.end_screen();
+                self.emit(Event::Screen(why.map_or(Ok(false), Err)));
+            }
+            (Source::Camera, Filmed::Over(why)) if self.film.is_some() => {
+                self.set_camera(false);
+                self.emit(Event::Camera(why.map_or(Ok(false), Err)));
+            }
+            // It is over already, or was on from the start.
+            _ => {}
+        }
+    }
+
+    /// The bitrate the pictures would use if they could, for the publisher.
+    fn desire(&self) -> Input {
+        let next = self.film.as_ref().and_then(Film::next_bitrate);
+        Input::Desire {
+            bitrate: MOST_BITRATE * (u64::from(self.film.is_some()) + u64::from(self.sharing)),
+            least: match next.filter(|_| !self.sharing) {
+                // A little more, as it is not used up to the last bit.
+                Some(next) => next * 11 / 10 + SOUND_BITRATE,
+                None => 0,
+            },
+        }
+    }
+
+    /// Has the camera and the screen share what gets through, and the user
+    /// see one of them.
+    fn share_out(&self) {
         for link in &self.links {
             if let Some(publisher) = &link.publisher {
-                publisher.send(Input::Desire(bitrate));
+                publisher.send(self.desire());
             }
+        }
+        if let Some(film) = &self.film {
+            film.set_hidden(self.sharing);
+        }
+        let Some(rate) = self.bitrate else {
+            return;
+        };
+        // Who shares a screen wants it read.
+        let screen = match (self.sharing, self.film.is_some()) {
+            (true, true) => (rate * 2 / 3).min(MOST_BITRATE),
+            (true, false) => rate,
+            (false, _) => 0,
+        };
+        if let Some(film) = &self.screen {
+            film.set_bitrate(screen);
+        }
+        if let Some(film) = &self.film {
+            film.set_bitrate(rate - screen);
         }
     }
 
@@ -415,9 +560,16 @@ impl Session {
         link.again = None;
         link.room = Room::new(link.media.encrypted, Instant::now());
         if link.media.sends {
-            link.room.publish(Kind::Audio, !self.sound);
+            link.room.publish(Source::Microphone, !self.sound);
             if self.camera {
-                link.room.publish(Kind::Video, false);
+                link.room.publish(Source::Camera, false);
+            }
+            if self.sharing {
+                link.room.publish(Source::Screen, false);
+            }
+            // The server has yet to say who looks at what.
+            if let Some(film) = &self.film {
+                film.set_wanted(&Layer::ALL);
             }
         }
         let (to_say, saying) = mpsc::unbounded_channel();
@@ -447,8 +599,9 @@ impl Session {
             peer.send(Input::Close);
         }
         if link.media.sends {
-            *lock(&self.outlets.sound.to) = None;
-            *lock(&self.outlets.pictures.to) = None;
+            for source in Source::ALL {
+                *lock(&self.outlets.of(source).to) = None;
+            }
         }
         let voices: Vec<Voice> = link.incoming.drain().map(|(_, i)| i.voice).collect();
         self.forget(&voices);
@@ -518,6 +671,7 @@ impl Session {
 
     /// Does what a room asks for.
     fn do_all(&mut self, ix: usize) {
+        let (camera, sharing) = (self.film.is_some(), self.sharing);
         for one in self.links[ix].room.take() {
             let link = &mut self.links[ix];
             let peer = |side| match side {
@@ -551,16 +705,25 @@ impl Session {
                     link.subscriber = Some(start(Side::Subscriber));
                     if link.media.sends {
                         let publisher = start(Side::Publisher);
-                        if self.camera {
-                            publisher.send(Input::Desire(MOST_BITRATE));
+                        if camera || sharing {
+                            publisher.send(Input::Desire {
+                                bitrate: MOST_BITRATE,
+                                least: 0,
+                            });
                         }
                         link.publisher = Some(publisher);
                     }
                 }
-                room::Do::Offer { kind, name } => {
+                room::Do::Wanted(layers) => {
+                    if let Some(film) = &self.film {
+                        film.set_wanted(&layers);
+                    }
+                }
+                room::Do::Offer { source, name } => {
                     if let Some(publisher) = &link.publisher {
                         publisher.send(Input::Offer(vec![NewTrack {
-                            kind,
+                            layered: source == Source::Camera,
+                            kind: source.kind(),
                             both_ways: false,
                             stream: "anemo".into(),
                             track: name,
@@ -593,6 +756,14 @@ impl Session {
                     return;
                 }
             }
+        }
+    }
+
+    fn film_of(&self, source: Source) -> Option<&Film> {
+        match source {
+            Source::Microphone => None,
+            Source::Camera => self.film.as_ref(),
+            Source::Screen => self.screen.as_ref(),
         }
     }
 
@@ -672,15 +843,18 @@ impl Session {
             peer::Event::Candidate(candidate) => link.room.found(side, &candidate),
             peer::Event::Track {
                 id,
-                kind,
                 sends: true,
+                own: Some(name),
                 ..
             } if side == Side::Publisher => {
-                let outlet = match kind {
-                    Kind::Audio => &self.outlets.sound,
-                    Kind::Video => &self.outlets.pictures,
-                };
-                *lock(&outlet.to) = link.publisher.clone().map(|peer| (peer, id));
+                let named = |source: &Source| room::track_name(*source) == name;
+                if let Some(source) = Source::ALL.into_iter().find(named) {
+                    let to = link.publisher.clone().map(|peer| (peer, id));
+                    *lock(&self.outlets.of(source).to) = to;
+                    if let Some(film) = self.film_of(source) {
+                        film.want_keyframe(None);
+                    }
+                }
             }
             peer::Event::Connected => {
                 match side {
@@ -694,8 +868,8 @@ impl Session {
                         }
                     }
                     Side::Publisher => {
-                        if let Some(film) = &self.film {
-                            film.want_keyframe();
+                        for film in [&self.film, &self.screen].into_iter().flatten() {
+                            film.want_keyframe(None);
                         }
                     }
                 }
@@ -708,16 +882,20 @@ impl Session {
                 return;
             }
             peer::Event::Frame(frame) => return self.frame(ix, frame),
-            peer::Event::KeyframeWanted(_) => {
-                if let Some(film) = &self.film {
-                    film.want_keyframe();
+            peer::Event::KeyframeWanted(track, layer) => {
+                let to = |source: &Source| {
+                    let to = lock(&self.outlets.of(*source).to);
+                    to.as_ref().is_some_and(|(_, id)| *id == track)
+                };
+                let source = Source::ALL.into_iter().find(to);
+                if let Some(film) = source.and_then(|source| self.film_of(source)) {
+                    film.want_keyframe(layer);
                 }
             }
             peer::Event::Bitrate(rate) => {
-                if side == Side::Publisher
-                    && let Some(film) = &self.film
-                {
-                    film.set_bitrate(rate.saturating_sub(SOUND_BITRATE));
+                if side == Side::Publisher {
+                    self.bitrate = Some(rate.saturating_sub(SOUND_BITRATE));
+                    self.share_out();
                 }
             }
             // Media servers may not take up a connection from elsewhere.
@@ -739,7 +917,8 @@ impl Session {
         }
         let outlets = self.outlets.clone();
         let started = Sound::start(self.devices.sound.clone(), !self.sound, move |packet| {
-            outlets.send(Kind::Audio, packet.time, Some(packet.loudness), packet.data);
+            let loudness = Some(packet.loudness);
+            outlets.send(Source::Microphone, packet.time, None, loudness, packet.data);
         });
         match started {
             Ok(started) => *sound = Some(started),

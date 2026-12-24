@@ -50,6 +50,62 @@ pub enum Kind {
     Video,
 }
 
+/// What someone sends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Source {
+    Microphone,
+    Camera,
+    /// A screen or a window, shared.
+    Screen,
+}
+
+impl Source {
+    pub const ALL: [Self; 3] = [Self::Microphone, Self::Camera, Self::Screen];
+
+    pub fn kind(self) -> Kind {
+        match self {
+            Self::Microphone => Kind::Audio,
+            Self::Camera | Self::Screen => Kind::Video,
+        }
+    }
+}
+
+/// One of the sizes that the same pictures go out in at once, of which the
+/// media server passes on the one each viewer has use for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Layer {
+    Low,
+    Middle,
+    High,
+}
+
+impl Layer {
+    pub const ALL: [Self; 3] = [Self::Low, Self::Middle, Self::High];
+
+    /// What it is called where it is offered: as LiveKit does.
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::Low => "q",
+            Self::Middle => "h",
+            Self::High => "f",
+        }
+    }
+
+    /// The most bits a second it gets.
+    pub(crate) fn bitrate(self) -> u32 {
+        match self {
+            Self::Low => 130_000,
+            Self::Middle => 400_000,
+            Self::High => 1_900_000,
+        }
+    }
+
+    /// How much smaller its sides are than those of the largest.
+    pub(crate) fn smaller(self) -> u32 {
+        4 >> self as u32
+    }
+}
+
 /// How a call between two starts.
 #[derive(Clone, Debug)]
 pub struct Setup {
@@ -101,6 +157,9 @@ pub enum Event {
     /// Whether the camera is on changed, by itself or as asked. The error
     /// is for the user.
     Camera(Result<bool, String>),
+    /// The same of whether the user shares a screen. One who chose none is
+    /// told nothing.
+    Screen(Result<bool, String>),
     /// The other side's pictures started.
     Pictures,
     /// Who is in the group call, or what they send, changed.

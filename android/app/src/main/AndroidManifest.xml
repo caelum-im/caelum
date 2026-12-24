@@ -24,6 +24,8 @@
     <!-- The same service, in a call. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+    <!-- Shares the screen in a call, once the user chose to. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
 
     <!-- Calls (Calls.java): ringing, also over the lock screen, and where the
          sound goes. Bluetooth headsets need the last one before Android 12. -->
@@ -81,7 +83,7 @@
         <service
             android:name=".ConnectionService"
             android:exported="false"
-            android:foregroundServiceType="specialUse|location|microphone|camera">
+            android:foregroundServiceType="specialUse|location|microphone|camera|mediaProjection">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Keeps Matrix and XMPP connections open to receive chat messages" />

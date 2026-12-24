@@ -70,8 +70,23 @@ struct Red;
 impl Camera for Red {
     fn next(&mut self, _: Duration) -> Result<Option<I420>, String> {
         std::thread::sleep(Duration::from_millis(33));
-        let bgra = [30, 30, 220, 255].repeat(320 * 240);
-        Ok(I420::from_bgra(320, 240, &bgra).ok())
+        let bgra = [30, 30, 220, 255].repeat(1280 * 720);
+        Ok(I420::from_bgra(1280, 720, &bgra).ok())
+    }
+}
+
+/// A screen that is blue, and stays as it is.
+struct Blue(u32);
+
+impl Camera for Blue {
+    fn next(&mut self, wait: Duration) -> Result<Option<I420>, String> {
+        if self.0 == 0 {
+            std::thread::sleep(wait);
+            return Ok(None);
+        }
+        self.0 -= 1;
+        let bgra = [220, 30, 30, 255].repeat(1920 * 1080);
+        Ok(I420::from_bgra(1920, 1080, &bgra).ok())
     }
 }
 
@@ -80,6 +95,7 @@ pub fn devices(ears: Ears) -> Devices {
     Devices {
         sound: Arc::new(Hum(ears)),
         camera: Some(Arc::new(|| Ok(Box::new(Red)))),
+        screen: Some(Arc::new(|| Ok(Some(Box::new(Blue(1)))))),
         network: Network::loopback(),
         relayed: false,
     }

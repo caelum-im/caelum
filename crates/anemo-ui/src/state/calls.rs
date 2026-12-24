@@ -62,9 +62,11 @@ pub enum Phase {
     Interrupted,
 }
 
+/// Whether the user's camera or their screen shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CameraState {
+pub enum Shows {
     Off,
+    /// Once it is on, or the user chose.
     Starting,
     On,
 }
@@ -105,6 +107,13 @@ impl Engine {
             Self::Group(group) => group.set_camera(on),
         }
     }
+
+    fn set_screen(&self, on: bool) {
+        match self {
+            Self::Two(call) => call.set_screen(on),
+            Self::Group(group) => group.set_screen(on),
+        }
+    }
 }
 
 /// The call the user is in.
@@ -120,7 +129,10 @@ pub struct Current {
     /// Since when they talk.
     pub since: Option<Instant>,
     pub muted: bool,
-    pub camera: CameraState,
+    pub camera: Shows,
+    pub screen: Shows,
+    /// This device has a way to share a screen.
+    pub can_share: bool,
     /// What the other side has on.
     their_sound: bool,
     their_pictures: bool,
@@ -153,12 +165,19 @@ pub struct Person {
 }
 
 impl Current {
-    /// What the user's camera sees.
+    /// What the user shows the others: their screen, or what the camera sees.
     pub fn own_view(&self) -> Option<&Arc<View>> {
-        self.engine
-            .as_ref()
-            .filter(|_| self.camera == CameraState::On)
-            .map(|engine| engine.own())
+        let engine = self.engine.as_ref().filter(|_| self.shows());
+        engine.map(|engine| engine.own())
+    }
+
+    fn shows(&self) -> bool {
+        self.camera == Shows::On || self.screen == Shows::On
+    }
+
+    /// There is something that a screen can be shared through.
+    pub fn is_made(&self) -> bool {
+        self.engine.is_some() || cfg!(feature = "demo")
     }
 
     /// What does not work, for the user.
@@ -179,7 +198,7 @@ impl Current {
         let command = CallCommand::SetSending {
             call: self.id.clone(),
             sound: !self.muted,
-            pictures: self.camera == CameraState::On,
+            pictures: self.shows(),
         };
         self.handle.send(command);
     }
@@ -272,6 +291,8 @@ impl ChatState {
         let known = own.conversations.get(&conversation);
         let name = known.map_or_else(|| conversation.0.clone(), |c| c.name.clone());
         let group = known.is_some_and(|c| c.kind == ConversationKind::Group);
+        let device = self.calls.device.as_ref();
+        let can_share = device.is_some_and(|device| device.can_share_screen());
         self.calls.current = Some(Current {
             account,
             id,
@@ -285,9 +306,11 @@ impl ChatState {
             since: None,
             muted: false,
             camera: match video {
-                true => CameraState::Starting,
-                false => CameraState::Off,
+                true => Shows::Starting,
+                false => Shows::Off,
             },
+            screen: Shows::Off,
+            can_share,
             their_sound: true,
             their_pictures: false,
             vouched: None,
@@ -423,8 +446,8 @@ impl ChatState {
     pub fn set_camera(&mut self, on: bool, cx: &mut Context<Self>) {
         if let Some(call) = &mut self.calls.current {
             call.camera = match on {
-                true => CameraState::Starting,
-                false => CameraState::Off,
+                true => Shows::Starting,
+                false => Shows::Off,
             };
         }
         // First, as the platform may have to ask the user.
@@ -432,6 +455,20 @@ impl ChatState {
         let engine = self.calls.current.as_ref().and_then(|c| c.engine.as_ref());
         if let Some(engine) = engine {
             engine.set_camera(on);
+        }
+        cx.notify();
+    }
+
+    /// Shares a screen the user chooses, or no longer.
+    pub fn set_screen(&mut self, on: bool, cx: &mut Context<Self>) {
+        if let Some(call) = &mut self.calls.current
+            && let Some(engine) = &call.engine
+        {
+            call.screen = match on {
+                true => Shows::Starting,
+                false => Shows::Off,
+            };
+            engine.set_screen(on);
         }
         cx.notify();
     }
@@ -477,7 +514,7 @@ impl ChatState {
         device.ring(rings.is_some() && self.calls.current.is_none());
         device.in_call(self.calls.current.as_ref().map(|call| InCall {
             name: call.name.clone(),
-            pictures: call.camera != CameraState::Off,
+            pictures: call.camera != Shows::Off,
             tag: notification_tag(
                 &call.account,
                 &call.conversation,
@@ -548,7 +585,7 @@ impl ChatState {
                     servers,
                     offers: call.calls,
                     sound: !call.muted,
-                    pictures: call.camera != CameraState::Off,
+                    pictures: call.camera != Shows::Off,
                 };
                 let (engine, running) = anemo_call::Call::new(devices, setup, events);
                 call.engine = Some(Engine::Two(engine));
@@ -638,7 +675,7 @@ impl ChatState {
             call._follow = Some(follow(id.clone(), happens, cx));
             let setup = anemo_call::GroupSetup {
                 sound: !call.muted,
-                pictures: call.camera != CameraState::Off,
+                pictures: call.camera != Shows::Off,
             };
             let (group, running) = anemo_call::Group::new(devices, setup, events);
             call.engine = Some(Engine::Group(group));
@@ -656,7 +693,7 @@ impl ChatState {
         if let Some(replaced) = &call.replaces
             && let Some(own) = self.calls.current.take_if(|own| own.id == *replaced)
         {
-            let video = own.camera != CameraState::Off;
+            let video = own.camera != Shows::Off;
             let id = call.call.clone();
             self.enter_call(account, id.clone(), call.conversation, video, false, cx);
             if let Some(call) = &mut self.calls.current {
@@ -772,17 +809,27 @@ impl ChatState {
             Event::Interrupted => call.phase = Phase::Interrupted,
             Event::Camera(Ok(on)) => {
                 call.camera = match on {
-                    true => CameraState::On,
-                    false => CameraState::Off,
+                    true => Shows::On,
+                    false => Shows::Off,
                 };
                 call.tell_sending();
                 self.tell_device();
             }
             Event::Camera(Err(why)) => {
-                call.camera = CameraState::Off;
+                call.camera = Shows::Off;
                 call.tell_sending();
                 self.error = Some(why);
                 self.tell_device();
+            }
+            Event::Screen(shared) => {
+                call.screen = match shared {
+                    Ok(true) => Shows::On,
+                    _ => Shows::Off,
+                };
+                call.tell_sending();
+                if let Err(why) = shared {
+                    self.error = Some(why);
+                }
             }
             Event::Pictures | Event::People => {}
             Event::Ended(None) => self.leave_call(false, cx),
@@ -848,6 +895,10 @@ mod demo {
         }
 
         fn ring(&self, _: bool) {}
+
+        fn can_share_screen(&self) -> bool {
+            true
+        }
     }
 
     impl ChatState {
@@ -862,7 +913,7 @@ mod demo {
                 call.their_pictures = pictures;
                 call.vouched = Some(KeyTrust::Verified);
                 if pictures {
-                    call.camera = CameraState::On;
+                    call.camera = Shows::On;
                 }
             }
         }

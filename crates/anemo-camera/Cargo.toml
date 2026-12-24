@@ -1,6 +1,6 @@
 [package]
 name = "anemo-camera"
-description = "Pictures from the camera for Anemo on Linux, macOS and Windows"
+description = "Pictures from the camera and the screen for Anemo on Linux, macOS and Windows"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -23,6 +23,10 @@ linuxvideo = "0.3.5"
 rustix = { version = "1", features = ["event"] }
 # PipeWire, for the cameras that need libcamera, where it is installed.
 libloading = "0.8"
+# The desktop's portal, which lets the user choose a screen to share.
+ashpd = { version = "0.13", default-features = false, features = ["async-io", "screencast"] }
+async-io = "2"
+futures-util = { version = "0.3", default-features = false }
 
 # AVFoundation and Media Foundation.
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
@@ -30,3 +34,28 @@ cameras = { version = "0.3.2", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-av-foundation = "0.3"
+# ScreenCaptureKit, for sharing the screen.
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2 = "0.6"
+objc2-core-media = "0.3"
+objc2-core-video = "0.3"
+objc2-foundation = "0.3"
+objc2-screen-capture-kit = { version = "0.3", default-features = false, features = [
+    "SCContentSharingPicker", "SCError", "SCShareableContent", "SCStream", "block2", "dispatch2",
+    "objc2-core-foundation", "objc2-core-media", "std",
+] }
+
+# Windows Graphics Capture, for the same.
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = [
+    "Foundation",
+    "Graphics_Capture",
+    "Graphics_DirectX_Direct3D11",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

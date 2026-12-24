@@ -13,7 +13,10 @@ use str0m::bwe::{Bitrate, BweKind};
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
 use str0m::config::DtlsCert;
 use str0m::format::Codec;
-use str0m::media::{Direction, Frequency, KeyframeRequestKind, MediaKind, MediaTime, Mid};
+use str0m::media::{
+    Direction, Frequency, KeyframeRequestKind, MediaKind, MediaTime, Mid, Rid, Simulcast,
+    SimulcastLayer,
+};
 use str0m::net::{Protocol, Receive};
 use str0m::rtp::VideoOrientation;
 use str0m::{
@@ -26,7 +29,7 @@ use tokio::sync::mpsc;
 
 use crate::stun::{self, Builder, Class, Message, Transaction};
 use crate::turn::{self, Splitter, Turn};
-use crate::{IceCandidate, IceServer, Kind, SdpKind, tls};
+use crate::{IceCandidate, IceServer, Kind, Layer, SdpKind, tls};
 
 /// Longer than any packet of a call.
 const DATAGRAM: usize = 2048;
@@ -59,6 +62,8 @@ pub struct NewTrack {
     /// The names of the stream and the track, which the other side sees.
     pub stream: String,
     pub track: String,
+    /// Its pictures go out in several sizes at once.
+    pub layered: bool,
 }
 
 impl NewTrack {
@@ -73,6 +78,7 @@ impl NewTrack {
                 Kind::Audio => "anemo-sound".into(),
                 Kind::Video => "anemo-pictures".into(),
             },
+            layered: false,
         }
     }
 }
@@ -95,17 +101,24 @@ pub enum Input {
     /// Where the other side can be reached, too.
     Candidate(String),
     /// Send an encoded frame. `time` counts 48000ths of a second for sound,
-    /// and 90000ths for pictures. `loudness` is the sound's.
+    /// and 90000ths for pictures. `loudness` is the sound's, `layer` that of
+    /// pictures that go out in several.
     Write {
         track: Mid,
+        layer: Option<Layer>,
         time: u64,
         loudness: Option<i8>,
         data: Vec<u8>,
     },
     /// Ask for a picture that needs none before it.
     WantKeyframe(Mid),
-    /// The bitrate pictures would use if they could.
-    Desire(u64),
+    /// The bitrate the pictures would use if they could, and the one to find
+    /// out about even where they use less: that much goes out, as far as it
+    /// gets through.
+    Desire {
+        bitrate: u64,
+        least: u64,
+    },
     Close,
 }
 
@@ -150,6 +163,8 @@ pub enum Event {
         /// The other side's name for the stream and the track.
         stream: String,
         name: String,
+        /// What this side called the track, if it offered it.
+        own: Option<String>,
     },
     Connected,
     /// Nothing arrives; it may come back.
@@ -157,8 +172,9 @@ pub enum Event {
     /// It did not come back by itself. Said again for as long as that is so.
     Stuck,
     Frame(Frame),
-    /// The other side wants a picture that needs none before it.
-    KeyframeWanted(Mid),
+    /// The other side wants a picture that needs none before it, of one
+    /// layer or of all.
+    KeyframeWanted(Mid, Option<Layer>),
     /// About how many bits a second get through.
     Bitrate(u64),
     /// It is over, with why unless one side closed it.
@@ -657,7 +673,9 @@ impl Task {
                 }));
             }
             RtcEvent::KeyframeRequest(request) => {
-                self.emit(Event::KeyframeWanted(request.mid));
+                let of = |layer: &Layer| request.rid == Some(Rid::from(layer.id()));
+                let layer = Layer::ALL.into_iter().find(of);
+                self.emit(Event::KeyframeWanted(request.mid, layer));
             }
             RtcEvent::EgressBitrateEstimate(
                 BweKind::Twcc { estimate: rate, .. } | BweKind::Remb { estimate: rate, .. },
@@ -715,6 +733,10 @@ impl Task {
             sends,
             stream: media.stream_id().to_owned(),
             name: media.track_id().to_owned(),
+            own: self.names.get(&id).and_then(|name| {
+                let (_, track) = name.split_once(' ')?;
+                Some(track.to_owned())
+            }),
         };
         self.emit(event);
     }
@@ -737,7 +759,18 @@ impl Task {
                         },
                         Some(track.stream),
                         Some(track.track),
-                        None,
+                        track.layered.then(|| {
+                            let layers = Layer::ALL.iter().rev();
+                            Simulcast {
+                                send: layers
+                                    .map(|l| SimulcastLayer {
+                                        rid: Rid::from(l.id()),
+                                        attributes: None,
+                                    })
+                                    .collect(),
+                                recv: Vec::new(),
+                            }
+                        }),
                     );
                     self.offered.push(id);
                     self.names.insert(id, name);
@@ -823,6 +856,7 @@ impl Task {
             }
             Input::Write {
                 track,
+                layer,
                 time,
                 loudness,
                 data,
@@ -852,6 +886,10 @@ impl Task {
                     Some(loudness) => writer.audio_level(loudness, loudness > SPEECH),
                     None => writer,
                 };
+                let writer = match layer {
+                    Some(layer) => writer.rid(Rid::from(layer.id())),
+                    None => writer,
+                };
                 if let Err(e) = writer.write(payload, Instant::now(), time, data) {
                     log::debug!("call: a frame did not go: {e}");
                 }
@@ -868,10 +906,10 @@ impl Task {
                     }
                 }
             }
-            Input::Desire(rate) => {
+            Input::Desire { bitrate, least } => {
                 self.rtc
                     .bwe()
-                    .set_bitrate(Bitrate::ZERO, Bitrate::bps(rate));
+                    .set_bitrate(Bitrate::bps(least), Bitrate::bps(bitrate));
             }
             Input::Close => {}
         }
@@ -1433,6 +1471,7 @@ mod tests {
             both_ways: true,
             stream: "stream".into(),
             track: format!("{kind:?}"),
+            layered: false,
         }
     }
 
@@ -1485,7 +1524,7 @@ mod tests {
                                     Kind::Audio => (time * 960, vec![0xf8, 0xff, 0xfe, side as u8]),
                                     Kind::Video => (time * 1800, picture.clone()),
                                 };
-                                peer.send(Input::Write { track: *id, time, loudness: None, data });
+                                peer.send(Input::Write { track: *id, layer: None, time, loudness: None, data });
                             }
                         }
                         continue;

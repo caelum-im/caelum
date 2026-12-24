@@ -74,6 +74,7 @@ web-sys = { workspace = true, features = [
     "BlobPropertyBag",
     "CanvasRenderingContext2d",
     "CloseEvent",
+    "DisplayMediaStreamConstraints",
     "Document",
     "HtmlAudioElement",
     "HtmlCanvasElement",

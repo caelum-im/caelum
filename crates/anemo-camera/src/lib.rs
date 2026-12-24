@@ -1,6 +1,7 @@
-//! Pictures from the computer's camera, for scanning QR codes: V4L2 on
-//! Linux (or PipeWire, for those that need libcamera), AVFoundation on macOS and Media Foundation on Windows. Other
-//! systems have no camera here.
+//! Pictures from the computer's camera, for scanning QR codes and for calls:
+//! V4L2 on Linux (or PipeWire, for those that need libcamera), AVFoundation
+//! on macOS and Media Foundation on Windows. And of its screen, for calls.
+//! Other systems have neither here.
 
 use std::fmt;
 use std::time::Duration;
@@ -16,6 +17,11 @@ mod convert;
     path = "platform/none.rs"
 )]
 mod platform;
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos", target_os = "windows")),
+    allow(dead_code)
+)]
+mod slot;
 
 /// Large enough for the fine codes that carry keys.
 #[cfg_attr(
@@ -24,7 +30,11 @@ mod platform;
 )]
 const WANTED: (u32, u32) = (1280, 720);
 
-/// What the camera saw: rows of BGRA pixels without padding.
+/// The most pictures of a screen in a second, where the system can be told.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const SCREEN_RATE: u32 = 15;
+
+/// What the camera saw, or what is on the screen: rows of BGRA pixels without padding.
 #[derive(Debug, PartialEq)]
 pub struct Picture {
     pub width: u32,
@@ -121,6 +131,49 @@ impl Camera {
     /// arrived broken.
     pub fn next(&mut self, wait: Duration) -> Result<Option<Picture>, Problem> {
         self.0.next(wait)
+    }
+}
+
+/// Why no screen is shared. It reads as a sentence for the user.
+#[derive(Debug)]
+pub enum ScreenProblem {
+    /// The desktop has no way to choose one.
+    NotSupported,
+    NotAllowed,
+    Other(anyhow::Error),
+}
+
+impl fmt::Display for ScreenProblem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NotSupported => "Your desktop does not let apps share the screen.",
+            Self::NotAllowed => {
+                "Anemo may not record the screen. Allow it in the settings of your system."
+            }
+            Self::Other(_) => "Sharing the screen does not work.",
+        })
+    }
+}
+
+/// A screen or a window that the user chose, shared until this is dropped.
+pub struct Screen(platform::Screen);
+
+impl Screen {
+    /// Lets the user choose one, and waits for it. `None` if they chose none.
+    pub fn choose() -> Result<Option<Self>, ScreenProblem> {
+        Ok(platform::Screen::choose()?.map(Self))
+    }
+
+    /// What it shows now, or `None` if nothing changed within `wait`. The
+    /// last change is never left out.
+    pub fn next(&mut self, wait: Duration) -> Result<Option<Picture>, ScreenProblem> {
+        self.0.next(wait)
+    }
+
+    /// Whether it ended outside of Anemo: the user closed the window, or
+    /// stopped sharing with the desktop's own button.
+    pub fn is_over(&self) -> bool {
+        self.0.is_over()
     }
 }
 

@@ -50,11 +50,12 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
   Whoever calls rings on all of your devices until you answer or decline on
   one. The call shows over its conversation, or as a bar over the others
   while you read elsewhere, and can fill the window. Mute yourself, turn
-  your camera on or off, and on a phone change between its cameras and turn
-  the loudspeaker on. The devices take out echo and noise, and send
-  smaller pictures where the connection is slow. A call goes on when you
-  leave the Wi-Fi, and its conversation says how each one went: how long you
-  talked, or that you missed it.
+  your camera on or off, share your screen or a single window or app, and on
+  a phone change between its cameras and turn the loudspeaker on. The
+  devices take out echo and noise, and send smaller pictures where the
+  connection is slow. A call goes on when you leave the Wi-Fi, and its
+  conversation says how each one went: how long you talked, or that you
+  missed it.
   - Two people's devices connect to each other where they can, through the
     server's STUN and TURN servers where they cannot, encrypted from one to
     the other. On XMPP, OMEMO keeps the servers from listening in, with
@@ -64,7 +65,9 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     where your homeserver has a media server. A bar over the conversation
     says who is in one, with a button to join. What you say and show is
     encrypted for the others in the call, and the media server cannot
-    hear it in an encrypted room.
+    hear it in an encrypted room. Your camera goes out in up to three
+    sizes, so someone with a slow connection makes the picture smaller
+    only for themselves.
   - On Android, a call rings over the lock screen, goes on in the
     background with a notification to hang up from, and rings while Anemo
     is closed if it stays connected or is woken by a push.
@@ -617,7 +620,7 @@ crates/
   anemo-omemo/    OMEMO encryption for the XMPP backend, legacy and OMEMO 2
   anemo-call/     voice and video calls: WebRTC, LiveKit, their sound and pictures
   anemo-audio/    playing audio and recording voice messages on the desktop
-  anemo-camera/   pictures from the camera on the desktop, to scan QR codes
+  anemo-camera/   pictures from the camera and of the screen on the desktop
   anemo-image/    decoding pictures, sized for the screen
   anemo-video/    video decoding and playback for the desktop
   anemo-ui/       GPUI views and app state; `--features demo` adds sample data
@@ -653,7 +656,8 @@ tells the UI how to connect (`CallCommand` and `CallEvent`). The UI's state
 (`state/calls.rs`) then runs the call with `anemo-call`: on
 [str0m](https://github.com/algesten/str0m) with Opus and VP8 on the desktop
 and Android, on the browser's own WebRTC on the web, and with the
-microphone, speakers and camera the platform gives it as a `CallDevice`.
+microphone, speakers, camera and screen the platform gives it as a
+`CallDevice`.
 
 ### Vendored crates
 
@@ -810,7 +814,16 @@ yours has none, GStreamer's test pattern can stand in for one:
 ```sh
 gst-launch-1.0 videotestsrc is-live=true ! video/x-raw,format=YUY2,width=640,height=480 ! \
   pipewiresink mode=provide stream-properties='props,media.class=Video/Source'
-cargo test -p anemo-camera -- --ignored
+cargo test -p anemo-camera -- --ignored camera
+```
+
+#### Sharing the screen on Linux
+
+`scripts/try-screen.py` runs a command where a desktop seems to share its
+screen, with a portal and a PipeWire server of its own, for one more test:
+
+```sh
+scripts/try-screen.py cargo test -p anemo-camera -- --ignored screen
 ```
 
 ## Known limitations
@@ -823,9 +836,10 @@ cargo test -p anemo-camera -- --ignored
   to another network, such as from Wi-Fi to mobile data, after a few seconds
   without sound; with Dino only if the other side can still be reached the
   way it was, or by an address found since, as Dino does not start over.
-  Anemo cannot share its screen, though it shows one that others share as
-  their picture. How long a past call took is left out of the conversation
-  where the other client does not say when it ended.
+  A shared screen goes out without the sound of what it shows, and in calls
+  between two that do not go through a media server it takes the place of
+  your camera until you stop. How long a past call took is left out of the
+  conversation where the other client does not say when it ended.
   - **Matrix:** where your homeserver has a media server, calls between two
     go through it as well, as in Element X, so someone whose client has only
     the older calls (`m.call.invite`) does not ring. For them, and where there
@@ -838,6 +852,11 @@ cargo test -p anemo-camera -- --ignored
     of Anemo is open; otherwise the notification opens Anemo. Group calls
     in encrypted rooms need a browser that lets pages encrypt what they send
     (`RTCRtpScriptTransform` or `createEncodedStreams`), as current ones do.
+    Browsers on phones do not let pages share the screen, so the button is
+    missing there.
+  - **Desktop:** sharing the screen needs macOS 14 or later, or on Linux a
+    desktop with the ScreenCast portal and PipeWire, as GNOME and KDE have.
+    It has not been tried on macOS and Windows yet.
   - **Android:** answering on a locked phone asks to unlock it first.
 - **Live locations:** on Android, sharing yours goes on once you close the
   app only if you let Anemo know where you are "all the time". Otherwise,

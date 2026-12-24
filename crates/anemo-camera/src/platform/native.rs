@@ -1,4 +1,4 @@
-//! The cameras of macOS and Windows.
+//! The cameras and screens of macOS and Windows.
 
 use std::time::Duration;
 
@@ -6,6 +6,12 @@ use anyhow::anyhow;
 use cameras::{Error, PixelFormat, Resolution, StreamConfig};
 
 use crate::{Picture, Problem, convert};
+
+#[cfg_attr(target_os = "macos", path = "screencapturekit.rs")]
+#[cfg_attr(target_os = "windows", path = "graphics_capture.rs")]
+mod screen;
+
+pub use screen::Screen;
 
 /// Listing the cameras, as below, makes macOS ask the user.
 #[cfg(target_os = "macos")]

@@ -163,6 +163,11 @@ public class AnemoActivity extends GpuiInputActivity {
         if (request == Calls.PERMISSION_REQUEST) Calls.answered();
     }
 
+    @Override protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request == CallScreen.REQUEST) CallScreen.answered(result, data);
+    }
+
     @Override protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);

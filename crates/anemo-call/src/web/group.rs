@@ -13,12 +13,12 @@ use web_sys::RtcRtpReceiver;
 use web_time::{Duration, Instant};
 
 use super::frames::Frames;
-use super::media::{News, Own, Problem, Voice};
+use super::media::{Asked, News, Own, Problem, Voice, ask_for_screen};
 use super::peer::{self, Input, Peer, prefix};
 use super::view::View;
 use super::{Devices, describe, socket};
 use crate::livekit::room::{self, Room, Side, Track};
-use crate::{CallKey, Event, GroupSetup, Kind, MediaRoom, Participant, SdpKind};
+use crate::{CallKey, Event, GroupSetup, Kind, MediaRoom, Participant, SdpKind, Source};
 
 /// How often to look for a server that cannot be reached, before the call
 /// started and after.
@@ -30,6 +30,8 @@ enum Do {
     Key(CallKey),
     Sound(bool),
     Camera(bool),
+    /// The question which, or none to share no longer.
+    Screen(Option<Asked>),
 }
 
 /// What a connection to a server brings.
@@ -100,7 +102,13 @@ impl Group {
         self.send(Do::Camera(on));
     }
 
-    /// What the user's camera sees.
+    /// Shares a screen the user chooses, besides the camera's pictures, or
+    /// no longer, answered by [`Event::Screen`].
+    pub fn set_screen(&self, on: bool) {
+        self.send(Do::Screen(on.then(ask_for_screen)));
+    }
+
+    /// What the user shows: their screen, or what the camera sees.
     pub fn own(&self) -> &Arc<View> {
         &self.shared.own
     }
@@ -254,44 +262,65 @@ impl Session {
             Do::Sound(on) => {
                 self.sound = on;
                 self.own.set_sound(on);
-                self.publish(Kind::Audio, !on);
+                self.publish(Source::Microphone, !on);
             }
             Do::Camera(on) => {
                 let was_on = self.own.is_filming();
                 self.own.set_pictures(on);
                 if !on {
-                    self.supply(Kind::Video);
+                    self.supply(Source::Camera);
                     if was_on {
-                        self.publish(Kind::Video, true);
+                        self.publish(Source::Camera, true);
                     }
                     self.emit(Event::Camera(Ok(false)));
                 }
+            }
+            Do::Screen(Some(asked)) => self.own.set_screen(Some(asked)),
+            Do::Screen(None) => {
+                let shared = self.own.is_sharing();
+                self.own.set_screen(None);
+                self.supply(Source::Screen);
+                if shared {
+                    self.publish(Source::Screen, true);
+                }
+                self.emit(Event::Screen(Ok(false)));
             }
         }
     }
 
     fn hear(&mut self, news: News) {
-        let Some((kind, there)) = self.own.hear(news) else {
+        let shared = self.own.is_sharing();
+        let Some((source, there)) = self.own.hear(news) else {
             return;
         };
-        self.supply(kind);
-        if kind == Kind::Video {
-            self.publish(Kind::Video, there.is_err());
-            self.emit(Event::Camera(there.map(|()| true)));
+        self.supply(source);
+        match source {
+            Source::Microphone => {}
+            Source::Camera => {
+                self.publish(source, there.is_err());
+                self.emit(Event::Camera(there));
+            }
+            Source::Screen => {
+                let shares = self.own.is_sharing();
+                if shares || shared {
+                    self.publish(source, !shares);
+                }
+                self.emit(Event::Screen(there));
+            }
         }
     }
 
-    fn supply(&self, kind: Kind) {
+    fn supply(&self, source: Source) {
         for publisher in self.links.iter().filter_map(|link| link.publisher.as_ref()) {
-            publisher.send(Input::Send(kind, self.own.track(kind)));
+            publisher.send(Input::Send(source, self.own.track(source)));
         }
     }
 
     /// Tells the server this device sends to what it sends.
-    fn publish(&mut self, kind: Kind, muted: bool) {
+    fn publish(&mut self, source: Source, muted: bool) {
         for link in 0..self.links.len() {
             if self.links[link].media.sends {
-                self.links[link].room.publish(kind, muted);
+                self.links[link].room.publish(source, muted);
                 self.do_all(link);
             }
         }
@@ -343,9 +372,12 @@ impl Session {
         link.again = None;
         link.room = Room::new(link.media.encrypted, Instant::now());
         if link.media.sends {
-            link.room.publish(Kind::Audio, !self.sound);
+            link.room.publish(Source::Microphone, !self.sound);
             if self.own.is_filming() {
-                link.room.publish(Kind::Video, false);
+                link.room.publish(Source::Camera, false);
+            }
+            if self.own.is_sharing() {
+                link.room.publish(Source::Screen, false);
             }
         }
         let (to_say, saying) = mpsc::unbounded_channel();
@@ -468,19 +500,25 @@ impl Session {
                     link.subscriber = Some(start(Side::Subscriber));
                     if link.media.sends {
                         let publisher = start(Side::Publisher);
-                        for kind in [Kind::Audio, Kind::Video] {
-                            publisher.send(Input::Send(kind, self.own.track(kind)));
+                        for source in Source::ALL {
+                            publisher.send(Input::Send(source, self.own.track(source)));
                         }
                         link.publisher = Some(publisher);
                     }
                 }
-                room::Do::Offer { kind, name } => {
+                room::Do::Offer { source, name } => {
                     if let Some(publisher) = &link.publisher {
-                        publisher.send(Input::Name(kind, name));
-                        publisher.send(Input::Offer(match kind {
-                            Kind::Audio => &[Kind::Audio],
-                            Kind::Video => &[Kind::Video],
+                        publisher.send(Input::Name(source, name));
+                        publisher.send(Input::Offer(match source {
+                            Source::Microphone => &[Source::Microphone],
+                            Source::Camera => &[Source::Camera],
+                            Source::Screen => &[Source::Screen],
                         }));
+                    }
+                }
+                room::Do::Wanted(layers) => {
+                    if let Some(publisher) = &link.publisher {
+                        publisher.send(Input::Wanted(layers));
                     }
                 }
                 room::Do::Describe { side, kind, sdp } => {

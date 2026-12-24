@@ -13,7 +13,10 @@ pub const PUBLISHER: i32 = 0;
 pub const SUBSCRIBER: i32 = 1;
 /// `Encryption.Type.GCM`.
 pub const GCM: i32 = 1;
-/// `VideoQuality.HIGH`, also of a picture sent in one size only.
+/// `VideoQuality`. The highest is also that of a picture sent in one size
+/// only.
+pub const LOW: i32 = 0;
+pub const MEDIUM: i32 = 1;
 pub const HIGH: i32 = 2;
 /// `ParticipantInfo.State.DISCONNECTED`.
 pub const GONE: i32 = 3;
@@ -57,7 +60,7 @@ pub enum Request {
 pub struct SignalResponse {
     #[prost(
         oneof = "Response",
-        tags = "1, 2, 3, 4, 5, 6, 8, 9, 16, 17, 18, 20, 22"
+        tags = "1, 2, 3, 4, 5, 6, 8, 9, 14, 16, 17, 18, 20, 22"
     )]
     pub message: Option<Response>,
 }
@@ -80,6 +83,8 @@ pub enum Response {
     Leave(Leave),
     #[prost(message, tag = "9")]
     Mute(MuteTrack),
+    #[prost(message, tag = "14")]
+    Wanted(SubscribedQualities),
     #[prost(string, tag = "16")]
     RefreshToken(String),
     #[prost(message, tag = "17")]
@@ -147,6 +152,36 @@ pub struct VideoLayer {
     pub height: u32,
     #[prost(uint32, tag = "4")]
     pub bitrate: u32,
+    #[prost(string, tag = "7")]
+    pub rid: String,
+}
+
+/// Which of the sizes of a track someone looks at.
+#[derive(Clone, PartialEq, Message)]
+pub struct SubscribedQualities {
+    #[prost(string, tag = "1")]
+    pub sid: String,
+    /// What servers said before there were several codecs, and say still.
+    #[prost(message, repeated, tag = "2")]
+    pub qualities: Vec<SubscribedQuality>,
+    #[prost(message, repeated, tag = "3")]
+    pub codecs: Vec<SubscribedCodec>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct SubscribedCodec {
+    #[prost(string, tag = "1")]
+    pub codec: String,
+    #[prost(message, repeated, tag = "2")]
+    pub qualities: Vec<SubscribedQuality>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct SubscribedQuality {
+    #[prost(int32, tag = "1")]
+    pub quality: i32,
+    #[prost(bool, tag = "2")]
+    pub enabled: bool,
 }
 
 #[derive(Clone, PartialEq, Message)]

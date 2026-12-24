@@ -32,7 +32,7 @@ import java.util.List;
 
 /**
  * What calls need of the device besides sound ({@link CallSound}) and
- * pictures ({@link CallCamera}): ringing, the user's permissions, and where
+ * pictures ({@link CallCamera}, {@link CallScreen}): ringing, the user's permissions, and where
  * the sound goes. Called from Rust on any thread.
  */
 public final class Calls {
@@ -221,7 +221,7 @@ public final class Calls {
     private static Routes routes;
 
     /** Has the device be as the call needs it. */
-    private static void settle() {
+    static void settle() {
         Context context = AnemoActivity.appContext();
         if (context == null) return;
         boolean goesOn = with() != null;
@@ -241,7 +241,7 @@ public final class Calls {
         activity.setVolumeControlStream(goesOn
                 ? AudioManager.STREAM_VOICE_CALL : AudioManager.USE_DEFAULT_STREAM_TYPE);
         int awake = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON;
-        if (films()) activity.getWindow().addFlags(awake);
+        if (films() || CallScreen.isOn()) activity.getWindow().addFlags(awake);
         else activity.getWindow().clearFlags(awake);
     }
 
@@ -367,7 +367,8 @@ public final class Calls {
                         && headset.getType() == AudioDeviceInfo.TYPE_BLUETOOTH_SCO);
                 manager.setSpeakerphoneOn(loud);
             }
-            hold(near, !loud && headset == null && ear != null && !films());
+            hold(near, !loud && headset == null && ear != null && !films()
+                    && !CallScreen.isOn());
             routed(speaker != null && quiet != null, loud);
         }
 

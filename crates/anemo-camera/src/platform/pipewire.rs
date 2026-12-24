@@ -1,17 +1,19 @@
-//! Cameras through PipeWire. Its library is loaded while Anemo runs, so that
+//! Cameras and screens through PipeWire. Its library is loaded while Anemo runs, so that
 //! building Anemo does not need it, nor running Anemo where there is none.
 //! What is declared here is the library's stable interface
 //! (`libpipewire-0.3.so.0`), as in its headers.
 
 use std::ffi::{CStr, c_char, c_int, c_void};
+use std::os::fd::{IntoRawFd as _, OwnedFd};
 use std::ptr;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
-use std::sync::{Mutex, OnceLock};
+use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use anyhow::anyhow;
+use anyhow::{Context as _, Result, anyhow};
 use libloading::Library;
 
+use crate::slot::Slot;
 use crate::{Picture, Problem, convert};
 
 /// How long the server may take to list what it has.
@@ -53,6 +55,7 @@ library! {
     pw_thread_loop_destroy(Object);
     pw_context_new(Object, Object, usize) -> Object;
     pw_context_connect(Object, Object, usize) -> Object;
+    pw_context_connect_fd(Object, c_int, Object, usize) -> Object;
     pw_context_destroy(Object);
     pw_core_disconnect(Object) -> c_int;
     pw_proxy_destroy(Object);
@@ -199,8 +202,16 @@ struct Buffer {
 struct SpaBuffer {
     n_metas: u32,
     n_datas: u32,
-    metas: *const c_void,
+    metas: *const Meta,
     datas: *const Data,
+}
+
+/// Something about a picture besides its pixels.
+#[repr(C)]
+struct Meta {
+    kind: u32,
+    size: u32,
+    data: *const c_void,
 }
 
 #[repr(C)]
@@ -229,6 +240,7 @@ const CORRUPTED: i32 = 1;
 const ID: u32 = 3;
 const INT: u32 = 4;
 const RECTANGLE: u32 = 10;
+const FRACTION: u32 = 11;
 const OBJECT: u32 = 15;
 const CHOICE: u32 = 19;
 const CHOICE_RANGE: u32 = 1;
@@ -237,22 +249,32 @@ const CHOICE_FLAGS: u32 = 4;
 
 const FORMAT_OBJECT: u32 = 0x4_0003;
 const BUFFERS_OBJECT: u32 = 0x4_0004;
+const META_OBJECT: u32 = 0x4_0005;
 const PARAM_ENUM_FORMAT: u32 = 3;
 const PARAM_FORMAT: u32 = 4;
 const PARAM_BUFFERS: u32 = 5;
+const PARAM_META: u32 = 6;
 
 const MEDIA_TYPE: u32 = 1;
 const MEDIA_SUBTYPE: u32 = 2;
 const VIDEO_FORMAT: u32 = 0x2_0001;
 const VIDEO_SIZE: u32 = 0x2_0003;
+const VIDEO_MOST_FRAMES: u32 = 0x2_0005;
 const BUFFERS_DATA_TYPE: u32 = 6;
+const META_KIND: u32 = 1;
+const META_SIZE: u32 = 2;
+
+/// Which part of the picture counts: a window's may have room around it.
+const CROP: u32 = 2;
 
 const VIDEO: u32 = 2;
 const RAW: u32 = 1;
 const MJPG: u32 = 0x2_0002;
 
 const YUY2: u32 = 4;
+const RGBX: u32 = 7;
 const BGRX: u32 = 8;
+const RGBA: u32 = 11;
 const BGRA: u32 = 12;
 const NV12: u32 = 23;
 
@@ -289,7 +311,7 @@ fn choice(choice: u32, kind: u32, words: u32, values: &[u32]) -> Vec<u32> {
     pod
 }
 
-/// The formats Anemo reads, the best first.
+/// The formats Anemo reads of a camera, the best first.
 fn formats() -> [Vec<u32>; 2] {
     let (width, height) = crate::WANTED;
     let size = || {
@@ -326,8 +348,40 @@ fn formats() -> [Vec<u32>; 2] {
     ]
 }
 
+/// The formats Anemo reads of a screen. It takes them in whatever size they
+/// have, and only when something changed.
+fn screen_format() -> Vec<u32> {
+    let kinds = [BGRX, BGRX, BGRA, RGBX, RGBA];
+    let sizes = [1920, 1080, 1, 1, 16_384, 16_384];
+    let rate = crate::SCREEN_RATE;
+    object(
+        FORMAT_OBJECT,
+        PARAM_ENUM_FORMAT,
+        &[
+            (MEDIA_TYPE, id(VIDEO)),
+            (MEDIA_SUBTYPE, id(RAW)),
+            (VIDEO_FORMAT, choice(CHOICE_ENUM, ID, 1, &kinds)),
+            (VIDEO_SIZE, choice(CHOICE_RANGE, RECTANGLE, 2, &sizes)),
+            (
+                VIDEO_MOST_FRAMES,
+                choice(CHOICE_RANGE, FRACTION, 2, &[rate, 1, 1, 1, rate, 1]),
+            ),
+        ],
+    )
+}
+
+/// Asks to be told which part of each picture counts.
+fn crops() -> Vec<u32> {
+    object(
+        META_OBJECT,
+        PARAM_META,
+        &[(META_KIND, id(CROP)), (META_SIZE, vec![4, INT, 16])],
+    )
+}
+
 /// Asks for pictures in memory that this process can read: PipeWire then
-/// copies those of a camera that has them elsewhere.
+/// copies those of a camera that has them elsewhere, and a desktop does so
+/// with a screen's.
 fn buffers() -> Vec<u32> {
     let kinds = (1 << 1) | (1 << 2);
     object(
@@ -337,7 +391,7 @@ fn buffers() -> Vec<u32> {
     )
 }
 
-/// What the camera sends.
+/// What arrives.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Format {
     subtype: u32,
@@ -346,7 +400,7 @@ struct Format {
     height: u32,
 }
 
-/// Reads the format the camera and Anemo agreed on.
+/// Reads the format that the other side and Anemo agreed on.
 fn agreed(pod: &[u32]) -> Option<Format> {
     let [_, OBJECT, FORMAT_OBJECT, _, rest @ ..] = pod else {
         return None;
@@ -386,8 +440,9 @@ struct Connection {
 }
 
 impl Connection {
-    /// Connects, without anything happening until [`Self::start`].
-    fn new() -> Option<Self> {
+    /// Connects to the user's server, or to the one a portal gave, without
+    /// anything happening until [`Self::start`].
+    fn new(portal: Option<OwnedFd>) -> Option<Self> {
         let functions = functions()?;
         // SAFETY: each object is made from the one before, and `drop` takes
         // them down in turn.
@@ -407,7 +462,16 @@ impl Connection {
             if this.context.is_null() {
                 return None;
             }
-            this.core = (functions.pw_context_connect)(this.context, ptr::null_mut(), 0);
+            this.core = match portal {
+                None => (functions.pw_context_connect)(this.context, ptr::null_mut(), 0),
+                // It closes the descriptor when done, or failed.
+                Some(fd) => (functions.pw_context_connect_fd)(
+                    this.context,
+                    fd.into_raw_fd(),
+                    ptr::null_mut(),
+                    0,
+                ),
+            };
             (!this.core.is_null()).then_some(this)
         }
     }
@@ -445,6 +509,11 @@ enum Listed {
     Camera,
     /// That was all, or the server is gone.
     End,
+}
+
+/// Whether this computer has PipeWire at all.
+pub fn is_installed() -> bool {
+    functions().is_some()
 }
 
 /// Whether the server has a camera. It is not turned on for that.
@@ -504,7 +573,7 @@ fn list() -> Option<bool> {
     let (listed_tx, listed) = sync_channel::<Listed>(64);
     let mut core_hook = Hook::new();
     let mut registry_hook = Hook::new();
-    let connection = Connection::new()?;
+    let connection = Connection::new(None)?;
     let data = (&raw const listed_tx).cast_mut().cast::<c_void>();
     // SAFETY: a core and a registry begin as `Interface`, with tables as
     // declared above. The thread does not run yet.
@@ -551,11 +620,14 @@ struct Shared {
     functions: &'static Functions,
     stream: Object,
     format: Option<Format>,
-    pictures: SyncSender<Result<Option<Picture>, String>>,
+    screen: bool,
+    connected: bool,
+    pictures: Arc<Slot>,
 }
 
-pub struct Camera {
-    pictures: Receiver<Result<Option<Picture>, String>>,
+/// Pictures of a camera or of a screen, until this is dropped.
+pub struct Capture {
+    pictures: Arc<Slot>,
     stream: Object,
     shared: *mut Shared,
     hook: *mut Hook,
@@ -569,17 +641,28 @@ unsafe extern "C" fn state_changed(
     state: c_int,
     error: *const c_char,
 ) {
-    if state >= 0 {
-        return;
-    }
+    // An error is below, and only an open stream above.
+    const NOT_CONNECTED: c_int = 0;
+    const PAUSED: c_int = 2;
     // SAFETY: `data` is the `Shared`, there until the thread stopped; an
     // error comes with text or none.
     unsafe {
+        let shared = &mut *data.cast::<Shared>();
+        shared.connected |= state >= PAUSED;
+        // So does a window that is closed end, or a screen that the user
+        // no longer shares.
+        if state <= NOT_CONNECTED && shared.screen && shared.connected {
+            shared.pictures.end(None);
+            return;
+        }
+        if state >= NOT_CONNECTED {
+            return;
+        }
         let why = match error.is_null() {
             true => "it stopped".to_owned(),
             false => CStr::from_ptr(error).to_string_lossy().into_owned(),
         };
-        let _ = (*data.cast::<Shared>()).pictures.try_send(Err(why));
+        shared.pictures.end(Some(why));
     }
 }
 
@@ -594,8 +677,10 @@ unsafe extern "C" fn param_changed(data: *mut c_void, id: u32, param: *const u32
         let words = 2 + (*param as usize).div_ceil(4);
         shared.format = agreed(std::slice::from_raw_parts(param, words));
         let buffers = buffers();
-        let mut params = [buffers.as_ptr()];
-        (shared.functions.pw_stream_update_params)(shared.stream, params.as_mut_ptr(), 1);
+        let crops = crops();
+        let mut params = [buffers.as_ptr(), crops.as_ptr()];
+        let count = if shared.screen { 2 } else { 1 };
+        (shared.functions.pw_stream_update_params)(shared.stream, params.as_mut_ptr(), count);
     }
 }
 
@@ -604,17 +689,21 @@ unsafe extern "C" fn process(data: *mut c_void) {
     // it is given back.
     unsafe {
         let shared = &*data.cast::<Shared>();
-        // The latest one: earlier ones are out of date.
+        // The latest one: earlier ones are out of date. Of a screen, some
+        // only tell that the pointer moved, and have no picture.
         let mut latest: *mut Buffer = ptr::null_mut();
         loop {
             let next = (shared.functions.pw_stream_dequeue_buffer)(shared.stream);
             if next.is_null() {
                 break;
             }
-            if !latest.is_null() {
-                (shared.functions.pw_stream_queue_buffer)(shared.stream, latest);
+            let unused = match latest.is_null() || plane(&*(*next).buffer, 0).is_some() {
+                true => std::mem::replace(&mut latest, next),
+                false => next,
+            };
+            if !unused.is_null() {
+                (shared.functions.pw_stream_queue_buffer)(shared.stream, unused);
             }
-            latest = next;
         }
         if latest.is_null() {
             return;
@@ -623,47 +712,75 @@ unsafe extern "C" fn process(data: *mut c_void) {
             .format
             .and_then(|format| picture(&*(*latest).buffer, format));
         (shared.functions.pw_stream_queue_buffer)(shared.stream, latest);
-        // Left out while nobody took the last one.
-        let _ = shared.pictures.try_send(Ok(picture));
+        if let Some(picture) = picture {
+            shared.pictures.put(picture);
+        }
+    }
+}
+
+/// The bytes of a plane, if it arrived whole, and how many from one row to
+/// the next.
+///
+/// # Safety
+/// The buffer must be one PipeWire passed, and still there.
+unsafe fn plane(buffer: &SpaBuffer, ix: u32) -> Option<(&[u8], u32)> {
+    if ix >= buffer.n_datas {
+        return None;
+    }
+    // SAFETY: there are `n_datas` of them.
+    let data = unsafe { &*buffer.datas.add(ix as usize) };
+    if data.data.is_null() || data.chunk.is_null() {
+        return None;
+    }
+    // SAFETY: it is there with its data.
+    let chunk = unsafe { &*data.chunk };
+    let from = chunk.offset.min(data.maxsize);
+    let size = chunk.size.min(data.maxsize - from);
+    if chunk.flags & CORRUPTED != 0 || size == 0 {
+        return None;
+    }
+    // SAFETY: `maxsize` bytes are mapped.
+    let bytes = unsafe { std::slice::from_raw_parts(data.data.add(from as usize), size as usize) };
+    Some((bytes, u32::try_from(chunk.stride).unwrap_or(0)))
+}
+
+/// Which part of the picture counts, as its corner and its size, if the
+/// other side says so.
+///
+/// # Safety
+/// As for [`plane`].
+unsafe fn crop(buffer: &SpaBuffer) -> Option<[u32; 4]> {
+    if buffer.metas.is_null() {
+        return None;
+    }
+    // SAFETY: there are `n_metas` of them, each with `size` bytes.
+    unsafe {
+        let crop = std::slice::from_raw_parts(buffer.metas, buffer.n_metas as usize)
+            .iter()
+            .find(|meta| meta.kind == CROP && meta.size >= 16 && !meta.data.is_null())?;
+        let crop = crop.data.cast::<[u32; 4]>().read_unaligned();
+        (crop[2] > 0 && crop[3] > 0).then_some(crop)
     }
 }
 
 /// The picture in a buffer, or `None` if it arrived broken.
 ///
 /// # Safety
-/// The buffer must be one PipeWire passed, and still there.
+/// As for [`plane`].
 unsafe fn picture(buffer: &SpaBuffer, format: Format) -> Option<Picture> {
-    // The bytes of a plane, and how many from one row to the next.
-    let plane = |ix: u32| {
-        if ix >= buffer.n_datas {
-            return None;
-        }
-        // SAFETY: there are `n_datas` of them.
-        let data = unsafe { &*buffer.datas.add(ix as usize) };
-        if data.data.is_null() || data.chunk.is_null() {
-            return None;
-        }
-        // SAFETY: it is there with its data.
-        let chunk = unsafe { &*data.chunk };
-        if chunk.flags & CORRUPTED != 0 {
-            return None;
-        }
-        let from = chunk.offset.min(data.maxsize);
-        let size = chunk.size.min(data.maxsize - from);
-        // SAFETY: `maxsize` bytes are mapped.
-        let bytes =
-            unsafe { std::slice::from_raw_parts(data.data.add(from as usize), size as usize) };
-        Some((bytes, u32::try_from(chunk.stride).unwrap_or(0)))
-    };
+    // SAFETY: as the caller promises.
+    let plane = |ix| unsafe { plane(buffer, ix) };
     let (bytes, stride) = plane(0)?;
-    if bytes.is_empty() {
-        return None;
-    }
     let (width, height) = (format.width, format.height);
     let read = match (format.subtype, format.video) {
         (MJPG, _) => convert::jpeg(bytes),
         (RAW, YUY2) => convert::yuyv(bytes, width, height, stride),
-        (RAW, BGRX | BGRA) => convert::bgra(bytes, width, height, stride.max(width * 4)),
+        (RAW, BGRX | BGRA | RGBX | RGBA) => {
+            // SAFETY: as the caller promises.
+            let part = unsafe { crop(buffer) }.unwrap_or([0, 0, width, height]);
+            let swapped = matches!(format.video, RGBX | RGBA);
+            convert::part_of_bgra(bytes, [width, height], part, stride, swapped)
+        }
         (RAW, NV12) => {
             let stride = stride.max(width);
             let (light, colors) = match plane(1) {
@@ -679,7 +796,7 @@ unsafe fn picture(buffer: &SpaBuffer, format: Format) -> Option<Picture> {
             };
             convert::nv12(light, colors, width, height, stride)
         }
-        other => Err(anyhow!("the camera sends {other:?}")),
+        other => Err(anyhow!("pictures in {other:?}")),
     };
     read.inspect_err(|e| log::debug!("a broken picture: {e:#}"))
         .ok()
@@ -698,68 +815,89 @@ static STREAM_EVENTS: StreamEvents = StreamEvents {
     drained: None,
 };
 
-impl Camera {
-    pub fn open() -> Result<Self, Problem> {
-        let connection = Connection::new().ok_or(Problem::NotThere)?;
+impl Capture {
+    pub fn of_camera() -> Result<Self, Problem> {
+        let connection = Connection::new(None).ok_or(Problem::NotThere)?;
+        Ok(Self::of(connection, None)?)
+    }
+
+    /// The screen or window that is `node` at the server a portal gave.
+    pub fn of_screen(portal: OwnedFd, node: u32) -> Result<Self> {
+        let connection = Connection::new(Some(portal)).context("PipeWire does not connect")?;
+        Self::of(connection, Some(node))
+    }
+
+    fn of(connection: Connection, screen: Option<u32>) -> Result<Self> {
         let functions = connection.functions;
-        let (pictures_tx, pictures) = sync_channel(1);
+        let pictures = Arc::new(Slot::default());
         // SAFETY: the stream takes the properties. The thread does not run
         // yet, so nothing is called before it is all in place.
         unsafe {
-            let properties = (functions.pw_properties_new_string)(
-                c"media.type=Video media.category=Capture media.role=Camera".as_ptr(),
-            );
+            let properties = match screen {
+                None => c"media.type=Video media.category=Capture media.role=Camera",
+                // Once it is gone, nothing else is to take its place, such as
+                // the camera.
+                Some(_) => {
+                    c"media.type=Video media.category=Capture media.role=Screen \
+                      node.dont-reconnect=true node.dont-fallback=true"
+                }
+            };
+            let properties = (functions.pw_properties_new_string)(properties.as_ptr());
             let stream = (functions.pw_stream_new)(connection.core, c"Anemo".as_ptr(), properties);
             if stream.is_null() {
-                return Err(Problem::Other(anyhow!("PipeWire makes no stream")));
+                return Err(anyhow!("PipeWire makes no stream"));
             }
             let shared = Box::into_raw(Box::new(Shared {
                 functions,
                 stream,
                 format: None,
-                pictures: pictures_tx,
+                screen: screen.is_some(),
+                connected: false,
+                pictures: pictures.clone(),
             }));
-            let camera = Self {
+            let this = Self {
                 pictures,
                 stream,
                 shared,
                 hook: Box::into_raw(Box::new(Hook::new())),
                 connection: Some(connection),
             };
-            (functions.pw_stream_add_listener)(stream, camera.hook, &STREAM_EVENTS, shared.cast());
-            let formats = formats();
-            let mut params = [formats[0].as_ptr(), formats[1].as_ptr()];
+            (functions.pw_stream_add_listener)(stream, this.hook, &STREAM_EVENTS, shared.cast());
+            let formats = match screen {
+                None => formats().to_vec(),
+                Some(_) => vec![screen_format()],
+            };
+            let mut params: Vec<_> = formats.iter().map(|format| format.as_ptr()).collect();
             // Connect by itself, and map the pictures' memory.
             let flags = (1 << 0) | (1 << 2);
             let any = u32::MAX;
             let connected = (functions.pw_stream_connect)(
                 stream,
                 0,
-                any,
+                screen.unwrap_or(any),
                 flags,
                 params.as_mut_ptr(),
                 params.len() as u32,
             );
-            if connected < 0 || !camera.connection.as_ref().is_some_and(Connection::start) {
-                return Err(Problem::Other(anyhow!("PipeWire does not connect")));
+            if connected < 0 || !this.connection.as_ref().is_some_and(Connection::start) {
+                return Err(anyhow!("PipeWire does not connect"));
             }
-            Ok(camera)
+            Ok(this)
         }
     }
 
-    pub fn next(&mut self, wait: Duration) -> Result<Option<Picture>, Problem> {
-        match self.pictures.recv_timeout(wait) {
-            Ok(Ok(picture)) => Ok(picture),
-            Ok(Err(why)) => Err(Problem::Other(anyhow!("PipeWire: {why}"))),
-            Err(RecvTimeoutError::Timeout) => Ok(None),
-            Err(RecvTimeoutError::Disconnected) => {
-                Err(Problem::Other(anyhow!("PipeWire went away")))
-            }
-        }
+    pub fn next(&mut self, wait: Duration) -> Result<Option<Picture>> {
+        let next = self.pictures.take(wait);
+        next.map_err(|why| anyhow!("PipeWire: {why}"))
+    }
+
+    /// Whether what it showed ended, as a closed window does.
+    pub fn is_over(&self) -> bool {
+        self.pictures.is_over()
     }
 }
 
-impl Drop for Camera {
+impl Drop for Capture {
     fn drop(&mut self) {
         let connection = self.connection.take().expect("taken only here");
         connection.stop();
@@ -798,6 +936,58 @@ mod tests {
     }
 
     #[test]
+    fn a_window_is_cut_out_of_its_picture() {
+        let chunk = Chunk {
+            offset: 0,
+            size: 24,
+            stride: 12,
+            flags: 0,
+        };
+        let pixels: Vec<u8> = (1..=6).flat_map(|n| [n, 0, 9, 0]).collect();
+        let data = Data {
+            kind: 1,
+            flags: 0,
+            fd: -1,
+            mapoffset: 0,
+            maxsize: 24,
+            data: pixels.as_ptr(),
+            chunk: &chunk,
+        };
+        let mut part = [1u32, 0, 2, 2];
+        let picture_with = |part: &[u32; 4], video| {
+            let meta = Meta {
+                kind: CROP,
+                size: 16,
+                data: part.as_ptr().cast(),
+            };
+            let buffer = SpaBuffer {
+                n_metas: 1,
+                n_datas: 1,
+                metas: &meta,
+                datas: &data,
+            };
+            let format = Format {
+                subtype: RAW,
+                video,
+                width: 3,
+                height: 2,
+            };
+            // SAFETY: everything the buffer names is there.
+            unsafe { picture(&buffer, format) }
+        };
+        let cut = picture_with(&part, BGRX).unwrap();
+        assert_eq!((cut.width, cut.height), (2, 2));
+        let expected = [2, 3, 5, 6].map(|n| [n, 0, 9, 255]).concat();
+        assert_eq!(cut.bgra, expected);
+        assert_eq!(picture_with(&part, RGBA).unwrap().bgra[..4], [9, 0, 2, 255]);
+        // None of it, as before the window has a size, stands for all.
+        part = [0; 4];
+        assert_eq!(picture_with(&part, BGRX).unwrap().width, 3);
+        part = [2, 0, 2, 2];
+        assert_eq!(picture_with(&part, BGRX), None);
+    }
+
+    #[test]
     fn the_agreed_format_is_read() {
         let format = object(
             FORMAT_OBJECT,
@@ -829,7 +1019,7 @@ mod tests {
     fn a_camera_sends_pictures() {
         assert!(is_there());
         for _ in 0..2 {
-            let mut camera = Camera::open().unwrap();
+            let mut camera = Capture::of_camera().unwrap();
             let until = Instant::now() + Duration::from_secs(5);
             let picture = loop {
                 assert!(Instant::now() < until, "no picture came");

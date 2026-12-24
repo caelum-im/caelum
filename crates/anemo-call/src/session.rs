@@ -11,7 +11,9 @@ use tokio::sync::mpsc;
 
 use crate::links::{Links, MAIN, Track};
 use crate::peer::{self, Input, Network, Peer};
-use crate::picture::{Arrived, Film, MOST_BITRATE, OpenCamera, Screen};
+use crate::picture::{
+    Arrived, Film, Filmed, MOST_BITRATE, OpenCamera, OpenScreen, Screen, Subject,
+};
 use crate::sound::{self, Sound};
 use crate::{CallDescription, Event, IceCandidate, Kind, SdpKind, Setup, View};
 
@@ -26,9 +28,18 @@ pub struct Devices {
     pub sound: Arc<dyn sound::Devices>,
     /// None where there is no camera to use.
     pub camera: Option<OpenCamera>,
+    /// None where no screen can be shared.
+    pub screen: Option<OpenScreen>,
     pub network: Network,
     /// Only through a TURN server.
     pub relayed: bool,
+}
+
+impl Devices {
+    /// Whether the user can share a screen here.
+    pub fn can_share_screen(&self) -> bool {
+        self.screen.is_some()
+    }
 }
 
 enum Do {
@@ -36,13 +47,16 @@ enum Do {
     Candidates(Vec<IceCandidate>),
     Sound(bool),
     Camera(bool),
+    Screen(bool),
 }
 
-/// Where the camera's pictures go, once they can.
+/// Where the pictures go, once they can.
 #[derive(Default)]
 struct Outlet {
     track: Mutex<Option<(Peer, Track)>>,
     connected: AtomicBool,
+    /// Those of the screen instead of the camera's.
+    screen: AtomicBool,
 }
 
 struct Shared {
@@ -97,12 +111,18 @@ impl Call {
         self.send(Do::Camera(on));
     }
 
+    /// Shares a screen the user chooses, in place of the camera's pictures,
+    /// or no longer, answered by [`Event::Screen`].
+    pub fn set_screen(&self, on: bool) {
+        self.send(Do::Screen(on));
+    }
+
     /// The other side's picture.
     pub fn theirs(&self) -> &Arc<View> {
         &self.shared.theirs
     }
 
-    /// What the user's camera sees.
+    /// What the user shows: what the camera sees, or their screen.
     pub fn own(&self) -> &Arc<View> {
         &self.shared.own
     }
@@ -138,8 +158,18 @@ struct Session {
     sound: bool,
     camera: bool,
     film: Option<Film>,
-    /// The camera's failures.
-    failed: mpsc::UnboundedSender<String>,
+    /// The user's screen from when they are asked which, and whether they
+    /// chose one.
+    screen: Option<Film>,
+    sharing: bool,
+    /// The camera is to come back on once they stop sharing.
+    camera_after: bool,
+    /// What becomes of the camera or, if so, the screen, by the number of the
+    /// film.
+    filmed: mpsc::UnboundedSender<(bool, u64, Filmed)>,
+    /// The numbers of the latest films.
+    film_number: u64,
+    screen_number: u64,
     outlet: Arc<Outlet>,
     /// An offer waits for its answer.
     offered: bool,
@@ -167,7 +197,7 @@ async fn run(
         relayed: devices.relayed,
         ..peer::Config::default()
     });
-    let (failed, mut failures) = mpsc::unbounded_channel();
+    let (filmed, mut films) = mpsc::unbounded_channel();
     let mut session = Session {
         devices,
         links,
@@ -178,7 +208,12 @@ async fn run(
         sound: setup.sound,
         camera: false,
         film: None,
-        failed,
+        screen: None,
+        sharing: false,
+        camera_after: false,
+        filmed,
+        film_number: 0,
+        screen_number: 0,
         outlet: Arc::default(),
         offered: false,
         restarting: false,
@@ -210,15 +245,14 @@ async fn run(
                 session.event(link, event);
                 if over { break }
             }
-            Some(why) = failures.recv() => {
-                session.film = None;
-                session.camera = false;
-                session.emit(Event::Camera(Err(why)));
+            Some((screen, number, filmed)) = films.recv() => {
+                session.filmed(screen, number, filmed);
             }
         }
     }
     session.links.close_all();
     session.film = None;
+    session.screen = None;
     lock(&session.shared.sound).take();
 }
 
@@ -233,11 +267,12 @@ impl Session {
         self.links.offer(kinds);
     }
 
-    /// Offers a track for the camera's pictures where there is none yet.
+    /// Offers a track for the user's pictures where there is none yet.
     fn offer_pictures(&mut self) {
         let has_track = lock(&self.outlet.track).is_some();
         let agreeing = self.offered || self.links.is_agreeing();
-        if self.camera && self.connected.contains(&MAIN) && !agreeing && !has_track {
+        let shows = self.camera || self.sharing;
+        if shows && self.connected.contains(&MAIN) && !agreeing && !has_track {
             self.offer(&[Kind::Video]);
         }
     }
@@ -266,17 +301,40 @@ impl Session {
                 }
             }
             Do::Camera(on) => {
+                if on && self.sharing {
+                    self.camera_after = false;
+                    self.end_screen();
+                    self.emit(Event::Screen(Ok(false)));
+                }
                 self.set_camera(on);
                 self.offer_pictures();
             }
+            Do::Screen(true) => self.start_screen(),
+            Do::Screen(false) => {
+                self.end_screen();
+                self.emit(Event::Screen(Ok(false)));
+                self.camera_again();
+            }
+        }
+    }
+
+    /// What goes out: the screen, or what the camera sees.
+    fn showing(&self) -> Option<&Film> {
+        match self.sharing {
+            true => self.screen.as_ref(),
+            false => self.film.as_ref(),
         }
     }
 
     /// Has the pictures' connection find out how much gets through.
     fn desire(&self) {
-        let rate = if self.film.is_some() { MOST_BITRATE } else { 0 };
+        let shows = self.showing().is_some();
+        let rate = if shows { MOST_BITRATE } else { 0 };
         if let Some((peer, _)) = &*lock(&self.outlet.track) {
-            peer.send(Input::Desire(rate));
+            peer.send(Input::Desire {
+                bitrate: rate,
+                least: 0,
+            });
         }
     }
 
@@ -298,8 +356,103 @@ impl Session {
         let connected = self.connected.iter().any(|link| self.films_over(*link));
         self.outlet.connected.store(connected, Ordering::Relaxed);
         self.desire();
-        if let Some(film) = &self.film {
-            film.want_keyframe();
+        if let Some(film) = self.showing() {
+            film.want_keyframe(None);
+        }
+    }
+
+    /// Has pictures go out from now on, or once the user chose a screen.
+    fn start_film(&self, subject: Subject, number: u64) -> Result<Film, String> {
+        let screen = matches!(subject, Subject::Screen(_));
+        let (outlet, tell) = (self.outlet.clone(), self.filmed.clone());
+        let film = Film::start(
+            subject,
+            self.started,
+            self.shared.own.clone(),
+            move |encoded| {
+                if outlet.connected.load(Ordering::Relaxed)
+                    && outlet.screen.load(Ordering::Relaxed) == screen
+                    && let Some((peer, (_, track))) = &*lock(&outlet.track)
+                {
+                    peer.send(Input::Write {
+                        track: *track,
+                        layer: encoded.layer,
+                        time: encoded.time,
+                        loudness: None,
+                        data: encoded.data,
+                    });
+                }
+            },
+            move |filmed| {
+                let _ = tell.send((screen, number, filmed));
+            },
+        );
+        film.map_err(|e| format!("{e:#}"))
+    }
+
+    fn start_screen(&mut self) {
+        if self.screen.is_some() {
+            return;
+        }
+        self.screen_number += 1;
+        let film = match self.devices.screen.clone() {
+            Some(open) => self.start_film(Subject::Screen(open), self.screen_number),
+            None => Err("Anemo cannot share a screen here.".into()),
+        };
+        match film {
+            Ok(film) => self.screen = Some(film),
+            Err(why) => self.emit(Event::Screen(Err(why))),
+        }
+    }
+
+    fn end_screen(&mut self) {
+        self.screen = None;
+        self.sharing = false;
+        self.outlet.screen.store(false, Ordering::Relaxed);
+        self.desire();
+    }
+
+    /// Turns the camera back on that went off for the screen.
+    fn camera_again(&mut self) {
+        if std::mem::take(&mut self.camera_after) {
+            self.set_camera(true);
+            self.offer_pictures();
+        }
+    }
+
+    fn filmed(&mut self, screen: bool, number: u64, filmed: Filmed) {
+        let latest = match screen {
+            true => self.screen_number,
+            false => self.film_number,
+        };
+        if number != latest {
+            return;
+        }
+        match (screen, filmed) {
+            (true, Filmed::Began) if self.screen.is_some() => {
+                self.camera_after = self.camera;
+                if self.camera {
+                    self.set_camera(false);
+                }
+                self.sharing = true;
+                self.outlet.screen.store(true, Ordering::Relaxed);
+                self.film_on();
+                self.emit(Event::Screen(Ok(true)));
+                self.offer_pictures();
+            }
+            (true, Filmed::Over(why)) if self.screen.is_some() => {
+                self.end_screen();
+                self.emit(Event::Screen(why.map_or(Ok(false), Err)));
+                self.camera_again();
+            }
+            (false, Filmed::Over(why)) if self.film.is_some() => {
+                self.film = None;
+                self.camera = false;
+                self.desire();
+                self.emit(Event::Camera(why.map_or(Ok(false), Err)));
+            }
+            // It is over already, or was on from the start.
+            _ => {}
         }
     }
 
@@ -319,27 +472,8 @@ impl Session {
             self.emit(Event::Camera(Err("There is no camera to use.".into())));
             return;
         };
-        let (outlet, failed) = (self.outlet.clone(), self.failed.clone());
-        let film = Film::start(
-            open,
-            self.started,
-            self.shared.own.clone(),
-            move |encoded| {
-                if outlet.connected.load(Ordering::Relaxed)
-                    && let Some((peer, (_, track))) = &*lock(&outlet.track)
-                {
-                    peer.send(Input::Write {
-                        track: *track,
-                        time: encoded.time,
-                        loudness: None,
-                        data: encoded.data,
-                    });
-                }
-            },
-            move |why| {
-                let _ = failed.send(why);
-            },
-        );
+        self.film_number += 1;
+        let film = self.start_film(Subject::Camera(open), self.film_number);
         match film {
             Ok(film) => {
                 self.film = Some(film);
@@ -348,7 +482,7 @@ impl Session {
             }
             Err(e) => {
                 self.camera = false;
-                self.emit(Event::Camera(Err(format!("{e:#}"))));
+                self.emit(Event::Camera(Err(e)));
             }
         }
     }
@@ -371,6 +505,7 @@ impl Session {
         let sound = Sound::start(self.devices.sound.clone(), !self.sound, move |packet| {
             peer.send(Input::Write {
                 track,
+                layer: None,
                 time: packet.time,
                 loudness: Some(packet.loudness),
                 data: packet.data,
@@ -448,13 +583,13 @@ impl Session {
                 }
                 Kind::Video => self.show(link, frame),
             },
-            peer::Event::KeyframeWanted(_) => {
-                if let Some(film) = &self.film {
-                    film.want_keyframe();
+            peer::Event::KeyframeWanted(_, layer) => {
+                if let Some(film) = self.showing() {
+                    film.want_keyframe(layer);
                 }
             }
             peer::Event::Bitrate(rate) => {
-                if let Some(film) = self.film.as_ref().filter(|_| self.films_over(link)) {
+                if let Some(film) = self.showing().filter(|_| self.films_over(link)) {
                     film.set_bitrate(rate.saturating_sub(SOUND_BITRATE));
                 }
             }
@@ -577,7 +712,7 @@ mod tests {
             .await
             .expect("a picture within 30 seconds");
         let picture = seen.unwrap();
-        assert_eq!((picture.width, picture.height), (320, 240));
+        assert_eq!((picture.width, picture.height), (640, 360));
         assert!(picture.bgra[2] > 190 && picture.bgra[0] < 60);
         assert!(calls[films].own().take().is_some());
         assert_eq!(calls[0].problem(), None);
@@ -589,6 +724,100 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(3), ended)
             .await
             .expect("the end noticed");
+    }
+
+    /// In a voice call one turns the camera on, then shares a screen, which
+    /// the other sees instead, and then no longer, and the camera is back.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_screen_takes_the_place_of_the_camera() {
+        for camera in [true, false] {
+            screen_for_camera(camera).await;
+        }
+    }
+
+    async fn screen_for_camera(camera: bool) {
+        let _ = env_logger::builder().is_test(true).try_init();
+        let (events, happened): (Vec<_>, Vec<_>) =
+            [async_channel::unbounded(), async_channel::unbounded()]
+                .into_iter()
+                .unzip();
+        let calls = [true, false].map(|offers| {
+            let setup = Setup {
+                servers: Vec::new(),
+                offers,
+                sound: true,
+                pictures: false,
+            };
+            let events = events[usize::from(!offers)].clone();
+            let (call, running) = Call::new(devices(Default::default()), setup, events);
+            tokio::spawn(running);
+            call
+        });
+        let red = |p: &crate::Picture| p.bgra[2] > 190 && p.bgra[0] < 60;
+        let blue = |p: &crate::Picture| p.bgra[0] > 190 && p.bgra[2] < 60;
+        let mut told = Vec::new();
+        let mut step = if camera { 0 } else { 1 };
+        let mut connected = false;
+        let mut tick = tokio::time::interval(Duration::from_millis(50));
+        let talk = async {
+            while step < 4 {
+                let (from, event) = tokio::select! {
+                    Ok(event) = happened[0].recv() => (0, event),
+                    Ok(event) = happened[1].recv() => (1, event),
+                    _ = tick.tick() => {
+                        let seen = calls[0].theirs().take();
+                        match step {
+                            1 if !camera && connected => {
+                                calls[1].set_screen(true);
+                                step = 2;
+                            }
+                            1 if camera && seen.as_ref().is_some_and(red) => {
+                                calls[1].set_screen(true);
+                                step = 2;
+                            }
+                            2 if seen.as_ref().is_some_and(blue) => {
+                                calls[1].set_screen(false);
+                                step = if camera { 3 } else { 4 };
+                            }
+                            3 if seen.as_ref().is_some_and(red) => step = 4,
+                            _ => {}
+                        }
+                        continue;
+                    }
+                };
+                match event {
+                    Event::Description(description) => calls[1 - from].describe(description),
+                    Event::Candidates { candidates, .. } => {
+                        calls[1 - from].add_candidates(candidates);
+                    }
+                    Event::Connected if from == 1 => {
+                        connected = true;
+                        if step == 0 {
+                            calls[1].set_camera(true);
+                            step = 1;
+                        }
+                    }
+                    Event::Camera(on) => told.push(("camera", on)),
+                    Event::Screen(on) => told.push(("screen", on)),
+                    Event::Ended(why) => panic!("{from} ended: {why:?}"),
+                    _ => {}
+                }
+            }
+        };
+        let talked = tokio::time::timeout(Duration::from_secs(40), talk).await;
+        assert!(talked.is_ok(), "stuck at step {step}, told {told:?}");
+        if camera {
+            let expected = [
+                ("camera", Ok(true)),
+                ("camera", Ok(false)),
+                ("screen", Ok(true)),
+                ("screen", Ok(false)),
+                ("camera", Ok(true)),
+            ];
+            assert_eq!(told, expected);
+        } else {
+            assert_eq!(told[0], ("screen", Ok(true)));
+        }
     }
 
     /// A video call answered with video needs no second offer: the line for

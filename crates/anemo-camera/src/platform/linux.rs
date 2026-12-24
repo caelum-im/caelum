@@ -1,4 +1,4 @@
-//! The cameras of Linux: through V4L2, or else through PipeWire, which has
+//! The cameras and screens of Linux. Cameras come through V4L2, or else through PipeWire, which has
 //! those that need libcamera, as some newer laptops' do.
 
 use std::time::Duration;
@@ -7,8 +7,12 @@ use crate::{Picture, Problem};
 
 #[path = "pipewire.rs"]
 mod pipewire;
+#[path = "portal.rs"]
+mod portal;
 #[path = "v4l2.rs"]
 mod v4l2;
+
+pub use portal::Screen;
 
 pub fn is_there() -> bool {
     v4l2::is_there() || pipewire::is_there()
@@ -16,7 +20,7 @@ pub fn is_there() -> bool {
 
 pub enum Camera {
     V4l2(v4l2::Camera),
-    PipeWire(pipewire::Camera),
+    PipeWire(pipewire::Capture),
 }
 
 impl Camera {
@@ -30,13 +34,13 @@ impl Camera {
         if !pipewire::is_there() {
             return Err(first);
         }
-        pipewire::Camera::open().map(Self::PipeWire)
+        pipewire::Capture::of_camera().map(Self::PipeWire)
     }
 
     pub fn next(&mut self, wait: Duration) -> Result<Option<Picture>, Problem> {
         match self {
             Self::V4l2(camera) => camera.next(wait),
-            Self::PipeWire(camera) => camera.next(wait),
+            Self::PipeWire(camera) => Ok(camera.next(wait)?),
         }
     }
 }

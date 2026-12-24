@@ -31,7 +31,7 @@ import android.util.Log;
  * the answer to the UI when it runs.
  *
  * <p>In a call it says so, and lets the app use the microphone and the
- * camera while in the background.
+ * camera, and share the screen, while in the background.
  */
 public class ConnectionService extends Service {
     private static final int ID = 2;
@@ -161,7 +161,7 @@ public class ConnectionService extends Service {
         }
     }
 
-    /** A call began or ended, or its camera was turned on or off. */
+    /** A call began or ended, or its camera or a shared screen turned on or off. */
     static void callChanged(Context context) {
         if (instance != null) {
             instance.runInForeground(R.string.connected, R.string.connected_detail);
@@ -275,6 +275,10 @@ public class ConnectionService extends Service {
     private int uses(boolean inCall) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return 0;
         int uses = following ? ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION : 0;
+        // Only for as long as the user lets it: Android checks that.
+        if (inCall && CallScreen.isOn()) {
+            uses |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION;
+        }
         if (!inCall || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return uses;
         if (Calls.allowed(Manifest.permission.RECORD_AUDIO)) {
             uses |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;

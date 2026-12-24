@@ -1,9 +1,9 @@
-//! What calls use of the device, through `im.anemo.app.Calls`, `CallSound`
-//! and `CallCamera`.
+//! What calls use of the device, through `im.anemo.app.Calls`, `CallSound`,
+//! `CallCamera` and `CallScreen`.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
@@ -20,6 +20,7 @@ use crate::audio::{optional_string, with_class};
 const CALLS: &str = "im.anemo.app.Calls";
 const SOUND: &str = "im.anemo.app.CallSound";
 const CAMERA: &str = "im.anemo.app.CallCamera";
+const SCREEN: &str = "im.anemo.app.CallScreen";
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
@@ -105,6 +106,10 @@ impl CallDevice for AndroidCalls {
                 cancels_echo: call_bool(SOUND, ::jni::jni_str!("cancelsEcho")),
             }),
             camera: Some(Arc::new(|| Ok(Box::new(Film::open()?)))),
+            screen: Some(Arc::new(|| {
+                let screen = Screen::choose()?;
+                Ok(screen.map(|screen| Box::new(screen) as Box<dyn Camera>))
+            })),
             network: Default::default(),
             relayed: false,
         }
@@ -136,6 +141,10 @@ impl CallDevice for AndroidCalls {
         if let Err(e) = done {
             log::warn!("calls: {e}");
         }
+    }
+
+    fn can_share_screen(&self) -> bool {
+        true
     }
 
     fn loudspeaker(&self) -> Option<bool> {
@@ -446,4 +455,98 @@ extern "system" fn Java_im_anemo_app_CallCamera_lost<'local>(
     id: jlong,
 ) {
     lock(&FILM).take_if(|(film, _)| *film == id as u64);
+}
+
+/// Where the pictures of the screen go, by its number.
+static SHARED: Mutex<Option<(u64, Sender<I420>)>> = Mutex::new(None);
+
+/// The screen the user shares.
+struct Screen {
+    id: u64,
+    pictures: Receiver<I420>,
+    over: bool,
+}
+
+impl Screen {
+    /// Waits for the user to choose; `None` if they chose nothing.
+    fn choose() -> Result<Option<Self>, String> {
+        let id = next_id();
+        let (sender, pictures) = channel();
+        *lock(&SHARED) = Some((id, sender));
+        let screen = Self {
+            id,
+            pictures,
+            over: false,
+        };
+        match open(SCREEN, id) {
+            Ok(()) => Ok(Some(screen)),
+            Err(nothing) if nothing.is_empty() => Ok(None),
+            Err(why) => Err(why),
+        }
+    }
+}
+
+impl Drop for Screen {
+    fn drop(&mut self) {
+        lock(&SHARED).take_if(|(id, _)| *id == self.id);
+        close(SCREEN, self.id);
+    }
+}
+
+impl Camera for Screen {
+    fn next(&mut self, wait: Duration) -> Result<Option<I420>, String> {
+        match self.pictures.recv_timeout(wait) {
+            // Only the latest counts.
+            Ok(picture) => Ok(self.pictures.try_iter().last().or(Some(picture))),
+            Err(RecvTimeoutError::Timeout) => Ok(None),
+            Err(RecvTimeoutError::Disconnected) => {
+                self.over = true;
+                Ok(None)
+            }
+        }
+    }
+
+    fn is_over(&self) -> bool {
+        self.over
+    }
+}
+
+/// Called by `im.anemo.app.CallScreen` with a picture of the screen.
+#[unsafe(no_mangle)]
+extern "system" fn Java_im_anemo_app_CallScreen_picture<'local>(
+    mut env: ::jni::EnvUnowned<'local>,
+    _class: JClass<'local>,
+    id: jlong,
+    pixels: JByteBuffer<'local>,
+    width: jint,
+    height: jint,
+    stride: jint,
+) {
+    let to = lock(&SHARED)
+        .as_ref()
+        .filter(|(screen, _)| *screen == id as u64)
+        .map(|(_, to)| to.clone());
+    let Some(to) = to else { return };
+    env.with_env(|env| -> ::jni::errors::Result<_> {
+        let side = |side: jint| u32::try_from(side).unwrap_or(0);
+        let pixels = bytes(env, &pixels)?;
+        match I420::from_rgba(side(width), side(height), side(stride), pixels) {
+            Ok(picture) => {
+                let _ = to.send(picture);
+            }
+            Err(e) => log::debug!("a picture of the screen: {e:#}"),
+        }
+        Ok(())
+    })
+    .resolve::<::jni::errors::LogErrorAndDefault>();
+}
+
+/// Called by `im.anemo.app.CallScreen` when the user ended it.
+#[unsafe(no_mangle)]
+extern "system" fn Java_im_anemo_app_CallScreen_lost<'local>(
+    _env: ::jni::EnvUnowned<'local>,
+    _class: JClass<'local>,
+    id: jlong,
+) {
+    lock(&SHARED).take_if(|(screen, _)| *screen == id as u64);
 }

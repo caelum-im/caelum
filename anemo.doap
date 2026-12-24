@@ -476,7 +476,7 @@
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0167.html"/>
         <xmpp:status>partial</xmpp:status>
         <xmpp:since>0.1.0</xmpp:since>
-        <xmpp:note xml:lang="en">Voice and video with Opus and VP8; no keypad tones</xmpp:note>
+        <xmpp:note xml:lang="en">Voice and video with Opus and VP8, or the screen in place of the camera; no keypad tones</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>

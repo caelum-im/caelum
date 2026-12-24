@@ -1,9 +1,9 @@
-//! The pictures of a call: the camera's go out as VP8, as large and as many
-//! as the network and the processor allow, and those that arrive are
-//! decoded to show.
+//! The pictures of a call: the camera's and the screen's go out as VP8, as
+//! large and as many as the network and the processor allow, and those that
+//! arrive are decoded to show.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -15,10 +15,12 @@ use yuv::{
 };
 
 use crate::peer::Turned;
-use crate::{Picture, View};
+use crate::{Layer, Picture, View};
 
-/// The most pictures a second.
+/// The most pictures a second, of the camera and of the screen, where
+/// reading matters more than smooth movement.
 const RATE: u32 = 30;
+const SCREEN_RATE: u32 = 15;
 /// The bitrates at which pictures get larger, and how many pixels they have
 /// then.
 const SIZES: [(u64, u32); 4] = [
@@ -26,6 +28,19 @@ const SIZES: [(u64, u32); 4] = [
     (250_000, 480 * 270),
     (500_000, 640 * 360),
     (1_100_000, 1280 * 720),
+];
+/// The same where they go out in several sizes at once: how many pixels the
+/// largest has then, with one for each [`Layer`].
+const LAYERED_SIZES: [(u64, u32); 3] = [
+    (0, 320 * 180),
+    (350_000, 640 * 360),
+    (1_100_000, 1280 * 720),
+];
+/// The same for a screen, on which text is to stay readable.
+const SCREEN_SIZES: [(u64, u32); 3] = [
+    (0, 960 * 540),
+    (300_000, 1280 * 720),
+    (700_000, 1920 * 1080),
 ];
 /// More than this makes a call look no better.
 pub const MOST_BITRATE: u64 = 2_500_000;
@@ -40,6 +55,17 @@ const MOST_WAITING: u64 = 12;
 const ASK_AGAIN: Duration = Duration::from_millis(700);
 /// How wide the user's own picture is shown at most.
 const OWN_WIDTH: u32 = 480;
+/// A camera that sends nothing for this long is broken.
+const NO_PICTURES: Duration = Duration::from_secs(10);
+/// A screen on which nothing moves is sent again as often as this, sharper
+/// each time, for as many times; then only to say that it is still there.
+const STILL: Duration = Duration::from_millis(400);
+const STILL_TIMES: u32 = 6;
+const STILL_THERE: Duration = Duration::from_secs(1);
+
+fn bit(layer: Layer) -> u8 {
+    1 << layer as u8
+}
 
 /// A picture as VP8 takes it: brightness, then the two colors at half the
 /// size, without padding.
@@ -60,11 +86,50 @@ impl I420 {
         width as usize * height as usize + 2 * half(width) * half(height)
     }
 
+    /// From lines of blue, green, red and alpha without padding.
     pub fn from_bgra(width: u32, height: u32, bgra: &[u8]) -> Result<Self> {
+        let whole = bgra.len() == width as usize * height as usize * 4;
+        ensure!(whole, "a picture of another size than it says");
+        Self::from_pixels(width, height, width * 4, bgra, yuv::bgra_to_yuv420)
+    }
+
+    /// From lines of red, green, blue and alpha, each `stride` bytes after
+    /// the one before.
+    pub fn from_rgba(width: u32, height: u32, stride: u32, rgba: &[u8]) -> Result<Self> {
+        Self::from_pixels(width, height, stride, rgba, yuv::rgba_to_yuv420)
+    }
+
+    fn from_pixels(
+        width: u32,
+        height: u32,
+        stride: u32,
+        pixels: &[u8],
+        convert: impl FnOnce(
+            &mut YuvPlanarImageMut<'_, u8>,
+            &[u8],
+            u32,
+            YuvRange,
+            YuvStandardMatrix,
+            YuvConversionMode,
+        ) -> Result<(), yuv::YuvError>,
+    ) -> Result<Self> {
+        // The last line may end with its last pixel.
+        let row = width as usize * 4;
+        let needed = (height as usize).saturating_sub(1) * stride as usize + row;
         ensure!(
-            width > 0 && height > 0 && bgra.len() == width as usize * height as usize * 4,
+            width > 0 && height > 0 && stride as usize >= row && pixels.len() >= needed,
             "a picture of another size than it says"
         );
+        let mut padded;
+        let full = stride as usize * height as usize;
+        let pixels = match pixels.get(..full) {
+            Some(pixels) => pixels,
+            None => {
+                padded = pixels.to_vec();
+                padded.resize(full, 0);
+                &padded[..]
+            }
+        };
         let mut data = vec![0; Self::length(width, height)];
         let (y, colors) = data.split_at_mut(width as usize * height as usize);
         let (u, v) = colors.split_at_mut(half(width) * half(height));
@@ -78,15 +143,15 @@ impl I420 {
             width,
             height,
         };
-        yuv::bgra_to_yuv420(
+        convert(
             &mut image,
-            bgra,
-            width * 4,
+            pixels,
+            stride,
             YuvRange::Limited,
             YuvStandardMatrix::Bt601,
             YuvConversionMode::Balanced,
         )
-        .context("cannot convert the camera's picture")?;
+        .context("cannot convert the picture")?;
         Ok(Self {
             width,
             height,
@@ -191,16 +256,22 @@ impl I420 {
     }
 }
 
-/// A camera that is on until this is dropped.
+/// A camera that is on, or a screen that is shared, until this is dropped.
 pub trait Camera {
     /// The next picture, upright, or `None` if there is none within `wait`.
     /// The error is for the user.
     fn next(&mut self, wait: Duration) -> Result<Option<I420>, String>;
 
-    /// Whether it looks at the user, who then sees themselves as in a
-    /// mirror.
+    /// Whether a camera looks at the user, who then sees themselves as in a
+    /// mirror. Not asked of a screen.
     fn looks_at_user(&self) -> bool {
         true
+    }
+
+    /// Whether the user put an end to it outside of Anemo, as systems let
+    /// them with a shared screen.
+    fn is_over(&self) -> bool {
+        false
     }
 }
 
@@ -208,54 +279,150 @@ pub trait Camera {
 /// user.
 pub type OpenCamera = Arc<dyn Fn() -> Result<Box<dyn Camera>, String> + Send + Sync>;
 
+/// Lets the user choose a screen or a window to share, on the thread that
+/// then uses it. None if they chose nothing. Its pictures come as it
+/// changes. The error is for the user.
+pub type OpenScreen = Arc<dyn Fn() -> Result<Option<Box<dyn Camera>>, String> + Send + Sync>;
+
+/// What a film shows, and how it goes out.
+#[derive(Clone)]
+pub enum Subject {
+    Camera(OpenCamera),
+    /// The same in all of [`Layer`] at once, as far as they get through.
+    LayeredCamera(OpenCamera),
+    Screen(OpenScreen),
+}
+
+impl Subject {
+    fn is_screen(&self) -> bool {
+        matches!(self, Self::Screen(_))
+    }
+
+    fn is_layered(&self) -> bool {
+        matches!(self, Self::LayeredCamera(_))
+    }
+
+    fn open(&self) -> Result<Option<Box<dyn Camera>>, String> {
+        match self {
+            Self::Camera(open) | Self::LayeredCamera(open) => open().map(Some),
+            Self::Screen(open) => open(),
+        }
+    }
+
+    fn rate(&self) -> u32 {
+        match self {
+            Self::Screen(_) => SCREEN_RATE,
+            _ => RATE,
+        }
+    }
+
+    fn sizes(&self) -> &'static [(u64, u32)] {
+        match self {
+            Self::Camera(_) => &SIZES,
+            Self::LayeredCamera(_) => &LAYERED_SIZES,
+            Self::Screen(_) => &SCREEN_SIZES,
+        }
+    }
+}
+
 /// An encoded picture to send, at its time in 90000ths of a second.
 pub struct Encoded {
     pub time: u64,
+    /// Which of the sizes it is, where there are several.
+    pub layer: Option<Layer>,
     pub data: Vec<u8>,
+}
+
+/// How a film goes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Filmed {
+    /// The camera is on, or the user chose what to share.
+    Began,
+    /// It is over: with what to say to the user, or because they want it so.
+    Over(Option<String>),
 }
 
 struct Filming {
     stop: AtomicBool,
-    keyframe: AtomicBool,
+    /// The layers of which the next picture has to stand alone, and those
+    /// someone looks at, one bit each.
+    keyframes: AtomicU8,
+    wanted: AtomicU8,
     bitrate: AtomicU64,
+    /// The user sees something else as their own picture.
+    hidden: AtomicBool,
+    /// The bitrate from which there would be another layer, or 0.
+    next: AtomicU64,
 }
 
-/// The user's camera, sending until this is dropped.
+/// The user's camera or screen, sending until this is dropped.
 pub struct Film(Arc<Filming>);
 
+const ALL_LAYERS: u8 = 0b111;
+/// What a film may use until it is known how much gets through.
+const FIRST_BITRATE: u64 = 500_000;
+
 impl Film {
-    /// Turns the camera on. `failed` is told what to say to the user if
-    /// that does not work, or stops working.
+    /// Turns the camera on, or asks for a screen. `tell` is told how that
+    /// goes, from the thread that films.
     pub fn start(
-        open: OpenCamera,
+        subject: Subject,
         started: Instant,
         own: Arc<View>,
         mut send: impl FnMut(Encoded) + Send + 'static,
-        failed: impl FnOnce(String) + Send + 'static,
+        tell: impl Fn(Filmed) + Send + 'static,
     ) -> Result<Self> {
         let filming = Arc::new(Filming {
             stop: false.into(),
-            keyframe: false.into(),
-            bitrate: SIZES[2].0.into(),
+            keyframes: 0.into(),
+            wanted: ALL_LAYERS.into(),
+            bitrate: FIRST_BITRATE.into(),
+            hidden: false.into(),
+            next: 0.into(),
         });
         let state = filming.clone();
         std::thread::Builder::new()
             .name("anemo-call-camera".into())
             .spawn(move || {
-                let filmed = open()
-                    .and_then(|mut camera| film(&mut *camera, &state, started, &own, &mut send));
-                if let Err(e) = filmed
-                    && !state.stop.load(Ordering::Relaxed)
-                {
-                    failed(e);
+                let filmed = subject.open().and_then(|camera| {
+                    let Some(mut camera) = camera else {
+                        return Ok(());
+                    };
+                    if state.stop.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    tell(Filmed::Began);
+                    film(&mut *camera, &subject, &state, started, &own, &mut send)
+                });
+                if !state.stop.load(Ordering::Relaxed) {
+                    tell(Filmed::Over(filmed.err()));
                 }
             })?;
         Ok(Self(filming))
     }
 
-    /// The next picture has to stand alone.
-    pub fn want_keyframe(&self) {
-        self.0.keyframe.store(true, Ordering::Relaxed);
+    /// The next picture has to stand alone, of one layer or of all.
+    pub fn want_keyframe(&self, layer: Option<Layer>) {
+        let layers = layer.map_or(ALL_LAYERS, bit);
+        self.0.keyframes.fetch_or(layers, Ordering::Relaxed);
+    }
+
+    /// Someone looks at these layers only.
+    pub fn set_wanted(&self, layers: &[Layer]) {
+        let layers = layers.iter().fold(0, |all, layer| all | bit(*layer));
+        self.0.wanted.store(layers, Ordering::Relaxed);
+    }
+
+    /// Whether the user's own picture shows something else.
+    pub fn set_hidden(&self, hidden: bool) {
+        self.0.hidden.store(hidden, Ordering::Relaxed);
+    }
+
+    /// The bitrate from which there would be another layer someone looks at.
+    /// Whether that much gets through does not show by itself, as those there
+    /// are use less.
+    pub fn next_bitrate(&self) -> Option<u64> {
+        Some(self.0.next.load(Ordering::Relaxed)).filter(|rate| *rate > 0)
     }
 
     /// How many bits a second get through.
@@ -273,6 +440,8 @@ impl Drop for Film {
 /// How large pictures are to be, by what gets through and how fast this
 /// device encodes.
 struct Sizer {
+    sizes: &'static [(u64, u32)],
+    rate: u32,
     step: usize,
     /// Never larger than this again, as it took too long.
     most: usize,
@@ -282,10 +451,13 @@ struct Sizer {
 }
 
 impl Sizer {
-    fn new(now: Instant) -> Self {
+    fn new(sizes: &'static [(u64, u32)], rate: u32, now: Instant) -> Self {
+        let first = sizes.iter().rposition(|(from, _)| FIRST_BITRATE >= *from);
         Self {
-            step: 2,
-            most: SIZES.len() - 1,
+            sizes,
+            rate,
+            step: first.unwrap_or(0),
+            most: sizes.len() - 1,
             changed: now,
             took: 0.,
         }
@@ -295,49 +467,137 @@ impl Sizer {
         self.took += (took.as_secs_f64() - self.took) * 0.1;
     }
 
-    fn pixels(&mut self, bitrate: u64, now: Instant) -> u32 {
+    /// Which of the sizes to use.
+    fn step(&mut self, bitrate: u64, now: Instant) -> usize {
         let since = now.saturating_duration_since(self.changed);
-        if self.took * f64::from(RATE) > BUSY && self.step > 0 && since > Duration::from_secs(1) {
+        if self.took * f64::from(self.rate) > BUSY
+            && self.step > 0
+            && since > Duration::from_secs(1)
+        {
             self.step -= 1;
             self.most = self.step;
             self.changed = now;
             self.took = 0.;
         }
-        let fits = SIZES.iter().rposition(|(from, _)| bitrate >= *from);
+        let fits = self.sizes.iter().rposition(|(from, _)| bitrate >= *from);
         let fits = fits.unwrap_or(0).min(self.most);
         // Down at once, up only after a while, so that it does not go back
         // and forth.
         if fits < self.step || (fits > self.step && since > Duration::from_secs(4)) {
             self.step = fits;
             self.changed = now;
+            log::debug!(
+                "call: pictures of {} pixels for {bitrate} bits a second",
+                self.sizes[fits].1
+            );
         }
-        SIZES[self.step].1
+        self.step
+    }
+}
+
+/// What the layers up to the one at `top` may use of the bitrate, each.
+fn layer_bitrates(top: usize, bitrate: u64) -> impl Iterator<Item = (Layer, u64)> {
+    let mut left = bitrate;
+    Layer::ALL.into_iter().take(top + 1).map(move |layer| {
+        // The largest there is has what the smaller ones leave.
+        let rate = match (layer as usize) < top {
+            true => left.min(layer.bitrate().into()),
+            false => left,
+        };
+        left -= rate;
+        (layer, rate)
+    })
+}
+
+/// Encodes the pictures of one size.
+struct Encoding {
+    encoder: Encoder,
+    layer: Option<Layer>,
+}
+
+impl Encoding {
+    /// For pictures like this, unless `before` is.
+    fn fitting(
+        before: Option<Self>,
+        layer: Option<Layer>,
+        picture: &I420,
+        rate: u32,
+        bitrate: u64,
+    ) -> Option<Self> {
+        let fits = before.filter(|e| {
+            let config = e.encoder.config();
+            (config.width, config.height) == (picture.width, picture.height)
+        });
+        if fits.is_some() {
+            return fits;
+        }
+        let config = EncoderConfig::new(picture.width, picture.height, rate, bitrate as u32);
+        let encoder = Encoder::new(config)
+            .inspect_err(|e| log::warn!("call: cannot encode pictures: {e}"))
+            .ok()?;
+        Some(Self { encoder, layer })
     }
 }
 
 fn film(
     camera: &mut dyn Camera,
+    subject: &Subject,
     state: &Filming,
     started: Instant,
     own: &View,
     send: &mut dyn FnMut(Encoded),
 ) -> Result<(), String> {
-    let mut encoder: Option<Encoder> = None;
-    let mut sizer = Sizer::new(Instant::now());
+    let mut encodings: Vec<Encoding> = Vec::new();
+    let mut sizer = Sizer::new(subject.sizes(), subject.rate(), Instant::now());
     let mut last: Option<Instant> = None;
     let mut seen = Instant::now();
+    // What a screen showed last, and how often it was sent again.
+    let mut still: Option<(I420, u32)> = None;
+    // A little early is fine, as cameras are not that even.
+    let spacing = Duration::from_secs(1) / (subject.rate() + 3);
     while !state.stop.load(Ordering::Relaxed) {
-        let Some(picture) = camera.next(Duration::from_millis(200))? else {
-            if seen.elapsed() > Duration::from_secs(10) {
-                return Err("The camera sends no pictures.".into());
-            }
-            continue;
-        };
+        if camera.is_over() {
+            return Ok(());
+        }
+        let next = camera.next(Duration::from_millis(100))?;
         let now = Instant::now();
-        seen = now;
-        // A little early is fine, as cameras are not that even.
-        let spacing = Duration::from_secs(1) / (RATE + 3);
-        if last.is_some_and(|last| now - last < spacing) {
+        let early = last.is_some_and(|last| now - last < spacing);
+        let picture = match next {
+            Some(picture) => {
+                seen = now;
+                if subject.is_screen() {
+                    // The last before it stands still must not get lost.
+                    still = Some((picture.clone(), 0));
+                }
+                picture
+            }
+            None => {
+                if !subject.is_screen() {
+                    if seen.elapsed() > NO_PICTURES {
+                        return Err("The camera sends no pictures.".into());
+                    }
+                    continue;
+                }
+                let Some((picture, again)) = &mut still else {
+                    continue;
+                };
+                let wanted = state.keyframes.load(Ordering::Relaxed) != 0;
+                let wait = if *again < STILL_TIMES {
+                    STILL
+                } else {
+                    STILL_THERE
+                };
+                let due = last.is_none_or(|last| now - last > wait);
+                // The first time right away: the one before may have been
+                // left out as too early.
+                if !wanted && !due && *again > 0 {
+                    continue;
+                }
+                *again = (*again + 1).min(STILL_TIMES);
+                picture.clone()
+            }
+        };
+        if early {
             continue;
         }
         last = Some(now);
@@ -345,39 +605,69 @@ fn film(
             .bitrate
             .load(Ordering::Relaxed)
             .clamp(80_000, MOST_BITRATE);
-        let picture = picture.shrink(sizer.pixels(bitrate, now));
-        show_own(&picture, camera.looks_at_user(), own);
-        let encoding = Instant::now();
-        let fits = encoder.as_ref().is_some_and(|e| {
-            let config = e.config();
-            (config.width, config.height) == (picture.width, picture.height)
+        let top = sizer.step(bitrate, now);
+        let next = (top + 1..=sizer.most).next().filter(|next| {
+            let wanted = state.wanted.load(Ordering::Relaxed);
+            subject.is_layered() && wanted & bit(Layer::ALL[*next]) != 0
         });
-        if !fits {
-            let config = EncoderConfig::new(picture.width, picture.height, RATE, bitrate as u32);
-            encoder = Encoder::new(config)
-                .inspect_err(|e| log::warn!("call: cannot encode pictures: {e}"))
-                .ok();
+        let next = next.map_or(0, |next| subject.sizes()[next].0);
+        state.next.store(next, Ordering::Relaxed);
+        let time = now.saturating_duration_since(started).as_micros() as u64 * 9 / 100;
+        let mut picture = picture.shrink(subject.sizes()[top].1);
+        if !state.hidden.load(Ordering::Relaxed) {
+            let mirror = !subject.is_screen() && camera.looks_at_user();
+            show_own(&picture, mirror, own);
         }
-        let (Some(encoder), Some(view)) = (&mut encoder, picture.view()) else {
-            return Err("The camera's pictures cannot be sent.".into());
+        let mut layers: Vec<(Option<Layer>, u64)> = if subject.is_layered() {
+            let wanted = state.wanted.load(Ordering::Relaxed);
+            // Without those that no one looks at. One that comes back starts
+            // with a picture that stands alone, as its encoder is a new one.
+            let looked_at = |layer: Layer| wanted & bit(layer) != 0;
+            layer_bitrates(top, bitrate)
+                .filter(|(layer, _)| looked_at(*layer))
+                .map(|(layer, rate)| (Some(layer), rate))
+                .collect()
+        } else {
+            vec![(None, bitrate)]
         };
-        encoder.set_rates(bitrate as u32, RATE);
-        let keyframe = state.keyframe.swap(false, Ordering::Relaxed);
-        match encoder.encode(&view, keyframe) {
-            Ok(Some(frame)) => {
-                let time = now.saturating_duration_since(started).as_micros() as u64 * 9 / 100;
-                send(Encoded {
-                    time,
-                    data: frame.data,
+        // The largest first, of which the others are made.
+        layers.reverse();
+        encodings.retain(|e| layers.iter().any(|(layer, _)| *layer == e.layer));
+        let encoding = Instant::now();
+        let full = picture.width * picture.height;
+        for (layer, bitrate) in layers {
+            if let Some(layer) = layer {
+                let below = Layer::ALL[top].smaller();
+                let by = layer.smaller() / below;
+                picture = picture.shrink(full / (by * by));
+            }
+            let before = encodings.iter().position(|e| e.layer == layer);
+            let before = before.map(|at| encodings.swap_remove(at));
+            let fitting = Encoding::fitting(before, layer, &picture, subject.rate(), bitrate);
+            let (Some(mut one), Some(view)) = (fitting, picture.view()) else {
+                return Err(match subject {
+                    Subject::Screen(_) => "What you share cannot be sent.".into(),
+                    _ => "The camera's pictures cannot be sent.".into(),
                 });
-            }
-            // Left out to stay within the bitrate.
-            Ok(None) => {
-                if keyframe {
-                    state.keyframe.store(true, Ordering::Relaxed);
+            };
+            one.encoder.set_rates(bitrate as u32, subject.rate());
+            let bits = layer.map_or(ALL_LAYERS, bit);
+            let keyframe = state.keyframes.fetch_and(!bits, Ordering::Relaxed) & bits != 0;
+            match one.encoder.encode(&view, keyframe) {
+                Ok(Some(frame)) => send(Encoded {
+                    time,
+                    layer,
+                    data: frame.data,
+                }),
+                // Left out to stay within the bitrate.
+                Ok(None) => {
+                    if keyframe {
+                        state.keyframes.fetch_or(bits, Ordering::Relaxed);
+                    }
                 }
+                Err(e) => log::warn!("call: cannot encode a picture: {e}"),
             }
-            Err(e) => log::warn!("call: cannot encode a picture: {e}"),
+            encodings.push(one);
         }
         sizer.encoded(encoding.elapsed());
     }
@@ -502,13 +792,27 @@ mod tests {
         I420::from_bgra(width, height, &bgra).unwrap()
     }
 
-    struct Scenes(u32, Turned);
+    #[test]
+    fn lines_may_be_padded() {
+        let line = [220, 40, 40, 255].repeat(16);
+        let blue = [40, 40, 220, 255].repeat(16);
+        let expected = I420::from_bgra(16, 2, &blue.repeat(2)).unwrap();
+        // The last line may end early.
+        let padded = [&line[..], &[7; 12], &line[..]].concat();
+        assert_eq!(I420::from_rgba(16, 2, 76, &padded).unwrap(), expected);
+        assert!(I420::from_rgba(16, 2, 76, &padded[1..]).is_err());
+        assert!(I420::from_rgba(16, 2, 60, &padded).is_err());
+        assert!(I420::from_rgba(0, 2, 60, &padded).is_err());
+    }
+
+    /// So many so far, of this size.
+    struct Scenes(u32, u32, u32);
 
     impl Camera for Scenes {
         fn next(&mut self, _: Duration) -> Result<Option<I420>, String> {
             std::thread::sleep(Duration::from_millis(33));
             self.0 += 1;
-            Ok(Some(scene(640, 360, self.0).upright(self.1)))
+            Ok(Some(scene(self.1, self.2, self.0)))
         }
     }
 
@@ -543,24 +847,107 @@ mod tests {
     #[test]
     fn pictures_shrink_to_what_gets_through() {
         let mut now = Instant::now();
-        let mut sizer = Sizer::new(now);
-        assert_eq!(sizer.pixels(600_000, now), 640 * 360);
-        assert_eq!(sizer.pixels(100_000, now), 320 * 180);
-        assert_eq!(sizer.pixels(2_000_000, now), 320 * 180, "not up at once");
+        let mut sizer = Sizer::new(&SIZES, RATE, now);
+        assert_eq!(SIZES[sizer.step(600_000, now)].1, 640 * 360);
+        assert_eq!(SIZES[sizer.step(100_000, now)].1, 320 * 180);
+        assert_eq!(
+            SIZES[sizer.step(2_000_000, now)].1,
+            320 * 180,
+            "not up at once"
+        );
         now += Duration::from_secs(5);
-        assert_eq!(sizer.pixels(2_000_000, now), 1280 * 720);
+        assert_eq!(SIZES[sizer.step(2_000_000, now)].1, 1280 * 720);
         // Too much for this device.
         for _ in 0..100 {
             sizer.encoded(Duration::from_millis(50));
         }
         now += Duration::from_secs(5);
-        assert_eq!(sizer.pixels(2_000_000, now), 640 * 360);
+        assert_eq!(SIZES[sizer.step(2_000_000, now)].1, 640 * 360);
         now += Duration::from_secs(60);
-        assert_eq!(sizer.pixels(2_000_000, now), 640 * 360, "not again");
+        assert_eq!(SIZES[sizer.step(2_000_000, now)].1, 640 * 360, "not again");
 
         let small = scene(1280, 720, 0).shrink(480 * 270);
         assert_eq!((small.width, small.height), (480, 270));
         assert_eq!(small.data.len(), I420::length(480, 270));
+    }
+
+    #[test]
+    fn a_camera_goes_out_in_as_many_sizes_as_get_through() {
+        let (send, sent) = channel::<Encoded>();
+        let camera = Arc::new(|| Ok(Box::new(Scenes(0, 320, 180)) as Box<dyn Camera>));
+        let film = Film::start(
+            Subject::LayeredCamera(camera),
+            Instant::now(),
+            View::new(),
+            move |one| {
+                let _ = send.send(one);
+            },
+            |_| {},
+        )
+        .unwrap();
+        film.set_bitrate(2_000_000);
+        // Goes on until the pictures of one time come in these layers, each
+        // this wide.
+        let until = |expected: &[(Layer, u16)]| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let (mut time, mut layers) = (0, Vec::new());
+            while layers != expected {
+                assert!(Instant::now() < deadline, "{layers:?}");
+                let one = sent.recv_timeout(Duration::from_secs(5)).unwrap();
+                if one.time != time {
+                    (time, layers) = (one.time, Vec::new());
+                }
+                // The size is in the pictures that stand alone.
+                if one.data[0] & 1 == 0 {
+                    let width = u16::from_le_bytes([one.data[6], one.data[7]]) & 0x3fff;
+                    layers.push((one.layer.unwrap(), width));
+                }
+                film.want_keyframe(None);
+            }
+        };
+        use Layer::{High, Low, Middle};
+        until(&[(High, 320), (Middle, 160), (Low, 80)]);
+        // Nobody looks at the largest.
+        film.set_wanted(&[Low, Middle]);
+        until(&[(Middle, 160), (Low, 80)]);
+    }
+
+    #[test]
+    fn a_shared_screen_is_not_mirrored() {
+        let own = View::new();
+        let screen = Arc::new(|| Ok(Some(Box::new(Scenes(0, 640, 360)) as Box<dyn Camera>)));
+        let film = Film::start(
+            Subject::Screen(screen),
+            Instant::now(),
+            own.clone(),
+            |_| {},
+            |_| {},
+        )
+        .unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        let shown = loop {
+            if let Some(shown) = own.take() {
+                break shown;
+            }
+            assert!(Instant::now() < until, "no picture");
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        drop(film);
+        // The ground gets redder to the right.
+        let row = shown.bgra.chunks_exact(4 * shown.width as usize);
+        let row = row.last().unwrap();
+        assert!(row[2] < 30 && row[row.len() - 2] > 100);
+    }
+
+    #[test]
+    fn the_smaller_layers_leave_the_rest_to_the_largest() {
+        let of = |top, rate| {
+            let rates = layer_bitrates(top, rate).map(|(_, rate)| rate);
+            rates.collect::<Vec<_>>()
+        };
+        assert_eq!(of(0, 100_000), [100_000]);
+        assert_eq!(of(1, 400_000), [130_000, 270_000]);
+        assert_eq!(of(2, 2_000_000), [130_000, 400_000, 1_470_000]);
     }
 
     /// From one camera to the other's screen, with a picture lost on the
@@ -575,7 +962,7 @@ mod tests {
             Screen::start(view.clone(), move || {
                 asked.fetch_add(1, Ordering::Relaxed);
                 if let Some(film) = &*film.lock().unwrap() {
-                    film.want_keyframe();
+                    film.want_keyframe(None);
                 }
             })
             .unwrap()
@@ -586,7 +973,7 @@ mod tests {
         let started = Instant::now();
         *film.lock().unwrap() = Some(
             Film::start(
-                Arc::new(|| Ok(Box::new(Scenes(0, Turned::Upright)))),
+                Subject::Camera(Arc::new(|| Ok(Box::new(Scenes(0, 640, 360))))),
                 started,
                 own.clone(),
                 move |encoded| {
@@ -601,7 +988,7 @@ mod tests {
                         });
                     }
                 },
-                |e| panic!("{e}"),
+                |filmed| assert_eq!(filmed, Filmed::Began),
             )
             .unwrap(),
         );

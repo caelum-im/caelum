@@ -1721,7 +1721,7 @@ fn a_group_call_is_joined_and_goes_on_alone(cx: &mut TestAppContext) {
 #[gpui::test]
 async fn two_people_talk_and_see_each_other(cx: &mut TestAppContext) {
     use anemo_core::{CallCommand, CallEnd, CallEvent, IncomingCall};
-    use calls::{CameraState, Phase};
+    use calls::{Phase, Shows};
 
     // The connection is a real one, on this machine.
     cx.executor().allow_parking();
@@ -1855,8 +1855,25 @@ async fn two_people_talk_and_see_each_other(cx: &mut TestAppContext) {
     cx.read(|cx| {
         let chat = bo.0.read(cx);
         let own = chat.calls.current.as_ref().unwrap();
-        assert_eq!(own.camera, CameraState::On);
+        assert_eq!(own.camera, Shows::On);
         assert!(own.own_view().is_some());
+    });
+
+    // Their screen, which is blue, shows instead for as long as they share it.
+    bo.0.update(cx, |chat, cx| chat.set_screen(true, cx));
+    let shows = |chat: &ChatState| {
+        let own = chat.calls.current.as_ref().unwrap();
+        (own.screen, own.camera)
+    };
+    until("screen", cx, &|chats| {
+        let bo = &chats[0].in_call()[0];
+        let picture = bo.view.as_ref().and_then(|view| view.take());
+        let blue = picture.is_some_and(|p| p.bgra[0] > 150 && p.bgra[2] < 100);
+        blue && bo.pictures && shows(chats[1]) == (Shows::On, Shows::Off)
+    });
+    bo.0.update(cx, |chat, cx| chat.set_screen(false, cx));
+    until("camera again", cx, &|chats| {
+        shows(chats[1]) == (Shows::Off, Shows::On) && chats[0].in_call()[0].pictures
     });
     ann.0.update(cx, |chat, cx| chat.hang_up(cx));
     until("end", cx, &|chats| {

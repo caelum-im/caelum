@@ -101,6 +101,7 @@ mod tests {
             Icon::QrCode,
             Icon::Reply,
             Icon::Forward,
+            Icon::ScreenShare,
             Icon::Search,
             Icon::SearchX,
             Icon::Send,

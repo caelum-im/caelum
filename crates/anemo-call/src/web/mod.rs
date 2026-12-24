@@ -17,6 +17,13 @@ use wasm_bindgen::prelude::*;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Devices;
 
+impl Devices {
+    /// Whether the user can share a screen here.
+    pub fn can_share_screen(&self) -> bool {
+        media::can_share_screen()
+    }
+}
+
 /// What a failure says, for the log.
 fn describe(value: &JsValue) -> String {
     value

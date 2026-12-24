@@ -1,4 +1,4 @@
-//! The microphone, the camera and the speakers of the browser.
+//! The microphone, the camera, the screen and the speakers of the browser.
 
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
@@ -8,18 +8,21 @@ use tokio::sync::mpsc;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{
-    AnalyserNode, AudioContext, HtmlAudioElement, HtmlMediaElement, MediaStream,
-    MediaStreamAudioSourceNode, MediaStreamConstraints, MediaStreamTrack, MediaStreamTrackState,
+    AnalyserNode, AudioContext, DisplayMediaStreamConstraints, HtmlAudioElement, HtmlMediaElement,
+    MediaStream, MediaStreamAudioSourceNode, MediaStreamConstraints, MediaStreamTrack,
+    MediaStreamTrackState,
 };
+use web_time::{Duration, Instant};
 
 use super::describe;
 use super::view::View;
-use crate::Kind;
+use crate::{Kind, Source};
 
 /// Something wrong with the sound, for the user.
 pub type Problem = Rc<RefCell<Option<String>>>;
 
-/// The microphone or the camera, which goes off when this is dropped.
+/// The microphone, the camera or a screen, which goes off when this is
+/// dropped.
 struct Captured {
     track: MediaStreamTrack,
     /// Called when the device goes away by itself.
@@ -27,15 +30,19 @@ struct Captured {
 }
 
 impl Captured {
-    fn new(kind: Kind, track: MediaStreamTrack, news: mpsc::UnboundedSender<News>) -> Self {
+    fn new(source: Source, track: MediaStreamTrack, news: mpsc::UnboundedSender<News>) -> Self {
         let on_end = Closure::<dyn FnMut()>::new(move || {
-            let _ = news.send(News(Told::Gone(kind)));
+            let _ = news.send(News(Told::Gone(source)));
         });
         track.set_onended(Some(on_end.as_ref().unchecked_ref()));
         Self {
             track,
             _on_end: on_end,
         }
+    }
+
+    fn is_over(&self) -> bool {
+        self.track.ready_state() == MediaStreamTrackState::Ended
     }
 }
 
@@ -46,21 +53,104 @@ impl Drop for Captured {
     }
 }
 
-/// What becomes of the microphone and the camera, for [`Own::hear`].
+/// What becomes of the microphone, the camera and the screen, for
+/// [`Own::hear`].
 pub struct News(Told);
 
 enum Told {
-    Got(Kind, Result<Captured, String>),
-    Gone(Kind),
+    Got(Source, Result<Captured, String>),
+    /// The user wants to share no screen after all.
+    ChoseNone,
+    Gone(Source),
+}
+
+/// The browser asks the user which screen to share.
+pub struct Asked {
+    answer: Result<JsFuture, JsValue>,
+    at: Instant,
+}
+
+/// Nobody closes the browser's question this fast.
+const BY_ITSELF: Duration = Duration::from_millis(250);
+
+/// Whether this browser lets pages share a screen. Those of phones mostly
+/// do not.
+pub fn can_share_screen() -> bool {
+    let has = |of: &JsValue, name: &str| js_sys::Reflect::get(of, &name.into());
+    web_sys::window()
+        .and_then(|window| has(&window.navigator(), "mediaDevices").ok())
+        .filter(|devices| !devices.is_undefined())
+        .and_then(|devices| has(&devices, "getDisplayMedia").ok())
+        .is_some_and(|share| share.is_function())
+}
+
+/// Has the browser ask. Browsers only do so while they handle what the user
+/// pressed, so this is not to wait for anything.
+pub fn ask_for_screen() -> Asked {
+    let ask = || {
+        if !can_share_screen() {
+            return Err("there is no way to".into());
+        }
+        let pictures = js_sys::Object::new();
+        js_sys::Reflect::set(&pictures, &"frameRate".into(), &15.into())?;
+        let constraints = DisplayMediaStreamConstraints::new();
+        constraints.set_video(&pictures);
+        constraints.set_audio(&false.into());
+        let window = web_sys::window().ok_or("no window")?;
+        let devices = window.navigator().media_devices()?;
+        devices.get_display_media_with_constraints(&constraints)
+    };
+    Asked {
+        answer: ask().map(JsFuture::from),
+        at: Instant::now(),
+    }
+}
+
+impl Asked {
+    /// The screen, or `None` if the user chose none. The error is for them.
+    async fn answered(self) -> Result<Option<MediaStreamTrack>, String> {
+        let answer = match self.answer {
+            Ok(answer) => answer.await,
+            Err(e) => Err(e),
+        };
+        let e = match answer {
+            Ok(stream) => {
+                let stream: MediaStream = stream.unchecked_into();
+                let track = stream.get_tracks().iter().next();
+                let track = track.map(|track| track.unchecked_into::<MediaStreamTrack>());
+                if let Some(track) = &track {
+                    // Better fewer pictures than ones nobody can read.
+                    let _ = js_sys::Reflect::set(track, &"contentHint".into(), &"detail".into());
+                }
+                return Ok(track);
+            }
+            Err(e) => e,
+        };
+        log::info!("call: no screen: {}", describe(&e));
+        let by_system = describe(&e).contains("system");
+        if name(&e).as_deref() != Some("NotAllowedError") {
+            Err("This browser does not let Anemo share the screen.".into())
+        } else if by_system || self.at.elapsed() < BY_ITSELF {
+            Err(
+                "The browser may not share the screen. Allow it in its settings, or in those \
+                 of your system."
+                    .into(),
+            )
+        } else {
+            Ok(None)
+        }
+    }
 }
 
 /// What this device sends.
 pub struct Own {
     microphone: Option<Captured>,
     camera: Option<Captured>,
+    screen: Option<Captured>,
     /// They are to be on.
     sound: bool,
     pictures: bool,
+    shares: bool,
     view: Arc<View>,
     problem: Problem,
     news: mpsc::UnboundedSender<News>,
@@ -78,8 +168,10 @@ impl Own {
         let own = Self {
             microphone: None,
             camera: None,
+            screen: None,
             sound,
             pictures: false,
+            shares: false,
             view,
             problem,
             news,
@@ -92,33 +184,49 @@ impl Own {
     pub fn start(&mut self, pictures: bool) {
         self.pictures = pictures;
         self.ask(match pictures {
-            true => &[Kind::Audio, Kind::Video],
-            false => &[Kind::Audio],
+            true => &[Source::Microphone, Source::Camera],
+            false => &[Source::Microphone],
         });
     }
 
-    fn ask(&self, kinds: &'static [Kind]) {
+    fn ask(&self, sources: &'static [Source]) {
         let news = self.news.clone();
         // Goes on if the call ends meanwhile, as there is no way to take the
         // question back: what it gets is then let go of at once.
         spawn_local(async move {
-            for (kind, track) in capture(kinds).await {
-                let got = track.map(|track| Captured::new(kind, track, news.clone()));
-                let _ = news.send(News(Told::Got(kind, got)));
+            for (source, track) in capture(sources).await {
+                let got = track.map(|track| Captured::new(source, track, news.clone()));
+                let _ = news.send(News(Told::Got(source, got)));
             }
         });
     }
 
-    pub fn track(&self, kind: Kind) -> Option<MediaStreamTrack> {
-        let captured = match kind {
-            Kind::Audio => &self.microphone,
-            Kind::Video => &self.camera,
+    pub fn track(&self, source: Source) -> Option<MediaStreamTrack> {
+        let captured = match source {
+            Source::Microphone => &self.microphone,
+            Source::Camera => &self.camera,
+            Source::Screen => &self.screen,
         };
         captured.as_ref().map(|captured| captured.track.clone())
     }
 
+    /// The screen while it is shared, or else what the camera sees.
+    pub fn pictures(&self) -> Option<MediaStreamTrack> {
+        let screen = self.track(Source::Screen);
+        screen.or_else(|| self.track(Source::Camera))
+    }
+
     pub fn is_filming(&self) -> bool {
         self.camera.is_some()
+    }
+
+    pub fn is_sharing(&self) -> bool {
+        self.screen.is_some()
+    }
+
+    /// Shows the user what the others see.
+    fn show(&self) {
+        self.view.show(self.pictures().as_ref());
     }
 
     pub fn set_sound(&mut self, on: bool) {
@@ -132,78 +240,121 @@ impl Own {
     pub fn set_pictures(&mut self, on: bool) {
         self.pictures = on;
         if !on {
-            self.view.show(None);
-            self.camera = None;
+            if self.camera.take().is_some() {
+                self.show();
+            }
         } else if self.camera.is_none() {
-            self.ask(&[Kind::Video]);
+            self.ask(&[Source::Camera]);
         }
     }
 
-    /// Takes in what became of a device, and says of which, with an error
-    /// for the user if it is not there to use.
-    pub fn hear(&mut self, News(news): News) -> Option<(Kind, Result<(), String>)> {
+    /// Shares the screen the user chooses, which [`Self::hear`] tells of, or
+    /// at once no longer.
+    pub fn set_screen(&mut self, asked: Option<Asked>) {
+        self.shares = asked.is_some();
+        let Some(asked) = asked else {
+            if self.screen.take().is_some() {
+                self.show();
+            }
+            return;
+        };
+        let news = self.news.clone();
+        spawn_local(async move {
+            let screen = |track| Captured::new(Source::Screen, track, news.clone());
+            let told = match asked.answered().await {
+                Ok(None) => Told::ChoseNone,
+                Ok(Some(track)) => Told::Got(Source::Screen, Ok(screen(track))),
+                Err(why) => Told::Got(Source::Screen, Err(why)),
+            };
+            let _ = news.send(News(told));
+        });
+    }
+
+    /// Takes in what became of a device, and says of which: whether it is on
+    /// now, with an error for the user if that is not what they want.
+    pub fn hear(&mut self, News(news): News) -> Option<(Source, Result<bool, String>)> {
         match news {
-            Told::Got(Kind::Audio, Ok(microphone)) => {
+            Told::Got(Source::Microphone, Ok(microphone)) => {
                 microphone.track.set_enabled(self.sound);
                 self.microphone = Some(microphone);
-                Some((Kind::Audio, Ok(())))
+                Some((Source::Microphone, Ok(true)))
             }
-            Told::Got(Kind::Audio, Err(why)) => {
+            Told::Got(Source::Microphone, Err(why)) => {
                 self.problem.replace(Some(why.clone()));
-                Some((Kind::Audio, Err(why)))
+                Some((Source::Microphone, Err(why)))
             }
             // Not wanted anymore, or asked for twice.
-            Told::Got(Kind::Video, _) if !self.pictures || self.camera.is_some() => None,
-            Told::Got(Kind::Video, Ok(camera)) => {
-                self.view.show(Some(&camera.track));
+            Told::Got(Source::Camera, _) if !self.pictures || self.camera.is_some() => None,
+            Told::Got(Source::Camera, Ok(camera)) => {
                 self.camera = Some(camera);
-                Some((Kind::Video, Ok(())))
+                self.show();
+                Some((Source::Camera, Ok(true)))
             }
-            Told::Got(Kind::Video, Err(why)) => {
+            Told::Got(Source::Camera, Err(why)) => {
                 self.pictures = false;
-                Some((Kind::Video, Err(why)))
+                Some((Source::Camera, Err(why)))
             }
-            Told::Gone(Kind::Audio) => {
+            Told::Got(Source::Screen, _) | Told::ChoseNone if !self.shares => None,
+            // Asked for twice.
+            Told::Got(Source::Screen, _) | Told::ChoseNone if self.screen.is_some() => None,
+            Told::Got(Source::Screen, Ok(screen)) => {
+                self.screen = Some(screen);
+                self.show();
+                Some((Source::Screen, Ok(true)))
+            }
+            Told::Got(Source::Screen, Err(why)) => {
+                self.shares = false;
+                Some((Source::Screen, Err(why)))
+            }
+            Told::ChoseNone => {
+                self.shares = false;
+                Some((Source::Screen, Ok(false)))
+            }
+            Told::Gone(Source::Microphone) => {
                 let why = "The microphone is gone, so the others do not hear you.";
                 self.problem.replace(Some(why.into()));
                 self.microphone = None;
-                Some((Kind::Audio, Err(why.into())))
+                Some((Source::Microphone, Err(why.into())))
             }
-            Told::Gone(Kind::Video) => {
-                let ended = |camera: &mut Captured| {
-                    camera.track.ready_state() == MediaStreamTrackState::Ended
-                };
-                self.camera.take_if(ended)?;
+            Told::Gone(Source::Camera) => {
+                self.camera.as_ref().filter(|camera| camera.is_over())?;
                 self.set_pictures(false);
-                Some((Kind::Video, Err("The camera stopped.".into())))
+                Some((Source::Camera, Err("The camera stopped.".into())))
+            }
+            // The user stops it in the browser's own bar, or closed the
+            // window.
+            Told::Gone(Source::Screen) => {
+                self.screen.as_ref().filter(|screen| screen.is_over())?;
+                self.set_screen(None);
+                Some((Source::Screen, Ok(false)))
             }
         }
     }
 }
 
-type Tracks = Vec<(Kind, Result<MediaStreamTrack, String>)>;
+type Tracks = Vec<(Source, Result<MediaStreamTrack, String>)>;
 
 /// Asks the browser for the microphone or the camera, and it the user if it
 /// does not know yet. The errors are for the user.
-async fn capture(kinds: &[Kind]) -> Tracks {
-    let e = match ask(kinds).await {
-        Ok(tracks) => return tracks.into_iter().map(|(kind, t)| (kind, Ok(t))).collect(),
+async fn capture(sources: &[Source]) -> Tracks {
+    let e = match ask(sources).await {
+        Ok(tracks) => return tracks.into_iter().map(|(of, t)| (of, Ok(t))).collect(),
         Err(e) => e,
     };
-    log::warn!("call: no {kinds:?} from this device: {}", describe(&e));
+    log::warn!("call: no {sources:?} from this device: {}", describe(&e));
     // One may be there without the other. Nobody wants to be asked again.
-    if kinds.len() > 1 && name(&e).as_deref() != Some("NotAllowedError") {
+    if sources.len() > 1 && name(&e).as_deref() != Some("NotAllowedError") {
         let mut tracks = Tracks::new();
-        for kind in kinds {
-            tracks.extend(Box::pin(capture(std::slice::from_ref(kind))).await);
+        for source in sources {
+            tracks.extend(Box::pin(capture(std::slice::from_ref(source))).await);
         }
         return tracks;
     }
-    let failed = |kind: &Kind| (*kind, Err(problem(*kind, &e).to_owned()));
-    kinds.iter().map(failed).collect()
+    let failed = |source: &Source| (*source, Err(problem(source.kind(), &e).to_owned()));
+    sources.iter().map(failed).collect()
 }
 
-async fn ask(kinds: &[Kind]) -> Result<Vec<(Kind, MediaStreamTrack)>, JsValue> {
+async fn ask(sources: &[Source]) -> Result<Vec<(Source, MediaStreamTrack)>, JsValue> {
     let navigator = web_sys::window().ok_or("no window")?.navigator();
     // Missing on pages that are not secure.
     let devices = js_sys::Reflect::get(&navigator, &"mediaDevices".into())?;
@@ -211,8 +362,8 @@ async fn ask(kinds: &[Kind]) -> Result<Vec<(Kind, MediaStreamTrack)>, JsValue> {
         return Err("the page is not secure".into());
     }
     let constraints = MediaStreamConstraints::new();
-    for kind in kinds {
-        match kind {
+    for source in sources {
+        match source.kind() {
             // Browsers clean it up without being asked: echo, noise,
             // loudness.
             Kind::Audio => constraints.set_audio(&true.into()),
@@ -235,7 +386,11 @@ async fn ask(kinds: &[Kind]) -> Result<Vec<(Kind, MediaStreamTrack)>, JsValue> {
             .dyn_into()?;
     let tracks = stream.get_tracks();
     let tracks = tracks.iter().map(|track| track.unchecked_into());
-    Ok(tracks.map(|track| (kind_of(&track), track)).collect())
+    let source = |track: &MediaStreamTrack| match kind_of(track) {
+        Kind::Audio => Source::Microphone,
+        Kind::Video => Source::Camera,
+    };
+    Ok(tracks.map(|track| (source(&track), track)).collect())
 }
 
 pub fn kind_of(track: &MediaStreamTrack) -> Kind {

@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use web_time::{Duration, Instant};
 
 use super::proto::{self, Request, Response};
-use crate::{IceCandidate, IceServer, Kind, SdpKind};
+use crate::{IceCandidate, IceServer, Kind, Layer, SdpKind, Source};
 
 /// Which of the two connections.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -29,9 +29,11 @@ pub enum Do {
     Open(Vec<IceServer>),
     /// Have the publisher offer another track, of this name.
     Offer {
-        kind: Kind,
+        source: Source,
         name: String,
     },
+    /// Someone looks at these sizes of the camera's pictures only.
+    Wanted(Vec<Layer>),
     Describe {
         side: Side,
         kind: SdpKind,
@@ -65,7 +67,7 @@ pub struct Track {
 
 /// A track of this device.
 struct Own {
-    kind: Kind,
+    source: Source,
     name: String,
     /// The server's name, once it knows the track.
     sid: Option<String>,
@@ -84,7 +86,7 @@ pub struct Room {
     others: BTreeMap<String, proto::Participant>,
     own: Vec<Own>,
     /// Tracks the server knows but the publisher did not offer yet.
-    to_offer: Vec<(Kind, String)>,
+    to_offer: Vec<(Source, String)>,
     offering: bool,
     offers: u32,
     /// The id of the server's offer, for its answer.
@@ -136,18 +138,14 @@ impl Room {
     }
 
     /// Sends sound or pictures from now on, if it does not yet.
-    pub fn publish(&mut self, kind: Kind, muted: bool) {
-        if self.own.iter().any(|own| own.kind == kind) {
-            self.set_muted(kind, muted);
+    pub fn publish(&mut self, source: Source, muted: bool) {
+        if self.own.iter().any(|own| own.source == source) {
+            self.set_muted(source, muted);
             return;
         }
-        let name = match kind {
-            Kind::Audio => "anemo-sound",
-            Kind::Video => "anemo-pictures",
-        };
         self.own.push(Own {
-            kind,
-            name: name.to_owned(),
+            source,
+            name: track_name(source).to_owned(),
             sid: None,
             muted,
             said_muted: muted,
@@ -160,8 +158,9 @@ impl Room {
     fn add(&mut self, at: usize) {
         let own = &mut self.own[at];
         own.said_muted = own.muted;
-        let video = own.kind == Kind::Video;
-        let (width, height) = if video { (1280, 720) } else { (0, 0) };
+        let video = own.source.kind() == Kind::Video;
+        let layers = sizes(own.source);
+        let (width, height) = layers.last().map_or((0, 0), |l| (l.width, l.height));
         let track = proto::AddTrack {
             cid: own.name.clone(),
             name: own.name.clone(),
@@ -169,20 +168,12 @@ impl Room {
             width,
             height,
             muted: own.muted,
-            source: if video {
-                proto::CAMERA
-            } else {
-                proto::MICROPHONE
+            source: match own.source {
+                Source::Microphone => proto::MICROPHONE,
+                Source::Camera => proto::CAMERA,
+                Source::Screen => proto::SCREEN,
             },
-            layers: match video {
-                true => vec![proto::VideoLayer {
-                    quality: proto::HIGH,
-                    width,
-                    height,
-                    bitrate: 2_500_000,
-                }],
-                false => Vec::new(),
-            },
+            layers,
             // Each packet stands for itself, which it has to when encrypted.
             disable_red: true,
             encryption: if self.encrypted { proto::GCM } else { 0 },
@@ -190,8 +181,8 @@ impl Room {
         self.say(Request::AddTrack(track));
     }
 
-    pub fn set_muted(&mut self, kind: Kind, muted: bool) {
-        if let Some(own) = self.own.iter_mut().find(|own| own.kind == kind) {
+    pub fn set_muted(&mut self, source: Source, muted: bool) {
+        if let Some(own) = self.own.iter_mut().find(|own| own.source == source) {
             own.muted = muted;
         }
         self.tell_muted();
@@ -374,9 +365,17 @@ impl Room {
                     && own.sid.is_none()
                 {
                     own.sid = sid;
-                    self.to_offer.push((own.kind, own.name.clone()));
+                    self.to_offer.push((own.source, own.name.clone()));
                     self.offer_next();
                     self.tell_muted();
+                }
+            }
+            Some(Response::Wanted(wanted)) => {
+                let camera = |own: &Own| {
+                    own.source == Source::Camera && own.sid.as_ref() == Some(&wanted.sid)
+                };
+                if self.own.iter().any(camera) {
+                    self.todo.push(Do::Wanted(looked_at(&wanted)));
                 }
             }
             Some(Response::Leave(leave)) => self.told_to_leave(&leave),
@@ -431,8 +430,8 @@ impl Room {
     fn offer_next(&mut self) {
         if !self.offering && !self.to_offer.is_empty() {
             self.offering = true;
-            let (kind, name) = self.to_offer.remove(0);
-            self.todo.push(Do::Offer { kind, name });
+            let (source, name) = self.to_offer.remove(0);
+            self.todo.push(Do::Offer { source, name });
         }
     }
 
@@ -468,7 +467,7 @@ impl Room {
             .retain(|sid, _| tracks.iter().any(|track| track.sid == *sid));
         for track in tracks {
             // Text has to stay readable.
-            let height = if track.screen { 720 } else { height };
+            let height = if track.screen { 1080 } else { height };
             if self.sizes.insert(track.sid.clone(), height) != Some(height) {
                 self.say(Request::TrackSettings(proto::TrackSettings {
                     sids: vec![track.sid],
@@ -478,6 +477,60 @@ impl Room {
             }
         }
     }
+}
+
+/// What the server and the publisher call a track of this device.
+pub fn track_name(source: Source) -> &'static str {
+    match source {
+        Source::Microphone => "anemo-sound",
+        Source::Camera => "anemo-pictures",
+        Source::Screen => "anemo-screen",
+    }
+}
+
+/// The sizes that pictures go out in at once, the smallest first. A screen
+/// goes out in one, as few would have use for a smaller one.
+fn sizes(source: Source) -> Vec<proto::VideoLayer> {
+    let camera = |quality, layer: Layer| proto::VideoLayer {
+        quality,
+        width: 1280 / layer.smaller(),
+        height: 720 / layer.smaller(),
+        bitrate: layer.bitrate(),
+        rid: layer.id().to_owned(),
+    };
+    match source {
+        Source::Microphone => Vec::new(),
+        Source::Camera => vec![
+            camera(proto::LOW, Layer::Low),
+            camera(proto::MEDIUM, Layer::Middle),
+            camera(proto::HIGH, Layer::High),
+        ],
+        Source::Screen => vec![proto::VideoLayer {
+            quality: proto::HIGH,
+            width: 1920,
+            height: 1080,
+            bitrate: 2_500_000,
+            rid: String::new(),
+        }],
+    }
+}
+
+/// Which layers anyone looks at.
+fn looked_at(wanted: &proto::SubscribedQualities) -> Vec<Layer> {
+    let codecs = wanted.codecs.iter().flat_map(|codec| &codec.qualities);
+    let qualities: Vec<_> = match wanted.codecs.is_empty() {
+        true => wanted.qualities.iter().collect(),
+        false => codecs.collect(),
+    };
+    let on = |layer: &Layer| {
+        let quality = match layer {
+            Layer::Low => proto::LOW,
+            Layer::Middle => proto::MEDIUM,
+            Layer::High => proto::HIGH,
+        };
+        qualities.iter().any(|q| q.quality == quality && q.enabled)
+    };
+    Layer::ALL.into_iter().filter(on).collect()
 }
 
 /// Which track the lines of an offer carry, by the lines' names. A line
@@ -578,8 +631,8 @@ mod tests {
     #[test]
     fn it_joins_publishes_one_after_the_other_and_mutes() {
         let mut room = Room::new(true, Instant::now());
-        room.publish(Kind::Audio, false);
-        room.publish(Kind::Video, true);
+        room.publish(Source::Microphone, false);
+        room.publish(Source::Camera, true);
         assert_eq!(room.take(), []);
 
         let todo = hear(
@@ -612,11 +665,11 @@ mod tests {
             })
         };
         let first = hear(&mut room, published("anemo-sound", "TR_1"));
-        let offered = |kind, name: &str| Do::Offer {
-            kind,
+        let offered = |source, name: &str| Do::Offer {
+            source,
             name: name.into(),
         };
-        assert_eq!(first, [offered(Kind::Audio, "anemo-sound")]);
+        assert_eq!(first, [offered(Source::Microphone, "anemo-sound")]);
         // The second waits for the first one's answer.
         assert_eq!(hear(&mut room, published("anemo-pictures", "TR_2")), []);
         room.described(Side::Publisher, "sdp".into());
@@ -634,12 +687,47 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(todo[1], offered(Kind::Video, "anemo-pictures"));
+        assert_eq!(todo[1], offered(Source::Camera, "anemo-pictures"));
 
-        room.set_muted(Kind::Video, false);
-        room.set_muted(Kind::Video, false);
+        room.set_muted(Source::Camera, false);
+        room.set_muted(Source::Camera, false);
         let told = said(&room.take());
         assert!(matches!(&told[..], [Request::Mute(m)] if m.sid == "TR_2" && !m.muted));
+        assert_eq!(
+            pictures
+                .layers
+                .iter()
+                .map(|l| (l.quality, l.height))
+                .collect::<Vec<_>>(),
+            [(proto::LOW, 180), (proto::MEDIUM, 360), (proto::HIGH, 720)]
+        );
+
+        // Nobody looks at the largest.
+        let quality = |quality, enabled| proto::SubscribedQuality { quality, enabled };
+        let qualities = vec![quality(0, true), quality(1, true), quality(2, false)];
+        let wanted = |sid: &str| {
+            Response::Wanted(proto::SubscribedQualities {
+                sid: sid.into(),
+                qualities: Vec::new(),
+                codecs: vec![proto::SubscribedCodec {
+                    codec: "video/vp8".into(),
+                    qualities: qualities.clone(),
+                }],
+            })
+        };
+        assert_eq!(
+            hear(&mut room, wanted("TR_2")),
+            [Do::Wanted(vec![Layer::Low, Layer::Middle])]
+        );
+        assert_eq!(hear(&mut room, wanted("TR_1")), []);
+
+        // A screen comes besides the camera, in one size.
+        room.publish(Source::Screen, false);
+        let asked = said(&room.take());
+        assert!(matches!(
+            &asked[..],
+            [Request::AddTrack(t)] if t.source == proto::SCREEN && t.layers.len() == 1
+        ));
     }
 
     #[test]
@@ -662,7 +750,7 @@ mod tests {
         };
         let todo = hear(&mut room, Response::Update(update));
         assert!(
-            matches!(&said(&todo)[..], [Request::TrackSettings(s)] if s.sids == ["TR_s"] && s.height == 720)
+            matches!(&said(&todo)[..], [Request::TrackSettings(s)] if s.sids == ["TR_s"] && s.height == 1080)
         );
         let sdp = "v=0\r\nm=application 9 X\r\na=mid:0\r\nm=audio 9 X\r\na=mid:1\r\n\
                    a=msid:PA_1|TR_a TR_a\r\na=sendonly\r\nm=video 9 X\r\na=mid:2\r\n\

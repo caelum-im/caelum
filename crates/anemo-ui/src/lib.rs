@@ -206,6 +206,10 @@ pub trait CallDevice {
         false
     }
     fn switch_camera(&self) {}
+    /// Whether the user can share a screen.
+    fn can_share_screen(&self) -> bool {
+        self.devices().can_share_screen()
+    }
 }
 
 /// The call that goes on, as the platform needs to know it.

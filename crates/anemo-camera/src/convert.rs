@@ -93,14 +93,35 @@ pub fn nv12(
 
 /// BGRA already, with padded rows and any alpha.
 pub fn bgra(data: &[u8], width: u32, height: u32, stride: u32) -> Result<Picture> {
+    let size = [width, height];
+    part_of_bgra(data, size, [0, 0, width, height], stride, false)
+}
+
+/// Only a part of such a picture: its corner and its size. Red and blue
+/// may be `swapped`.
+pub fn part_of_bgra(
+    data: &[u8],
+    [whole_width, whole_height]: [u32; 2],
+    [x, y, width, height]: [u32; 4],
+    stride: u32,
+    swapped: bool,
+) -> Result<Picture> {
+    let fits = |from: u32, size: u32, whole| from.checked_add(size).is_some_and(|to| to <= whole);
+    ensure!(
+        fits(x, width, whole_width) && fits(y, height, whole_height),
+        "a part outside of the picture"
+    );
     let mut bgra = room(width, height)?;
     let row = width as usize * 4;
-    let stride = (stride as usize).max(row);
-    for (y, to) in bgra.chunks_exact_mut(row).enumerate() {
-        let from = data.get(y * stride..y * stride + row);
-        to.copy_from_slice(from.context("a short picture")?);
+    let stride = (stride as usize).max(whole_width as usize * 4);
+    for (line, to) in bgra.chunks_exact_mut(row).enumerate() {
+        let from = (y as usize + line) * stride + x as usize * 4;
+        to.copy_from_slice(data.get(from..from + row).context("a short picture")?);
     }
     for pixel in bgra.as_chunks_mut::<4>().0 {
+        if swapped {
+            pixel.swap(0, 2);
+        }
         pixel[3] = 255;
     }
     Ok(Picture {

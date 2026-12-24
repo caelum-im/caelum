@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anemo_call::testing::{Ears, devices};
-use anemo_call::{CallKey, Event, Group, GroupSetup, MediaRoom};
+use anemo_call::{CallKey, Event, Group, GroupSetup, MediaRoom, Picture};
 use base64::Engine as _;
 use base64::prelude::BASE64_URL_SAFE_NO_PAD;
 use hmac::{Hmac, KeyInit as _, Mac as _};
@@ -74,14 +74,25 @@ impl Someone {
         *self.ears.lock().unwrap() > 0.1
     }
 
-    fn sees(&self, whom: &str) -> bool {
+    fn picture(&self, whom: &str) -> Option<Picture> {
         let people = self.group.people();
-        let view = people
-            .iter()
-            .find(|p| p.identity == whom)
-            .and_then(|p| p.view.clone());
-        view.and_then(|view| view.take())
+        let person = people.iter().find(|p| p.identity == whom)?;
+        person.view.as_ref()?.take()
+    }
+
+    /// Whether they see their camera, which sees red.
+    fn sees(&self, whom: &str) -> bool {
+        self.picture(whom)
             .is_some_and(|p| p.bgra[2] > 190 && p.bgra[0] < 60)
+    }
+
+    /// Whether they see their screen, which is blue.
+    fn sees_screen(&self, whom: &str) -> bool {
+        let people = self.group.people();
+        people.iter().any(|p| p.identity == whom && p.screen)
+            && self
+                .picture(whom)
+                .is_some_and(|p| p.bgra[0] > 190 && p.bgra[2] < 60)
     }
 }
 
@@ -155,6 +166,69 @@ async fn three_people_talk_and_only_those_with_the_key_understand() {
     drop(people.remove(1));
     until("bo to be gone", &mut people, |p| {
         p[0].group.people().iter().all(|p| p.identity != "bo")
+    })
+    .await;
+}
+
+/// The camera goes out in several sizes, of which the server passes on the
+/// one that each picture is shown in.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a LiveKit server"]
+async fn who_sees_more_people_gets_smaller_pictures() {
+    let _ = env_logger::builder().is_test(true).try_init();
+    let room = a_room();
+    let mut people = [
+        Someone::join("ann", &room, false, true),
+        Someone::join("bo", &room, true, true),
+        Someone::join("cy", &room, false, true),
+    ];
+    for one in &people {
+        for (whose, key) in [("ann", 1), ("bo", 2), ("cy", 3)] {
+            one.know(whose, key);
+        }
+    }
+    let width = |of: &Someone, whom| of.picture(whom).map(|p| p.width);
+    until("a large picture of bo", &mut people, |p| {
+        width(&p[0], "bo") == Some(1280)
+    })
+    .await;
+    people[2].group.set_camera(true);
+    until("a smaller one of each", &mut people, |p| {
+        width(&p[0], "bo") == Some(640) && width(&p[0], "cy").is_some_and(|w| w <= 640)
+    })
+    .await;
+}
+
+/// Someone shares a screen besides their camera, which stands still, and
+/// then no longer.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a LiveKit server"]
+async fn a_screen_shows_instead_of_who_shares_it() {
+    let _ = env_logger::builder().is_test(true).try_init();
+    let room = a_room();
+    let mut people = vec![
+        Someone::join("ann", &room, true, true),
+        Someone::join("bo", &room, false, true),
+    ];
+    for one in &people {
+        one.know("ann", 1);
+        one.know("bo", 2);
+    }
+    until("ann's camera", &mut people, |p| p[1].sees("ann")).await;
+    people[0].group.set_screen(true);
+    until("ann's screen", &mut people, |p| p[1].sees_screen("ann")).await;
+    assert!(people[0].events.contains(&Event::Screen(Ok(true))));
+    // Who comes later sees it too, though it does not change.
+    people.push(Someone::join("cy", &room, false, true));
+    people[2].know("ann", 1);
+    people[2].know("cy", 3);
+    until("ann's screen for cy", &mut people, |p| {
+        p[2].sees_screen("ann")
+    })
+    .await;
+    people[0].group.set_screen(false);
+    until("ann's camera again", &mut people, |p| {
+        p[1].sees("ann") && p[2].sees("ann")
     })
     .await;
 }

@@ -21,7 +21,7 @@ use web_time::{Duration, Instant};
 use super::frames::{self, Frames};
 use super::media::kind_of;
 use super::{describe, error};
-use crate::{IceCandidate, IceServer, Kind, SdpKind};
+use crate::{IceCandidate, IceServer, Kind, Layer, SdpKind, Source};
 
 /// How long the two sides may look for a way to each other, and how long a
 /// lost one may take to come back.
@@ -36,13 +36,13 @@ const STUCK_AGAIN: Duration = Duration::from_secs(8);
 /// What to do with a connection.
 pub enum Input {
     /// Offers to send these, and to receive them if it is a call between
-    /// two.
-    Offer(&'static [Kind]),
+    /// two, where a shared screen takes the camera's place.
+    Offer(&'static [Source]),
     /// Offers to start over looking for a way to each other (an ICE
     /// restart), with all else as it is.
     Restart,
     /// How the other side is to know the track that is offered next.
-    Name(Kind, String),
+    Name(Source, String),
     Remote {
         kind: SdpKind,
         sdp: String,
@@ -50,7 +50,9 @@ pub enum Input {
     Candidate(IceCandidate),
     /// Sends this from now on where the two sides agreed to send, or
     /// nothing.
-    Send(Kind, Option<MediaStreamTrack>),
+    Send(Source, Option<MediaStreamTrack>),
+    /// Someone looks at these sizes of the camera's pictures only.
+    Wanted(Vec<Layer>),
 }
 
 /// What a connection tells.
@@ -129,11 +131,10 @@ struct Connection {
     /// What says that this side's tracks belong together.
     stream: MediaStream,
     /// What this side sends in, once it does.
-    sound: Option<RtcRtpTransceiver>,
-    pictures: Option<RtcRtpTransceiver>,
-    wanted: HashMap<Kind, MediaStreamTrack>,
+    lines: HashMap<Source, RtcRtpTransceiver>,
+    wanted: HashMap<Source, MediaStreamTrack>,
     /// How the other side is to know the tracks this side offers.
-    names: HashMap<Kind, String>,
+    names: HashMap<Source, String>,
     /// The other side's addresses, until it is known what it wants.
     early: Vec<IceCandidate>,
     known: bool,
@@ -285,8 +286,7 @@ impl Connection {
             config,
             events,
             stream: MediaStream::new()?,
-            sound: None,
-            pictures: None,
+            lines: HashMap::new(),
             wanted: HashMap::new(),
             names: HashMap::new(),
             early: Vec::new(),
@@ -304,19 +304,12 @@ impl Connection {
         let _ = self.events.send(event);
     }
 
-    fn line(&mut self, kind: Kind) -> &mut Option<RtcRtpTransceiver> {
-        match kind {
-            Kind::Audio => &mut self.sound,
-            Kind::Video => &mut self.pictures,
-        }
-    }
-
     async fn carry_out(&mut self, input: Input) -> Result<()> {
         match input {
-            Input::Offer(kinds) => self.offer(kinds).await.map_err(error),
+            Input::Offer(sources) => self.offer(sources).await.map_err(error),
             Input::Restart => self.restart().await.map_err(error),
-            Input::Name(kind, name) => {
-                self.names.insert(kind, name);
+            Input::Name(source, name) => {
+                self.names.insert(source, name);
                 Ok(())
             }
             Input::Remote { kind, sdp } => self.remote(kind, &sdp).await,
@@ -328,31 +321,39 @@ impl Connection {
                 }
                 Ok(())
             }
-            Input::Send(kind, track) => {
+            Input::Send(source, track) => {
                 match track {
-                    Some(track) => self.wanted.insert(kind, track),
-                    None => self.wanted.remove(&kind),
+                    Some(track) => self.wanted.insert(source, track),
+                    None => self.wanted.remove(&source),
                 };
-                self.supply(kind).await;
+                self.supply(source).await;
+                Ok(())
+            }
+            Input::Wanted(layers) => {
+                if let Some(line) = self.lines.get(&Source::Camera)
+                    && let Err(e) = send_only(&line.sender(), &layers).await
+                {
+                    log::debug!("call: sends every size: {}", describe(&e));
+                }
                 Ok(())
             }
         }
     }
 
-    /// Sends what is to be sent of this kind, if there is where.
-    async fn supply(&mut self, kind: Kind) {
-        let Some(line) = self.line(kind).clone() else {
+    /// Sends what is to be sent of this, if there is where.
+    async fn supply(&mut self, source: Source) {
+        let Some(line) = self.lines.get(&source) else {
             return;
         };
-        let replaced = line.sender().replace_track(self.wanted.get(&kind));
+        let replaced = line.sender().replace_track(self.wanted.get(&source));
         if let Err(e) = JsFuture::from(replaced).await {
-            log::warn!("call: cannot send {kind:?}: {}", describe(&e));
+            log::warn!("call: cannot send {source:?}: {}", describe(&e));
         }
     }
 
-    async fn offer(&mut self, kinds: &[Kind]) -> Result<(), JsValue> {
-        for kind in kinds {
-            self.open(*kind).await?;
+    async fn offer(&mut self, sources: &[Source]) -> Result<(), JsValue> {
+        for source in sources {
+            self.open(*source).await?;
         }
         let offer = JsFuture::from(self.browser.create_offer()).await?;
         self.describe(SdpKind::Offer, &offer).await
@@ -367,9 +368,9 @@ impl Connection {
     }
 
     /// Has a line to send this in.
-    async fn open(&mut self, kind: Kind) -> Result<(), JsValue> {
+    async fn open(&mut self, source: Source) -> Result<(), JsValue> {
         use RtcRtpTransceiverDirection as Direction;
-        if let Some(line) = self.line(kind) {
+        if let Some(line) = self.lines.get(&source) {
             line.set_direction(Direction::Sendrecv);
             return Ok(());
         }
@@ -379,6 +380,11 @@ impl Connection {
             false => Direction::Sendonly,
         });
         init.set_streams(&Array::of1(&self.stream));
+        // A media server passes the size on that each viewer has use for.
+        if !self.config.both_ways && source.kind() == Kind::Video {
+            init.set_send_encodings(&encodings(source));
+        }
+        let kind = source.kind();
         let name = match kind {
             Kind::Audio => "audio",
             Kind::Video => "video",
@@ -394,8 +400,8 @@ impl Connection {
                 log::warn!("call: cannot choose a codec: {}", describe(&e));
             }
         }
-        *self.line(kind) = Some(line);
-        self.supply(kind).await;
+        self.lines.insert(source, line);
+        self.supply(source).await;
         Ok(())
     }
 
@@ -410,12 +416,8 @@ impl Connection {
         )
         .await?;
         let mut told = sdp;
-        for (kind, name) in &self.names {
-            let line = match kind {
-                Kind::Audio => &self.sound,
-                Kind::Video => &self.pictures,
-            };
-            if let Some(line) = line.as_ref().and_then(|line| line.mid()) {
+        for (source, name) in &self.names {
+            if let Some(line) = self.lines.get(source).and_then(|line| line.mid()) {
                 told = renamed(&told, &line, name);
             }
         }
@@ -440,11 +442,13 @@ impl Connection {
             bail!("the other side's {what} makes no sense: {}", describe(&e));
         }
         if gives_way {
-            for kind in [Kind::Audio, Kind::Video] {
-                if let Some(line) = self.line(kind).take_if(|line| line.mid().is_none()) {
+            self.lines.retain(|_, line| {
+                let stays = line.mid().is_some();
+                if !stays {
                     line.stop();
                 }
-            }
+                stays
+            });
         }
         if kind == SdpKind::Offer {
             if self.config.both_ways {
@@ -469,8 +473,8 @@ impl Connection {
             self.add(candidate).await;
         }
         self.emit(Event::Agreed {
-            pictures: self.pictures.is_some(),
-            sends_pictures: self.pictures.as_ref().is_some_and(sends),
+            pictures: self.lines.contains_key(&Source::Camera),
+            sends_pictures: self.lines.get(&Source::Camera).is_some_and(sends),
         });
         Ok(())
     }
@@ -479,14 +483,17 @@ impl Connection {
     async fn adopt(&mut self) {
         for line in self.browser.get_transceivers().iter() {
             let line: RtcRtpTransceiver = line.unchecked_into();
-            let kind = kind_of(&line.receiver().track());
-            if line.mid().is_none() || line.stopped() || self.line(kind).is_some() {
+            let source = match kind_of(&line.receiver().track()) {
+                Kind::Audio => Source::Microphone,
+                Kind::Video => Source::Camera,
+            };
+            if line.mid().is_none() || line.stopped() || self.lines.contains_key(&source) {
                 continue;
             }
             line.set_direction(RtcRtpTransceiverDirection::Sendrecv);
             belongs(&line.sender(), &self.stream);
-            *self.line(kind) = Some(line);
-            self.supply(kind).await;
+            self.lines.insert(source, line);
+            self.supply(source).await;
         }
     }
 
@@ -584,6 +591,55 @@ fn belongs(sender: &RtcRtpSender, stream: &MediaStream) {
     {
         log::debug!("call: {}", describe(&e));
     }
+}
+
+/// The most a screen gets, on which text is to stay readable.
+const SCREEN_BITRATE: u32 = 2_500_000;
+const SCREEN_RATE: u32 = 15;
+
+/// How a media server gets the pictures: the camera's in several sizes at
+/// once, and a screen's in one.
+fn encodings(source: Source) -> Array {
+    let encoding = |fields: &[(&str, JsValue)]| {
+        let encoding = js_sys::Object::new();
+        for (name, value) in fields {
+            // It takes any on a plain object.
+            let _ = Reflect::set(&encoding, &(*name).into(), value);
+        }
+        encoding
+    };
+    if source == Source::Screen {
+        return Array::of1(&encoding(&[
+            ("maxBitrate", SCREEN_BITRATE.into()),
+            ("maxFramerate", SCREEN_RATE.into()),
+        ]));
+    }
+    let layers = Layer::ALL.iter().map(|layer| {
+        encoding(&[
+            ("rid", layer.id().into()),
+            ("scaleResolutionDownBy", layer.smaller().into()),
+            ("maxBitrate", layer.bitrate().into()),
+        ])
+    });
+    layers.collect()
+}
+
+/// Encodes only these sizes from now on, as nobody looks at the others.
+async fn send_only(sender: &RtcRtpSender, layers: &[Layer]) -> Result<(), JsValue> {
+    let method = |name: &str| -> Result<js_sys::Function, JsValue> {
+        Reflect::get(sender, &name.into())?.dyn_into()
+    };
+    let parameters = method("getParameters")?.call0(sender)?;
+    let encodings: Array = Reflect::get(&parameters, &"encodings".into())?.dyn_into()?;
+    for encoding in encodings.iter() {
+        let id = Reflect::get(&encoding, &"rid".into())?.as_string();
+        // One without a name is the only one.
+        let wanted = id.is_none_or(|id| layers.iter().any(|layer| layer.id() == id));
+        Reflect::set(&encoding, &"active".into(), &wanted.into())?;
+    }
+    let set = method("setParameters")?.call1(sender, &parameters)?;
+    JsFuture::from(set.dyn_into::<js_sys::Promise>()?).await?;
+    Ok(())
 }
 
 fn only_vp8(line: &RtcRtpTransceiver) -> Result<(), JsValue> {

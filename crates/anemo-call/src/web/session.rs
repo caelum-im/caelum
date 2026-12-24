@@ -8,17 +8,19 @@ use std::sync::Arc;
 use async_channel::Sender;
 use tokio::sync::mpsc;
 
-use super::media::{Own, Problem, Voice};
+use super::media::{Asked, Own, Problem, Voice, ask_for_screen};
 use super::peer::{self, Input, Peer};
 use super::view::View;
 use super::{Devices, describe};
-use crate::{CallDescription, Event, IceCandidate, Kind, SdpKind, Setup};
+use crate::{CallDescription, Event, IceCandidate, Kind, SdpKind, Setup, Source};
 
 enum Do {
     Describe(CallDescription),
     Candidates(Vec<IceCandidate>),
     Sound(bool),
     Camera(bool),
+    /// The question which, or none to share no longer.
+    Screen(Option<Asked>),
 }
 
 struct Shared {
@@ -72,12 +74,18 @@ impl Call {
         self.send(Do::Camera(on));
     }
 
+    /// Shares a screen the user chooses, in place of the camera's pictures,
+    /// or no longer, answered by [`Event::Screen`].
+    pub fn set_screen(&self, on: bool) {
+        self.send(Do::Screen(on.then(ask_for_screen)));
+    }
+
     /// The other side's picture.
     pub fn theirs(&self) -> &Arc<View> {
         &self.shared.theirs
     }
 
-    /// What the user's camera sees.
+    /// What the user shows: what the camera sees, or their screen.
     pub fn own(&self) -> &Arc<View> {
         &self.shared.own
     }
@@ -107,6 +115,8 @@ struct Session {
     /// stands.
     first: bool,
     own: Own,
+    /// The camera is to come back on once they stop sharing.
+    camera_after: bool,
     /// An offer waits for its answer.
     offered: bool,
     /// It is to start over, and may be lost with the network. Another one is
@@ -141,8 +151,8 @@ async fn run(
             },
             Some(news) = news.recv() => {
                 unknown -= 1;
-                if let Some((Kind::Video, camera)) = own.hear(news) {
-                    let _ = events.try_send(Event::Camera(camera.map(|()| true)));
+                if let Some((Source::Camera, camera)) = own.hear(news) {
+                    let _ = events.try_send(Event::Camera(camera));
                 }
             }
         }
@@ -158,18 +168,19 @@ async fn run(
         shared,
         first: setup.offers,
         own,
+        camera_after: false,
         offered: false,
         restarting: false,
         apart: false,
         connected: false,
         sends_pictures: false,
     };
-    session.supply(Kind::Audio);
-    session.supply(Kind::Video);
+    session.supply_sound();
+    session.supply_pictures();
     if setup.offers {
         session.offer(match session.own.is_filming() {
-            true => &[Kind::Audio, Kind::Video],
-            false => &[Kind::Audio],
+            true => &[Source::Microphone, Source::Camera],
+            false => &[Source::Microphone],
         });
     }
     for task in early {
@@ -201,19 +212,35 @@ impl Session {
         let _ = self.events.try_send(event);
     }
 
-    fn supply(&self, kind: Kind) {
-        self.peer.send(Input::Send(kind, self.own.track(kind)));
+    fn supply_sound(&self) {
+        let track = self.own.track(Source::Microphone);
+        self.peer.send(Input::Send(Source::Microphone, track));
     }
 
-    fn offer(&mut self, kinds: &'static [Kind]) {
+    /// The screen goes out where the camera's pictures do, so that the other
+    /// side needs to know of nothing new.
+    fn supply_pictures(&self) {
+        let track = self.own.pictures();
+        self.peer.send(Input::Send(Source::Camera, track));
+    }
+
+    fn offer(&mut self, sources: &'static [Source]) {
         self.offered = true;
-        self.peer.send(Input::Offer(kinds));
+        self.peer.send(Input::Offer(sources));
     }
 
-    /// Offers to send the camera's pictures where that is not agreed on yet.
+    /// Offers to send pictures where that is not agreed on yet.
     fn offer_pictures(&mut self) {
-        if self.own.is_filming() && self.connected && !self.offered && !self.sends_pictures {
-            self.offer(&[Kind::Video]);
+        let shows = self.own.pictures().is_some();
+        if shows && self.connected && !self.offered && !self.sends_pictures {
+            self.offer(&[Source::Camera]);
+        }
+    }
+
+    /// Turns the camera back on that went off for the screen.
+    fn camera_again(&mut self) {
+        if std::mem::take(&mut self.camera_after) {
+            self.own.set_pictures(true);
         }
     }
 
@@ -240,24 +267,54 @@ impl Session {
             }
             Do::Sound(on) => self.own.set_sound(on),
             Do::Camera(on) => {
+                if on && self.own.is_sharing() {
+                    self.camera_after = false;
+                    self.own.set_screen(None);
+                    self.supply_pictures();
+                    self.emit(Event::Screen(Ok(false)));
+                }
                 self.own.set_pictures(on);
                 if !on {
-                    self.supply(Kind::Video);
+                    self.supply_pictures();
                     self.emit(Event::Camera(Ok(false)));
                 }
+            }
+            Do::Screen(Some(asked)) => self.own.set_screen(Some(asked)),
+            Do::Screen(None) => {
+                self.own.set_screen(None);
+                self.supply_pictures();
+                self.emit(Event::Screen(Ok(false)));
+                self.camera_again();
             }
         }
     }
 
     fn hear(&mut self, news: super::media::News) {
-        let Some((kind, there)) = self.own.hear(news) else {
+        let Some((source, there)) = self.own.hear(news) else {
             return;
         };
-        self.supply(kind);
-        if kind == Kind::Video {
-            self.emit(Event::Camera(there.map(|()| true)));
-            self.offer_pictures();
+        match source {
+            Source::Microphone => return self.supply_sound(),
+            Source::Camera => {
+                self.supply_pictures();
+                self.emit(Event::Camera(there));
+            }
+            Source::Screen if self.own.is_sharing() => {
+                self.supply_pictures();
+                self.camera_after = self.own.is_filming();
+                if self.camera_after {
+                    self.own.set_pictures(false);
+                    self.emit(Event::Camera(Ok(false)));
+                }
+                self.emit(Event::Screen(there));
+            }
+            Source::Screen => {
+                self.supply_pictures();
+                self.emit(Event::Screen(there));
+                self.camera_again();
+            }
         }
+        self.offer_pictures();
     }
 
     fn event(&mut self, event: peer::Event) {

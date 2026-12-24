@@ -17,8 +17,9 @@ use super::AnemoApp;
 use super::video::render_image;
 use crate::VideoFrame;
 use crate::icons::{Icon, icon};
+use crate::motion::HoverFade;
 use crate::state::ChatState;
-use crate::state::calls::{CameraState, Current, Person, Phase, Ringing};
+use crate::state::calls::{Current, Person, Phase, Ringing, Shows};
 use crate::theme::{Palette, Type as _};
 use crate::widgets::{
     ButtonKind, Tone, avatar_or_image, button, icon_button_in, icon_label_button, notice,
@@ -199,7 +200,7 @@ impl CallView {
     fn has_pictures(&self, cx: &App) -> bool {
         let chat = self.chat.read(cx);
         let own = chat.calls.current.as_ref();
-        own.is_some_and(|call| call.camera != CameraState::Off)
+        own.is_some_and(|call| call.camera != Shows::Off || call.screen == Shows::On)
             || chat.in_call().iter().any(|p| p.pictures)
     }
 }
@@ -251,7 +252,7 @@ fn control(
     size: f32,
     palette: &Palette,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
+) -> HoverFade<gpui_base::Button> {
     let (rest, hover, ink) = colors;
     icon_button_in(id, shows, size * 0.45, ink, label, palette, on_click)
         .size(px(size))
@@ -262,7 +263,9 @@ fn control(
 impl CallView {
     fn controls(&self, size: f32, palette: &Palette, cx: &Context<Self>) -> Option<gpui::Div> {
         let call = self.chat.read(cx).calls.current.as_ref()?;
-        let (muted, camera) = (call.muted, call.camera);
+        let (muted, camera, made) = (call.muted, call.camera, call.is_made());
+        let shares = call.screen != Shows::Off;
+        let can_share = call.can_share;
         let quiet = (
             palette.fill_selected,
             palette.border_strong,
@@ -275,10 +278,10 @@ impl CallView {
             palette.destructive_foreground,
         );
         let bar = self.place == Place::Bar;
-        let films = camera != CameraState::Off;
+        let films = camera != Shows::Off;
         let device = self.chat.read(cx).calls.device.as_ref().filter(|_| !bar);
         let ear = device.and_then(|device| device.loudspeaker());
-        let turns = camera == CameraState::On && device.is_some_and(|d| d.has_other_camera());
+        let turns = camera == Shows::On && device.is_some_and(|d| d.has_other_camera());
         Some(
             div()
                 .flex()
@@ -352,6 +355,27 @@ impl CallView {
                         }),
                     ))
                 })
+                .when(can_share && !bar, |d| {
+                    let (rest, hover, ink) = if shares { lit } else { quiet };
+                    let ink = if made { ink } else { ink.opacity(0.4) };
+                    let share = control(
+                        "call-screen",
+                        Icon::ScreenShare,
+                        if shares {
+                            "Stop sharing your screen"
+                        } else {
+                            "Share your screen"
+                        },
+                        (rest, hover, ink),
+                        size,
+                        palette,
+                        cx.listener(move |this, _, _, cx| {
+                            this.chat
+                                .update(cx, |chat, cx| chat.set_screen(!shares, cx));
+                        }),
+                    );
+                    d.child(share.disabled(!made))
+                })
                 .child(control(
                     "call-end",
                     Icon::PhoneOff,
@@ -364,6 +388,18 @@ impl CallView {
                     }),
                 )),
         )
+    }
+
+    /// How many there are.
+    fn count_controls(&self, cx: &App) -> usize {
+        let calls = &self.chat.read(cx).calls;
+        let device = calls.device.as_ref();
+        let ear = device.is_some_and(|device| device.loudspeaker().is_some());
+        let turns = device.is_some_and(|device| device.has_other_camera());
+        let call = calls.current.as_ref();
+        let turns = turns && call.is_some_and(|call| call.camera == Shows::On);
+        let shares = call.is_some_and(|call| call.can_share);
+        3 + [ear, turns, shares].iter().filter(|there| **there).count()
     }
 
     /// Fills the window with the call, or lets the rest show again.
@@ -582,6 +618,11 @@ impl CallView {
                     self.render_person(person, face, under, palette, cx)
                 }))
         });
+        // All of a screen is worth seeing.
+        let fits = match call.screen {
+            Shows::On => ObjectFit::Contain,
+            _ => ObjectFit::Cover,
+        };
         let own = self.own.picture.clone().map(|picture| {
             let (width, height) = if self.narrow { (96., 128.) } else { OWN };
             div()
@@ -595,12 +636,7 @@ impl CallView {
                 .bg(gpui::black())
                 .border_1()
                 .border_color(palette.border)
-                .child(
-                    img(picture)
-                        .size_full()
-                        .rounded(px(7.))
-                        .object_fit(ObjectFit::Cover),
-                )
+                .child(img(picture).size_full().rounded(px(7.)).object_fit(fits))
         });
         let resize = control(
             "call-full",
@@ -623,16 +659,16 @@ impl CallView {
             palette,
             cx.listener(move |this, _, _, cx| this.set_full(!full, cx)),
         );
-        let button = match full {
-            // Five have to fit.
-            true if size.width < px(400.) => 44.,
-            true => 52.,
-            false => 40.,
-        };
         let insets = if full {
             self.insets
         } else {
             Default::default()
+        };
+        // All have to fit beside the one that resizes, on phones too.
+        let room = size.width - px(16. + insets.left + insets.right + 36.);
+        let button = match full {
+            true => fitting(self.count_controls(cx), room / px(1.)),
+            false => 40.,
         };
         Some(
             div()
@@ -698,6 +734,15 @@ impl CallView {
                 .into_any_element(),
         )
     }
+}
+
+/// How large this many round buttons can be, with a quarter of that between
+/// them.
+fn fitting(buttons: usize, room: f32) -> f32 {
+    let buttons = buttons as f32;
+    (room / (buttons + (buttons - 1.) * 0.25))
+        .clamp(32., 52.)
+        .floor()
 }
 
 /// Over how many columns to spread this many people.
@@ -1015,7 +1060,15 @@ impl AnemoApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{columns, flat_columns};
+    use super::{columns, fitting, flat_columns};
+
+    #[test]
+    fn the_buttons_fit_on_a_phone() {
+        assert_eq!(fitting(3, 1000.), 52.);
+        assert_eq!(fitting(5, 360. - 52.), 51.);
+        assert_eq!(fitting(6, 360. - 52.), 42.);
+        assert_eq!(fitting(6, 320. - 52.), 36.);
+    }
 
     #[test]
     fn people_fill_the_window() {
