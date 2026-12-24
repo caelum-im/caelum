@@ -714,12 +714,23 @@ async fn the_next_run_signs_in_with_a_token_and_catches_up() {
     let alice_jid = server.register("alice").await;
     let bob_jid = server.register("bob").await;
     server.befriend(&alice_jid, &bob_jid).await;
-    let alice = Anemo::sign_in(&server, &alice_jid);
-    let tablet = Anemo::sign_in(&server, &alice_jid);
     let bob = Anemo::sign_in(&server, &bob_jid);
-    for session in [&alice, &tablet, &bob] {
-        session.online().await;
-    }
+    bob.online().await;
+    bob.open(&alice_jid);
+    // Bob encrypts for the devices he knows of. Two that are new at the same
+    // moment take each other off the account's list, until they notice.
+    let knows = async |count: usize| {
+        bob.security("Alice's devices", &alice_jid, |s| {
+            Anemo::devices(s, &alice_jid).len() == count
+        })
+        .await;
+    };
+    let alice = Anemo::sign_in(&server, &alice_jid);
+    alice.online().await;
+    knows(1).await;
+    let tablet = Anemo::sign_in(&server, &alice_jid);
+    tablet.online().await;
+    knows(2).await;
     for session in [&alice, &tablet] {
         session
             .contact("Bob online", &bob_jid, |c| {
@@ -4322,6 +4333,10 @@ async fn a_contacts_notification_level_follows_the_user() {
     here.online().await;
     let there = Anemo::sign_in(&server, &alice_jid);
     there.online().await;
+    // Until the contacts are there, a change shows with them.
+    for device in [&here, &there] {
+        device.contact("Bob", &bob_jid, |_| true).await;
+    }
     let is = |level: NotifyLevel| {
         let bob = bob_jid.clone();
         move |e: &BackendEvent| match e {
