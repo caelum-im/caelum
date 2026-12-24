@@ -16,6 +16,8 @@ const MOST_PIXELS: u64 = 8192 * 4352;
 const THREADS: usize = 4;
 /// The most pictures an H.264 stream reorders, for one that does not say.
 const DEEPEST_REORDER: usize = 16;
+/// The most memory for the pictures of an AV1 stream.
+const AV1_MEMORY: usize = 2 << 30;
 
 /// A decoded picture: 8 bits a sample, however many the stream has.
 pub struct Picture {
@@ -59,6 +61,11 @@ enum Kind {
     },
     Vp8(Box<vp8_decoder::Decoder>),
     Vp9(Box<rusty_vp9::Vp9Decoder>),
+    Av1 {
+        decoder: Box<av1oxide::Decoder>,
+        /// The stream's header, for one that does not repeat it.
+        header: Vec<u8>,
+    },
 }
 
 fn threads() -> usize {
@@ -76,6 +83,7 @@ impl Decoder {
                 Kind::Vp8(Box::new(decoder))
             }
             VideoCodec::Vp9 => Kind::Vp9(Box::new(rusty_vp9::Vp9Decoder::new())),
+            VideoCodec::Av1(config) => av1(config, &mut color)?,
         };
         Ok(Self {
             kind,
@@ -154,6 +162,10 @@ impl Decoder {
                     }
                 }
             }
+            Kind::Av1 { decoder, .. } => {
+                decoder.send_packet(&av1oxide::Packet::with_timestamp(data, at))?;
+                av1_pictures(decoder, out)?;
+            }
         }
         Ok(())
     }
@@ -183,6 +195,17 @@ impl Decoder {
                 }
             }
             Kind::Vp8(_) | Kind::Vp9(_) => {}
+            Kind::Av1 { decoder, header } => {
+                decoder.flush();
+                // A damaged one says so and is gone; the others still come.
+                for _ in 0..=THREADS {
+                    if av1_pictures(decoder, out).is_ok() {
+                        break;
+                    }
+                }
+                decoder.reset();
+                let _ = decoder.send_packet(&av1oxide::Packet::new(header));
+            }
         }
     }
 }
@@ -262,6 +285,44 @@ fn h265(config: &[u8]) -> Result<Kind> {
         decoder: Box::new(decoder),
         length_size,
     })
+}
+
+/// From an `av1C` box: four bytes of what the stream's header says too, and
+/// mostly the header itself.
+fn av1(config: &[u8], color: &mut Color) -> Result<Kind> {
+    let mut decoder = av1oxide::Decoder::new(av1oxide::Config {
+        n_threads: threads(),
+        allocation_limit: Some(AV1_MEMORY),
+        frame_size_limit: MOST_PIXELS,
+        ..Default::default()
+    })?;
+    let header = config.get(4..).unwrap_or_default().to_vec();
+    if let Err(e) = decoder.send_packet(&av1oxide::Packet::new(&header)) {
+        // Then the one with the first picture has to do.
+        log::debug!("video: {e}");
+        decoder.reset();
+    }
+    if let Some(said) = decoder.sequence_header() {
+        // 2 is "unspecified".
+        color.matrix = color.matrix.or(Some(said.mtrx).filter(|&m| m != 2));
+        color.full_range = color.full_range.or(Some(said.color_range == 1));
+    }
+    Ok(Kind::Av1 {
+        decoder: Box::new(decoder),
+        header,
+    })
+}
+
+/// Adds the pictures that are ready.
+fn av1_pictures(decoder: &mut av1oxide::Decoder, out: &mut Vec<(Micros, Picture)>) -> Result<()> {
+    while let Some(frame) = decoder.receive_frame()? {
+        let at = frame.metadata().timestamp;
+        out.push((
+            at.context("a picture without a time")?,
+            (&frame).try_into()?,
+        ));
+    }
+    Ok(())
 }
 
 fn vp9_error(e: rusty_vp9::Error) -> anyhow::Error {
@@ -405,6 +466,45 @@ impl TryFrom<rusty_vp9::DecodedFrame> for Picture {
         Ok(Self {
             width: frame.width,
             height: frame.height,
+            planes,
+            strides,
+            chroma,
+        })
+    }
+}
+
+impl TryFrom<&av1oxide::Frame> for Picture {
+    type Error = anyhow::Error;
+
+    fn try_from(frame: &av1oxide::Frame) -> Result<Self> {
+        use av1oxide::ChromaFormat;
+        let (width, height) = (frame.width(), frame.height());
+        let depth = frame.bit_depth().bits();
+        let mut planes = [const { Vec::new() }; 3];
+        let mut strides = [0; 3];
+        for (i, plane) in frame.planes().iter().take(3).enumerate() {
+            (planes[i], strides[i]) = if depth > 8 {
+                let samples = narrow(little_endian(plane.data()), depth);
+                (samples, plane.stride() / 2)
+            } else {
+                (plane.data().to_vec(), plane.stride())
+            };
+        }
+        let chroma = match frame.chroma_format() {
+            ChromaFormat::C420 => Chroma::Quarter,
+            ChromaFormat::C422 => Chroma::Half,
+            ChromaFormat::C444 => Chroma::Full,
+            ChromaFormat::Monochrome => {
+                let (w, h) = (width.div_ceil(2), height.div_ceil(2));
+                for i in 1..3 {
+                    (planes[i], strides[i]) = (vec![128; w * h], w);
+                }
+                Chroma::Quarter
+            }
+        };
+        Ok(Self {
+            width: u32::try_from(width)?,
+            height: u32::try_from(height)?,
             planes,
             strides,
             chroma,

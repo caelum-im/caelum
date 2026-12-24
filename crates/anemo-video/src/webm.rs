@@ -168,6 +168,7 @@ fn video_codec(track: &TrackEntry) -> Option<VideoCodec> {
     match track.codec_id() {
         "V_VP8" => Some(VideoCodec::Vp8),
         "V_VP9" => Some(VideoCodec::Vp9),
+        "V_AV1" => Some(VideoCodec::Av1(private().unwrap_or_default())),
         "V_MPEG4/ISO/AVC" => Some(VideoCodec::H264(private()?)),
         "V_MPEGH/ISO/HEVC" => Some(VideoCodec::H265(private()?)),
         _ => None,

@@ -7,7 +7,7 @@ default-members = ["crates/anemo-core", "crates/anemo-matrix", "crates/anemo-ome
 version = "0.1.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
-rust-version = "1.98"
+rust-version = "1.100.1"
 
 [workspace.dependencies]
 anemo-core = { path = "crates/anemo-core" }
@@ -65,6 +65,8 @@ overflow-checks = false
 [profile.release.package.rust_h265]
 overflow-checks = false
 [profile.release.package.rusty_vp9]
+overflow-checks = false
+[profile.release.package.av1oxide]
 overflow-checks = false
 [profile.release.package.vp8-decoder]
 overflow-checks = false
@@ -175,6 +177,10 @@ opt-level = 3
 overflow-checks = false
 debug-assertions = false
 [profile.dev.package.rusty_vp9]
+opt-level = 3
+overflow-checks = false
+debug-assertions = false
+[profile.dev.package.av1oxide]
 opt-level = 3
 overflow-checks = false
 debug-assertions = false

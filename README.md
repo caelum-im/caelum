@@ -359,8 +359,8 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
   browser, audio opens in a new tab, and voice messages cannot be recorded.
 - Tapping a video plays it over the window, in the same viewer as pictures.
   A tap, Space or K pauses it, M mutes it, and a slider seeks. Desktop
-  decodes videos in Rust, with no codecs to install: H.264, HEVC, VP8 and
-  VP9 in MP4, MOV, WebM and Matroska files. Android and the browser use
+  decodes videos in Rust, with no codecs to install: H.264, HEVC, VP8, VP9
+  and AV1 in MP4, MOV, WebM and Matroska files. Android and the browser use
   their own players. A video that cannot be played can be opened in another
   app from there.
 - Adaptive layout: three panes on wide windows, a stacked list/chat view on
@@ -896,9 +896,9 @@ scripts/try-screen.py cargo test -p anemo-camera -- --ignored screen
   conversation is open. A video plays while it downloads if it is an MP4
   file with its index at the start and was sent without encryption; others
   download whole first, as they all do in the browser. (Only the whole of an
-  encrypted file shows that nobody changed it.) Desktop does not play AV1
-  videos, and decodes on the processor, so a large video may drop pictures
-  on a slow computer. The picture viewer shows a picture
+  encrypted file shows that nobody changed it.) Desktop decodes videos on the
+  processor, not the graphics card, so a large one may drop pictures on a
+  slow computer. The picture viewer shows a picture
   of more than 128 megapixels (64 on Android and in the browser) with less
   detail when zoomed in; opening it in another app shows all of it. Desktop
   plays Opus, Vorbis, MP3, AAC (in MP4), FLAC and WAV.

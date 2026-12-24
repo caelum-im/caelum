@@ -36,6 +36,8 @@ pub enum VideoCodec {
     H265(Vec<u8>),
     Vp8,
     Vp9,
+    /// With the `av1C` box, or nothing.
+    Av1(Vec<u8>),
 }
 
 /// An encoded picture.

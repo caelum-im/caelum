@@ -1,6 +1,6 @@
 //! Plays the videos in `tests/videos`. What their pictures decode to was
 //! written down by FFmpeg, in the `.crc` files (`-f framecrc`; for the
-//! 10-bit one from the upper 8 bits).
+//! 10-bit ones from the upper 8 bits).
 
 use std::collections::BTreeSet;
 use std::io::{Read as _, Seek as _, SeekFrom};
@@ -19,12 +19,14 @@ use crate::decode::{Chroma, Decoder, Picture};
 use crate::media::{self, Media, Micros, Rotation, Source};
 use crate::{Player, VideoFrame};
 
-const VIDEOS: [&str; 5] = [
+const VIDEOS: [&str; 7] = [
     "h264.mp4",
     "fragmented.mp4",
     "hevc10.mov",
     "vp9.webm",
     "vp8.webm",
+    "av1.webm",
+    "av1-10.mp4",
 ];
 
 fn video(name: &str) -> PathBuf {

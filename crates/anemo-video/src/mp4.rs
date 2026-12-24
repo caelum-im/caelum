@@ -608,6 +608,7 @@ fn video_format(description: &[u8]) -> Option<Format> {
         }
         b"vp08" => VideoCodec::Vp8,
         b"vp09" => VideoCodec::Vp9,
+        b"av01" => VideoCodec::Av1(find(inside, &[b"av1C"]).map_or_else(Vec::new, <[u8]>::to_vec)),
         _ => return None,
     };
     let mut color = Color::default();

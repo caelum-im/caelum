@@ -578,6 +578,7 @@ dependencies = [
  "anemo-audio",
  "anemo-core",
  "anyhow",
+ "av1oxide",
  "fast_image_resize",
  "log",
  "matroska-demuxer",
@@ -1197,6 +1198,23 @@ dependencies = [
  "nom 8.0.0",
  "num-rational",
  "v_frame",
+]
+
+[[package]]
+name = "av1oxide"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f7cdc462c3f2c27ddd590badeb82470e60c5df8ed4108f346a1fb67dd2f5f43e"
+dependencies = [
+ "bytemuck",
+ "crossbeam-utils",
+ "flate2",
+ "indexmap",
+ "libm",
+ "memchr",
+ "parking_lot",
+ "rayon-core",
+ "rustc-hash 2.1.4",
 ]
 
 [[package]]
