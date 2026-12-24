@@ -606,6 +606,8 @@ dependencies = [
  "gpui_platform",
  "js-sys",
  "log",
+ "matroska-demuxer",
+ "ogg",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",

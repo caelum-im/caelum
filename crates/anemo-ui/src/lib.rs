@@ -342,6 +342,10 @@ pub struct PlaybackStatus {
     pub finished: bool,
 }
 
+/// What audio takes a while for, as browsers ask the user first. It goes on
+/// only while it is awaited.
+pub type AudioTask<T> = std::pin::Pin<Box<dyn Future<Output = Result<T, String>>>>;
+
 /// The platform's audio: one file playing and one recording at a time.
 pub trait AudioDevice {
     /// Plays the file from its start, stopping what played before.
@@ -353,17 +357,24 @@ pub trait AudioDevice {
     fn seek(&self, position_ms: u64);
     /// Where the file playing stands, or `None` when none plays.
     fn status(&self) -> Option<PlaybackStatus>;
+    /// Why the file does not play after all, if that showed only once it was
+    /// to: [`Self::status`] is `None` then.
+    fn problem(&self) -> Option<String> {
+        None
+    }
     /// The extension of the files recordings are saved in, which says
     /// their format, such as `ogg`.
     fn recording_extension(&self) -> String;
     /// Starts recording a voice message into a file at `path`. The error
-    /// is for the user, such as that the microphone may not be used.
-    fn start_recording(&self, path: &std::path::Path) -> Result<(), String>;
+    /// is for the user, such as that the microphone may not be used. If
+    /// the recording is cancelled before this is done, it does not start.
+    fn start_recording(&self, path: &std::path::Path) -> AudioTask<()>;
     /// The loudest the microphone was since this was last asked, from 0 to
     /// 1.
     fn level(&self) -> f32;
-    /// Ends the recording, and says how long it is in milliseconds.
-    fn finish_recording(&self) -> Result<u64, String>;
+    /// Ends the recording, and says how long it is in milliseconds once its
+    /// file is there.
+    fn finish_recording(&self) -> AudioTask<u64>;
     /// Ends the recording and deletes its file.
     fn cancel_recording(&self);
 }

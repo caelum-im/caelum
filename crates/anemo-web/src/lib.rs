@@ -11,6 +11,7 @@
 //! open.
 #![cfg(target_family = "wasm")]
 
+mod audio;
 mod calls;
 mod camera;
 mod files;
@@ -19,6 +20,7 @@ mod logging;
 mod notifications;
 mod push;
 mod video;
+mod webm;
 
 use std::rc::Rc;
 
@@ -167,6 +169,7 @@ fn hooks(root: &std::path::Path, camera: Option<anemo_ui::QrScanner>) -> anemo_u
         qr_scanner: camera,
         locate: location::locator(),
         follow_location: location::follower(),
+        audio: Some(Rc::new(audio::WebAudio::default())),
         video: Some(Rc::new(video::WebVideo)),
         calls: calls::device(),
         passphrase_changed: Some(Rc::new(|| {

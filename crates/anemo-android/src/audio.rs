@@ -5,7 +5,7 @@
 use std::path::Path;
 
 use ::jni::objects::{JClass, JValue, JValueOwned};
-use anemo_ui::{AudioDevice, PlaybackStatus};
+use anemo_ui::{AudioDevice, AudioTask, PlaybackStatus};
 use gpui_mobile::android::jni;
 
 /// Runs `f` with the Java class `class`, clearing any exception it throws.
@@ -151,9 +151,10 @@ impl AudioDevice for AndroidAudio {
         .unwrap_or_else(|| "ogg".to_owned())
     }
 
-    fn start_recording(&self, path: &Path) -> Result<(), String> {
+    fn start_recording(&self, path: &Path) -> AudioTask<()> {
         // The Java side says what to tell the user.
-        call_with_path(::jni::jni_str!("startRecording"), path)
+        let started = call_with_path(::jni::jni_str!("startRecording"), path);
+        Box::pin(std::future::ready(started))
     }
 
     fn level(&self) -> f32 {
@@ -164,7 +165,7 @@ impl AudioDevice for AndroidAudio {
         .unwrap_or(0.0)
     }
 
-    fn finish_recording(&self) -> Result<u64, String> {
+    fn finish_recording(&self) -> AudioTask<u64> {
         let length = with_audio(|env, class| {
             env.call_static_method(
                 class,
@@ -173,8 +174,11 @@ impl AudioDevice for AndroidAudio {
                 &[],
             )?
             .j()
-        })?;
-        u64::try_from(length).map_err(|_| "the recording failed".to_owned())
+        });
+        let length = length.and_then(|length| {
+            u64::try_from(length).map_err(|_| "the recording failed".to_owned())
+        });
+        Box::pin(std::future::ready(length))
     }
 
     fn cancel_recording(&self) {

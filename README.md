@@ -355,8 +355,9 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
   Send button's place while nothing is typed; on Matrix they go as voice
   messages (MSC3245) with their waveform, on XMPP as an audio file.
   Desktop plays and records Ogg Opus itself; Android uses its own media
-  player and recorder (Ogg Opus from Android 10, AAC before). In the
-  browser, audio opens in a new tab, and voice messages cannot be recorded.
+  player and recorder (Ogg Opus from Android 10, AAC before). The browser
+  plays what it knows itself, and records Ogg Opus, or AAC where it has no
+  Opus.
 - Tapping a video plays it over the window, in the same viewer as pictures.
   A tap, Space or K pauses it, M mutes it, and a slider seeks. Desktop
   decodes videos in Rust, with no codecs to install: H.264, HEVC, VP8, VP9
@@ -928,7 +929,8 @@ scripts/try-screen.py cargo test -p anemo-camera -- --ignored screen
   profile can read them. The passphrase does not cover the addresses of
   your accounts and unsent drafts, nor does it keep out scripts running on
   the same origin while Anemo is open; serve Anemo from an origin of its
-  own. XMPP works only with servers that offer WebSocket or BOSH. Files to
+  own. Browsers let only pages served over HTTPS or from localhost record
+  voice messages. XMPP works only with servers that offer WebSocket or BOSH. Files to
   send are read into memory, and saved files go to the browser's
   downloads.
 

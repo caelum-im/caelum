@@ -59,6 +59,8 @@ pub(super) struct MediaState {
     /// The audio message playing, paused, or loading to play.
     playing: Option<Playing>,
     recording: Option<Recording>,
+    /// How many were started, which tells them apart.
+    recordings: u64,
     /// Attachments downloading, by their partial file.
     fetching: HashMap<PathBuf, Fetching>,
     ticker: Option<Task<()>>,
@@ -96,10 +98,12 @@ struct Playing {
 }
 
 struct Recording {
+    number: u64,
     /// The conversation it is for: leaving it discards the recording.
     conversation: crate::drafts::DraftKey,
     path: PathBuf,
-    started: Instant,
+    /// `None` until the microphone is open.
+    started: Option<Instant>,
     /// The microphone's loudness at each tick.
     levels: Vec<f32>,
 }
@@ -539,21 +543,56 @@ impl AnemoApp {
                 return;
             }
         };
-        if let Err(e) = audio.start_recording(&path) {
-            self.chat.update(cx, |chat, cx| {
-                chat.error = Some(e);
-                cx.notify();
-            });
-            return;
-        }
+        self.media.recordings += 1;
+        let number = self.media.recordings;
+        let opening = audio.start_recording(&path);
         self.media.recording = Some(Recording {
+            number,
             conversation,
             path,
-            started: Instant::now(),
+            started: None,
             levels: Vec::new(),
         });
+        cx.spawn(async move |this, cx| {
+            let opened = opening.await;
+            let _ = this.update(cx, |this, cx| this.recording_opened(number, opened, cx));
+        })
+        .detach();
         self.keep_ticking(cx);
         cx.notify();
+    }
+
+    /// The microphone is open, or cannot be.
+    fn recording_opened(
+        &mut self,
+        number: u64,
+        opened: Result<(), String>,
+        cx: &mut Context<Self>,
+    ) {
+        // The user may have given up on it.
+        let Some(recording) = self
+            .media
+            .recording
+            .as_mut()
+            .filter(|recording| recording.number == number)
+        else {
+            return;
+        };
+        match opened {
+            Ok(()) => recording.started = Some(Instant::now()),
+            Err(e) => {
+                self.media.recording = None;
+                self.recording_failed(e, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn recording_failed(&mut self, why: String, cx: &mut Context<Self>) {
+        self.chat.update(cx, |chat, cx| {
+            chat.error = Some(why);
+            cx.notify();
+        });
     }
 
     /// Ends the recording and sends it to the open conversation.
@@ -567,20 +606,35 @@ impl AnemoApp {
             self.cancel_recording(cx);
             return;
         }
-        let (Some(audio), Some(recording)) =
-            (self.hooks.audio.clone(), self.media.recording.take())
-        else {
+        // There is nothing to send before the microphone is open.
+        let ready = |r: &mut Recording| r.started.is_some();
+        let (Some(audio), Some(recording)) = (
+            self.hooks.audio.clone(),
+            self.media.recording.take_if(ready),
+        ) else {
             return;
         };
         cx.notify();
-        let duration_ms = match audio.finish_recording() {
+        let finishing = audio.finish_recording();
+        cx.spawn(async move |this, cx| {
+            let finished = finishing.await;
+            let _ = this.update(cx, |this, cx| this.recorded(recording, finished, cx));
+        })
+        .detach();
+    }
+
+    /// The file of a recording to send is there, or cannot be.
+    fn recorded(
+        &mut self,
+        recording: Recording,
+        finished: Result<u64, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let duration_ms = match finished {
             Ok(ms) => ms,
             Err(e) => {
                 let _ = anemo_core::fs::remove_file(&recording.path);
-                self.chat.update(cx, |chat, cx| {
-                    chat.error = Some(format!("Could not record: {e}"));
-                    cx.notify();
-                });
+                self.recording_failed(format!("Could not record: {e}"), cx);
                 return;
             }
         };
@@ -594,12 +648,20 @@ impl AnemoApp {
         let loudest = recording.levels.iter().copied().fold(QUIET, f32::max);
         let levels: Vec<f32> = recording.levels.iter().map(|l| l / loudest).collect();
         let waveform = anemo_core::waveform(&levels, SENT_BARS);
+        let still_open = self.chat.read(cx).draft_key().as_ref() == Some(&recording.conversation);
         // The backend reads the file when it uploads; old recordings go
         // when the app next starts.
         self.chat.update(cx, |chat, _| {
-            chat.send_voice(recording.path, duration_ms, waveform)
+            chat.send_voice(
+                recording.conversation,
+                recording.path,
+                duration_ms,
+                waveform,
+            )
         });
-        self.messages.jump_to_end();
+        if still_open {
+            self.messages.jump_to_end();
+        }
     }
 
     pub(super) fn cancel_recording(&mut self, cx: &mut Context<Self>) {
@@ -649,7 +711,9 @@ impl AnemoApp {
         }
         let mut going = false;
         if let Some(recording) = &mut self.media.recording {
-            recording.levels.push(audio.level());
+            if recording.started.is_some() {
+                recording.levels.push(audio.level());
+            }
             going = true;
         }
         if let Some(playing) = &mut self.media.playing
@@ -660,8 +724,17 @@ impl AnemoApp {
                     going |= status.playing;
                     playing.status = Some(status);
                 }
-                // Stopped from elsewhere.
-                None => self.media.playing = None,
+                // Stopped from elsewhere, or it cannot be played.
+                None => {
+                    self.media.playing = None;
+                    if let Some(why) = audio.problem() {
+                        audio.stop();
+                        self.chat.update(cx, |chat, cx| {
+                            chat.error = Some(format!("Could not play it: {why}"));
+                            cx.notify();
+                        });
+                    }
+                }
             }
         }
         cx.notify();
@@ -835,7 +908,10 @@ impl AnemoApp {
         let Some(recording) = &self.media.recording else {
             return div().into_any_element();
         };
-        let elapsed = recording.started.elapsed().as_millis() as u64;
+        let time = match recording.started {
+            Some(started) => format_duration(started.elapsed().as_millis() as u64),
+            None => "Waiting for the microphone…".to_owned(),
+        };
         let loudest = recording.levels.iter().copied().fold(QUIET, f32::max);
         let recent = recording.levels.iter().rev().take(BARS).rev();
         let mut levels = div()
@@ -899,7 +975,7 @@ impl AnemoApp {
                             .flex_none()
                             .t_body()
                             .text_color(palette.foreground)
-                            .child(format_duration(elapsed)),
+                            .child(time),
                     )
                     .child(levels),
             )

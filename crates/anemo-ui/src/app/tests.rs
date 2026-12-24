@@ -226,14 +226,14 @@ impl crate::AudioDevice for DummyAudio {
     fn recording_extension(&self) -> String {
         "ogg".into()
     }
-    fn start_recording(&self, _: &std::path::Path) -> Result<(), String> {
-        Ok(())
+    fn start_recording(&self, _: &std::path::Path) -> crate::AudioTask<()> {
+        Box::pin(std::future::ready(Ok(())))
     }
     fn level(&self) -> f32 {
         0.7
     }
-    fn finish_recording(&self) -> Result<u64, String> {
-        Ok(2400)
+    fn finish_recording(&self) -> crate::AudioTask<u64> {
+        Box::pin(std::future::ready(Ok(2400)))
     }
     fn cancel_recording(&self) {}
 }
@@ -480,6 +480,7 @@ fn leaving_thread_cancels_recording(cx: &mut TestAppContext) {
         app.open_thread("$one".into(), window, cx)
     });
     app.update(&mut cx, |app, cx| app.start_recording(cx));
+    cx.run_until_parked();
     cx.executor().advance_clock(Duration::from_secs(2));
     assert!(app.read_with(&cx, |app, _| app.media.recording()));
     app.update_in(&mut cx, |app, window, cx| app.back(window, cx));
@@ -491,6 +492,36 @@ fn leaving_thread_cancels_recording(cx: &mut TestAppContext) {
             BackendCommand::Message(MessageCommand::SendVoice { .. })
         ))
     );
+}
+
+#[gpui::test]
+fn a_recording_goes_where_it_was_made(cx: &mut TestAppContext) {
+    let (mut cx, app, _chat, rx, _dir, _id) = chat_fixture(cx);
+    let room = app.read_with(&cx, |app, cx| {
+        app.chat.read(cx).active_conversation.clone().unwrap()
+    });
+    app.update(&mut cx, |app, cx| {
+        app.start_recording(cx);
+        // The microphone is not open yet.
+        app.send_recording(cx);
+        assert!(app.media.recording());
+    });
+    cx.run_until_parked();
+    app.update(&mut cx, |app, cx| {
+        app.send_recording(cx);
+        // Its file may take until after the user went elsewhere.
+        app.open_conversation(ConversationId("!b:example.org".into()), cx);
+    });
+    cx.run_until_parked();
+    let sent = std::iter::from_fn(|| rx.try_recv().ok()).find_map(|cmd| match cmd {
+        BackendCommand::Message(MessageCommand::SendVoice {
+            conversation,
+            duration_ms,
+            ..
+        }) => Some((conversation, duration_ms)),
+        _ => None,
+    });
+    assert_eq!(sent, Some((room, 2400)));
 }
 
 #[gpui::test]

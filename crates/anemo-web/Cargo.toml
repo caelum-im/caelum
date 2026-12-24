@@ -10,7 +10,12 @@ rust-version.workspace = true
 name = "anemo_web"
 crate-type = ["cdylib", "rlib"]
 
-# Everything is wasm-only; on other targets this crate is empty.
+# For src/webm.rs, which tests/webm.rs tries on other targets too.
+[dependencies]
+matroska-demuxer = "0.8"
+ogg = "0.9"
+
+# Everything else is wasm-only; on other targets this crate is empty.
 [target.'cfg(target_family = "wasm")'.dependencies]
 anemo-call.workspace = true
 anemo-ui.workspace = true
@@ -30,6 +35,7 @@ wasm-bindgen-futures.workspace = true
 js-sys.workspace = true
 web-sys = { workspace = true, features = [
     "console",
+    "AnalyserNode",
     "AudioBuffer",
     "AudioBufferSourceNode",
     "AudioContext",
@@ -38,6 +44,7 @@ web-sys = { workspace = true, features = [
     "BeforeUnloadEvent",
     "BroadcastChannel",
     "Blob",
+    "BlobEvent",
     "BlobPropertyBag",
     "CanvasRenderingContext2d",
     "Coordinates",
@@ -48,6 +55,7 @@ web-sys = { workspace = true, features = [
     "FileList",
     "Geolocation",
     "HtmlAnchorElement",
+    "HtmlAudioElement",
     "HtmlCanvasElement",
     "HtmlElement",
     "HtmlInputElement",
@@ -62,7 +70,10 @@ web-sys = { workspace = true, features = [
     "MediaDevices",
     "MediaError",
     "MediaQueryList",
+    "MediaRecorder",
+    "MediaRecorderOptions",
     "MediaStream",
+    "MediaStreamAudioSourceNode",
     "MediaStreamConstraints",
     "MediaStreamTrack",
     "MessageEvent",
@@ -81,6 +92,7 @@ web-sys = { workspace = true, features = [
     "PushSubscriptionOptions",
     "PushSubscriptionOptionsInit",
     "RegistrationOptions",
+    "RecordingState",
     "Response",
     "ServiceWorker",
     "ServiceWorkerContainer",

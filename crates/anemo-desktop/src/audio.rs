@@ -4,7 +4,7 @@ use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 
-use anemo_ui::{AudioDevice, PlaybackStatus};
+use anemo_ui::{AudioDevice, AudioTask, PlaybackStatus};
 
 /// Shared with the videos, so there is one sound device.
 pub struct DesktopAudio(pub Rc<anemo_audio::Audio>);
@@ -49,21 +49,19 @@ impl AudioDevice for DesktopAudio {
         anemo_audio::RECORDING_EXTENSION.to_owned()
     }
 
-    fn start_recording(&self, path: &Path) -> Result<(), String> {
-        self.0
-            .start_recording(path)
-            .map_err(|e| format!("Could not record: {e:#}"))
+    fn start_recording(&self, path: &Path) -> AudioTask<()> {
+        let started = self.0.start_recording(path);
+        let started = started.map_err(|e| format!("Could not record: {e:#}"));
+        Box::pin(std::future::ready(started))
     }
 
     fn level(&self) -> f32 {
         self.0.level()
     }
 
-    fn finish_recording(&self) -> Result<u64, String> {
-        self.0
-            .finish_recording()
-            .map(ms)
-            .map_err(|e| format!("{e:#}"))
+    fn finish_recording(&self) -> AudioTask<u64> {
+        let length = self.0.finish_recording().map(ms);
+        Box::pin(std::future::ready(length.map_err(|e| format!("{e:#}"))))
     }
 
     fn cancel_recording(&self) {

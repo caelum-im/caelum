@@ -1804,15 +1804,24 @@ impl ChatState {
         shares.iter().find(|share| share.conversation == *id)
     }
 
-    pub fn send_voice(&mut self, path: PathBuf, duration_ms: u64, waveform: Vec<u16>) {
-        let thread = self.thread_root();
-        self.send_to_open(|conversation| MessageCommand::SendVoice {
-            conversation,
-            path,
-            duration_ms,
-            waveform,
-            thread,
-        });
+    /// Sends a voice message to where it was recorded.
+    pub fn send_voice(
+        &mut self,
+        to: crate::drafts::DraftKey,
+        path: PathBuf,
+        duration_ms: u64,
+        waveform: Vec<u16>,
+    ) {
+        let (account, conversation, thread) = to;
+        if let Some(account) = self.account(&account) {
+            account.send(MessageCommand::SendVoice {
+                conversation,
+                path,
+                duration_ms,
+                waveform,
+                thread,
+            });
+        }
     }
 
     /// Downloads a message's attachment to `path`. With `early`, its start
