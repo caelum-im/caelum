@@ -1,8 +1,8 @@
-//! From a decoded picture to one to draw: in BGRA, no larger than it
-//! shows, and turned upright.
+//! From a decoded picture to one to draw: no larger than it shows, in BGRA,
+//! and turned upright.
 
 use anyhow::{Result, ensure};
-use fast_image_resize::images::{Image, ImageRef};
+use fast_image_resize::images::{CroppedImage, Image, ImageRef};
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use yuv::{YuvPlanarImage, YuvRange, YuvStandardMatrix};
 
@@ -16,9 +16,8 @@ const WORTH_SHRINKING: f64 = 1.25;
 #[derive(Default)]
 pub struct Converter {
     resizer: Resizer,
-    /// The picture in its own size, before it shrinks or turns.
-    whole: Vec<u8>,
-    shrunk: Vec<u8>,
+    /// The picture before it turns.
+    lying: Vec<u8>,
 }
 
 impl Converter {
@@ -30,32 +29,25 @@ impl Converter {
         rotation: Rotation,
         fit: (u32, u32),
     ) -> Result<VideoFrame> {
-        let (w, h) = (picture.width, picture.height);
-        let size = shrunk((w, h), rotation.turned(fit));
-        let turns = rotation != Rotation::None;
-        let shrinks = size != (w, h);
+        ensure_whole(picture)?;
+        let matrix = matrix(picture, color);
+        let size = shrunk((picture.width, picture.height), rotation.turned(fit));
+        // Before it has colors, there is half as much to shrink, and then
+        // less to give colors to.
+        let smaller = if size == (picture.width, picture.height) {
+            None
+        } else {
+            Some(self.shrink(picture, size)?)
+        };
+        let picture = smaller.as_ref().unwrap_or(picture);
         // Straight into what is handed out, where nothing comes after.
         let mut last = Vec::new();
-        let whole = if turns || shrinks {
-            &mut self.whole
-        } else {
-            &mut last
-        };
-        whole.resize(w as usize * h as usize * 4, 0);
-        to_bgra(picture, color, whole)?;
-        if shrinks {
-            let out = if turns { &mut self.shrunk } else { &mut last };
-            out.resize(size.0 as usize * size.1 as usize * 4, 0);
-            let from = ImageRef::new(w, h, &self.whole, PixelType::U8x4)?;
-            let mut to = Image::from_slice_u8(size.0, size.1, out, PixelType::U8x4)?;
-            let options = ResizeOptions::new()
-                .resize_alg(ResizeAlg::Convolution(FilterType::Bilinear))
-                .use_alpha(false);
-            self.resizer.resize(&from, &mut to, &options)?;
-        }
+        let turns = rotation != Rotation::None;
+        let out = if turns { &mut self.lying } else { &mut last };
+        out.resize(size.0 as usize * size.1 as usize * 4, 0);
+        to_bgra(picture, color, matrix, out)?;
         if turns {
-            let from = if shrinks { &self.shrunk } else { &self.whole };
-            last = turn(from, size, rotation);
+            last = turn(&self.lying, size, rotation);
         }
         let (width, height) = rotation.turned(size);
         Ok(VideoFrame {
@@ -63,6 +55,70 @@ impl Converter {
             height,
             bgra: last,
         })
+    }
+
+    fn shrink(&mut self, picture: &Picture, (width, height): (u32, u32)) -> Result<Picture> {
+        let from = plane_sizes(picture.chroma, picture.width, picture.height);
+        let to = plane_sizes(picture.chroma, width, height);
+        let mut planes = [const { Vec::new() }; 3];
+        for (i, plane) in planes.iter_mut().enumerate() {
+            let ((w, h), (to_w, to_h)) = (from[i], to[i]);
+            let stride = picture.strides[i];
+            let lines = &picture.planes[i][..stride * h as usize];
+            let lines = ImageRef::new(u32::try_from(stride)?, h, lines, PixelType::U8)?;
+            // Without what pads them.
+            let lines = CroppedImage::new(&lines, 0, 0, w, h)?;
+            plane.resize(to_w as usize * to_h as usize, 0);
+            let mut out = Image::from_slice_u8(to_w, to_h, plane, PixelType::U8)?;
+            let options =
+                ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Bilinear));
+            self.resizer.resize(&lines, &mut out, &options)?;
+        }
+        Ok(Picture {
+            width,
+            height,
+            planes,
+            strides: to.map(|(w, _)| w as usize),
+            chroma: picture.chroma,
+        })
+    }
+}
+
+/// The width and height of each plane of a picture.
+fn plane_sizes(chroma: Chroma, w: u32, h: u32) -> [(u32, u32); 3] {
+    let color = match chroma {
+        Chroma::Quarter => (w.div_ceil(2), h.div_ceil(2)),
+        Chroma::Half => (w.div_ceil(2), h),
+        Chroma::Full => (w, h),
+    };
+    [(w, h), color, color]
+}
+
+/// The converter panics on planes that are too small.
+fn ensure_whole(picture: &Picture) -> Result<()> {
+    let sizes = plane_sizes(picture.chroma, picture.width, picture.height);
+    let whole = sizes.into_iter().enumerate().all(|(i, (w, h))| {
+        let stride = picture.strides[i];
+        let holds = stride.checked_mul(h as usize);
+        w > 0
+            && h > 0
+            && stride >= w as usize
+            && holds.is_some_and(|holds| picture.planes[i].len() >= holds)
+    });
+    ensure!(whole, "a picture smaller than it says");
+    Ok(())
+}
+
+/// What its colors mean, by its size before it shrank if it does not say.
+fn matrix(picture: &Picture, color: Color) -> YuvStandardMatrix {
+    let (w, h) = (picture.width, picture.height);
+    match color.matrix {
+        Some(1) => YuvStandardMatrix::Bt709,
+        Some(5 | 6) => YuvStandardMatrix::Bt601,
+        Some(9) => YuvStandardMatrix::Bt2020,
+        // HD video has HD's colors.
+        _ if w.max(h) >= 1280 || w.min(h) >= 720 => YuvStandardMatrix::Bt709,
+        _ => YuvStandardMatrix::Bt601,
     }
 }
 
@@ -76,24 +132,12 @@ fn shrunk((w, h): (u32, u32), fit: (u32, u32)) -> (u32, u32) {
     (side(w), side(h))
 }
 
-fn to_bgra(picture: &Picture, color: Color, out: &mut [u8]) -> Result<()> {
-    let (w, h) = (picture.width as usize, picture.height as usize);
-    let (color_width, color_height) = match picture.chroma {
-        Chroma::Quarter => (w.div_ceil(2), h.div_ceil(2)),
-        Chroma::Half => (w.div_ceil(2), h),
-        Chroma::Full => (w, h),
-    };
-    // The converter panics on planes that are too small.
-    let holds = |plane: usize, w: usize, h: usize| {
-        let stride = picture.strides[plane];
-        w > 0 && h > 0 && stride >= w && picture.planes[plane].len() >= stride * h
-    };
-    ensure!(
-        holds(0, w, h)
-            && holds(1, color_width, color_height)
-            && holds(2, color_width, color_height),
-        "a picture smaller than it says"
-    );
+fn to_bgra(
+    picture: &Picture,
+    color: Color,
+    matrix: YuvStandardMatrix,
+    out: &mut [u8],
+) -> Result<()> {
     let image = YuvPlanarImage {
         y_plane: &picture.planes[0],
         y_stride: picture.strides[0] as u32,
@@ -108,14 +152,6 @@ fn to_bgra(picture: &Picture, color: Color, out: &mut [u8]) -> Result<()> {
         YuvRange::Full
     } else {
         YuvRange::Limited
-    };
-    let matrix = match color.matrix {
-        Some(1) => YuvStandardMatrix::Bt709,
-        Some(5 | 6) => YuvStandardMatrix::Bt601,
-        Some(9) => YuvStandardMatrix::Bt2020,
-        // Those that do not say: HD video has HD's colors.
-        _ if w.max(h) >= 1280 || w.min(h) >= 720 => YuvStandardMatrix::Bt709,
-        _ => YuvStandardMatrix::Bt601,
     };
     let convert = match picture.chroma {
         Chroma::Quarter => yuv::yuv420_to_bgra,
@@ -167,6 +203,63 @@ mod tests {
         // By a little: not worth it.
         assert_eq!(shrunk((1920, 1080), (1800, 1080)), (1920, 1080));
         assert_eq!(shrunk((4000, 2), (100, 100)), (100, 1));
+    }
+
+    /// From dark at the left to bright at the right, with a blue lower half,
+    /// and lines padded with what must not show.
+    fn scene(w: u32, h: u32, chroma: Chroma) -> Picture {
+        let sizes = plane_sizes(chroma, w, h);
+        let strides = sizes.map(|(w, _)| w as usize + 5);
+        let mut planes = [const { Vec::new() }; 3];
+        for (i, (w, h)) in sizes.into_iter().enumerate() {
+            for y in 0..h {
+                let sample = |x: u32| match i {
+                    0 => 40 + (x * 150 / w) as u8,
+                    1 if y >= h / 2 => 170,
+                    _ => 128,
+                };
+                planes[i].extend((0..w).map(sample).chain([255; 5]));
+            }
+        }
+        Picture {
+            width: w,
+            height: h,
+            planes,
+            strides,
+            chroma,
+        }
+    }
+
+    #[test]
+    fn a_shrunk_picture_looks_the_same() {
+        let color = Color::default();
+        for chroma in [Chroma::Quarter, Chroma::Half, Chroma::Full] {
+            let picture = scene(1281, 721, chroma);
+            let mut converter = Converter::default();
+            let mut at = |fit| {
+                let shown = converter.convert(&picture, color, Rotation::None, fit);
+                shown.unwrap()
+            };
+            let (whole, small) = (at((1281, 721)), at((427, 427)));
+            assert_eq!((whole.width, whole.height), (1281, 721));
+            assert_eq!((small.width, small.height), (427, 240));
+            let pixel = |frame: &VideoFrame, x: u32, y: u32| {
+                let at = (y * frame.width + x) as usize * 4;
+                [0, 1, 2, 3].map(|i| frame.bgra[at + i])
+            };
+            for (x, y) in [
+                (0, 0),
+                (426, 0),
+                (213, 60),
+                (0, 239),
+                (426, 239),
+                (100, 200),
+            ] {
+                let (a, b) = (pixel(&small, x, y), pixel(&whole, x * 3 + 1, y * 3 + 1));
+                let close = a.iter().zip(&b).all(|(a, b)| a.abs_diff(*b) < 4);
+                assert!(close, "{chroma:?} at {x}, {y}: {a:?}, not {b:?}");
+            }
+        }
     }
 
     #[test]

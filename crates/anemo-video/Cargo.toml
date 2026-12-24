@@ -25,7 +25,8 @@ av1oxide = "0.6.2"
 matroska-demuxer = "0.8"
 # From the decoders' YUV to GPUI's BGRA.
 yuv = "0.8"
-fast_image_resize = { version = "5.5", features = ["only_u8x4"] }
+# Shrinks a large picture on several cores.
+fast_image_resize = { version = "5.5", features = ["rayon"] }
 
 [dev-dependencies]
 tempfile = "3"

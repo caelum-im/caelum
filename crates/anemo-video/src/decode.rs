@@ -12,8 +12,8 @@ use crate::media::{Color, Micros, VideoCodec};
 
 /// Larger pictures than 8K are refused: they would take gigabytes.
 const MOST_PIXELS: u64 = 8192 * 4352;
-/// Pictures decoded at once.
-const THREADS: usize = 4;
+/// Pictures decoded at once, where there are as many cores.
+const THREADS: usize = 8;
 /// The most pictures an H.264 stream reorders, for one that does not say.
 const DEEPEST_REORDER: usize = 16;
 /// The most memory for the pictures of an AV1 stream.

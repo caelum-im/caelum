@@ -14,7 +14,7 @@ rust-version.workspace = true
 anyhow.workspace = true
 imagesize = "0.14"
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
-fast_image_resize = { version = "5.5", features = ["image", "only_u8x4"] }
+fast_image_resize = { version = "5.5", features = ["image"] }
 avif-rust = "0.3"
 # Reads QR codes from camera frames.
 rqrr = "0.11"
@@ -24,3 +24,8 @@ qrcode = { version = "0.15", default-features = false }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 web-time.workspace = true
+
+# Less to download where nothing else needs more of it: on the desktop,
+# anemo-video does, and features count for all of a program.
+[target.'cfg(any(target_family = "wasm", target_os = "android"))'.dependencies]
+fast_image_resize = { version = "5.5", features = ["only_u8x4"] }
