@@ -96,6 +96,7 @@ use tokio_xmpp::parsers::rsm::SetQuery;
 use tokio_xmpp::parsers::sasl2::UserAgent;
 use tokio_xmpp::parsers::stanza_error::{DefinedCondition, ErrorType, StanzaError};
 use tokio_xmpp::parsers::stanza_id::OriginId;
+use tokio_xmpp::parsers::stream_error::ReceivedStreamError;
 use tokio_xmpp::{Event, FastToken, Sasl2, Stanza};
 
 use crate::catch_up::CatchUp;
@@ -280,6 +281,9 @@ struct Session {
     attempts: mpsc::UnboundedReceiver<Attempt>,
     /// Attempts started since the stream was last online.
     attempts_since_online: u32,
+    /// Lost connections the user was told of while a stanza waited to be
+    /// sent, whose events are yet to come.
+    drops_told: u32,
     /// Whether the latest attempt already reported its own failure.
     last_attempt_failed: bool,
     roster: BTreeMap<BareJid, Conversation>,
@@ -434,6 +438,7 @@ impl Session {
             ever_online: false,
             attempts,
             attempts_since_online: 0,
+            drops_told: 0,
             last_attempt_failed: false,
             roster: BTreeMap::new(),
             latest: HashMap::new(),
@@ -666,13 +671,16 @@ impl Session {
                     self.account.removed = true;
                     return Ok(true);
                 }
-                if let Some(reason) = stream_error_reason(&error) {
-                    log::warn!("xmpp: {error}");
-                    self.ctx.events.send(BackendEvent::Disconnected(reason));
-                } else if self.ever_online {
-                    self.ctx.events.send(BackendEvent::Disconnected(
-                        "connection lost; reconnecting".into(),
-                    ));
+                if self.drops_told > 0 {
+                    self.drops_told -= 1;
+                    return Ok(true);
+                }
+                let error = match &error {
+                    tokio_xmpp::Error::StreamError(error) => Some(error),
+                    _ => None,
+                };
+                if let Some(event) = connection_lost(error, self.ever_online) {
+                    self.ctx.events.send(event);
                 }
             }
             Event::Stanza(Stanza::Message(message)) => self.on_message(message).await?,
@@ -757,6 +765,7 @@ impl Session {
             .set_inactive(self.in_background || self.push.woken);
         self.attempts = attempts;
         self.attempts_since_online = 0;
+        self.drops_told = 0;
         self.last_attempt_failed = false;
         anemo_core::rt::spawn(old.hibernate());
         Ok(())
@@ -2923,7 +2932,18 @@ impl Session {
     }
 
     async fn send(&mut self, stanza: Stanza) -> Result<()> {
-        anemo_core::rt::time::timeout(SEND_TIMEOUT, self.client.send_stanza(stanza))
+        // The user is not to wait for this to learn of a lost connection.
+        let removing = self.account.removing();
+        let dropped = |error: Option<&ReceivedStreamError>| {
+            if removing {
+                return;
+            }
+            self.drops_told += 1;
+            if let Some(event) = connection_lost(error, self.ever_online) {
+                self.ctx.events.send(event);
+            }
+        };
+        anemo_core::rt::time::timeout(SEND_TIMEOUT, self.client.send_stanza(stanza, dropped))
             .await
             .map_err(|_| anyhow!("timed out sending to server"))??;
         Ok(())
@@ -2944,27 +2964,34 @@ impl Session {
     }
 }
 
-/// What to tell the user when the server ended the stream with an error.
-fn stream_error_reason(error: &tokio_xmpp::Error) -> Option<String> {
-    let tokio_xmpp::Error::StreamError(error) = error else {
-        return None;
+/// What to tell the user when the connection dropped, or the server ended the
+/// stream with an error. Without one, sign-in failures say it better.
+fn connection_lost(error: Option<&ReceivedStreamError>, ever_online: bool) -> Option<BackendEvent> {
+    let reason = match error {
+        Some(error) => {
+            log::warn!("xmpp: {error}");
+            stream_error_reason(error)
+        }
+        None if ever_online => "connection lost; reconnecting".to_owned(),
+        None => return None,
     };
+    Some(BackendEvent::Disconnected(reason))
+}
+
+/// What to tell the user when the server ended the stream with an error.
+fn stream_error_reason(error: &ReceivedStreamError) -> String {
     let error = &error.0;
     // The stream stays down: reconnecting would push the other connection
     // off in turn (see the patched tokio-xmpp).
     if error.condition == tokio_xmpp::parsers::stream_error::DefinedCondition::Conflict {
-        return Some(
-            "another connection took over this session, perhaps Anemo running \
-             elsewhere with the same data; restart Anemo to connect again"
-                .into(),
-        );
+        return "another connection took over this session, perhaps Anemo running \
+                elsewhere with the same data; restart Anemo to connect again"
+            .into();
     }
     let text = error
         .get_best_text(vec!["en"])
         .map_or_else(|| error.condition.to_string(), |(_, text)| text.clone());
-    Some(format!(
-        "the server closed the connection ({text}); reconnecting"
-    ))
+    format!("the server closed the connection ({text}); reconnecting")
 }
 
 fn connect(

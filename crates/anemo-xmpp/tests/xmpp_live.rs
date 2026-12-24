@@ -685,11 +685,13 @@ async fn presence_after_a_reconnect() {
     // Cut Alice off, and keep her off while Bob leaves.
     server.set_password(&alice_jid, "locked-out").await;
     server.kick(&alice_jid).await;
-    alice
-        .expect("the connection lost", |e| {
-            matches!(e, BackendEvent::Disconnected(_)).then_some(())
-        })
-        .await;
+    let lost = alice.expect("the connection lost", |e| {
+        matches!(e, BackendEvent::Disconnected(_)).then_some(())
+    });
+    // At once, also when it was about to send something.
+    tokio::time::timeout(Duration::from_secs(5), lost)
+        .await
+        .expect("the user is told late");
     bob.shutdown().await;
 
     server.set_password(&alice_jid, PASSWORD).await;

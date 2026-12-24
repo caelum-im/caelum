@@ -13,6 +13,7 @@
 //! ([`Connection::hibernate`]) and resumed by a later run of the app from
 //! what [`Connection::resumption`] gave (see the patched tokio-xmpp).
 
+use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
@@ -21,6 +22,7 @@ use futures_util::{Stream, StreamExt as _};
 use tokio_xmpp::connect::ServerConnector;
 use tokio_xmpp::jid::Jid;
 use tokio_xmpp::parsers::ns;
+use tokio_xmpp::parsers::stream_error::ReceivedStreamError;
 use tokio_xmpp::parsers::stream_features::StreamFeatures;
 use tokio_xmpp::stanzastream::{
     Event as StreamEvent, Resumption, StanzaStage, StanzaState, StanzaStream, StreamEvent as Change,
@@ -29,9 +31,14 @@ use tokio_xmpp::{Event, Sasl2, Stanza};
 
 /// Stanzas queued in each direction before the other side has to wait.
 const QUEUE_DEPTH: usize = 16;
+/// Events read ahead at most, while a stanza waits to be sent.
+const READ_AHEAD: usize = 256;
 
 pub struct Connection {
     stream: StanzaStream,
+    /// What came while a stanza waited to be sent, for the session to take
+    /// next.
+    ahead: VecDeque<StreamEvent>,
     /// The bound JID and features of the current stream, which a resumed
     /// stream keeps.
     online: Option<(Jid, StreamFeatures)>,
@@ -85,6 +92,7 @@ impl Connection {
                 QUEUE_DEPTH,
                 resumption,
             ),
+            ahead: VecDeque::new(),
             online: saved
                 .as_ref()
                 .map(|(bound, _, _)| (bound.clone(), StreamFeatures::default())),
@@ -124,10 +132,38 @@ impl Connection {
 
     /// Sends a stanza, giving it an id if it has none, and returns once it
     /// is written to the transport.
-    pub async fn send_stanza(&mut self, mut stanza: Stanza) -> io::Result<()> {
+    ///
+    /// When the connection drops first, that is once there is a new one.
+    /// `dropped` is called meanwhile, with the error the server ended the
+    /// stream with, if it did: the session only takes the event after.
+    pub async fn send_stanza(
+        &mut self,
+        mut stanza: Stanza,
+        mut dropped: impl FnMut(Option<&ReceivedStreamError>),
+    ) -> io::Result<()> {
         ensure_id(&mut stanza);
         let mut token = self.stream.send(Box::new(stanza)).await;
-        match token.wait_for(StanzaStage::Sent).await {
+        let sent = token.wait_for(StanzaStage::Sent);
+        let mut sent = std::pin::pin!(sent);
+        let state = loop {
+            tokio::select! {
+                biased;
+                state = &mut sent => break state,
+                Some(event) = self.stream.next(), if self.ahead.len() < READ_AHEAD => {
+                    if let StreamEvent::Stream(change) = &event {
+                        match change {
+                            // Told with the error.
+                            Change::Suspended if self.error_is_last() => {}
+                            Change::Suspended => dropped(None),
+                            Change::Error(error) => dropped(Some(error)),
+                            Change::Reset { .. } | Change::Resumed => {}
+                        }
+                    }
+                    self.ahead.push_back(event);
+                }
+            }
+        };
+        match state {
             Some(StanzaState::Sent { .. } | StanzaState::Acked { .. }) => Ok(()),
             Some(StanzaState::Failed { error }) => Err(error.into_io_error()),
             Some(StanzaState::Queued) | Some(StanzaState::Dropped) | None => Err(io::Error::new(
@@ -135,6 +171,16 @@ impl Connection {
                 "the stream closed before the stanza was sent",
             )),
         }
+    }
+
+    /// Whether the server ending the stream with an error is the last that
+    /// is known of the connection.
+    fn error_is_last(&self) -> bool {
+        let last = self.ahead.iter().rev().find_map(|event| match event {
+            StreamEvent::Stream(change) => Some(matches!(change, Change::Error(_))),
+            StreamEvent::Stanza(_) => None,
+        });
+        last.unwrap_or(self.ended_with_error)
     }
 
     /// Closes the stream cleanly.
@@ -148,8 +194,12 @@ impl Stream for Connection {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<Option<Event>> {
         loop {
-            let Some(event) = ready!(self.stream.poll_next_unpin(cx)) else {
-                return Poll::Ready(None);
+            let event = match self.ahead.pop_front() {
+                Some(event) => event,
+                None => match ready!(self.stream.poll_next_unpin(cx)) {
+                    Some(event) => event,
+                    None => return Poll::Ready(None),
+                },
             };
             let event = match event {
                 StreamEvent::Stanza(stanza) => {

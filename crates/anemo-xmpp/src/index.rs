@@ -46,6 +46,8 @@ struct Texts {
     entries: HashMap<String, Entry>,
     /// Every id an entry is known by, to its key in `entries`.
     ids: HashMap<String, String>,
+    /// The last [`Entry::order`] given.
+    order: u64,
     /// The keys of what changed, or went, since all of it was written.
     recent: HashSet<String>,
     /// What [`digest`] gives of the file with all of it, once there is one.
@@ -82,6 +84,11 @@ struct Entry {
     name: String,
     own: bool,
     at: i64,
+    /// Its place among those sent in the same millisecond: they keep the
+    /// order they came in, as in the timeline. 0 until it is kept, and in
+    /// files of older versions.
+    #[serde(default)]
+    order: u64,
     body: String,
     /// An action by the sender (`/me`).
     #[serde(default)]
@@ -219,7 +226,7 @@ impl Texts {
         }
         self.prune(KEPT);
         let mut entries: Vec<&Entry> = self.entries.values().collect();
-        entries.sort_by_key(|e| e.at);
+        entries.sort_by_key(|e| e.when());
         let json = serde_json::to_vec(&entries).map_err(|e| e.to_string())?;
         write(file(kind, conversation), &json)?;
         self.written = Some(digest(&json));
@@ -245,6 +252,7 @@ impl Texts {
                     entry.ids.push(id.clone());
                 }
             }
+            entry.order = old.order;
             if *old == entry {
                 return false;
             }
@@ -259,6 +267,10 @@ impl Texts {
             // The same id from another sender, who must not replace it.
             return false;
         }
+        if entry.order == 0 {
+            entry.order = self.order + 1;
+        }
+        self.order = self.order.max(entry.order);
         for id in &entry.ids {
             self.ids.entry(id.clone()).or_insert_with(|| key.clone());
         }
@@ -285,10 +297,10 @@ impl Texts {
         if self.entries.len() <= kept {
             return;
         }
-        let mut by_age: Vec<(i64, String)> = self
+        let mut by_age: Vec<((i64, u64), String)> = self
             .entries
             .iter()
-            .map(|(key, e)| (e.at, key.clone()))
+            .map(|(key, e)| (e.when(), key.clone()))
             .collect();
         by_age.sort();
         for (_, key) in &by_age[..by_age.len() - kept] {
@@ -312,6 +324,7 @@ impl Entry {
             name: message.sender_name.clone(),
             own: message.own,
             at: message.timestamp_ms,
+            order: 0,
             body: message.body.clone(),
             emote: message.kind == MessageKind::Emote,
             spoiler: message.formatted.as_ref().is_some_and(Rich::has_spoilers),
@@ -320,6 +333,11 @@ impl Entry {
             deleted: message.kind == MessageKind::Redacted,
             thread: None,
         }
+    }
+
+    /// What to sort by, oldest first.
+    fn when(&self) -> (i64, u64) {
+        (self.at, self.order)
     }
 
     fn message(&self) -> Message {
@@ -404,30 +422,32 @@ impl Index {
 
     /// What is kept of a thread, oldest first.
     pub fn thread(&mut self, omemo: &Omemo, conversation: &BareJid, thread: &str) -> Vec<Kept> {
-        let mut kept: Vec<Kept> = self
+        let mut kept: Vec<(&Entry, bool)> = self
             .texts(omemo, conversation)
             .entries
             .values()
             .filter_map(|entry| {
                 let place = entry.thread.as_ref().filter(|place| place.id == thread)?;
-                Some(Kept {
-                    ids: entry.ids.clone(),
-                    message: entry.message(),
-                    starts: place.starts,
-                })
+                Some((entry, place.starts))
             })
             .collect();
-        kept.sort_by_key(|kept| (!kept.starts, kept.message.timestamp_ms));
-        kept
+        kept.sort_by_key(|(entry, starts)| (!starts, entry.when()));
+        kept.into_iter()
+            .map(|(entry, starts)| Kept {
+                ids: entry.ids.clone(),
+                message: entry.message(),
+                starts,
+            })
+            .collect()
     }
 
     /// The threads kept of a conversation, each with the id of the first
     /// message kept of it.
     pub fn threads(&mut self, omemo: &Omemo, conversation: &BareJid) -> HashMap<String, String> {
-        let mut first: HashMap<&str, (bool, i64, &str)> = HashMap::new();
+        let mut first: HashMap<&str, (bool, (i64, u64), &str)> = HashMap::new();
         for (key, entry) in &self.texts(omemo, conversation).entries {
             let Some(place) = &entry.thread else { continue };
-            let this = (!place.starts, entry.at, key.as_str());
+            let this = (!place.starts, entry.when(), key.as_str());
             let known = first.entry(&place.id).or_insert(this);
             *known = this.min(*known);
         }
@@ -521,14 +541,17 @@ impl Index {
         }
     }
 
-    /// The messages kept of `conversation` that hold every word of `query`.
+    /// The messages kept of `conversation` that hold every word of `query`,
+    /// newest first.
     pub fn search(&mut self, omemo: &Omemo, conversation: &BareJid, query: &str) -> Vec<Message> {
-        self.texts(omemo, conversation)
+        let mut found: Vec<&Entry> = self
+            .texts(omemo, conversation)
             .entries
             .values()
             .filter(|e| anemo_core::matches_query(&e.body, query))
-            .map(Entry::message)
-            .collect()
+            .collect();
+        found.sort_by_key(|e| std::cmp::Reverse(e.when()));
+        found.into_iter().map(Entry::message).collect()
     }
 
     /// Writes the conversations that changed.
@@ -740,6 +763,43 @@ mod tests {
         left.sort();
         assert_eq!(left, [3, 4]);
         assert_eq!(texts.ids.len(), 2);
+    }
+
+    #[test]
+    fn what_was_sent_at_the_same_time_keeps_its_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let bo = BareJid::new(BO).unwrap();
+        let omemo = Omemo::open(dir.path(), [7; 32]).unwrap();
+        // Written apart from the others, then with them.
+        let count = RECENT + 50;
+        let id = |i: usize| format!("{:x}-{i}", i * 7919 % 16);
+        let ids: Vec<String> = (0..count).map(id).collect();
+        for part in [0..1, 1..20, 20..count] {
+            let mut index = Index::of_threads();
+            for i in part.clone() {
+                let thread = InThread {
+                    id: "t".into(),
+                    starts: false,
+                };
+                let message = said(&ids[i], BO, "said", 1);
+                index.keep_in_thread(&omemo, &bo, &message, Known::default(), thread.clone());
+                // One that changes stays where it is.
+                let mut edited = said(&ids[0], BO, "edited", 1);
+                edited.edited = i % 2 == 0;
+                index.keep_in_thread(&omemo, &bo, &edited, Known::default(), thread);
+            }
+            index.save(&omemo);
+
+            let mut index = Index::of_threads();
+            let kept = index.thread(&omemo, &bo, "t").into_iter();
+            let kept: Vec<String> = kept.map(|k| k.message.id).collect();
+            assert_eq!(kept, ids[..part.end]);
+            assert_eq!(index.threads(&omemo, &bo)["t"], ids[0]);
+            let found = index.search(&omemo, &bo, "said").into_iter();
+            let mut found: Vec<String> = found.map(|m| m.id).collect();
+            found.reverse();
+            assert_eq!(found, ids[1..part.end]);
+        }
     }
 
     #[test]
