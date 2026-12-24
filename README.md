@@ -856,7 +856,6 @@ scripts/try-screen.py cargo test -p anemo-camera -- --ignored screen
     missing there.
   - **Desktop:** sharing the screen needs macOS 14 or later, or on Linux a
     desktop with the ScreenCast portal and PipeWire, as GNOME and KDE have.
-    It has not been tried on macOS and Windows yet.
   - **Android:** answering on a locked phone asks to unlock it first.
 - **Live locations:** on Android, sharing yours goes on once you close the
   app only if you let Anemo know where you are "all the time". Otherwise,
