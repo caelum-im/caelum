@@ -562,9 +562,11 @@ impl Omemo {
     }
 
     /// The listed devices of `jid` that messages would be encrypted for
-    /// but that have no session in a version they list themselves in, so
-    /// a bundle is needed: of the returned version. Our own device is left
-    /// out.
+    /// but that have no session in the newest version they list themselves
+    /// in, so a bundle is needed: of the returned version. That goes for one
+    /// with a legacy session too, once it lists itself in OMEMO 2; until
+    /// there is a session in that, the legacy one is used. Our own device is
+    /// left out.
     pub fn devices_without_session(&self, jid: &str) -> Vec<(Version, u32)> {
         let Some(contact) = self.state.contacts.get(jid) else {
             return Vec::new();
@@ -579,9 +581,18 @@ impl Omemo {
                     .get(id)
                     .is_none_or(|d| d.trust != Trust::Untrusted)
             })
-            .filter(|&id| contact.session_version(id).is_none())
             .map(|id| (contact.preferred_version(id), id))
+            .filter(|&(version, id)| contact.session_version(id) != Some(version))
             .collect()
+    }
+
+    /// Whether messages to a listed device of `jid` can be encrypted, in
+    /// either version.
+    pub fn has_session(&self, jid: &str, device: u32) -> bool {
+        self.state
+            .contacts
+            .get(jid)
+            .is_some_and(|c| c.session_version(device).is_some())
     }
 
     /// Starts a session with a device from its bundle.
@@ -983,6 +994,15 @@ mod tests {
         assert!(alice.devices_without_session(BOB).is_empty());
     }
 
+    /// A device of Alice's that had a legacy session with Bob's, and then
+    /// got one in OMEMO 2.
+    fn alice_with_both(bob: &mut Omemo) -> Omemo {
+        let mut alice = Omemo::in_memory();
+        introduce(&mut alice, bob, Version::Legacy);
+        introduce(&mut alice, bob, Version::Two);
+        alice
+    }
+
     fn text(decrypted: &Decrypted) -> Option<&str> {
         decrypted.plaintext.as_deref()
     }
@@ -1109,14 +1129,26 @@ mod tests {
     }
 
     #[test]
-    fn a_legacy_session_is_kept_when_the_device_adds_omemo_2() {
+    fn a_legacy_session_is_used_until_there_is_one_in_omemo_2() {
         let (mut alice, mut bob) = (Omemo::in_memory(), Omemo::in_memory());
         introduce(&mut alice, &mut bob, Version::Legacy);
         alice
             .set_device_list(Version::Two, BOB, vec![bob.device_id()])
             .unwrap();
-        assert!(alice.devices_without_session(BOB).is_empty());
+        // Its bundle is needed, and meanwhile messages still go.
+        assert_eq!(
+            alice.devices_without_session(BOB),
+            [(Version::Two, bob.device_id())]
+        );
+        assert!(alice.has_session(BOB, bob.device_id()));
         assert_eq!(alice.recipients(&[BOB])[0].version, Version::Legacy);
+        let mut other = alice_with_both(&mut bob);
+        assert!(other.devices_without_session(BOB).is_empty());
+        let to_bob = other.recipients(&[BOB]);
+        assert_eq!(to_bob[0].version, Version::Two);
+        let message = other.encrypt(Version::Two, &to_bob, Some(b"v2")).unwrap();
+        assert_eq!(text(&bob.decrypt(ALICE, &message).unwrap()), Some("v2"));
+
         // A session the other side starts in OMEMO 2 takes over.
         bob.set_device_list(Version::Two, ALICE, vec![alice.device_id()])
             .unwrap();

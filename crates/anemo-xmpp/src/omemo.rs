@@ -134,6 +134,9 @@ pub struct OmemoSession {
     /// Bundles fetched since the stream started, so a missing one is not
     /// asked for with every message.
     fetched_bundles: HashSet<(BareJid, Version, u32)>,
+    /// Who was asked once more for an OMEMO 2 device list since the stream
+    /// started, see [`Session::may_have_omemo_2`].
+    asked_again: HashSet<BareJid>,
     /// The bundles published since the app started.
     bundles_published: HashSet<Version>,
 }
@@ -461,6 +464,7 @@ impl Session {
     pub(crate) async fn omemo_stream_started(&mut self) -> Result<()> {
         self.e2e.fetched_lists.clear();
         self.e2e.fetched_bundles.clear();
+        self.e2e.asked_again.clear();
         self.e2e.pushed_lists.clear();
         if self.e2e.omemo.is_none() {
             return Ok(());
@@ -611,7 +615,8 @@ impl Session {
     }
 
     /// Fetches what encrypting for `jid` still needs: the device lists,
-    /// then the bundles of devices without a session.
+    /// then the bundles of devices without a session, or with a legacy one
+    /// although they have OMEMO 2.
     async fn prepare_keys(&mut self, jid: &BareJid) -> Result<()> {
         let unfetched: Vec<Version> = Version::ALL
             .into_iter()
@@ -656,12 +661,13 @@ impl Session {
     }
 
     /// A device whose OMEMO 2 bundle is missing gets a legacy session, if
-    /// it lists itself there too.
+    /// it lists itself there too and has none.
     async fn fall_back_to_legacy(&mut self, jid: &BareJid, device: u32) -> Result<()> {
-        let listed = self
-            .omemo()
-            .and_then(|o| o.device_list(Version::Legacy, jid.as_str()))
-            .is_some_and(|l| l.contains(&device));
+        let listed = self.omemo().is_some_and(|o| {
+            !o.has_session(jid.as_str(), device)
+                && o.device_list(Version::Legacy, jid.as_str())
+                    .is_some_and(|l| l.contains(&device))
+        });
         let key = (jid.clone(), Version::Legacy, device);
         if listed && !self.e2e.fetched_bundles.contains(&key) {
             self.fetch_bundle(jid, Version::Legacy, device).await?;
@@ -700,6 +706,22 @@ impl Session {
         self.prepare_keys(&own).await
     }
 
+    /// Whether `jid` had legacy OMEMO alone when asked, and may have had
+    /// OMEMO 2 since: clients publish one list after the other, and those
+    /// who are not contacts push neither to us.
+    fn may_have_omemo_2(&self, jid: &BareJid) -> bool {
+        let key = |version| (jid.clone(), version);
+        self.e2e.fetched_lists.contains(&key(Version::Two))
+            && !self.e2e.pushed_lists.contains_key(&key(Version::Legacy))
+            && self.omemo().is_some_and(|o| {
+                let listed = |version| {
+                    o.device_list(version, jid.as_str())
+                        .is_some_and(|list| !list.is_empty())
+                };
+                listed(Version::Legacy) && !listed(Version::Two)
+            })
+    }
+
     /// Queues an encrypted message and sends it once its keys are known.
     pub(crate) async fn queue_encrypted(&mut self, send: QueuedSend) -> Result<()> {
         let targets = self.encryption_targets(&send.to);
@@ -712,6 +734,9 @@ impl Session {
                 .is_some_and(|o| !o.has_devices(target.as_str()));
             if no_devices && !self.e2e.iqs.values().any(|iq| iq.waits_for(&target)) {
                 self.fetch_device_lists(&target).await?;
+            } else if self.may_have_omemo_2(&target) && self.e2e.asked_again.insert(target.clone())
+            {
+                self.fetch_device_list(&target, Version::Two).await?;
             }
             self.prepare_keys(&target).await?;
         }

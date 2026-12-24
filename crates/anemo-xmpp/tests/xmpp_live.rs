@@ -1250,31 +1250,23 @@ async fn pictures_come_with_a_small_copy() {
             conversation: conversation(&bob_jid),
             enabled: encrypted,
         });
-        // The first message may go before Bob's OMEMO 2 keys are there,
-        // with legacy OMEMO, which carries nothing beside the link.
-        let mut seen: Vec<String> = Vec::new();
-        let shared = loop {
-            alice.send(MessageCommand::SendFile {
-                conversation: conversation(&bob_jid),
-                path: path.clone(),
-                caption: String::new(),
-                reply_to: None,
-                mentions: Vec::new(),
-                thread: None,
-            });
-            let shared = bob
-                .message("the picture", &alice_jid, |m| {
-                    m.attachment.is_some() && m.encrypted == encrypted && !seen.contains(&m.id)
-                })
-                .await;
-            if shared.attachment.as_ref().unwrap().has_thumbnail {
-                break shared;
-            }
-            seen.push(shared.id);
-            assert!(encrypted && seen.len() < 5, "{seen:?}");
-            tokio::time::sleep(Duration::from_millis(300)).await;
-        };
+        alice.send(MessageCommand::SendFile {
+            conversation: conversation(&bob_jid),
+            path: path.clone(),
+            caption: String::new(),
+            reply_to: None,
+            mentions: Vec::new(),
+            thread: None,
+        });
+        // Legacy OMEMO carries nothing beside the link. Bob may have
+        // published OMEMO 2 only after Alice first asked for his devices.
+        let shared = bob
+            .message("the picture", &alice_jid, |m| {
+                m.attachment.is_some() && m.encrypted == encrypted
+            })
+            .await;
         let attachment = shared.attachment.as_ref().unwrap();
+        assert!(attachment.has_thumbnail, "encrypted: {encrypted}");
         assert_eq!(attachment.dimensions, Some((800, 600)));
         let load = |thumbnail| {
             bob.send(MediaCommand::FetchMedia {
