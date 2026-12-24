@@ -7,6 +7,8 @@ pub use anemo_core::{CallDescription, CallKey, IceCandidate, IceServer, MediaRoo
 
 #[cfg(not(target_family = "wasm"))]
 mod group;
+#[cfg(not(target_family = "wasm"))]
+mod links;
 mod livekit;
 #[cfg(not(target_family = "wasm"))]
 pub mod peer;

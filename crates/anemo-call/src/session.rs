@@ -1,16 +1,16 @@
-//! A call between two: the connection with the sound and the pictures that
-//! go through it.
+//! A call between two: the connections with the sound and the pictures that
+//! go through them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use async_channel::Sender;
-use str0m::media::Mid;
 use tokio::sync::mpsc;
 
-use crate::peer::{self, Input, NewTrack, Peer};
+use crate::links::{Links, MAIN, Track};
+use crate::peer::{self, Input, Peer};
 use crate::picture::{Arrived, Film, MOST_BITRATE, OpenCamera, Screen};
 use crate::sound::{self, Sound};
 use crate::{CallDescription, Event, IceCandidate, Kind, SdpKind, Setup, View};
@@ -42,7 +42,7 @@ enum Do {
 /// Where the camera's pictures go, once they can.
 #[derive(Default)]
 struct Outlet {
-    track: Mutex<Option<Mid>>,
+    track: Mutex<Option<(Peer, Track)>>,
     connected: AtomicBool,
 }
 
@@ -128,7 +128,7 @@ impl Call {
 
 struct Session {
     devices: Devices,
-    peer: Peer,
+    links: Links,
     events: Sender<Event>,
     shared: Arc<Shared>,
     started: Instant,
@@ -144,11 +144,12 @@ struct Session {
     outlet: Arc<Outlet>,
     /// An offer waits for its answer.
     offered: bool,
-    connected: bool,
+    /// The connections that are.
+    connected: HashSet<usize>,
     /// Where the sound goes, and where it is going already.
-    voice: Option<Mid>,
-    speaking: Option<Mid>,
-    screens: HashMap<Mid, Screen>,
+    voice: Option<Track>,
+    speaking: Option<Track>,
+    screens: HashMap<Track, Screen>,
 }
 
 async fn run(
@@ -158,15 +159,16 @@ async fn run(
     shared: Arc<Shared>,
     mut todo: mpsc::UnboundedReceiver<Do>,
 ) {
-    let (peer, mut output) = Peer::start(peer::Config {
+    let links = Links::start(peer::Config {
         servers: setup.servers,
         loopback: devices.loopback,
         relayed: devices.relayed,
+        ..peer::Config::default()
     });
     let (failed, mut failures) = mpsc::unbounded_channel();
     let mut session = Session {
         devices,
-        peer,
+        links,
         events,
         shared,
         started: Instant::now(),
@@ -177,7 +179,7 @@ async fn run(
         failed,
         outlet: Arc::default(),
         offered: false,
-        connected: false,
+        connected: HashSet::new(),
         voice: None,
         speaking: None,
         screens: HashMap::new(),
@@ -199,10 +201,10 @@ async fn run(
                 Some(task) => session.carry_out(task),
                 None => break,
             },
-            event = output.recv() => {
-                let Some(event) = event else { break };
-                let over = matches!(event, peer::Event::Ended(_));
-                session.event(event);
+            event = session.links.next() => {
+                let Some((link, event)) = event else { break };
+                let over = link == MAIN && matches!(event, peer::Event::Ended(_));
+                session.event(link, event);
                 if over { break }
             }
             Some(why) = failures.recv() => {
@@ -212,7 +214,7 @@ async fn run(
             }
         }
     }
-    session.peer.send(Input::Close);
+    session.links.close_all();
     session.film = None;
     lock(&session.shared.sound).take();
 }
@@ -224,23 +226,15 @@ impl Session {
     }
 
     fn offer(&mut self, kinds: &[Kind]) {
-        let tracks = kinds.iter().map(|kind| NewTrack {
-            kind: *kind,
-            both_ways: true,
-            stream: "anemo".into(),
-            track: match kind {
-                Kind::Audio => "anemo-sound".into(),
-                Kind::Video => "anemo-pictures".into(),
-            },
-        });
         self.offered = true;
-        self.peer.send(Input::Offer(tracks.collect()));
+        self.links.offer(kinds);
     }
 
     /// Offers a track for the camera's pictures where there is none yet.
     fn offer_pictures(&mut self) {
         let has_track = lock(&self.outlet.track).is_some();
-        if self.camera && self.connected && !self.offered && !has_track {
+        let agreeing = self.offered || self.links.is_agreeing();
+        if self.camera && self.connected.contains(&MAIN) && !agreeing && !has_track {
             self.offer(&[Kind::Video]);
         }
     }
@@ -254,14 +248,11 @@ impl Session {
                     return;
                 }
                 self.offered = false;
-                self.peer.send(Input::Remote {
-                    kind: description.kind,
-                    sdp: description.sdp,
-                });
+                self.links.describe(description);
             }
             Do::Candidates(candidates) => {
                 for one in candidates {
-                    self.peer.send(Input::Candidate(one.candidate));
+                    self.links.add_candidate(one);
                 }
             }
             Do::Sound(on) => {
@@ -277,11 +268,42 @@ impl Session {
         }
     }
 
+    /// Has the pictures' connection find out how much gets through.
+    fn desire(&self) {
+        let rate = if self.film.is_some() { MOST_BITRATE } else { 0 };
+        if let Some((peer, _)) = &*lock(&self.outlet.track) {
+            peer.send(Input::Desire(rate));
+        }
+    }
+
+    /// Whether the pictures go over this connection.
+    fn films_over(&self, link: usize) -> bool {
+        let track = lock(&self.outlet.track);
+        track.as_ref().is_some_and(|(_, (of, _))| *of == link)
+    }
+
+    /// Has the pictures go to this track from now on, if to any.
+    fn film_to(&mut self, track: Option<Track>) {
+        let to = track.and_then(|track| Some((self.links.peer(track.0)?.clone(), track)));
+        *lock(&self.outlet.track) = to;
+        self.film_on();
+    }
+
+    /// Goes on with the pictures after what they go to changed.
+    fn film_on(&self) {
+        let connected = self.connected.iter().any(|link| self.films_over(*link));
+        self.outlet.connected.store(connected, Ordering::Relaxed);
+        self.desire();
+        if let Some(film) = &self.film {
+            film.want_keyframe();
+        }
+    }
+
     fn set_camera(&mut self, on: bool) {
         self.camera = on;
         if !on {
             self.film = None;
-            self.peer.send(Input::Desire(0));
+            self.desire();
             self.emit(Event::Camera(Ok(false)));
             return;
         }
@@ -293,17 +315,17 @@ impl Session {
             self.emit(Event::Camera(Err("There is no camera to use.".into())));
             return;
         };
-        let (peer, outlet, failed) = (self.peer.clone(), self.outlet.clone(), self.failed.clone());
+        let (outlet, failed) = (self.outlet.clone(), self.failed.clone());
         let film = Film::start(
             open,
             self.started,
             self.shared.own.clone(),
             move |encoded| {
                 if outlet.connected.load(Ordering::Relaxed)
-                    && let Some(track) = *lock(&outlet.track)
+                    && let Some((peer, (_, track))) = &*lock(&outlet.track)
                 {
                     peer.send(Input::Write {
-                        track,
+                        track: *track,
                         time: encoded.time,
                         loudness: None,
                         data: encoded.data,
@@ -317,7 +339,7 @@ impl Session {
         match film {
             Ok(film) => {
                 self.film = Some(film);
-                self.peer.send(Input::Desire(MOST_BITRATE));
+                self.desire();
                 self.emit(Event::Camera(Ok(true)));
             }
             Err(e) => {
@@ -330,14 +352,18 @@ impl Session {
     /// Turns the microphone and the speakers on once there is someone to
     /// talk to.
     fn start_sound(&mut self) {
-        let Some(track) = self.voice.filter(|_| self.connected) else {
+        let connected = |voice: &Track| self.connected.contains(&voice.0);
+        let Some(track) = self.voice.filter(connected) else {
             return;
         };
         if self.speaking == Some(track) {
             return;
         }
+        let Some(peer) = self.links.peer(track.0).cloned() else {
+            return;
+        };
         self.speaking = Some(track);
-        let peer = self.peer.clone();
+        let (_, track) = track;
         let sound = Sound::start(self.devices.sound.clone(), !self.sound, move |packet| {
             peer.send(Input::Write {
                 track,
@@ -352,7 +378,7 @@ impl Session {
         }
     }
 
-    fn event(&mut self, event: peer::Event) {
+    fn event(&mut self, link: usize, event: peer::Event) {
         match event {
             peer::Event::Description { kind, sdp } => {
                 self.emit(Event::Description(CallDescription { kind, sdp }));
@@ -371,20 +397,17 @@ impl Session {
                 match kind {
                     Kind::Audio => {
                         if sends {
-                            self.voice = Some(id);
+                            self.voice = Some((link, id));
                         }
                         self.start_sound();
                     }
                     Kind::Video => {
-                        let mut track = lock(&self.outlet.track);
+                        let track = (link, id);
+                        let old = lock(&self.outlet.track).as_ref().map(|(_, old)| *old);
                         if sends {
-                            *track = Some(id);
-                        } else if *track == Some(id) {
-                            *track = None;
-                        }
-                        drop(track);
-                        if let Some(film) = &self.film {
-                            film.want_keyframe();
+                            self.film_to(Some(track));
+                        } else if old == Some(track) {
+                            self.film_to(None);
                         }
                     }
                 }
@@ -392,23 +415,23 @@ impl Session {
                 self.offer_pictures();
             }
             peer::Event::Connected => {
-                self.connected = true;
-                self.outlet.connected.store(true, Ordering::Relaxed);
-                if let Some(film) = &self.film {
-                    film.want_keyframe();
-                }
+                self.connected.insert(link);
+                self.film_on();
                 self.start_sound();
                 self.offer_pictures();
-                self.emit(Event::Connected);
+                if link == MAIN {
+                    self.emit(Event::Connected);
+                }
             }
-            peer::Event::Interrupted => self.emit(Event::Interrupted),
+            peer::Event::Interrupted if link == MAIN => self.emit(Event::Interrupted),
+            peer::Event::Interrupted => {}
             peer::Event::Frame(frame) => match frame.kind {
                 Kind::Audio => {
                     if let Some(sound) = &*lock(&self.shared.sound) {
                         sound.receive(THEIRS, frame.time, frame.data);
                     }
                 }
-                Kind::Video => self.show(frame),
+                Kind::Video => self.show(link, frame),
             },
             peer::Event::KeyframeWanted(_) => {
                 if let Some(film) = &self.film {
@@ -416,19 +439,29 @@ impl Session {
                 }
             }
             peer::Event::Bitrate(rate) => {
-                if let Some(film) = &self.film {
+                if let Some(film) = self.film.as_ref().filter(|_| self.films_over(link)) {
                     film.set_bitrate(rate.saturating_sub(SOUND_BITRATE));
                 }
             }
-            peer::Event::Ended(why) => self.emit(Event::Ended(why)),
+            peer::Event::Ended(why) if link == MAIN => self.emit(Event::Ended(why)),
+            // The sound goes on.
+            peer::Event::Ended(_) => {
+                self.connected.remove(&link);
+                if self.films_over(link) {
+                    self.film_to(None);
+                }
+                self.screens.retain(|(of, _), _| *of != link);
+            }
         }
     }
 
-    fn show(&mut self, frame: peer::Frame) {
-        let id = frame.track;
+    fn show(&mut self, link: usize, frame: peer::Frame) {
+        let id = (link, frame.track);
         if !self.screens.contains_key(&id) {
-            let peer = self.peer.clone();
-            let ask = move || peer.send(Input::WantKeyframe(id));
+            let Some(peer) = self.links.peer(link).cloned() else {
+                return;
+            };
+            let ask = move || peer.send(Input::WantKeyframe(frame.track));
             match Screen::start(self.shared.theirs.clone(), ask) {
                 Ok(screen) => {
                     self.screens.insert(id, screen);
@@ -455,10 +488,26 @@ mod tests {
     use super::*;
     use crate::testing::devices;
 
-    /// Two people talk, then one turns the camera on, and the other sees
-    /// it. Then one hangs up.
+    /// Has each track go over a connection of its own, as Dino does.
+    fn apart(mut description: CallDescription) -> CallDescription {
+        let group = |line: &&str| !line.starts_with("a=group:");
+        let lines = description.sdp.split_inclusive('\n').filter(group);
+        description.sdp = lines.collect();
+        description
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_voice_call_becomes_a_video_call() {
+        for unbundled in [false, true] {
+            for films in [0, 1] {
+                voice_to_video(unbundled, films).await;
+            }
+        }
+    }
+
+    /// Two people talk, then one turns the camera on, and the other sees
+    /// it. Then one hangs up.
+    async fn voice_to_video(unbundled: bool, films: usize) {
         let _ = env_logger::builder().is_test(true).try_init();
         let ears: [Arc<Mutex<f32>>; 2] = Default::default();
         let (events, happened): (Vec<_>, Vec<_>) = (0..2)
@@ -490,18 +539,20 @@ mod tests {
                     _ = tick.tick() => {
                         if !asked && ears.iter().all(|e| *lock(e) > 0.1) {
                             asked = true;
-                            // The one who was called.
-                            calls[1].set_camera(true);
+                            calls[films].set_camera(true);
                         }
-                        seen = calls[0].theirs().take();
+                        seen = calls[1 - films].theirs().take();
                         continue;
                     }
                 };
                 let other = &calls[1 - from];
                 match event {
+                    Event::Description(description) if unbundled => {
+                        other.describe(apart(description));
+                    }
                     Event::Description(description) => other.describe(description),
                     Event::Candidates { candidates, .. } => other.add_candidates(candidates),
-                    Event::Camera(on) => assert_eq!((from, on), (1, Ok(true))),
+                    Event::Camera(on) => assert_eq!((from, on), (films, Ok(true))),
                     Event::Ended(why) => panic!("{from} ended: {why:?}"),
                     _ => {}
                 }
@@ -513,7 +564,7 @@ mod tests {
         let picture = seen.unwrap();
         assert_eq!((picture.width, picture.height), (320, 240));
         assert!(picture.bgra[2] > 190 && picture.bgra[0] < 60);
-        assert!(calls[1].own().take().is_some());
+        assert!(calls[films].own().take().is_some());
         assert_eq!(calls[0].problem(), None);
 
         let [caller, _callee] = calls;
@@ -529,6 +580,12 @@ mod tests {
     /// pictures carries both ways.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_video_call_is_agreed_on_at_once() {
+        for unbundled in [false, true] {
+            video_at_once(unbundled).await;
+        }
+    }
+
+    async fn video_at_once(unbundled: bool) {
         let _ = env_logger::builder().is_test(true).try_init();
         let (events, happened): (Vec<_>, Vec<_>) =
             [async_channel::unbounded(), async_channel::unbounded()]
@@ -564,6 +621,10 @@ mod tests {
                 match event {
                     Event::Description(description) => {
                         descriptions.push((from, description.kind));
+                        let description = match unbundled {
+                            true => apart(description),
+                            false => description,
+                        };
                         calls[1 - from].describe(description);
                     }
                     Event::Candidates { candidates, .. } => {

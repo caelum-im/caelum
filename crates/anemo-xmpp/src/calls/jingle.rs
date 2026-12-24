@@ -107,6 +107,8 @@ struct Call {
     announced: bool,
     /// The session is there for both.
     session: bool,
+    /// The other side takes all contents over one connection.
+    bundled: bool,
     ours: Vec<Content>,
     theirs: Vec<Content>,
     /// The names of the contents, in the order they were added.
@@ -132,6 +134,7 @@ impl Call {
             peer,
             announced: true,
             session: false,
+            bundled: true,
             ours: Vec::new(),
             theirs: Vec::new(),
             order: Vec::new(),
@@ -151,7 +154,7 @@ impl Call {
         let order = &self.order;
         self.theirs
             .sort_by_key(|c| order.iter().position(|name| *name == c.name));
-        sdp::to_sdp(&self.theirs, self.role.other())
+        sdp::to_sdp(&self.theirs, self.role.other(), self.bundled)
     }
 
     fn note(&mut self, contents: &[Content]) {
@@ -433,13 +436,13 @@ impl Calls {
             (SdpKind::Offer, true) if role == Role::Initiator => self.initiate(id, now),
             (SdpKind::Answer, true) if role == Role::Responder => {
                 call.stage = Stage::On;
-                let own = call.ours.clone();
-                self.ask(id, Self::whole(id, "session-accept", &own));
+                let accept = Self::whole(id, "session-accept", &call.ours, call.bundled);
+                self.ask(id, accept);
                 self.say_sending(id);
             }
             (SdpKind::Offer, false) if !new.is_empty() => {
                 call.adding = new.iter().map(|c| c.name.clone()).collect();
-                self.ask(id, Self::whole(id, "content-add", &new));
+                self.ask(id, Self::whole(id, "content-add", &new, false));
             }
             (SdpKind::Answer, false) => {
                 let asked = std::mem::take(&mut call.asked);
@@ -448,17 +451,18 @@ impl Calls {
                     .filter(|c| asked.contains(&c.name))
                     .collect();
                 if !of.is_empty() {
-                    self.ask(id, Self::whole(id, "content-accept", &of));
+                    self.ask(id, Self::whole(id, "content-accept", &of, false));
                 }
             }
             _ => {}
         }
     }
 
-    /// A request with contents.
-    fn whole(id: &CallId, action: &str, contents: &[Content]) -> Element {
+    /// A request with contents, `bundled` if it says that they share one
+    /// connection.
+    fn whole(id: &CallId, action: &str, contents: &[Content], bundled: bool) -> Element {
         let request = jingle(id, action);
-        let request = if action.starts_with("session") {
+        let request = if bundled {
             request.append(sdp::bundle(contents))
         } else {
             request
@@ -476,8 +480,8 @@ impl Calls {
         }
         call.session = true;
         call.stage = Stage::Agreeing { until: now + AGREE };
-        let own = call.ours.clone();
-        self.ask(id, Self::whole(id, "session-initiate", &own));
+        let initiate = Self::whole(id, "session-initiate", &call.ours, true);
+        self.ask(id, initiate);
     }
 
     pub fn add_candidates(&mut self, id: &CallId, found: Vec<IceCandidate>) {
@@ -681,8 +685,9 @@ impl Calls {
         let id = CallId(request.attr("sid").ok_or(Refusal::Bad)?.to_owned());
         let action = request.attr("action").ok_or(Refusal::Bad)?;
         let contents = contents(request);
+        let bundled = sdp::is_bundled(request);
         if action == "session-initiate" {
-            return self.offered(id, who, contents, now);
+            return self.offered(id, who, contents, bundled, now);
         }
         let call = self.calls.get_mut(&id).ok_or(Refusal::Unknown)?;
         if call.peer != *who.from {
@@ -694,6 +699,7 @@ impl Calls {
                     return Err(Refusal::Bad);
                 }
                 call.stage = Stage::On;
+                call.bundled = bundled;
                 call.their_pictures = contents.iter().any(Content::is_video);
                 call.theirs = contents;
                 self.answered(&id)?;
@@ -827,6 +833,7 @@ impl Calls {
         id: CallId,
         who: Caller<'_>,
         contents: Vec<Content>,
+        bundled: bool,
         now: i64,
     ) -> Result<(), Refusal> {
         if contents.is_empty() {
@@ -843,6 +850,7 @@ impl Calls {
                     return Err(Refusal::Unknown);
                 }
                 call.session = true;
+                call.bundled = bundled;
                 call.note(&contents);
                 call.their_pictures = video;
                 call.theirs = contents;
@@ -859,6 +867,7 @@ impl Calls {
                 let mut call = Call::new(Role::Responder, stage, who.from.clone(), false);
                 call.announced = false;
                 call.session = true;
+                call.bundled = bundled;
                 call.note(&contents);
                 call.their_pictures = video;
                 call.theirs = contents;
@@ -1140,6 +1149,31 @@ mod tests {
         );
     }
 
+    /// Dino has a connection for each content, and does not say otherwise.
+    #[test]
+    fn who_does_not_bundle_is_not_taken_to() {
+        for bundles in [true, false] {
+            let mut net = Net::two();
+            let id = net.call(0, "bob@x.org", "a");
+            let answer = sdp::from_sdp(&sdp(SOUND), Role::Responder, |_| Role::Initiator);
+            let accept = Calls::whole(&id, "session-accept", &answer, bundles);
+            let from = Jid::new("bob@x.org/b").unwrap();
+            let who = Caller {
+                from: &from,
+                name: "Bob",
+                known: true,
+                near: true,
+            };
+            let ann = &mut net.sides[0].1;
+            ann.heard(who, false, &word("proceed", &id).build(), 0, 0);
+            ann.take();
+            ann.asked(who, &accept, 0).unwrap();
+            assert!(matches!(&ann.take()[..], [
+                Do::Tell(CallEvent::Described { description, .. }), ..
+            ] if description.sdp.contains("a=group:BUNDLE 0\r\n") == bundles));
+        }
+    }
+
     #[test]
     fn both_add_pictures_at_once() {
         let mut net = Net::two();
@@ -1263,7 +1297,7 @@ mod tests {
         let mut net = Net::two();
         let id = CallId("direct".into());
         let offer = sdp::from_sdp(&sdp(BOTH), Role::Initiator, |_| Role::Initiator);
-        let request = Calls::whole(&id, "session-initiate", &offer);
+        let request = Calls::whole(&id, "session-initiate", &offer, true);
         let from = Jid::new("ann@x.org/a").unwrap();
         let mut who = Caller {
             from: &from,

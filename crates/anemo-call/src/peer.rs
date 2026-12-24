@@ -11,12 +11,14 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, anyhow, bail};
 use str0m::bwe::{Bitrate, BweKind};
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
+use str0m::config::DtlsCert;
 use str0m::format::Codec;
 use str0m::media::{Direction, Frequency, KeyframeRequestKind, MediaKind, MediaTime, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::rtp::VideoOrientation;
 use str0m::{
-    Candidate, CandidateKind, Event as RtcEvent, IceConnectionState, Input as RtcInput, Output, Rtc,
+    Candidate, CandidateKind, Event as RtcEvent, IceConnectionState, IceCreds, Input as RtcInput,
+    Output, Rtc,
 };
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::UdpSocket;
@@ -49,6 +51,22 @@ pub struct NewTrack {
     /// The names of the stream and the track, which the other side sees.
     pub stream: String,
     pub track: String,
+}
+
+impl NewTrack {
+    /// The user's sound or pictures in a call between two. All are of one
+    /// stream, as some clients show only one.
+    pub fn own(kind: Kind) -> Self {
+        Self {
+            kind,
+            both_ways: true,
+            stream: "anemo".into(),
+            track: match kind {
+                Kind::Audio => "anemo-sound".into(),
+                Kind::Video => "anemo-pictures".into(),
+            },
+        }
+    }
 }
 
 /// What to do with a connection.
@@ -142,6 +160,29 @@ pub struct Config {
     pub loopback: bool,
     /// Only through a TURN server.
     pub relayed: bool,
+    /// Its own if there is none.
+    pub identity: Option<Identity>,
+    /// It chooses the way between the two, as who offers first does, even
+    /// if it answers.
+    pub controls: bool,
+}
+
+/// What the other side knows this one by. Connections that share it can
+/// each stand for the others in what the other side was told.
+#[derive(Clone)]
+pub struct Identity {
+    credentials: IceCreds,
+    certificate: DtlsCert,
+}
+
+impl Identity {
+    pub fn new() -> Option<Self> {
+        let provider = str0m::crypto::from_feature_flags().dtls_provider;
+        Some(Self {
+            credentials: IceCreds::new(),
+            certificate: provider.generate_certificate()?,
+        })
+    }
 }
 
 /// A connection, which ends when this is dropped.
@@ -241,9 +282,12 @@ struct Task {
     looking: usize,
     gathered: bool,
     relayed: bool,
+    controls: bool,
     pending: Option<SdpPendingOffer>,
     /// What this side offered, which str0m does not announce.
     offered: Vec<Mid>,
+    /// The stream and the name of each track this side offered.
+    names: HashMap<Mid, String>,
     /// The other side was told of this one, so that further addresses go by
     /// themselves.
     described: bool,
@@ -257,14 +301,19 @@ struct Task {
 
 impl Task {
     async fn new(config: Config, events: mpsc::UnboundedSender<Event>) -> Result<Self> {
-        let mut rtc = Rtc::builder()
+        let mut builder = Rtc::builder()
             .clear_codecs()
             .enable_opus(true, false)
             .enable_vp8(true)
             .enable_bwe(Some(Bitrate::bps(FIRST_BITRATE)))
             // A lost packet of sound is not worth waiting long for.
-            .set_reordering_size_audio(5)
-            .build(Instant::now());
+            .set_reordering_size_audio(5);
+        if let Some(identity) = config.identity.clone() {
+            builder = builder
+                .set_local_ice_credentials(identity.credentials)
+                .set_dtls_cert(identity.certificate);
+        }
+        let mut rtc = builder.build(Instant::now());
         let (arrive, arrived) = mpsc::unbounded_channel();
         let mut sockets = Vec::new();
         for address in addresses(config.loopback) {
@@ -297,8 +346,10 @@ impl Task {
             looking: 0,
             gathered: false,
             relayed: config.relayed,
+            controls: config.controls,
             pending: None,
             offered: Vec::new(),
+            names: HashMap::new(),
             described: false,
             waiting: Vec::new(),
             tracks: HashMap::new(),
@@ -489,6 +540,7 @@ impl Task {
             Input::Offer(tracks) => {
                 let mut change = self.rtc.sdp_api();
                 for track in tracks {
+                    let name = format!("{} {}", track.stream, track.track);
                     let id = change.add_media(
                         match track.kind {
                             Kind::Audio => MediaKind::Audio,
@@ -504,6 +556,7 @@ impl Task {
                         None,
                     );
                     self.offered.push(id);
+                    self.names.insert(id, name);
                 }
                 let Some((offer, pending)) = change.apply() else {
                     return Ok(());
@@ -520,6 +573,9 @@ impl Task {
                 // Theirs stands where both offer at once.
                 self.pending = None;
                 let answer = self.rtc.sdp_api().accept_offer(offer)?;
+                if self.controls {
+                    self.rtc.direct_api().set_ice_controlling(true);
+                }
                 self.looking_since.get_or_insert_with(Instant::now);
                 let answer = answer.to_sdp_string();
                 // str0m tells of them one by one, and only after it is
@@ -616,6 +672,7 @@ impl Task {
     }
 
     fn describe(&mut self, kind: SdpKind, sdp: String) {
+        let sdp = named(&sdp, &self.names);
         self.emit(Event::Description { kind, sdp });
         self.described = true;
         // What was found before is in the description.
@@ -862,6 +919,54 @@ impl Drop for Task {
             send_to(&socket.socket, &[], socket.address);
         }
     }
+}
+
+/// The description with this side's own names for what it sends. str0m sends
+/// what the other side offered a line for by the other side's name, and that
+/// side may then take it for its own: Element plays nothing of it.
+fn named(sdp: &str, names: &HashMap<Mid, String>) -> String {
+    let mut name = String::new();
+    let mut streams: Vec<String> = Vec::new();
+    let mut lines = Vec::new();
+    let mut semantic = None;
+    for line in sdp.lines() {
+        if let Some(media) = line.strip_prefix("m=") {
+            let kind = if media.starts_with("video") {
+                Kind::Video
+            } else {
+                Kind::Audio
+            };
+            let own = NewTrack::own(kind);
+            name = format!("{} {}", own.stream, own.track);
+        } else if let Some(offered) = line
+            .strip_prefix("a=mid:")
+            .and_then(|mid| names.get(&Mid::from(mid)))
+        {
+            name.clone_from(offered);
+        }
+        if line.starts_with("a=msid-semantic:") {
+            semantic = Some(lines.len());
+        }
+        let id = line
+            .strip_prefix("a=ssrc:")
+            .and_then(|rest| rest.split_once(" msid:"));
+        lines.push(if line.starts_with("a=msid:") {
+            let stream = name.split(' ').next().unwrap_or_default();
+            if !streams.iter().any(|s| s == stream) {
+                streams.push(stream.to_owned());
+            }
+            format!("a=msid:{name}")
+        } else if let Some((id, _)) = id {
+            format!("a=ssrc:{id} msid:{name}")
+        } else {
+            line.to_owned()
+        });
+    }
+    if let Some(at) = semantic {
+        lines[at] = format!("a=msid-semantic: WMS {}", streams.join(" "));
+    }
+    lines.push(String::new());
+    lines.join("\r\n")
 }
 
 /// Sends a packet, or loses it as the network might: waiting would only make
@@ -1117,6 +1222,21 @@ mod tests {
             stream: "stream".into(),
             track: format!("{kind:?}"),
         }
+    }
+
+    #[test]
+    fn what_this_side_sends_goes_by_its_own_name() {
+        let sdp = "v=0\r\na=msid-semantic: WMS theirs mine\r\n\
+            m=audio 9 X 1\r\na=mid:0\r\na=msid:theirs t\r\na=ssrc:5 msid:theirs t\r\n\
+            m=video 9 X 2\r\na=mid:1\r\na=msid:mine v\r\na=ssrc:6 cname:c\r\n";
+        let names = HashMap::from([(Mid::from("1"), "mine v".to_owned())]);
+        assert_eq!(
+            named(sdp, &names),
+            "v=0\r\na=msid-semantic: WMS anemo mine\r\n\
+            m=audio 9 X 1\r\na=mid:0\r\na=msid:anemo anemo-sound\r\n\
+            a=ssrc:5 msid:anemo anemo-sound\r\n\
+            m=video 9 X 2\r\na=mid:1\r\na=msid:mine v\r\na=ssrc:6 cname:c\r\n"
+        );
     }
 
     /// Two connections of this device find each other, and frames of both

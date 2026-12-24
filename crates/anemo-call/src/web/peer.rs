@@ -208,7 +208,11 @@ impl Connection {
         happens: mpsc::UnboundedSender<Happened>,
     ) -> Result<Self, JsValue> {
         let configuration = RtcConfiguration::new();
-        configuration.set_bundle_policy(RtcBundlePolicy::MaxBundle);
+        // Some, like Dino, take each line over a connection of its own.
+        configuration.set_bundle_policy(match config.both_ways {
+            true => RtcBundlePolicy::Balanced,
+            false => RtcBundlePolicy::MaxBundle,
+        });
         if config.frames.is_some() {
             frames::prepare(&configuration);
         }
@@ -462,7 +466,7 @@ impl Connection {
         let init = RtcIceCandidateInit::new(&candidate.candidate);
         init.set_sdp_mid(candidate.mid.as_deref());
         let line = candidate.line.and_then(|line| u16::try_from(line).ok());
-        // Everything goes one way, which the first line's is.
+        // One that names no line is for all, whose connection is the first's.
         let line = line.or(candidate.mid.is_none().then_some(0));
         init.set_sdp_m_line_index(line);
         let added = self

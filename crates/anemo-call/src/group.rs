@@ -536,6 +536,7 @@ impl Session {
                             servers: servers.clone(),
                             loopback: self.devices.loopback,
                             relayed: self.devices.relayed,
+                            ..peer::Config::default()
                         });
                         let (came, attempt) = (self.came.clone(), link.attempt);
                         tokio::spawn(async move {

@@ -133,6 +133,12 @@ impl Content {
     }
 }
 
+/// Whether a request says that its contents share one connection.
+pub fn is_bundled(jingle: &Element) -> bool {
+    let mut children = jingle.children();
+    children.any(|c| c.is("group", NS_GROUPING) && c.attr("semantics") == Some("BUNDLE"))
+}
+
 /// The `<group/>` that says that all contents share one connection.
 pub fn bundle(contents: &[Content]) -> Element {
     contents
@@ -395,8 +401,12 @@ pub fn candidate_element(line: &str) -> Option<Element> {
     )
 }
 
-/// The same as SDP writes it, from `candidate:` on.
+/// The same as SDP writes it, from `candidate:` on. None if it is only for
+/// RTCP, which goes with the rest here.
 pub fn candidate_line(candidate: &Element) -> Option<String> {
+    if attr(candidate, "component")? != "1" {
+        return None;
+    }
     let mut line = format!(
         "candidate:{} {} {} {} {} {} typ {}",
         attr(candidate, "foundation")?,
@@ -418,14 +428,17 @@ pub fn candidate_line(candidate: &Element) -> Option<String> {
 }
 
 /// All that `author` says of a session's contents, in their order there.
-pub fn to_sdp(contents: &[Content], author: Role) -> Option<String> {
+/// `bundled` if they share one connection.
+pub fn to_sdp(contents: &[Content], author: Role, bundled: bool) -> Option<String> {
     let mut sdp = String::from("v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n");
     let names: Vec<&str> = contents
         .iter()
         .filter(|c| !c.refused)
         .map(|c| c.name.as_str())
         .collect();
-    let _ = write!(sdp, "a=group:BUNDLE {}\r\n", names.join(" "));
+    if bundled {
+        let _ = write!(sdp, "a=group:BUNDLE {}\r\n", names.join(" "));
+    }
     for content in contents {
         section(&mut sdp, content, author)?;
     }
@@ -472,7 +485,7 @@ fn section(sdp: &mut String, content: &Content, author: Role) -> Option<()> {
         },
         "",
     );
-    // Everything is bundled, which takes this.
+    // There is no second port for RTCP, bundled or not.
     line("rtcp-mux", "");
     for extension in description
         .children()
@@ -593,7 +606,7 @@ mod tests {
                 Content::from_element(&xml.parse().unwrap()).unwrap()
             })
             .collect();
-        to_sdp(&contents, Role::Initiator).unwrap()
+        to_sdp(&contents, Role::Initiator, true).unwrap()
     }
 
     #[test]
@@ -614,14 +627,14 @@ mod tests {
         assert_eq!(contents.len(), 1);
         assert_eq!(contents[0].senders, "responder");
         // Whoever reads what the other side sends turns it round.
-        let sdp = to_sdp(&contents, Role::Responder).unwrap();
+        let sdp = to_sdp(&contents, Role::Responder, true).unwrap();
         assert!(sdp.contains("a=sendonly\r\n") && sdp.contains("a=setup:active\r\n"));
-        let sdp = to_sdp(&contents, Role::Initiator).unwrap();
+        let sdp = to_sdp(&contents, Role::Initiator, true).unwrap();
         assert!(sdp.contains("a=recvonly\r\n"));
 
         let mut refused = contents;
         refused[0].refused = true;
-        let sdp = to_sdp(&refused, Role::Initiator).unwrap();
+        let sdp = to_sdp(&refused, Role::Initiator, true).unwrap();
         assert!(sdp.contains("m=audio 0 ") && sdp.contains("a=inactive\r\n"));
     }
 
@@ -637,11 +650,15 @@ mod tests {
              <transport xmlns='{NS_ICE}' ufrag='u' pwd='p'>\
              <fingerprint xmlns='{NS_DTLS}' hash='sha-256' setup='actpass'>AA:BB</fingerprint>\
              <candidate foundation='1' component='1' protocol='udp' priority='1' \
-              ip='1.2.3.4&#10;a=evil:3' port='1' type='host'/></transport></content>"
+              ip='1.2.3.4&#10;a=evil:3' port='1' type='host'/>\
+             <candidate foundation='1' component='2' protocol='udp' priority='1' \
+              ip='192.0.2.7' port='1' type='host'/></transport></content>"
         );
         let content = Content::from_element(&xml.parse().unwrap()).unwrap();
-        let sdp = to_sdp(&[content], Role::Initiator).unwrap();
+        let sdp = to_sdp(&[content], Role::Initiator, true).unwrap();
         assert!(!sdp.contains("evil"), "{sdp}");
+        // Nor does an address of a port for RTCP alone become one of the call's.
+        assert!(!sdp.contains("192.0.2.7"), "{sdp}");
         assert!(sdp.contains("a=rtpmap:111 opus/48000\r\n"));
     }
 }
