@@ -50,6 +50,10 @@ enum Answer {
 /// the account has to connect.
 const EXPECTED_WITHIN: Duration = Duration::from_secs(20);
 
+/// Why someone may not answer.
+const OLDER_KIND: &str = "This is an older kind of call. Newer apps such as Element X \
+                          cannot answer it.";
+
 /// How far a call got.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -126,6 +130,8 @@ pub struct Current {
     their_pictures: bool,
     /// This side called.
     calls: bool,
+    /// It is of the kind newer Matrix clients cannot answer.
+    older_kind: bool,
     handle: AccountHandle,
     engine: Option<Engine>,
     /// The connection to a server works, whoever else is there.
@@ -161,7 +167,10 @@ impl Current {
 
     /// What does not work, for the user.
     pub fn problem(&self) -> Option<String> {
-        self.engine.as_ref()?.problem()
+        let engine = self.engine.as_ref().and_then(Engine::problem);
+        // Once they answered, their app can.
+        let waits = matches!(self.phase, Phase::Calling | Phase::Ringing);
+        engine.or_else(|| (self.older_kind && waits).then(|| OLDER_KIND.to_owned()))
     }
 
     /// It goes on once this side is connected, and someone else is there.
@@ -279,6 +288,7 @@ impl ChatState {
             their_sound: true,
             their_pictures: false,
             calls,
+            older_kind: false,
             handle,
             engine: None,
             connected: false,
@@ -522,6 +532,11 @@ impl ChatState {
                     && call.phase == Phase::Calling
                 {
                     call.phase = Phase::Ringing;
+                }
+            }
+            CallEvent::OlderKind(id) => {
+                if let Some(call) = self.current(&account, &id) {
+                    call.older_kind = true;
                 }
             }
             CallEvent::Connect { call: id, servers } => {

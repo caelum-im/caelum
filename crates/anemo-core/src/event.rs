@@ -64,6 +64,9 @@ pub enum CallEvent {
     Incoming(IncomingCall),
     /// The other side rings.
     Ringing(CallId),
+    /// A call this side starts is of the older kind, `m.call.invite`, which
+    /// newer Matrix clients cannot answer.
+    OlderKind(CallId),
     /// A call between two that this side started or accepted is to connect,
     /// with the help of these servers. The one who started it offers.
     Connect {
@@ -119,6 +122,7 @@ impl CallEvent {
         match self {
             Self::Incoming(call) => Some(&call.call),
             Self::Ringing(call)
+            | Self::OlderKind(call)
             | Self::Connect { call, .. }
             | Self::Described { call, .. }
             | Self::Candidates { call, .. }

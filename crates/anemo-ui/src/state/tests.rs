@@ -1562,6 +1562,45 @@ fn calls_ring_are_answered_and_replace_each_other(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn an_older_kind_of_call_warns_until_it_is_answered(cx: &mut TestAppContext) {
+    use anemo_core::{CallDescription, CallEvent, SdpKind};
+
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::new(dir.path(), false).unwrap();
+    let chat = cx.new(|cx| ChatState::new(storage, cx));
+    let ann = ConversationId("!ann:example.org".into());
+    chat.update(cx, |chat, cx| {
+        let known = vec![listed(&ann.0)];
+        let (id, _commands) =
+            chat.add_offline_account(Protocol::Matrix, "@me:example.org", known, cx);
+        chat.set_call_device(Some(Rc::new(Bell::default())));
+        chat.open_conversation(ann, cx);
+        chat.start_call(false, cx);
+        let current = |chat: &ChatState| {
+            let call = chat.calls.current.as_ref().unwrap();
+            (call.id.clone(), call.problem())
+        };
+        let (call, problem) = current(chat);
+        assert_eq!(problem, None);
+        let older = CallEvent::OlderKind(call.clone());
+        chat.apply(id.clone(), BackendEvent::Call(older), cx);
+        assert!(current(chat).1.unwrap().contains("older kind of call"));
+        let ringing = CallEvent::Ringing(call.clone());
+        chat.apply(id.clone(), BackendEvent::Call(ringing), cx);
+        assert!(current(chat).1.is_some());
+        let answer = CallEvent::Described {
+            call,
+            description: CallDescription {
+                kind: SdpKind::Answer,
+                sdp: String::new(),
+            },
+        };
+        chat.apply(id.clone(), BackendEvent::Call(answer), cx);
+        assert_eq!(current(chat).1, None);
+    });
+}
+
+#[gpui::test]
 fn a_group_call_is_joined_and_goes_on_alone(cx: &mut TestAppContext) {
     use anemo_core::{CallCommand, CallEvent, CallKey, CallMember};
     use calls::Phase;

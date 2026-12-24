@@ -440,7 +440,10 @@ impl Calling {
                 room,
                 others: 1,
                 video,
-            } => self.calls.start(call, room, None, video),
+            } => {
+                told.push(CallEvent::OlderKind(call.clone()));
+                self.calls.start(call, room, None, video);
+            }
             rtc::Do::Direct { call, .. } => {
                 let why =
                     "Your server has no media server, which calls between more than two need.";

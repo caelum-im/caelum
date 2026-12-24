@@ -825,7 +825,8 @@ cargo test -p anemo-camera -- --ignored
   - **Matrix:** where your homeserver has a media server, calls between two
     go through it as well, as in Element X, so someone whose client has only
     the older calls (`m.call.invite`) does not ring. Without one, there are
-    only calls between two. People who are in a call by a sticky event alone
+    only calls between two, of the older kind, which Element X cannot answer:
+    the call says so until someone does. People who are in a call by a sticky event alone
     (MSC4354) are not seen.
   - **XMPP:** there are no group calls. Only people on your contact list can
     ring you, as a call tells the other side your network address. TURN
