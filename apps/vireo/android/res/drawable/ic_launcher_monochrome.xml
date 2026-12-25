@@ -6,8 +6,8 @@
     android:viewportWidth="768"
     android:viewportHeight="768">
     <group
-        android:translateX="214" android:translateY="213"
-        android:scaleX="1.7" android:scaleY="1.7">
+        android:translateX="191" android:translateY="179"
+        android:scaleX="2.05" android:scaleY="2.05">
         <path
             android:fillColor="#FFFFFF"
             android:fillType="evenOdd"

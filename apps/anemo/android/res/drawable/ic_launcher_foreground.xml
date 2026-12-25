@@ -6,8 +6,8 @@
     android:viewportWidth="768"
     android:viewportHeight="768">
     <group
-        android:translateX="214" android:translateY="214"
-        android:scaleX="1.7" android:scaleY="1.7">
+        android:translateX="179" android:translateY="179"
+        android:scaleX="2.05" android:scaleY="2.05">
         <path
             android:fillColor="#17C3A6"
             android:pathData="M100,100C58,88 54,34 108,14C100,42 130,66 100,100Z" />
