@@ -491,6 +491,9 @@ pub async fn calls_are_kept(
     // It may be open already, and say nothing new.
     account.send(ConversationCommand::CloseConversation(conversation.clone()));
     account.send(ConversationCommand::OpenConversation(conversation.clone()));
+    // It may start with only the newest events, after the first call.
+    let older = || account.send(ConversationCommand::LoadOlder(conversation.clone()));
+    older();
     let kept = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             let (_, event) = events.recv().await.expect("the account goes on");
@@ -506,6 +509,14 @@ pub async fn calls_are_kept(
                     conversation: of,
                     messages,
                 }) if of == conversation => messages,
+                BackendEvent::Timeline(TimelineEvent::HistoryPageFinished {
+                    conversation: of,
+                    error: None,
+                    ..
+                }) if of == conversation => {
+                    older();
+                    continue;
+                }
                 _ => continue,
             };
             shown.extend(messages.into_iter().map(|m| (m.id.clone(), m)));
