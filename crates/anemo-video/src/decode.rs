@@ -5,9 +5,11 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
-use rust_h264::nal::{NalUnitType, parse_avcc, parse_avcc_config, parse_sps_info};
+use rust_h264::nal::{NalUnitType, SpsInfo, parse_avcc, parse_avcc_config, parse_sps_info};
 use rust_h264::threading::ThreadedDecoder;
 
+use crate::hardware::{Cards, Hardware};
+use crate::helper::LONGEST_SIDE;
 use crate::media::{Color, Micros, VideoCodec};
 
 /// Larger pictures than 8K are refused: they would take gigabytes.
@@ -39,8 +41,13 @@ pub enum Chroma {
     Full,
 }
 
-pub struct Decoder {
+pub struct Decoder<'a> {
+    codec: &'a VideoCodec,
     kind: Kind,
+    /// The graphics card, which may do it instead.
+    hardware: Option<Hardware>,
+    /// The card did, and no longer can.
+    lost: bool,
     /// When the pictures being decoded are shown. They come out in that
     /// order.
     times: BinaryHeap<Reverse<Micros>>,
@@ -54,6 +61,9 @@ enum Kind {
         decoder: Box<ThreadedDecoder>,
         config: Vec<u8>,
         length_size: usize,
+        reorder: usize,
+        /// Pixels in a picture, if graphics cards decode the likes of it.
+        for_cards: Option<u32>,
     },
     H265 {
         decoder: Box<rust_h265::Decoder>,
@@ -72,10 +82,10 @@ fn threads() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get().min(THREADS))
 }
 
-impl Decoder {
-    pub fn new(codec: &VideoCodec, mut color: Color) -> Result<Self> {
-        let kind = match codec {
-            VideoCodec::H264(config) => h264(config, &mut color)?,
+impl Kind {
+    fn new(codec: &VideoCodec, color: &mut Color) -> Result<Self> {
+        Ok(match codec {
+            VideoCodec::H264(config) => h264(config, color)?,
             VideoCodec::H265(config) => h265(config)?,
             VideoCodec::Vp8 => {
                 let mut decoder = vp8_decoder::Decoder::new();
@@ -83,14 +93,76 @@ impl Decoder {
                 Kind::Vp8(Box::new(decoder))
             }
             VideoCodec::Vp9 => Kind::Vp9(Box::new(rusty_vp9::Vp9Decoder::new())),
-            VideoCodec::Av1(config) => av1(config, &mut color)?,
-        };
+            VideoCodec::Av1(config) => av1(config, color)?,
+        })
+    }
+}
+
+impl<'a> Decoder<'a> {
+    pub fn new(codec: &'a VideoCodec, mut color: Color) -> Result<Self> {
         Ok(Self {
-            kind,
+            codec,
+            kind: Kind::new(codec, &mut color)?,
+            hardware: None,
+            lost: false,
             times: BinaryHeap::new(),
             damaged: false,
             color,
         })
+    }
+
+    /// Has a graphics card do it, if there is one, it can, and that helps.
+    pub fn speed_up(&mut self, cards: &Cards) {
+        if let Kind::H264 {
+            reorder,
+            for_cards: Some(pixels),
+            ..
+        } = self.kind
+            && cards.suit(pixels)
+        {
+            self.hardware = Hardware::new(cards, reorder)
+                .inspect_err(|e| log::debug!("video: no graphics card: {e:#}"))
+                .ok();
+        }
+    }
+
+    /// Whether a graphics card decoded the last pictures, but cannot go on.
+    /// Then the decoder has to [`Self::jump`] back to a key picture: the
+    /// processor does not have those before.
+    pub fn is_lost(&self) -> bool {
+        self.lost
+    }
+
+    /// The next picture to decode is another key picture than the one that
+    /// would follow.
+    pub fn jump(&mut self) -> Result<()> {
+        self.lost = false;
+        self.kind = Kind::new(self.codec, &mut Color::default())?;
+        self.times.clear();
+        self.damaged = false;
+        if let Some(card) = &mut self.hardware {
+            card.jump();
+        }
+        Ok(())
+    }
+
+    /// Does something with the card, and without it from now on if that
+    /// fails.
+    fn ask_card(&mut self, ask: impl FnOnce(&mut Hardware) -> Result<()>) {
+        let Some(card) = &mut self.hardware else {
+            return;
+        };
+        let trusted = card.is_trusted();
+        if let Err(e) = ask(card) {
+            log::info!("video: decoding on the processor: {e:#}");
+            self.hardware = None;
+            self.lost = trusted;
+        }
+    }
+
+    /// Whether the graphics card's pictures are the ones to show.
+    pub fn is_on_card(&self) -> bool {
+        self.hardware.as_ref().is_some_and(Hardware::is_trusted)
     }
 
     /// Decodes the encoded picture `data`, shown at `at`, and adds the
@@ -103,9 +175,40 @@ impl Decoder {
         key: bool,
         out: &mut Vec<(Micros, Picture)>,
     ) -> Result<()> {
+        if self.hardware.is_some()
+            && let VideoCodec::H264(config) = self.codec
+        {
+            let on_card = self.is_on_card();
+            self.ask_card(|card| {
+                card.send(at, byte_stream(config, data, key)?)?;
+                if on_card { card.pictures(out) } else { Ok(()) }
+            });
+            if on_card {
+                return Ok(());
+            }
+        }
+        let since = out.len();
+        self.decode_here(data, at, key, out)?;
+        self.ask_card(|card| card.compare(out, since));
+        if self.is_on_card() {
+            // Frees the processor's pictures.
+            self.kind = Kind::new(self.codec, &mut Color::default())?;
+            self.times.clear();
+        }
+        Ok(())
+    }
+
+    /// Decodes it on the processor.
+    fn decode_here(
+        &mut self,
+        data: &[u8],
+        at: Micros,
+        key: bool,
+        out: &mut Vec<(Micros, Picture)>,
+    ) -> Result<()> {
         if key && self.damaged {
             // Nothing after this needs what came before.
-            self.finish(out);
+            self.finish_here(out);
             self.times.clear();
             self.damaged = false;
         }
@@ -173,6 +276,17 @@ impl Decoder {
     /// Adds the pictures still on their way, at the end of the stream or
     /// before a jump in it.
     pub fn finish(&mut self, out: &mut Vec<(Micros, Picture)>) {
+        if self.is_on_card() {
+            self.ask_card(|card| card.finish(out));
+        } else {
+            self.finish_here(out);
+            if let Some(card) = &mut self.hardware {
+                card.jump();
+            }
+        }
+    }
+
+    fn finish_here(&mut self, out: &mut Vec<(Micros, Picture)>) {
         match &mut self.kind {
             Kind::H264 {
                 decoder, config, ..
@@ -232,12 +346,14 @@ fn ensure_size(width: u32, height: u32) -> Result<()> {
 fn h264(config: &[u8], color: &mut Color) -> Result<Kind> {
     let parsed = parse_avcc_config(config).map_err(|e| anyhow!("{e}"))?;
     let mut reorder = DEEPEST_REORDER;
+    let mut for_cards = None;
     if let Some(sps) = parsed.sps_nals.first() {
         let sps = parse_sps_info(sps)?;
         ensure_size(sps.coded_width, sps.coded_height)?;
         if let Some(most) = sps.max_reorder_frames {
             reorder = (most as usize).clamp(1, DEEPEST_REORDER);
         }
+        for_cards = suits_cards(&sps).then_some(sps.coded_width * sps.coded_height);
         // 2 is "unspecified".
         color.matrix = color.matrix.or(Some(sps.matrix).filter(|&m| m != 2));
         color.full_range = color.full_range.or(Some(sps.full_range));
@@ -250,7 +366,54 @@ fn h264(config: &[u8], color: &mut Color) -> Result<Kind> {
         decoder: Box::new(decoder),
         length_size: parsed.length_size,
         config: config.to_vec(),
+        reorder,
+        for_cards,
     })
+}
+
+/// Whether graphics cards decode the likes of it: 8 bits, a color for each
+/// two by two pixels, and whole pictures rather than every other line.
+fn suits_cards(sps: &SpsInfo) -> bool {
+    let even = |side: u32| side > 0 && side.is_multiple_of(2);
+    sps.progressive
+        && (sps.bit_depth_luma, sps.bit_depth_chroma) == (8, 8)
+        && sps.chroma_format == 1
+        && sps.coded_width.max(sps.coded_height) <= LONGEST_SIDE
+        && even(sps.width)
+        && even(sps.height)
+}
+
+/// What a container holds of an H.264 stream as the stream itself (Annex B
+/// of its specification): with a mark before each part instead of its
+/// length, and before a key picture what the container says once for all.
+fn byte_stream(config: &[u8], data: &[u8], key: bool) -> Result<Vec<u8>> {
+    const SHORT: &str = "it ends early";
+    fn part(rest: &mut &[u8], length_size: usize, out: &mut Vec<u8>) -> Result<()> {
+        let (length, tail) = rest.split_at_checked(length_size).context(SHORT)?;
+        let length = length.iter().fold(0, |sum, &b| sum << 8 | usize::from(b));
+        let (part, tail) = tail.split_at_checked(length).context(SHORT)?;
+        *rest = tail;
+        out.extend([0, 0, 0, 1]);
+        out.extend(part);
+        Ok(())
+    }
+    let mut out = Vec::with_capacity(data.len() + config.len() + 64);
+    let (head, mut rest) = config.split_at_checked(5).context(SHORT)?;
+    if key {
+        for mask in [0x1f, 0xff] {
+            let (&count, tail) = rest.split_first().context(SHORT)?;
+            rest = tail;
+            for _ in 0..count & mask {
+                part(&mut rest, 2, &mut out)?;
+            }
+        }
+    }
+    let length_size = usize::from(head[4] & 3) + 1;
+    let mut rest = data;
+    while !rest.is_empty() {
+        part(&mut rest, length_size, &mut out)?;
+    }
+    Ok(out)
 }
 
 /// From an `hvcC` box: after what the parameter sets say too, how long the

@@ -16,6 +16,8 @@ use anyhow::Result;
 
 use crate::convert::Converter;
 use crate::decode::{Chroma, Decoder, Picture};
+use crate::hardware::{Cards, Helper};
+use crate::helper::{Card, Gpu, Nv12, Pictures, serve};
 use crate::media::{self, Media, Micros, Rotation, Source};
 use crate::{Player, VideoFrame};
 
@@ -393,4 +395,250 @@ fn damaged_files_do_not_panic() {
     }
     let panics = PANICS.lock().unwrap();
     assert!(panics.is_empty(), "{panics:#?}");
+}
+
+/// What a stand-in for a graphics card does wrong, and after how many
+/// pictures.
+#[derive(Clone, Copy, Debug)]
+enum Flaw {
+    None,
+    Absent,
+    Wrong(usize),
+    LeavesOut(usize),
+    Fails(usize),
+    Dies(usize),
+    Hangs(usize),
+}
+
+/// Decodes as a graphics card does, on the processor.
+struct StandIn {
+    decoder: rust_h264::threading::ThreadedDecoder,
+    times: BTreeSet<Micros>,
+    to: Pictures,
+    flaw: Flaw,
+    fed: usize,
+    given: usize,
+}
+
+impl StandIn {
+    fn new(flaw: Flaw, to: Pictures) -> Self {
+        Self {
+            decoder: rust_h264::threading::ThreadedDecoder::with_max_depth(1, 2),
+            times: BTreeSet::new(),
+            to,
+            flaw,
+            fed: 0,
+            given: 0,
+        }
+    }
+
+    fn give(&mut self, frame: rust_h264::decoder::Frame) {
+        let at = self.times.pop_first().unwrap();
+        let mut data = frame.y;
+        data.extend(frame.u.iter().zip(&frame.v).flat_map(|(u, v)| [*u, *v]));
+        self.given += 1;
+        match self.flaw {
+            Flaw::Wrong(after) if self.given > after => data[0] ^= 1,
+            Flaw::LeavesOut(after) if self.given > after => return,
+            _ => {}
+        }
+        let (width, height) = (frame.width, frame.height);
+        let picture = Nv12 {
+            width,
+            height,
+            data,
+        };
+        (self.to)(at, picture);
+    }
+}
+
+impl Card for StandIn {
+    fn decode(&mut self, at: Micros, data: &[u8]) -> Result<()> {
+        self.fed += 1;
+        match self.flaw {
+            Flaw::Fails(after) if self.fed > after => anyhow::bail!("it cannot"),
+            // As a process does that is no more.
+            Flaw::Dies(after) if self.fed > after => std::panic::panic_any("gone"),
+            Flaw::Hangs(after) if self.fed > after => loop {
+                std::thread::park();
+            },
+            _ => {}
+        }
+        self.times.insert(at);
+        for nal in rust_h264::nal::parse_annex_b(data) {
+            for frame in self.decoder.decode_nal(&nal)? {
+                self.give(frame);
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        for frame in self.decoder.flush() {
+            self.give(frame);
+        }
+        self.times.clear();
+        self.decoder = rust_h264::threading::ThreadedDecoder::with_max_depth(1, 2);
+        Ok(())
+    }
+}
+
+fn stand_in(flaw: Flaw) -> Cards {
+    cards(move |to| Ok((!matches!(flaw, Flaw::Absent)).then(|| StandIn::new(flaw, to))))
+}
+
+/// Cards that `open` opens, without a process for it.
+fn cards<C: Card>(
+    open: impl Fn(Pictures) -> Result<Option<C>> + Copy + Send + Sync + 'static,
+) -> Cards {
+    Cards::new(move || {
+        let (input, orders) = std::io::pipe()?;
+        let (answers, output) = std::io::pipe()?;
+        std::thread::spawn(move || {
+            // Only its own thread ends.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                serve(input, output, open);
+            }));
+        });
+        Ok(Helper {
+            orders: Box::new(orders),
+            answers: Box::new(answers),
+            process: None,
+        })
+    })
+}
+
+/// When the pictures of a video show and what they are, decoded with the
+/// help of a card, and whether the card did it in the end. It goes through
+/// the video up to so many times, until the card did all of it once.
+fn decoded_with(name: &str, cards: &Cards, times: usize) -> (Vec<(Micros, u32)>, bool) {
+    let media = media::open(&film(name)).unwrap();
+    let mut decoder = Decoder::new(&media.codec, media.color).unwrap();
+    decoder.speed_up(cards);
+    let mut file = std::fs::File::open(video(name)).unwrap();
+    let mut all = std::collections::BTreeMap::new();
+    let mut pictures = Vec::new();
+    let mut next = 0;
+    let mut time = 1;
+    let mut on_card = false;
+    while next < media.samples.len() {
+        let sample = media.samples[next];
+        let mut data = vec![0; sample.size as usize];
+        file.seek(SeekFrom::Start(sample.offset)).unwrap();
+        file.read_exact(&mut data).unwrap();
+        decoder
+            .decode(&data, sample.at, sample.key, &mut pictures)
+            .unwrap();
+        next += 1;
+        if next == media.samples.len() {
+            decoder.finish(&mut pictures);
+        } else {
+            // A little slower, for the card to keep up.
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for (at, picture) in pictures.drain(..) {
+            // Those from before a loss come again.
+            let sum = checksum(&picture);
+            assert_eq!(*all.entry(at).or_insert(sum), sum, "{name}: {at}");
+        }
+        if decoder.is_lost() {
+            decoder.jump().unwrap();
+            next = 0;
+        } else if next == media.samples.len() && time < times && !on_card {
+            time += 1;
+            on_card = decoder.is_on_card();
+            decoder.jump().unwrap();
+            next = 0;
+        }
+    }
+    (all.into_iter().collect(), decoder.is_on_card())
+}
+
+#[test]
+fn a_graphics_card_shows_the_same() {
+    for name in ["h264.mp4", "fragmented.mp4"] {
+        let (_, pictures) = decoded(&video(name)).unwrap();
+        let expected: Vec<_> = pictures.iter().map(|(at, p)| (*at, checksum(p))).collect();
+        let (shown, on_card) = decoded_with(name, &stand_in(Flaw::None), 3);
+        assert!(on_card);
+        assert_eq!(shown, expected, "{name}");
+    }
+}
+
+/// `cargo test -p anemo-video -- --ignored graphics_card`
+#[test]
+#[ignore = "needs a graphics card that decodes H.264"]
+fn this_computers_graphics_card_shows_the_same() {
+    let cards = cards(Gpu::open);
+    for name in ["h264.mp4", "fragmented.mp4"] {
+        let (_, pictures) = decoded(&video(name)).unwrap();
+        let expected: Vec<_> = pictures.iter().map(|(at, p)| (*at, checksum(p))).collect();
+        // Opening the card takes longer than so short a video.
+        let (shown, on_card) = decoded_with(name, &cards, 50);
+        assert!(on_card, "the card does not decode it, or not the same");
+        assert_eq!(shown, expected, "{name}");
+    }
+}
+
+#[test]
+fn a_graphics_card_that_does_not_do_changes_nothing() {
+    let (_, pictures) = decoded(&video("h264.mp4")).unwrap();
+    let expected: Vec<_> = pictures.iter().map(|(at, p)| (*at, checksum(p))).collect();
+    let flaws = [
+        // Seen by the comparison.
+        (Flaw::Absent, true),
+        (Flaw::Wrong(0), false),
+        (Flaw::Wrong(9), false),
+        (Flaw::LeavesOut(3), false),
+        (Flaw::Fails(2), false),
+        (Flaw::Dies(2), true),
+        (Flaw::Hangs(2), false),
+        // Once it is trusted.
+        (Flaw::Fails(24), false),
+        (Flaw::Dies(24), true),
+        (Flaw::LeavesOut(24), false),
+        (Flaw::Hangs(24), true),
+    ];
+    std::thread::scope(|scope| {
+        for (flaw, given_up) in flaws {
+            let expected = &expected;
+            scope.spawn(move || {
+                let cards = stand_in(flaw);
+                let (shown, on_card) = decoded_with("h264.mp4", &cards, 1);
+                assert!(!on_card, "{flaw:?}");
+                assert_eq!(&shown, expected, "{flaw:?}");
+                assert_eq!(cards.are_given_up(), given_up, "{flaw:?}");
+            });
+        }
+    });
+}
+
+/// Plays, jumps back and forth and plays to the end.
+#[test]
+fn a_video_plays_on_whatever_the_graphics_card_does() {
+    let plays_on = |flaw| {
+        let audio = Rc::new(Audio::default());
+        let player = Player::open_with(film("rotated.mp4"), audio, stand_in(flaw)).unwrap();
+        player.set_muted(true);
+        let frames = play(&player, |p| p.status().finished);
+        assert!(
+            (10..=31).contains(&frames.len()),
+            "{flaw:?}: {}",
+            frames.len()
+        );
+        for to in [1500, 200] {
+            player.seek(Duration::from_millis(to));
+            let frames = play(&player, |p| !p.status().loading);
+            assert_eq!(frames.len(), 1, "{flaw:?}");
+        }
+        player.play();
+        let frames = play(&player, |p| p.status().finished);
+        assert!(frames.len() >= 8, "{flaw:?}: {}", frames.len());
+        assert_eq!(player.status().error, None);
+    };
+    std::thread::scope(|scope| {
+        for flaw in [Flaw::None, Flaw::Dies(20), Flaw::Fails(35), Flaw::Hangs(40)] {
+            scope.spawn(move || plays_on(flaw));
+        }
+    });
 }

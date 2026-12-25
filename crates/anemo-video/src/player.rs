@@ -16,6 +16,7 @@ use anyhow::{Context as _, Result, anyhow, ensure};
 use crate::VideoFrame;
 use crate::convert::Converter;
 use crate::decode::{Decoder, Picture};
+use crate::hardware::Cards;
 use crate::media::{self, Input, Media, Micros, Piece, Source};
 
 /// Pictures decoded ahead.
@@ -172,13 +173,17 @@ impl Player {
     /// Opens a film and starts playing it. That it cannot play shows in
     /// [`Self::status`] later on.
     pub fn open(source: Source, audio: Rc<Audio>) -> Result<Self> {
+        Self::open_with(source, audio, Cards::here())
+    }
+
+    pub(crate) fn open_with(source: Source, audio: Rc<Audio>, cards: Cards) -> Result<Self> {
         let shared = Arc::new(Shared::default());
         shared.lock().fit = (u32::MAX, u32::MAX);
         let theirs = shared.clone();
         std::thread::Builder::new()
             .name("anemo-video".into())
             .spawn(move || {
-                if let Err(e) = decode(&source, &theirs) {
+                if let Err(e) = decode(&source, &theirs, &cards) {
                     log::info!("video: {e:#}");
                     theirs.lock().error = Some(format!("{e:#}"));
                 }
@@ -352,9 +357,10 @@ impl Drop for Player {
 }
 
 /// The decoding thread, from opening the file until the player goes.
-fn decode(source: &Source, shared: &Shared) -> Result<()> {
+fn decode(source: &Source, shared: &Shared, cards: &Cards) -> Result<()> {
     let mut media = media::open(source)?;
     let mut decoder = Decoder::new(&media.codec, media.color)?;
+    decoder.speed_up(cards);
     let mut supply = None;
     let mut track = None;
     if let Some(sound) = media.sound.take() {
@@ -420,7 +426,7 @@ fn decode(source: &Source, shared: &Shared) -> Result<()> {
         drop(state);
         if let Some(to) = seek {
             next = key_before(&media, to);
-            decoder = Decoder::new(&media.codec, media.color)?;
+            decoder.jump()?;
             pictures.clear();
             thread.from = Some(to);
             thread.starved = None;
@@ -435,7 +441,7 @@ fn decode(source: &Source, shared: &Shared) -> Result<()> {
             if key > next {
                 log::debug!("video: too slow, skipping {} pictures", key - next);
                 next = key;
-                decoder = Decoder::new(&media.codec, media.color)?;
+                decoder.jump()?;
                 pictures.clear();
             }
         }
@@ -487,6 +493,16 @@ fn decode(source: &Source, shared: &Shared) -> Result<()> {
             decoder.finish(&mut pictures);
             true
         };
+        if decoder.is_lost() {
+            // Again from what showed last, on the processor.
+            let from = thread.from.unwrap_or(thread.last);
+            next = key_before(&media, from);
+            decoder.jump()?;
+            pictures.clear();
+            thread.from = Some(from);
+            thread.held = None;
+            continue;
+        }
         let color = decoder.color;
         let mut interrupted = false;
         for (at, picture) in pictures.drain(..) {

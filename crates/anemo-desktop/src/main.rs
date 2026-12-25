@@ -21,6 +21,9 @@ mod tray;
 mod video;
 
 fn main() -> anyhow::Result<()> {
+    if anemo_video::helped() {
+        return Ok(());
+    }
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(
         "warn,tracing::span=error,anemo_core=info,anemo_matrix=info,anemo_xmpp=info,anemo_ui=info,anemo_call=info",
     ))

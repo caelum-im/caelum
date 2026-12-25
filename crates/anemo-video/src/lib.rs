@@ -3,15 +3,19 @@
 //!
 //! [`Player`] decodes on a thread of its own, a few pictures ahead, and
 //! hands out the one to show now when asked. The sound keeps the time, or
-//! the clock where there is none.
+//! the clock where there is none. A graphics card helps with the large ones,
+//! if the program calls [`helped`].
 
 mod convert;
 mod decode;
+mod hardware;
+mod helper;
 mod media;
 mod mp4;
 mod player;
 mod webm;
 
+pub use helper::helped;
 pub use media::Source;
 pub use player::{Player, Status};
 

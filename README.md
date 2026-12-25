@@ -708,6 +708,8 @@ ANEMO_TEST_HOMESERVER=http://localhost:8008 cargo test -p anemo-matrix --test e2
 # Python with `pip install 'oldmemo[xml]' 'twomemo[xml]'`
 # (see crates/anemo-omemo/tests/omemo_peer.py):
 ANEMO_OMEMO_PYTHON=/path/to/venv/bin/python cargo test -p anemo-omemo --test interop -- --ignored
+# Whether this computer's graphics card decodes H.264, and the same as the processor:
+cargo test -p anemo-video -- --ignored graphics_card
 # Regenerate docs/screenshots (renders offscreen with demo data; needs Vulkan):
 cargo run -p anemo-ui --features demo --example screenshots -- docs/screenshots
 ```
@@ -914,9 +916,11 @@ scripts/try-screen.py cargo test -p anemo-desktop -- --ignored screen
 - **Media:** only one audio message plays at a time. A video plays while it downloads if it is an MP4
   file with its index at the start and was sent without encryption; others
   download whole first, as they all do in the browser. (Only the whole of an
-  encrypted file shows that nobody changed it.) Desktop decodes videos on the
-  processor, not the graphics card, so a large one may drop pictures on a
-  slow computer. The picture viewer shows a picture
+  encrypted file shows that nobody changed it.) On desktop the graphics
+  card helps with H.264 videos larger than 720p, where its driver can: with
+  Vulkan's video extensions on Linux and Windows, with VideoToolbox on
+  macOS. The processor decodes all others (HEVC, VP9 and AV1 among them), so
+  a large one of those may drop pictures on a slow computer. The picture viewer shows a picture
   of more than 128 megapixels (64 on Android and in the browser) with less
   detail when zoomed in; opening it in another app shows all of it. Desktop
   plays Opus, Vorbis, MP3, AAC (in MP4), FLAC and WAV.
