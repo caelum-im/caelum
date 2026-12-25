@@ -9,7 +9,7 @@ on:
         description: Platform
         type: choice
         required: true
-        options: [linux, macos, windows, android, web]
+        options: [linux, linux-arm64, macos, windows, windows-arm64, android, web]
       profile:
         description: Profile
         type: choice
@@ -35,7 +35,12 @@ defaults:
 jobs:
   build:
     name: ${{ inputs.platform }} (${{ inputs.profile }})
-    runs-on: ${{ inputs.platform == 'macos' && 'macos-latest' || inputs.platform == 'windows' && 'windows-latest' || 'ubuntu-24.04' }}
+    runs-on: >-
+      ${{ inputs.platform == 'macos' && 'macos-latest'
+      || inputs.platform == 'windows' && 'windows-latest'
+      || inputs.platform == 'windows-arm64' && 'windows-11-arm'
+      || inputs.platform == 'linux-arm64' && 'ubuntu-24.04-arm'
+      || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v4
       - name: Rust, at the version rust-toolchain.toml names
@@ -48,7 +53,7 @@ jobs:
       # Archives for Linux and macOS: artifacts do not keep the permission to
       # execute.
       - name: Build for Linux
-        if: inputs.platform == 'linux'
+        if: inputs.platform == 'linux' || inputs.platform == 'linux-arm64'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -74,7 +79,7 @@ jobs:
           tar -czf "dist/anemo-macos-$(uname -m).tar.gz" -C "target/$PROFILE" Anemo.app
 
       - name: Build for Windows
-        if: inputs.platform == 'windows'
+        if: inputs.platform == 'windows' || inputs.platform == 'windows-arm64'
         run: |
           flags=()
           if [[ $PROFILE == release ]]; then flags=(--release); fi
