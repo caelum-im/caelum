@@ -23,8 +23,11 @@ WebSocket or BOSH only, with an explicit URL or discovery through XEP-0156.
 | RFC | Name | Status | Since | Notes |
 | --- | --- | --- | --- | --- |
 | [RFC 6120](https://www.rfc-editor.org/rfc/rfc6120) | XMPP Core | ✅ | 0.1.0 | Through tokio-xmpp: STARTTLS (rustls), SASL SCRAM-SHA-256/-1 and PLAIN, resource binding, or SASL2 and Bind 2 where offered (XEP-0388, XEP-0386). Uses `tls-exporter` channel binding (`-PLUS`) when the server offers it. Connects via SRV, or to a given host and port. Unsupported IQ requests get `service-unavailable`. |
-| [RFC 6121](https://www.rfc-editor.org/rfc/rfc6121) | XMPP IM | 🟡 | 0.1.0 | Gets the roster and handles roster pushes. Sends initial presence. Every roster contact becomes a conversation. Shows each contact's availability (online, away, busy or offline) from the most available of their resources; `xa` counts as away; after a reconnect that cannot resume the stream, availability starts afresh. Adds contacts (a roster item and a subscription request) and shows incoming subscription requests to accept or decline; accepting also asks back, and a request from a contact the user added is accepted by itself. Renames contacts, puts them in groups and takes them out (a roster set that keeps the rest), and removes them (`subscription='remove'`, which also ends the subscriptions). **Account settings** sets the user's availability (online, away, or busy as `dnd`) and a status message, for their contacts and, as directed presence, for every room they are in; Anemo keeps it on this device and starts every new stream with it. There is no invisibility, as unavailable presence would stop the server delivering messages (XEP-0186 is not used). Contacts' status messages show with their availability, from their most available resource that gives one. Nested groups (XEP-0083) show by their full name. |
+| [RFC 6121](https://www.rfc-editor.org/rfc/rfc6121) | XMPP IM | 🟡 | 0.1.0 | Gets the roster and handles roster pushes. Sends initial presence. Every roster contact becomes a conversation. Shows each contact's availability (online, away, busy or offline) from the most available of their resources; `xa` counts as away; after a reconnect that cannot resume the stream, availability starts afresh. Adds contacts (a roster item and a subscription request) and shows incoming subscription requests to accept or decline; accepting also asks back, and a request from a contact the user added is accepted by itself. Renames contacts, puts them in groups and takes them out (a roster set that keeps the rest), and removes them (`subscription='remove'`, which also ends the subscriptions). **Account settings** sets the user's availability (online, away, or busy as `dnd`) and a status message, for their contacts and, as directed presence, for every room they are in; Anemo keeps it on this device and starts every new stream with it. There is no invisibility, as unavailable presence would stop the server delivering messages (XEP-0186 is not used). Contacts' status messages show with their availability, from their most available resource that gives one. Nested groups (XEP-0083) show by their full name. Not yet: roster versioning (§2.6), so every new stream fetches the whole roster; messages of type `headline`, which are dropped; and approving a subscription before it is asked for (§3.4). |
 | [RFC 7395](https://www.rfc-editor.org/rfc/rfc7395) | XMPP over WebSocket | ✅ | 0.1.0 | `wss://` only, with the `xmpp` subprotocol, TLS and trust as for the other connections. Used when the Server field is a `wss://` URL, or found through XEP-0156 when no TCP connection succeeds. `<open/>` and `<close/>` stand for the stream header and footer; a `see-other-uri` redirect is reported, not followed. Without channel binding (`-PLUS`), since TLS often ends at a proxy. Leaving the stream for the server to resume drops the connection without `<close/>`. |
+| [RFC 7590](https://www.rfc-editor.org/rfc/rfc7590) | Use of TLS in XMPP | ✅ | 0.1.0 | TLS 1.2 or 1.3 on every connection: a server that offers no STARTTLS is refused. The certificate has to be valid for the domain, and is checked against its issuer's revocation lists, those already on the device. In the web app the browser takes care of TLS. |
+| [RFC 7622](https://www.rfc-editor.org/rfc/rfc7622) | XMPP Address Format | 🟡 | 0.1.0 | Addresses are checked and normalised by the `jid` crate, which still follows the older stringprep rules (RFC 6122) rather than PRECIS. |
+| [RFC 5122](https://www.rfc-editor.org/rfc/rfc5122) | `xmpp:` URIs | 🟡 | 0.1.0 | Written only in the references of mentions (XEP-0372). `xmpp:` links do not open in Anemo, and it does not register for them. |
 
 ## XEPs
 
@@ -118,4 +121,65 @@ WebSocket or BOSH only, with an explicit URL or discovery through XEP-0156.
 | [XEP-0507](https://xmpp.org/extensions/xep-0507.html) | Jingle Content Category | 🟡 | 0.1.0 | Only `slides`, for a screen shared beside the camera in a call. Asks the other side whether it knows this once the call is on. |
 | [XEP-0513](https://xmpp.org/extensions/xep-0513.html) | Intentional Mention Markup | ✅ | 0.1.0 | Picking someone after typing @ in a group chat mentions them by their occupant id (XEP-0421), where the room gives one, and `@room` mentions everyone. A message that says whom it mentions notifies only them; one that does not still counts as a mention when the user's nickname is in its text. Mentions of everyone are offered to, and count from, any member of a private room, and moderators in others. In OMEMO chats they go inside OMEMO 2's envelope; legacy OMEMO recipients go by the nickname in the text. |
 | [XEP-0394](https://xmpp.org/extensions/xep-0394.html) | Message Markup | 🟡 | 0.1.0 | Only to carry mentions (XEP-0513); its formatting is not shown. |
+| [XEP-0082](https://xmpp.org/extensions/xep-0082.html) | XMPP Date and Time Profiles | ✅ | 0.1.0 | The times of delayed (XEP-0203) and archived messages, through xmpp-parsers. |
+| [XEP-0103](https://xmpp.org/extensions/xep-0103.html) | URL Address Information | 🟡 | 0.1.0 | The address (`target`) of a shared file (XEP-0447), sent and read. The other details it can give about a URL are not. |
+| [XEP-0106](https://xmpp.org/extensions/xep-0106.html) | JID Escaping | 🟡 | 0.1.0 | Only `\2f`, inside the keys that private messages with room occupants are kept under. Escaped addresses show as they are written. |
+| [XEP-0128](https://xmpp.org/extensions/xep-0128.html) | Service Discovery Extensions | 🟡 | 0.1.0 | Reads the `muc#roominfo` form in the `disco#info` of rooms: description, subject, number of occupants and picture (XEP-0486). Adds no forms to its own answers. |
+| [XEP-0266](https://xmpp.org/extensions/xep-0266.html) | Codecs for Jingle Audio | 🟡 | 0.1.0 | Opus only. |
+| [XEP-0299](https://xmpp.org/extensions/xep-0299.html) | Codecs for Jingle Video | 🟡 | 0.1.0 | VP8 only. |
+| [XEP-0453](https://xmpp.org/extensions/xep-0453.html) | DOAP usage in XMPP | ✅ | 0.1.0 | [`anemo.doap`](../anemo.doap). |
+| [XEP-0495](https://xmpp.org/extensions/xep-0495.html) | Happy Eyeballs | 🟡 | 0.1.0 | Tries all addresses of a host at once and keeps the first that connects, without giving IPv6 a head start. In the web app the browser connects. |
 | [XEP-0071](https://xmpp.org/extensions/xep-0071.html) | XHTML-IM | ❌ | | Deprecated. |
+
+## Not supported, not decided
+
+Specifications a client could use that Anemo does not support, and that are
+neither planned nor ruled out. They have no status, and are not in
+`anemo.doap`, which can only call them planned or not wanted. The list is not
+complete: it leaves out what is only for servers, and what few clients use.
+Move a row to the tables above once it is decided or done.
+
+| Spec | Name | Notes |
+| --- | --- | --- |
+| [RFC 7711](https://www.rfc-editor.org/rfc/rfc7711) | PKIX over Secure HTTP (POSH) | Certificates have to be valid for the domain itself. |
+| [RFC 8266](https://www.rfc-editor.org/rfc/rfc8266) | Nicknames (PRECIS) | Nicknames are not normalised before they are compared. |
+| [XEP-0012](https://xmpp.org/extensions/xep-0012.html) | Last Activity | Not answered: requests get `service-unavailable`. |
+| [XEP-0027](https://xmpp.org/extensions/xep-0027.html) | Current Jabber OpenPGP Usage | Obsolete. Messages encrypted with it show that they are (XEP-0380), but are not decrypted. |
+| [XEP-0050](https://xmpp.org/extensions/xep-0050.html) | Ad-Hoc Commands | No commands of servers or bots. |
+| [XEP-0083](https://xmpp.org/extensions/xep-0083.html) | Nested Roster Groups | Nested groups show by their full name. |
+| [XEP-0092](https://xmpp.org/extensions/xep-0092.html) | Software Version | Not answered: requests get `service-unavailable`. |
+| [XEP-0122](https://xmpp.org/extensions/xep-0122.html) | Data Forms Validation | Not used in the forms of rooms and servers. |
+| [XEP-0147](https://xmpp.org/extensions/xep-0147.html) | XMPP URI Scheme Query Components | Links to join a room, add a contact or write to someone do nothing (RFC 5122). |
+| [XEP-0157](https://xmpp.org/extensions/xep-0157.html) | Contact Addresses for XMPP Services | The people who run a server are not shown. |
+| [XEP-0158](https://xmpp.org/extensions/xep-0158.html) | CAPTCHA Forms | Servers that want a CAPTCHA solved to register are refused, with advice to use their website. |
+| [XEP-0181](https://xmpp.org/extensions/xep-0181.html) | Jingle DTMF | No keypad tones in calls. |
+| [XEP-0186](https://xmpp.org/extensions/xep-0186.html) | Invisible Command | No invisibility. |
+| [XEP-0202](https://xmpp.org/extensions/xep-0202.html) | Entity Time | Not answered: requests get `service-unavailable`. |
+| [XEP-0231](https://xmpp.org/extensions/xep-0231.html) | Bits of Binary | Pictures sent this way do not show. |
+| [XEP-0234](https://xmpp.org/extensions/xep-0234.html) | Jingle File Transfer | Files go through the server (XEP-0363). With XEP-0261, one of the two things missing for the "Advanced Client" level of instant messaging in the compliance suite (XEP-0479). |
+| [XEP-0261](https://xmpp.org/extensions/xep-0261.html) | Jingle In-Band Bytestreams Transport Method | See XEP-0234. |
+| [XEP-0272](https://xmpp.org/extensions/xep-0272.html) | Multiparty Jingle (Muji) | No group calls. |
+| [XEP-0317](https://xmpp.org/extensions/xep-0317.html) | Hats | Roles that rooms define themselves are not shown. |
+| [XEP-0364](https://xmpp.org/extensions/xep-0364.html) | Current Off-the-Record Messaging Usage | Messages encrypted with OTR show that they are, but are not decrypted. |
+| [XEP-0369](https://xmpp.org/extensions/xep-0369.html) | Mediated Information eXchange (MIX) | Neither MIX nor its parts (XEP-0403 to XEP-0408). Rooms are MUCs (XEP-0045). |
+| [XEP-0373](https://xmpp.org/extensions/xep-0373.html) | OpenPGP for XMPP | Messages encrypted with it show that they are (XEP-0380), but are not decrypted. |
+| [XEP-0379](https://xmpp.org/extensions/xep-0379.html) | Pre-Authenticated Roster Subscription | Invitation links do nothing. |
+| [XEP-0390](https://xmpp.org/extensions/xep-0390.html) | Entity Capabilities 2.0 | Only XEP-0115. |
+| [XEP-0392](https://xmpp.org/extensions/xep-0392.html) | Consistent Color Generation | People have no colours of their own. |
+| [XEP-0401](https://xmpp.org/extensions/xep-0401.html) | Ad-hoc Account Invitation Generation | Accounts cannot be made from an invitation, nor invitations made. |
+| [XEP-0410](https://xmpp.org/extensions/xep-0410.html) | MUC Self-Ping (Schrödinger's Chat) | Anemo may not notice that a room dropped it until the next new stream. The other thing missing for the "Advanced Client" level of the compliance suite. |
+| [XEP-0445](https://xmpp.org/extensions/xep-0445.html) | Pre-Authenticated In-Band Registration | See XEP-0401. |
+| [XEP-0450](https://xmpp.org/extensions/xep-0450.html) | Automatic Trust Management (ATM) | Each device keeps its own record of which OMEMO devices are trusted, and does not tell the others (XEP-0434). |
+| [XEP-0455](https://xmpp.org/extensions/xep-0455.html) | Service Outage Status | Announced outages are not shown. |
+| [XEP-0463](https://xmpp.org/extensions/xep-0463.html) | MUC Affiliations Versioning | Lists of members are fetched whole. |
+| [XEP-0466](https://xmpp.org/extensions/xep-0466.html) | Ephemeral Messages | No messages that disappear. |
+| [XEP-0469](https://xmpp.org/extensions/xep-0469.html) | Bookmark Pinning | XMPP chats cannot be favourites. |
+| [XEP-0474](https://xmpp.org/extensions/xep-0474.html) | SASL SCRAM Downgrade Protection | Nothing notices if someone in between takes away the better ways to sign in, apart from the channel binding of SCRAM. |
+| [XEP-0482](https://xmpp.org/extensions/xep-0482.html) | Call Invites | No group calls. |
+| [XEP-0487](https://xmpp.org/extensions/xep-0487.html) | Host Meta 2 - One Method To Rule Them All | Only host-meta as in XEP-0156. |
+| [XEP-0494](https://xmpp.org/extensions/xep-0494.html) | Client Access Management | Signed-in devices cannot be listed or signed out. |
+| [XEP-0500](https://xmpp.org/extensions/xep-0500.html) | MUC Slow Mode | The wait between messages that a room asks for is not shown. |
+| [XEP-0503](https://xmpp.org/extensions/xep-0503.html) | Server-side spaces | XMPP rooms are not grouped in spaces. |
+| [XEP-0511](https://xmpp.org/extensions/xep-0511.html) | Link Metadata | Messages carry no details of their links. Anemo loads a preview itself, once the user asks for it. |
+| [XEP-0515](https://xmpp.org/extensions/xep-0515.html) | TLS Channel-Binding Downgrade Protection | See XEP-0474. |
+| [XEP-0521](https://xmpp.org/extensions/xep-0521.html) | Jingle Audio/Video Conferences | No group calls. |

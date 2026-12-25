@@ -1,7 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
   DOAP description of Anemo (XEP-0453). Keep the xmpp:SupportedXep list in
-  step with the status table in docs/XMPP-COMPATIBILITY.md.
+  step with the status table in docs/XMPP-COMPATIBILITY.md. What that file
+  lists as not decided is left out here.
 -->
 <rdf:RDF xmlns="http://usefulinc.com/ns/doap#"
          xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
@@ -25,6 +26,11 @@
     <!-- RFC 6121 is partial: roster, presence with the user's availability and status message, contacts' availability and status messages, adding contacts and answering subscription requests, roster groups. See docs/XMPP-COMPATIBILITY.md. -->
     <implements rdf:resource="https://xmpp.org/rfcs/rfc6121.html"/>
     <implements rdf:resource="https://xmpp.org/rfcs/rfc7395.html"/>
+    <implements rdf:resource="https://www.rfc-editor.org/rfc/rfc7590.html"/>
+    <!-- RFC 7622 is partial: addresses are prepared by the older stringprep rules of RFC 6122. -->
+    <implements rdf:resource="https://www.rfc-editor.org/rfc/rfc7622.html"/>
+    <!-- RFC 5122 is partial: xmpp: URIs are written in mentions only. -->
+    <implements rdf:resource="https://xmpp.org/rfcs/rfc5122.html"/>
 
     <implements>
       <xmpp:SupportedXep>
@@ -711,6 +717,69 @@
         <xmpp:status>partial</xmpp:status>
         <xmpp:since>0.1.0</xmpp:since>
         <xmpp:note xml:lang="en">Only to carry mentions (XEP-0513)</xmpp:note>
+      </xmpp:SupportedXep>
+    </implements>
+    <implements>
+      <xmpp:SupportedXep>
+        <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0082.html"/>
+        <xmpp:status>complete</xmpp:status>
+        <xmpp:since>0.1.0</xmpp:since>
+        <xmpp:note xml:lang="en">Times of delayed and archived messages</xmpp:note>
+      </xmpp:SupportedXep>
+    </implements>
+    <implements>
+      <xmpp:SupportedXep>
+        <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0103.html"/>
+        <xmpp:status>partial</xmpp:status>
+        <xmpp:since>0.1.0</xmpp:since>
+        <xmpp:note xml:lang="en">Only the address of shared files (XEP-0447)</xmpp:note>
+      </xmpp:SupportedXep>
+    </implements>
+    <implements>
+      <xmpp:SupportedXep>
+        <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0106.html"/>
+        <xmpp:status>partial</xmpp:status>
+        <xmpp:since>0.1.0</xmpp:since>
+        <xmpp:note xml:lang="en">Only inside the app; escaped addresses show as they are written</xmpp:note>
+      </xmpp:SupportedXep>
+    </implements>
+    <implements>
+      <xmpp:SupportedXep>
+        <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0128.html"/>
+        <xmpp:status>partial</xmpp:status>
+        <xmpp:since>0.1.0</xmpp:since>
+        <xmpp:note xml:lang="en">Reads the details of rooms; adds none to its own answers</xmpp:note>
+      </xmpp:SupportedXep>
+    </implements>
+    <implements>
+      <xmpp:SupportedXep>
+        <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0266.html"/>
+        <xmpp:status>partial</xmpp:status>
+        <xmpp:since>0.1.0</xmpp:since>
+        <xmpp:note xml:lang="en">Opus only</xmpp:note>
+      </xmpp:SupportedXep>
+    </implements>
+    <implements>
+      <xmpp:SupportedXep>
+        <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0299.html"/>
+        <xmpp:status>partial</xmpp:status>
+        <xmpp:since>0.1.0</xmpp:since>
+        <xmpp:note xml:lang="en">VP8 only</xmpp:note>
+      </xmpp:SupportedXep>
+    </implements>
+    <implements>
+      <xmpp:SupportedXep>
+        <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0453.html"/>
+        <xmpp:status>complete</xmpp:status>
+        <xmpp:since>0.1.0</xmpp:since>
+      </xmpp:SupportedXep>
+    </implements>
+    <implements>
+      <xmpp:SupportedXep>
+        <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0495.html"/>
+        <xmpp:status>partial</xmpp:status>
+        <xmpp:since>0.1.0</xmpp:since>
+        <xmpp:note xml:lang="en">Tries all addresses at once, without a head start for IPv6</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>
