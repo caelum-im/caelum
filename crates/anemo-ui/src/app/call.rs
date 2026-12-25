@@ -551,10 +551,12 @@ impl CallView {
                         .bg(gpui::black().opacity(0.55))
                         .child(name(gpui::white())),
                 )
-                .children(
-                    camera
-                        .map(|picture| self.corner(picture, ObjectFit::Cover, palette).top(px(8.))),
-                ),
+                // In line with the user's own, which has no border around.
+                .children(camera.map(|picture| {
+                    self.corner(picture, ObjectFit::Cover, palette)
+                        .top(px(6.))
+                        .right(px(6.))
+                })),
             None => {
                 let account = chat
                     .calls
