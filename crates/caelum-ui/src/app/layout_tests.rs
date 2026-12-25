@@ -273,6 +273,24 @@ fn rows_that_repeat_are_as_high(cx: &mut TestAppContext) {
     });
 }
 
+/// A name and one line of text are as tall as the sender's picture.
+#[gpui::test]
+fn a_picture_is_level_with_the_name_and_first_line(cx: &mut TestAppContext) {
+    on_all(cx, |mut screen| {
+        let picture = screen.at("msg-picture-5");
+        let content = screen.at("msg-content-5");
+        assert_near(picture.top() / px(1.), content.top() / px(1.), "the top");
+        // The tests' font is wide enough to wrap the text on a phone.
+        if screen.size == DESKTOP {
+            assert_near(
+                picture.bottom() / px(1.),
+                content.bottom() / px(1.),
+                "the bottom",
+            );
+        }
+    });
+}
+
 /// Chips a finger reaches without being drawn as large, nor taking what is
 /// around them.
 #[gpui::test]

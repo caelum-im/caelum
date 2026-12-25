@@ -142,7 +142,7 @@ impl CaelumApp {
     /// The widths of the column with the sender's picture, and of the space
     /// after it.
     fn message_columns(&self) -> (f32, f32) {
-        if self.compact { (28., 12.) } else { (40., 16.) }
+        (if self.compact { 28. } else { 40. }, 12.)
     }
 
     /// The part of a message that lights up under the pointer: its lead, its
@@ -245,10 +245,7 @@ impl CaelumApp {
             div()
                 .flex_none()
                 .w(px(gutter))
-                .pt(px(2.))
-                // A name and one line are as tall as the picture: moving it
-                // down leaves the row, and what is at its end, in place.
-                .mb(px(-2.))
+                .debug_selector(|| format!("msg-picture-{}", message.id))
                 .child(avatar_or_image(
                     self.chat
                         .read(cx)
@@ -348,6 +345,7 @@ impl CaelumApp {
             .flex_col()
             .flex_1()
             .min_w_0()
+            .debug_selector(|| format!("msg-content-{}", message.id))
             .text_color(fg)
             .when(first, |d| d.child(sender_line(message, order, palette)))
             .children(attachments)
