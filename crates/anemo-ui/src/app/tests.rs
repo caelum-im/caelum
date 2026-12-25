@@ -211,17 +211,42 @@ fn typing_line_names_up_to_three() {
     );
 }
 
-struct DummyAudio;
+/// A player whose sound, of 4 seconds, moves only when told.
+#[derive(Default)]
+struct DummyAudio(std::cell::Cell<Option<crate::PlaybackStatus>>);
+
+impl DummyAudio {
+    fn change(&self, change: impl FnOnce(&mut crate::PlaybackStatus)) {
+        let mut status = self.0.get();
+        status.as_mut().map(change);
+        self.0.set(status);
+    }
+}
+
 impl crate::AudioDevice for DummyAudio {
     fn play(&self, _: &std::path::Path) -> Result<(), String> {
+        self.0.set(Some(crate::PlaybackStatus {
+            position_ms: 0,
+            duration_ms: Some(4000),
+            playing: true,
+            finished: false,
+        }));
         Ok(())
     }
-    fn pause(&self) {}
-    fn resume(&self) {}
-    fn stop(&self) {}
-    fn seek(&self, _: u64) {}
+    fn pause(&self) {
+        self.change(|s| s.playing = false);
+    }
+    fn resume(&self) {
+        self.change(|s| s.playing = true);
+    }
+    fn stop(&self) {
+        self.0.set(None);
+    }
+    fn seek(&self, ms: u64) {
+        self.change(|s| s.position_ms = ms);
+    }
     fn status(&self) -> Option<crate::PlaybackStatus> {
-        None
+        self.0.get()
     }
     fn recording_extension(&self) -> String {
         "ogg".into()
@@ -352,7 +377,7 @@ fn chat_fixture(
             AnemoApp::new(
                 chat.clone(),
                 PlatformHooks {
-                    audio: Some(Rc::new(DummyAudio)),
+                    audio: Some(Rc::new(DummyAudio::default())),
                     ..Default::default()
                 },
                 window,
@@ -400,6 +425,91 @@ fn photo() -> Message {
         ..Default::default()
     });
     m
+}
+
+/// A voice message goes on in another conversation, under a bar that leads
+/// back to it, even though Matrix numbers its messages anew by then.
+#[gpui::test]
+fn audio_goes_on_in_another_conversation(cx: &mut TestAppContext) {
+    let (mut cx, app, chat, rx, _dir, id) = chat_fixture(cx);
+    let voice = |number: &str| {
+        let mut m = Message::text(number, "@bo:example.org", "", 100);
+        m.event_id = Some("$voice".into());
+        m.sender_name = "Bo".into();
+        m.attachment = Some(Attachment {
+            kind: AttachmentKind::Audio,
+            name: "voice.ogg".into(),
+            mime: Some("audio/ogg".into()),
+            voice: true,
+            ..Default::default()
+        });
+        m
+    };
+    let load = |cx: &mut VisualTestContext, messages: Vec<Message>| {
+        chat.update(cx, |chat, cx| {
+            let conversation = ConversationId("!a:example.org".into());
+            let reset = TimelineEvent::TimelineReset {
+                conversation: conversation.clone(),
+                messages,
+            };
+            let page = TimelineEvent::HistoryPageFinished {
+                conversation,
+                thread: None,
+                error: None,
+            };
+            for event in [reset, page] {
+                chat.apply_test_event(id.clone(), BackendEvent::Timeline(event), cx);
+            }
+        });
+        cx.run_until_parked();
+    };
+    let audio = app.read_with(&cx, |app, _| app.hooks.audio.clone().unwrap());
+    load(&mut cx, vec![voice("1")]);
+    app.update(&mut cx, |app, cx| app.toggle_play(&voice("1"), cx));
+    // The download ends once the conversation is no longer open.
+    let other = ConversationId("!b:example.org".into());
+    app.update(&mut cx, |app, cx| app.open_conversation(other, cx));
+    cx.run_until_parked();
+    let path = std::iter::from_fn(|| rx.try_recv().ok())
+        .find_map(|command| match command {
+            BackendCommand::Media(MediaCommand::SaveMedia { path, .. }) => Some(path),
+            _ => None,
+        })
+        .unwrap();
+    std::fs::write(&path, b"sound").unwrap();
+    chat.update(&mut cx, |chat, cx| {
+        chat.apply_test_event(id.clone(), BackendEvent::Media(MediaEvent::Saved(path)), cx)
+    });
+    cx.executor().advance_clock(Duration::from_millis(500));
+    cx.run_until_parked();
+    let playing = || audio.status().is_some_and(|s| s.playing);
+    assert!(playing());
+
+    let bar =
+        |cx: &VisualTestContext| app.read_with(cx, |app, cx| app.playing_elsewhere(cx).is_some());
+    assert!(bar(&cx));
+    app.update(&mut cx, |app, cx| app.toggle_playing(cx));
+    assert!(!playing() && audio.status().is_some());
+    app.update(&mut cx, |app, cx| app.toggle_playing(cx));
+    assert!(playing());
+
+    app.update_in(&mut cx, |app, window, cx| app.show_playing(window, cx));
+    cx.run_until_parked();
+    load(&mut cx, vec![voice("7")]);
+    app.read_with(&cx, |app, _| {
+        assert_eq!(app.open.jumped.as_deref(), Some("7"));
+    });
+    assert!(!bar(&cx));
+    // The message's own button is the one that steers it.
+    app.update(&mut cx, |app, cx| app.toggle_play(&voice("7"), cx));
+    assert!(!playing() && audio.status().is_some());
+
+    let other = ConversationId("!b:example.org".into());
+    app.update(&mut cx, |app, cx| app.open_conversation(other, cx));
+    cx.run_until_parked();
+    assert!(bar(&cx));
+    app.update(&mut cx, |app, cx| app.stop_audio(cx));
+    assert!(audio.status().is_none() && !bar(&cx));
 }
 
 #[gpui::test]

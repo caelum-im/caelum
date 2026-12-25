@@ -22,7 +22,7 @@ use anemo_core::{
 };
 use gpui::{
     AnyElement, Context, FontWeight, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Task, div,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Task, Window, div,
     prelude::FluentBuilder as _, relative,
 };
 
@@ -59,6 +59,8 @@ pub(super) struct MediaState {
     /// The audio message playing, paused, or loading to play.
     playing: Option<Playing>,
     recording: Option<Recording>,
+    /// Whether there was a call when last looked at.
+    in_call: bool,
     /// How many were started, which tells them apart.
     recordings: u64,
     /// Attachments downloading, by their partial file.
@@ -91,8 +93,28 @@ pub(super) struct MediaKey {
     pub(super) event_id: Option<String>,
 }
 
-struct Playing {
+impl MediaKey {
+    /// What the message goes by for as long as it is there.
+    fn lasting(&self) -> &str {
+        self.event_id.as_deref().unwrap_or(&self.message_id)
+    }
+
+    /// Whether both are the same message. Matrix gives a message another
+    /// `message_id` each time its conversation opens.
+    fn is_same(&self, other: &Self) -> bool {
+        self.account == other.account
+            && self.conversation == other.conversation
+            && self.lasting() == other.lasting()
+    }
+}
+
+pub(super) struct Playing {
     key: MediaKey,
+    /// The thread it was started from, if one was open.
+    thread: Option<String>,
+    mime: String,
+    /// What to call it where its message does not show.
+    title: String,
     /// `None` while the file downloads.
     status: Option<PlaybackStatus>,
 }
@@ -197,12 +219,7 @@ impl AnemoApp {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         // Matrix timeline item IDs are reused across threads and reopenings.
         // Only an event ID can identify a remote Matrix file across sessions.
-        (
-            &key.account,
-            &key.conversation,
-            key.event_id.as_deref().unwrap_or(&key.message_id),
-        )
-            .hash(&mut hasher);
+        (&key.account, &key.conversation, key.lasting()).hash(&mut hasher);
         let extension = anemo_core::media::extension_for(mime).unwrap_or("bin");
         self.chat
             .read(cx)
@@ -220,37 +237,23 @@ impl AnemoApp {
         let Some(key) = self.media_key(message, cx) else {
             return;
         };
-        if let Some(playing) = &self.media.playing
-            && playing.key == key
-        {
-            match playing.status {
-                Some(status) if status.playing => audio.pause(),
-                Some(status) if !status.finished => audio.resume(),
-                // Still downloading: tapping again gives up waiting.
-                None => {
-                    self.media.playing = None;
-                    cx.notify();
-                    return;
-                }
-                // Played to the end: from the start again.
-                Some(_) => {
-                    let path = self.media_path(&key, &self.audio_mime(message), cx);
-                    self.start_playback(&path, cx);
-                    return;
-                }
-            }
-            self.media.playing = Some(Playing {
-                key,
-                status: audio.status(),
-            });
-            self.keep_ticking(cx);
-            cx.notify();
+        if (self.media.playing.as_ref()).is_some_and(|playing| playing.key.is_same(&key)) {
+            self.toggle_playing(cx);
             return;
         }
         audio.stop();
-        let path = self.media_path(&key, &self.audio_mime(message), cx);
+        let mime = self.audio_mime(message);
+        let path = self.media_path(&key, &mime, cx);
+        let title = match &message.attachment {
+            Some(file) if !file.voice => file.name.clone(),
+            _ if message.own => "Your voice message".to_owned(),
+            _ => format!("Voice message from {}", message.sender_name),
+        };
         self.media.playing = Some(Playing {
             key: key.clone(),
+            thread: self.chat.read(cx).thread_root(),
+            mime,
+            title,
             status: None,
         });
         if anemo_core::fs::is_file(&path) {
@@ -258,6 +261,34 @@ impl AnemoApp {
         } else {
             self.fetch(&key, path, Then::Play(key.clone()), cx);
         }
+        cx.notify();
+    }
+
+    /// Pauses what plays, or goes on with it: from the start again once it
+    /// played to the end.
+    pub(super) fn toggle_playing(&mut self, cx: &mut Context<Self>) {
+        let (Some(audio), Some(playing)) = (self.hooks.audio.clone(), &mut self.media.playing)
+        else {
+            return;
+        };
+        match playing.status {
+            Some(status) if status.playing => audio.pause(),
+            Some(status) if !status.finished => audio.resume(),
+            // Still downloading: tapping again gives up waiting.
+            None => {
+                self.media.playing = None;
+                cx.notify();
+                return;
+            }
+            Some(_) => {
+                let (key, mime) = (playing.key.clone(), playing.mime.clone());
+                let path = self.media_path(&key, &mime, cx);
+                self.start_playback(&path, cx);
+                return;
+            }
+        }
+        playing.status = audio.status();
+        self.keep_ticking(cx);
         cx.notify();
     }
 
@@ -302,7 +333,7 @@ impl AnemoApp {
             .media
             .playing
             .as_ref()
-            .filter(|p| &p.key == key)
+            .filter(|p| p.key.is_same(key))
             .and_then(|p| p.status)
         else {
             return;
@@ -331,6 +362,15 @@ impl AnemoApp {
             }
             cx.notify();
         }
+    }
+
+    /// Stops what plays when a call begins, however it was answered.
+    pub(super) fn quiet_for_call(&mut self, cx: &mut Context<Self>) {
+        let in_call = self.chat.read(cx).calls.current.is_some();
+        if in_call && !std::mem::replace(&mut self.media.in_call, in_call) {
+            self.stop_audio(cx);
+        }
+        self.media.in_call = in_call;
     }
 
     /// The open conversation, with its account.
@@ -488,7 +528,12 @@ impl AnemoApp {
             match then {
                 // Unless another started meanwhile.
                 Then::Play(key) => {
-                    if self.media.playing.as_ref().is_some_and(|p| p.key == key) {
+                    if self
+                        .media
+                        .playing
+                        .as_ref()
+                        .is_some_and(|p| p.key.is_same(&key))
+                    {
                         self.start_playback(&path, cx);
                     }
                 }
@@ -510,7 +555,13 @@ impl AnemoApp {
 
     fn download_failed(&mut self, then: Then, cx: &mut Context<Self>) {
         match then {
-            Then::Play(key) if self.media.playing.as_ref().is_some_and(|p| p.key == key) => {
+            Then::Play(key)
+                if self
+                    .media
+                    .playing
+                    .as_ref()
+                    .is_some_and(|p| p.key.is_same(&key)) =>
+            {
                 self.media.playing = None;
                 cx.notify();
             }
@@ -692,8 +743,8 @@ impl AnemoApp {
         let Some(audio) = self.hooks.audio.clone() else {
             return false;
         };
-        // What plays and records belongs to the open conversation.
-        let open = self.shown_conversation(cx);
+        // What records belongs to the open conversation. What plays goes on
+        // without it, as long as its account is there.
         if self
             .media
             .recording
@@ -702,10 +753,10 @@ impl AnemoApp {
         {
             self.cancel_recording(cx);
         }
-        if self.media.playing.as_ref().is_some_and(|p| {
-            open.as_ref()
-                .is_none_or(|(a, c)| *a != p.key.account || *c != p.key.conversation)
-        }) {
+        let chat = self.chat.read(cx);
+        if (self.media.playing.as_ref())
+            .is_some_and(|p| !chat.signed_in().any(|a| a.id == p.key.account))
+        {
             audio.stop();
             self.media.playing = None;
         }
@@ -741,6 +792,129 @@ impl AnemoApp {
         going
     }
 
+    /// What plays while its conversation is not the one shown.
+    pub(super) fn playing_elsewhere(&self, cx: &gpui::App) -> Option<&Playing> {
+        let chat = self.chat.read(cx);
+        self.media.playing.as_ref().filter(|playing| {
+            let shows = !self.adding_account
+                && chat.is_open(&playing.key.account, &playing.key.conversation);
+            !shows && !playing.status.is_some_and(|status| status.finished)
+        })
+    }
+
+    /// Back to the message that plays.
+    pub(super) fn show_playing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(playing) = &self.media.playing else {
+            return;
+        };
+        let (key, thread) = (playing.key.clone(), playing.thread.clone());
+        self.adding_account = false;
+        self.leave_timeline(window, cx);
+        self.open = Default::default();
+        self.chat.update(cx, |chat, cx| {
+            chat.notification_opened(key.account.clone(), key.conversation.clone(), thread, cx)
+        });
+        self.sync_timeline(cx);
+        let chat = self.chat.read(cx);
+        if !chat.is_open(&key.account, &key.conversation) {
+            return;
+        }
+        let loading = chat.active_timeline().is_some_and(|t| t.loading_older);
+        self.open.seeking = Some(anemo_core::file_of(key.lasting()).0.to_owned());
+        // Else once what is on its way is there.
+        if !loading {
+            self.seek_message(cx);
+        }
+    }
+
+    /// Steers what plays while its conversation is not the one shown.
+    pub(super) fn render_playing(
+        &self,
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let playing = self.playing_elsewhere(cx)?;
+        let status = playing.status;
+        let going = status.is_some_and(|s| s.playing);
+        let time = match status {
+            None => "Downloading…".to_owned(),
+            Some(s) => match s.duration_ms {
+                Some(d) => format!(
+                    "{} / {}",
+                    format_duration(s.position_ms),
+                    format_duration(d)
+                ),
+                None => format_duration(s.position_ms),
+            },
+        };
+        let (mark, says) = match status {
+            None => (Icon::Loader, "Cancel"),
+            Some(_) if going => (Icon::Pause, "Pause"),
+            Some(_) => (Icon::Play, "Play"),
+        };
+        let label = format!("Show {}", playing.title);
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_2()
+                .w_full()
+                .h(px(48.).max(crate::widgets::target_size(40.)))
+                .px_3()
+                .bg(palette.surface)
+                .border_b_1()
+                .border_color(palette.border)
+                .child(icon_button_in(
+                    "playing-toggle",
+                    mark,
+                    16.,
+                    palette.primary,
+                    says,
+                    palette,
+                    cx.listener(|this, _, _, cx| this.toggle_playing(cx)),
+                ))
+                .child(
+                    crate::widgets::Button::new("playing-show")
+                        .accessibility_label(label)
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .items_center()
+                        .justify_start()
+                        .gap_2()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, window, cx| this.show_playing(window, cx)))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .t_name()
+                                .text_color(palette.foreground)
+                                .child(playing.title.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .t_small()
+                                .text_color(palette.muted_foreground)
+                                .child(time),
+                        ),
+                )
+                .child(icon_button_in(
+                    "playing-stop",
+                    Icon::X,
+                    16.,
+                    palette.muted_foreground,
+                    "Stop",
+                    palette,
+                    cx.listener(|this, _, _, cx| this.stop_audio(cx)),
+                ))
+                .into_any_element(),
+        )
+    }
+
     /// An audio attachment: a play button, the waveform (tap to seek once
     /// it plays) and the time.
     pub(super) fn render_audio(
@@ -755,7 +929,7 @@ impl AnemoApp {
             .media
             .playing
             .as_ref()
-            .filter(|p| Some(&p.key) == key.as_ref());
+            .filter(|p| key.as_ref().is_some_and(|key| p.key.is_same(key)));
         let status = current.and_then(|p| p.status);
         let loading = current.is_some() && status.is_none();
         let playing = status.is_some_and(|s| s.playing);

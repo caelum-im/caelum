@@ -175,6 +175,12 @@ impl AnemoApp {
         let Some(id) = &self.open.seeking else {
             return;
         };
+        // What shows until then may be from before the conversation closed,
+        // and goes.
+        let timeline = self.chat.read(cx).active_timeline();
+        if timeline.is_some_and(|t| t.loading_older) {
+            return;
+        }
         let ix = self
             .messages
             .shown

@@ -1084,7 +1084,7 @@ impl ChatState {
     }
 
     /// The open thread's first message, to send in it.
-    fn thread_root(&self) -> Option<String> {
+    pub(crate) fn thread_root(&self) -> Option<String> {
         self.thread.as_ref().map(|t| t.root.clone())
     }
 

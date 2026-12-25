@@ -584,15 +584,20 @@ impl AnemoApp {
                 .into_any_element()
         };
 
-        let content = match call {
-            Some(call::Place::Bar) => div()
+        let call_bar =
+            (call == Some(call::Place::Bar)).then(|| self.render_call_bar().into_any_element());
+        let playing = self.render_playing(&palette, cx);
+        let content = if call_bar.is_some() || playing.is_some() {
+            div()
                 .flex()
                 .flex_col()
                 .size_full()
-                .child(self.render_call_bar())
+                .children(call_bar)
+                .children(playing)
                 .child(div().flex_1().min_h_0().child(content))
-                .into_any_element(),
-            _ => content,
+                .into_any_element()
+        } else {
+            content
         };
 
         let menu_shown = crate::motion::presence(

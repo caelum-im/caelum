@@ -356,7 +356,9 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
   dragging. Swiping or the arrow keys step through the conversation's other
   pictures and videos. Pulling the picture up or down closes it, as do Back
   and Escape. Its bar forwards it, saves it, or opens it in another app.
-- Audio messages play in the timeline, with a waveform to seek in.
+- Audio messages play in the timeline, with a waveform to seek in. They go
+  on while you are in another conversation: a bar at the top pauses or stops
+  them, and leads back to the message.
   Voice messages are recorded from the microphone button that takes the
   Send button's place while nothing is typed; on Matrix they go as voice
   messages (MSC3245) with their waveform, on XMPP as an audio file.
@@ -900,8 +902,7 @@ scripts/try-screen.py cargo test -p anemo-camera -- --ignored screen
   compositor decides. A desktop without a tray, such as GNOME without an
   extension, shows no icon for Anemo while its window is closed: start
   Anemo again to open it.
-- **Media:** only one audio message plays at a time, while its
-  conversation is open. A video plays while it downloads if it is an MP4
+- **Media:** only one audio message plays at a time. A video plays while it downloads if it is an MP4
   file with its index at the start and was sent without encryption; others
   download whole first, as they all do in the browser. (Only the whole of an
   encrypted file shows that nobody changed it.) Desktop decodes videos on the
