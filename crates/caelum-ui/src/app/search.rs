@@ -3,6 +3,7 @@
 use std::ops::Range;
 use std::time::Duration;
 
+use crate::theme::space;
 use crate::widgets::Button;
 use crate::zoom::px;
 use caelum_core::{Conversation, Message};
@@ -370,9 +371,10 @@ impl CaelumApp {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .h(px(super::sidebar::HEADER_HEIGHT))
-                    .pl(button_inset(8.))
-                    .pr_2()
+                    .h(px(space::HEADER))
+                    .pl(button_inset())
+                    // The field ends where what is under it does.
+                    .pr(px(space::GUTTER))
                     .flex_none()
                     .border_b_1()
                     .border_color(palette.border)
@@ -426,6 +428,7 @@ impl CaelumApp {
                                             this.submit_search(cx);
                                         }),
                                     )
+                                    // layout: without a fill, in a field that is as high as a finger
                                     .size(target_size(24.)),
                                 )
                             }),

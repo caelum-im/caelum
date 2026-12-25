@@ -8,10 +8,12 @@ use gpui::{
 };
 use gpui_base::input::InputState;
 
+use super::CaelumApp;
+use super::choice_chip;
 use super::setup::{new_field, on_enter};
-use super::{CaelumApp, action_chip};
 use crate::icons::Icon;
 use crate::ime::Field;
+use crate::layout::chip_row;
 use crate::theme::{Palette, Type as _};
 use crate::widgets::{ButtonKind, button, icon_button_in, text_field_with};
 use crate::zoom::px;
@@ -229,18 +231,14 @@ impl CaelumApp {
             )
         });
         let choice = |label: &'static str, chosen: bool, choose: fn(&mut PollDraft)| {
-            action_chip(format!("poll-{label}"), label, None, palette)
-                .when(chosen, |chip| {
-                    chip.colors(palette.primary, palette.primary_hover)
-                        .press(palette.primary_pressed)
-                        .text_color(palette.primary_foreground)
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
+            choice_chip(format!("poll-{label}"), label, None, chosen, palette).on_click(
+                cx.listener(move |this, _, _, cx| {
                     if let Some(poll) = &mut this.open.poll {
                         choose(poll);
                     }
                     cx.notify();
-                }))
+                }),
+            )
         };
         let choices = [
             choice("One answer each", !poll.several, |p| p.several = false),
@@ -297,8 +295,8 @@ impl CaelumApp {
                     ),
                 )
             })
-            .child(div().flex().flex_wrap().gap_1().children(choices))
-            .child(div().flex().flex_wrap().gap_1().children(results))
+            .child(chip_row().children(choices))
+            .child(chip_row().children(results))
             .child(
                 div()
                     .flex()

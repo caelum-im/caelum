@@ -12,6 +12,7 @@ use gpui::{
 
 use super::{CaelumApp, Detail, Info, action_chip};
 use crate::icons::{Icon, icon};
+use crate::layout::{Edge as _, word_chip_row};
 use crate::theme::{Palette, Type as _};
 use crate::widgets::{RowsInSight, avatar_or_image, rows_in_sight, tag};
 use crate::zoom::px;
@@ -79,7 +80,7 @@ impl CaelumApp {
                 }
                 if all.len() > MEMBERS_SHOWN && !self.open.all_members {
                     list = list.child(
-                        div().flex().ml(px(-8.)).pt_1().child(
+                        word_chip_row().pt_1().child(
                             action_chip(
                                 "info-all-members".into(),
                                 "Show everyone",
@@ -150,7 +151,7 @@ impl CaelumApp {
                 .h(px(MEMBER_ROW))
                 // The pictures on the section's edge, and
                 // the hover fill past it.
-                .mx(px(-8.))
+                .fill_past_edges()
                 .px_2()
                 .rounded(px(8.))
                 .when(actions, |d| {

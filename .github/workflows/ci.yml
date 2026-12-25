@@ -44,7 +44,11 @@ jobs:
         run: scripts/check-android-java.py
       - name: Neither app has the other's protocol in it
         run: scripts/check-split.sh
+      - name: The interface takes its sizes from theme.rs and layout.rs
+        run: scripts/check-layout.py --self-test && scripts/check-layout.py
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # The demo and the screenshots, which nothing else builds.
+      - run: cargo clippy -p caelum-ui --features demo --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
 
   web:

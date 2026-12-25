@@ -2,6 +2,8 @@
 //! how it is encrypted, what the user may change and how to leave it. A
 //! panel beside the timeline on wide windows, a screen of its own on phones.
 
+use crate::layout::{Edge as _, word_chip_row};
+use crate::theme::space;
 use crate::zoom::px;
 use caelum_core::{
     Conversation, ConversationDetails, ConversationKind, IdentityTrust, NotifyLevel, Protocol,
@@ -282,11 +284,11 @@ impl CaelumApp {
             .flex()
             .items_center()
             .gap_1()
-            .h(px(super::sidebar::HEADER_HEIGHT))
-            .pr(button_inset(8.))
+            .h(px(space::HEADER))
+            .pr(button_inset())
             .map(|d| {
                 if narrow {
-                    d.pl(button_inset(8.))
+                    d.pl(button_inset())
                 } else {
                     d.pl_4()
                 }
@@ -496,7 +498,7 @@ impl CaelumApp {
                 for (ix, room) in rooms.into_iter().enumerate() {
                     let id = room.id.clone();
                     list = list.child(
-                        div().flex().mx(px(-8.)).child(
+                        div().flex().fill_past_edges().child(
                             crate::widgets::Button::new(("info-common", ix))
                                 .accessibility_label(format!("Open {}", room.name))
                                 .flex()
@@ -603,11 +605,7 @@ impl CaelumApp {
         if details.can_set_avatar && group {
             let has = conversation.avatar.is_some();
             settings = settings.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .ml(px(-8.))
+                word_chip_row()
                     .child(
                         action_chip(
                             "info-picture".into(),
@@ -645,7 +643,7 @@ impl CaelumApp {
         }
         if details.can_configure {
             settings = settings.child(
-                div().flex().ml(px(-8.)).child(
+                word_chip_row().child(
                     action_chip(
                         "info-room-form".into(),
                         if details.room.is_some() {
@@ -789,7 +787,7 @@ impl CaelumApp {
             .map(|a| a.ignored.clone())
             .unwrap_or_default();
         let name = conversation.name.clone();
-        let mut chips = div().flex().flex_wrap().gap_2().ml(px(-8.)).child(
+        let mut chips = word_chip_row().child(
             action_chip(
                 "info-report".into(),
                 if group { "Report room" } else { "Report" },
@@ -832,7 +830,7 @@ impl CaelumApp {
     fn render_leave(&self, info: &Info, cx: &Context<Self>) -> gpui::Div {
         let palette = info.palette;
         let group = info.group();
-        div().flex().ml(px(-8.)).child(
+        word_chip_row().child(
             action_chip(
                 "info-danger".into(),
                 if group {
@@ -896,7 +894,7 @@ impl CaelumApp {
             this.info_keep.handle.scroll_to_bottom();
             cx.notify();
         }));
-        Some(div().flex().ml(px(-8.)).child(chip))
+        Some(word_chip_row().child(chip))
     }
 
     /// A field for one of the details, with the button that applies it.

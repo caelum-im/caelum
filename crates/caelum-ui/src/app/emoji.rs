@@ -5,6 +5,8 @@
 
 use std::rc::Rc;
 
+use crate::layout::target_size;
+use crate::theme::space;
 use crate::zoom::px;
 use caelum_core::{ImagePack, PackChange, PackImage};
 use gpui::prelude::FluentBuilder as _;
@@ -39,6 +41,11 @@ const STICKER: f32 = 76.;
 const HEADING: f32 = 28.;
 /// Height of the heading of a pack with buttons to change it.
 const OWN_HEADING: f32 = 36.;
+/// Side of those buttons.
+const PACK_BUTTON: f32 = OWN_HEADING - 4.;
+/// From the edge that the field and the cells share to what is in them,
+/// where the headings start too.
+const CONTENT: f32 = 12.;
 // Two 8px gutters outside, then 8px of padding and a 1px border per side.
 const GRID_INSET: f32 = 18.;
 fn columns_for(pane: f32) -> usize {
@@ -523,7 +530,7 @@ impl CaelumApp {
                     .items_center()
                     .justify_center()
                     .w(px(tab_width))
-                    .h(px(40.))
+                    .h(crate::widgets::target_size(40.))
                     .rounded(px(8.))
                     .cursor_pointer()
                     .hover_fade(gpui::transparent_black(), hover)
@@ -536,6 +543,7 @@ impl CaelumApp {
                             icon(Icon::Clock, 16., palette.muted_foreground).into_any_element()
                         }
                         Section::Group(group) => div()
+                            // layout: the emoji is a picture
                             .text_base()
                             .child(group_glyph(group))
                             .into_any_element(),
@@ -637,6 +645,7 @@ impl CaelumApp {
                             .justify_center()
                             .size(crate::widgets::target_size(36.))
                             .rounded(px(10.))
+                            // layout: the emoji is a picture
                             .text_lg()
                             .cursor_pointer()
                             .hover_fade(gpui::transparent_black(), hover)
@@ -770,7 +779,7 @@ impl CaelumApp {
                 .flex()
                 .items_end()
                 .pb_1()
-                .px_1()
+                .px(px(CONTENT))
                 .t_meta()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette.muted_foreground)
@@ -791,6 +800,7 @@ impl CaelumApp {
                     .justify_center()
                     .size(px(CELL))
                     .rounded(px(8.))
+                    // layout: the emoji is a picture
                     .text_xl()
                     .cursor_pointer()
                     .hover_fade(gpui::transparent_black(), hover)
@@ -845,7 +855,7 @@ impl CaelumApp {
                         .update(cx, |chat, _| chat.change_pack(id.clone(), change));
                 }),
             )
-            .size(px(OWN_HEADING - 4.))
+            .size(px(PACK_BUTTON))
             .rounded(px(8.))
         });
         let edit = pack.can_edit.then(|| {
@@ -865,7 +875,7 @@ impl CaelumApp {
                     }
                 }),
             )
-            .size(px(OWN_HEADING - 4.))
+            .size(px(PACK_BUTTON))
             .rounded(px(8.))
         });
         div()
@@ -874,7 +884,9 @@ impl CaelumApp {
             .flex()
             .items_center()
             .gap_1()
-            .pl_1()
+            .pl(px(CONTENT))
+            // Its last button under the one that closes the picker.
+            .pr((target_size(space::FIELD) - px(PACK_BUTTON)) / 2.)
             .t_meta()
             .font_weight(FontWeight::MEDIUM)
             .text_color(palette.muted_foreground)

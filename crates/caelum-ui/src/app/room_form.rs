@@ -9,10 +9,12 @@ use gpui::{
 };
 use gpui_base::input::{InputState, TextareaState};
 
+use super::CaelumApp;
+use super::choice_chip;
 use super::setup::new_field;
-use super::{CaelumApp, action_chip};
 use crate::icons::{Icon, icon};
 use crate::ime::Field;
+use crate::layout::{chip_row, form_row};
 use crate::theme::{Palette, Type as _};
 use crate::widgets::{
     ButtonKind, bare_text_field, button, icon_button_in, radio_list, radio_row, text_area,
@@ -358,10 +360,8 @@ impl CaelumApp {
                 .child(text)
         };
         let beside = |label: String, control: AnyElement| {
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
+            form_row()
+                .debug_selector(|| format!("room-row-{ix}"))
                 .child(
                     div()
                         .flex_1()
@@ -372,178 +372,167 @@ impl CaelumApp {
                 )
                 .child(div().flex_none().child(control))
         };
-        let control =
-            match (entry, &field.input) {
-                (Entry::Switch(on), _) => {
-                    let on = *on;
-                    // As a choice of its two sides, like everywhere in Caelum.
-                    let side = |side: bool, name: &'static str| {
-                        let mark = (on == side)
-                            .then(|| icon(Icon::Check, 14., palette.primary_foreground));
-                        action_chip(format!("room-field-{ix}-{name}"), name, mark, palette)
-                            .when(on == side, |chip| {
-                                chip.colors(palette.primary, palette.primary_hover)
-                                    .press(palette.primary_pressed)
-                                    .text_color(palette.primary_foreground)
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.set_room_field(ix, Entry::Switch(side), cx)
-                            }))
-                    };
-                    beside(
-                        label,
-                        div()
-                            .flex()
-                            .gap_1()
-                            .child(side(true, "On"))
-                            .child(side(false, "Off"))
-                            .into_any_element(),
-                    )
-                }
-                (Entry::Level(input), _) => beside(
-                    label.clone(),
-                    div()
-                        .w(px(72.))
-                        .child(bare_text_field(
-                            ("room-field", ix),
-                            label,
-                            input,
-                            None,
-                            false,
-                            palette,
-                            window,
-                            cx,
-                        ))
-                        .into_any_element(),
-                ),
-                (_, SettingsInput::Fixed(value)) => {
-                    let value = div().t_small().text_color(muted).child(value.clone());
-                    // A long one, such as a list of servers, goes under it.
-                    if matches!(&field.input, SettingsInput::Fixed(v) if v.len() > 16) {
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(caption(label))
-                            .child(value)
-                    } else {
-                        beside(label, value.whitespace_nowrap().into_any_element())
-                    }
-                }
-                (Entry::Text(input), _) => div().child(text_field_with(
-                    ("room-field", ix),
+        let control = match (entry, &field.input) {
+            (Entry::Switch(on), _) => {
+                let on = *on;
+                // As a choice of its two sides, like everywhere in Caelum.
+                let side = |side: bool, name: &'static str| {
+                    let mark =
+                        (on == side).then(|| icon(Icon::Check, 14., palette.primary_foreground));
+                    let id = format!("room-field-{ix}-{name}");
+                    choice_chip(id, name, mark, on == side, palette).on_click(cx.listener(
+                        move |this, _, _, cx| this.set_room_field(ix, Entry::Switch(side), cx),
+                    ))
+                };
+                beside(
                     label,
-                    input,
-                    None,
-                    false,
-                    palette,
-                    window,
-                    cx,
-                )),
-                (Entry::Secret { input, shown }, _) => {
-                    let (input, shown) = (input.clone(), *shown);
-                    let reveal = icon_button_in(
-                        ("room-secret", ix),
-                        if shown { Icon::EyeOff } else { Icon::Eye },
-                        16.,
-                        muted,
-                        if shown { "Hide" } else { "Show" },
-                        palette,
-                        cx.listener({
-                            let input = input.clone();
-                            move |this, _, window, cx| {
-                                input.update(cx, |s, cx| s.set_masked(shown, window, cx));
-                                let entry = Entry::Secret {
-                                    input: input.clone(),
-                                    shown: !shown,
-                                };
-                                this.set_room_field(ix, entry, cx);
-                            }
-                        }),
-                    );
-                    div().child(text_field_with(
+                    chip_row()
+                        .flex_nowrap()
+                        .child(side(true, "On"))
+                        .child(side(false, "Off"))
+                        .into_any_element(),
+                )
+            }
+            (Entry::Level(input), _) => beside(
+                label.clone(),
+                div()
+                    .w(px(72.))
+                    .child(bare_text_field(
                         ("room-field", ix),
                         label,
-                        &input,
-                        Some(reveal.into_any_element()),
+                        input,
+                        None,
                         false,
                         palette,
                         window,
                         cx,
                     ))
+                    .into_any_element(),
+            ),
+            (_, SettingsInput::Fixed(value)) => {
+                let value = div().t_small().text_color(muted).child(value.clone());
+                // A long one, such as a list of servers, goes under it.
+                if matches!(&field.input, SettingsInput::Fixed(v) if v.len() > 16) {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(caption(label))
+                        .child(value)
+                } else {
+                    beside(label, value.whitespace_nowrap().into_any_element())
                 }
-                (Entry::Lines(input), _) => div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(text_area(
-                        ("room-field", ix),
-                        label,
-                        input,
-                        palette,
-                        window,
-                        cx,
-                    ))
-                    .child(div().t_meta().text_color(muted).child("One on each line")),
-                (Entry::One(chosen), SettingsInput::One { options, .. }) => {
-                    div().flex().flex_col().gap_2().child(caption(label)).child(
-                        radio_list().children(options.iter().enumerate().map(|(at, option)| {
-                            let SettingsOption { value, label } = option.clone();
-                            radio_row(
-                                gpui::ElementId::Name(format!("room-field-{ix}-{at}").into()),
-                                label,
-                                "",
-                                chosen.as_ref() == Some(&value),
-                                palette,
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.set_room_field(ix, Entry::One(Some(value.clone())), cx)
-                                },
-                            ))
-                        })),
-                    )
-                }
-                (Entry::Several(chosen), SettingsInput::Several { options, .. }) => div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(caption(label))
-                    .child(div().flex().flex_wrap().gap_1().children(
-                        options.iter().enumerate().map(|(at, option)| {
-                            let on = chosen.contains(&option.value);
-                            let mut toggled = chosen.clone();
-                            match on {
-                                true => toggled.retain(|v| *v != option.value),
-                                false => toggled.push(option.value.clone()),
-                            }
-                            let mark =
-                                on.then(|| icon(Icon::Check, 14., palette.primary_foreground));
-                            action_chip(
-                                format!("room-field-{ix}-{at}"),
-                                option.label.clone(),
-                                mark,
-                                palette,
-                            )
-                            .when(on, |chip| {
-                                chip.colors(palette.primary, palette.primary_hover)
-                                    .press(palette.primary_pressed)
-                                    .text_color(palette.primary_foreground)
-                            })
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.set_room_field(ix, Entry::Several(toggled.clone()), cx)
-                                },
-                            ))
-                        }),
-                    )),
-                // A text of the server's, such as a heading.
-                _ => div()
-                    .t_small()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(palette.foreground)
-                    .child(label),
-            };
+            }
+            (Entry::Text(input), _) => div().child(text_field_with(
+                ("room-field", ix),
+                label,
+                input,
+                None,
+                false,
+                palette,
+                window,
+                cx,
+            )),
+            (Entry::Secret { input, shown }, _) => {
+                let (input, shown) = (input.clone(), *shown);
+                let reveal = icon_button_in(
+                    ("room-secret", ix),
+                    if shown { Icon::EyeOff } else { Icon::Eye },
+                    16.,
+                    muted,
+                    if shown { "Hide" } else { "Show" },
+                    palette,
+                    cx.listener({
+                        let input = input.clone();
+                        move |this, _, window, cx| {
+                            input.update(cx, |s, cx| s.set_masked(shown, window, cx));
+                            let entry = Entry::Secret {
+                                input: input.clone(),
+                                shown: !shown,
+                            };
+                            this.set_room_field(ix, entry, cx);
+                        }
+                    }),
+                );
+                div().child(text_field_with(
+                    ("room-field", ix),
+                    label,
+                    &input,
+                    Some(reveal.into_any_element()),
+                    false,
+                    palette,
+                    window,
+                    cx,
+                ))
+            }
+            (Entry::Lines(input), _) => div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(text_area(
+                    ("room-field", ix),
+                    label,
+                    input,
+                    palette,
+                    window,
+                    cx,
+                ))
+                .child(div().t_meta().text_color(muted).child("One on each line")),
+            (Entry::One(chosen), SettingsInput::One { options, .. }) => div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(caption(label))
+                .child(
+                    radio_list().children(options.iter().enumerate().map(|(at, option)| {
+                        let SettingsOption { value, label } = option.clone();
+                        radio_row(
+                            gpui::ElementId::Name(format!("room-field-{ix}-{at}").into()),
+                            label,
+                            "",
+                            chosen.as_ref() == Some(&value),
+                            palette,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_room_field(ix, Entry::One(Some(value.clone())), cx)
+                        }))
+                    })),
+                ),
+            (Entry::Several(chosen), SettingsInput::Several { options, .. }) => div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(caption(label))
+                .child(
+                    chip_row().children(options.iter().enumerate().map(|(at, option)| {
+                        let on = chosen.contains(&option.value);
+                        let mut toggled = chosen.clone();
+                        match on {
+                            true => toggled.retain(|v| *v != option.value),
+                            false => toggled.push(option.value.clone()),
+                        }
+                        let mark = on.then(|| icon(Icon::Check, 14., palette.primary_foreground));
+                        choice_chip(
+                            format!("room-field-{ix}-{at}"),
+                            option.label.clone(),
+                            mark,
+                            on,
+                            palette,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_room_field(ix, Entry::Several(toggled.clone()), cx)
+                        }))
+                    })),
+                ),
+            // A text of the server's, such as a heading.
+            _ => div()
+                // Nearer to what it is over than to what is before it.
+                .when(ix > 0, |d| d.pt_3())
+                .t_small()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette.foreground)
+                .child(label),
+        };
         div().flex().flex_col().gap_1().child(control).children(
             field
                 .help

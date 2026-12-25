@@ -12,6 +12,7 @@ mod icons;
 mod images;
 pub mod ime;
 mod keys;
+mod layout;
 mod login;
 mod main_window;
 mod mention;
@@ -36,8 +37,10 @@ pub(crate) use main_window::set_runs_on;
 pub use main_window::{open_main_window, prepare_main_window, show_main_window};
 pub use state::ChatState;
 
-#[cfg(feature = "demo")]
+#[cfg(any(test, feature = "demo"))]
 pub mod demo;
+#[cfg(feature = "demo")]
+pub use layout::simulated::set_touch;
 
 /// Insets in logical pixels that content must avoid (status bar, notch,
 /// navigation bar).

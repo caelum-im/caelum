@@ -12,7 +12,7 @@ use web_time::Instant;
 
 use crate::zoom::px;
 use gpui::{
-    AnyElement, App, Element, ElementId, GlobalElementId, Hsla, InspectorElementId,
+    AnyElement, App, Corners, Edges, Element, ElementId, GlobalElementId, Hsla, InspectorElementId,
     InteractiveElement, Interactivity, IntoElement, LayoutId, MouseButton, ParentElement, Pixels,
     StatefulInteractiveElement, StyleRefinement, Styled, Window,
 };
@@ -71,6 +71,8 @@ pub trait HoverFadeExt: InteractiveElement + Styled + IntoElement + Sized + 'sta
             hover,
             press: hover,
             disabled: false,
+            reach: px(0.),
+            shape: None,
             element: Some(self),
         }
         .colors(rest, hover)
@@ -97,6 +99,18 @@ pub struct HoverFade<E> {
     hover: Hsla,
     press: Hsla,
     disabled: bool,
+    /// How much shorter than the element its shape is, above and below: see
+    /// [`Self::tap_height`].
+    reach: Pixels,
+    shape: Option<Shape>,
+}
+
+/// The fill and outline of an element that reaches past them.
+struct Shape {
+    fill: Hsla,
+    outline: Option<Hsla>,
+    widths: Edges<Pixels>,
+    corners: Corners<Pixels>,
 }
 
 impl<E> HoverFade<E> {
@@ -124,6 +138,18 @@ impl<E> HoverFade<E> {
     pub fn map(mut self, f: impl FnOnce(E) -> E) -> Self {
         self.element = self.element.map(f);
         self
+    }
+}
+
+impl<E: Styled> HoverFade<E> {
+    /// Draws the control `visible` high. On touch screens a finger reaches
+    /// it from further above and below, over what is around it: it takes no
+    /// more room than what shows. Rows of these keep apart by
+    /// [`crate::layout::row_gap`].
+    pub fn tap_height(mut self, visible: f32) -> Self {
+        self.reach = crate::layout::reach(visible);
+        let reach = self.reach;
+        self.h(crate::layout::target_size(visible)).my(-reach)
     }
 }
 
@@ -243,7 +269,13 @@ impl<E: InteractiveElement + Styled + IntoElement + 'static> Element for HoverFa
                 window.refresh();
             }
         });
-        let mut element = element.bg(bg).into_any_element();
+        let element = if self.reach > px(0.) {
+            self.shape = Some(take_shape(&mut element, bg, window));
+            element
+        } else {
+            element.bg(bg)
+        };
+        let mut element = element.into_any_element();
         (element.request_layout(window, cx), element)
     }
 
@@ -263,14 +295,57 @@ impl<E: InteractiveElement + Styled + IntoElement + 'static> Element for HoverFa
         &mut self,
         _: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
-        _: gpui::Bounds<Pixels>,
+        bounds: gpui::Bounds<Pixels>,
         element: &mut AnyElement,
         _: &mut (),
         window: &mut Window,
         cx: &mut App,
     ) {
+        if let Some(shape) = &self.shape {
+            let mut bounds = bounds;
+            bounds.origin.y += self.reach;
+            bounds.size.height -= self.reach * 2.;
+            window.paint_quad(gpui::quad(
+                bounds,
+                shape.corners.clamp_radii_for_quad_size(bounds.size),
+                shape.fill,
+                shape.widths,
+                shape.outline.unwrap_or_else(gpui::transparent_black),
+                gpui::BorderStyle::Solid,
+            ));
+        }
         element.paint(window, cx);
     }
+}
+
+/// Takes the fill and the outline off `element`, to draw them smaller. The
+/// outline keeps its place beside the content.
+fn take_shape(element: &mut impl Styled, fill: Hsla, window: &Window) -> Shape {
+    let rem = window.rem_size();
+    let style = element.style();
+    let width = |side: Option<gpui::AbsoluteLength>| side.map_or(px(0.), |w| w.to_pixels(rem));
+    let widths = &style.border_widths;
+    let radius = |corner: Option<gpui::AbsoluteLength>| corner.map_or(px(0.), |r| r.to_pixels(rem));
+    let corners = &style.corner_radii;
+    let shape = Shape {
+        fill,
+        outline: style.border_color,
+        widths: Edges {
+            top: width(widths.top),
+            right: width(widths.right),
+            bottom: width(widths.bottom),
+            left: width(widths.left),
+        },
+        corners: Corners {
+            top_left: radius(corners.top_left),
+            top_right: radius(corners.top_right),
+            bottom_right: radius(corners.bottom_right),
+            bottom_left: radius(corners.bottom_left),
+        },
+    };
+    style.border_color = None;
+    style.background = None;
+    shape
 }
 
 impl<E: Styled> Styled for HoverFade<E> {

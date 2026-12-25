@@ -439,6 +439,7 @@ show a single version.
 ```sh
 cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy -p caelum-ui --features demo --all-targets -- -D warnings  # and the screenshots
 cargo clippy --target wasm32-unknown-unknown -p anemo-web -p anemo-web-wake \
   -p vireo-web -p vireo-web-wake -p caelum-web -p caelum-web-wake -p caelum-ui \
   -p caelum-call -p caelum-matrix -p caelum-xmpp -p caelum-core -p caelum-omemo -- -D warnings
@@ -448,6 +449,7 @@ cargo ndk -t arm64-v8a -P 26 clippy -p anemo-android -p vireo-android \
   -p caelum-android --profile android-dev -- -D warnings
 scripts/check-split.sh          # neither app has the other's protocol in it
 scripts/check-android-java.py   # Java and Rust agree on the native methods
+scripts/check-layout.py         # the interface uses the shared sizes and edges
 # The tests against real servers, which it starts in Podman or Docker:
 scripts/test-live.sh            # or some of: matrix oauth xmpp omemo livekit
 # By hand, Matrix tests against a server need one with open registration, such as a

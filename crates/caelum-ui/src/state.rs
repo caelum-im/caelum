@@ -1831,7 +1831,7 @@ impl ChatState {
 
     /// Gives the open conversation two sticker packs, all of `image`, as
     /// if the backend had sent them.
-    #[cfg(feature = "demo")]
+    #[cfg(any(test, feature = "demo"))]
     pub fn demo_stickers(&mut self, image: &[u8], cx: &mut Context<Self>) {
         let (Some(account), Some(conversation)) = (
             self.active_account.clone(),
@@ -1878,7 +1878,7 @@ impl ChatState {
 
     /// Shows `image` for every image preview waiting in the open
     /// conversation, as if the backend had sent it.
-    #[cfg(feature = "demo")]
+    #[cfg(any(test, feature = "demo"))]
     pub fn demo_previews(&mut self, image: &[u8], cx: &mut Context<Self>) {
         let (Some(account), Some(conversation)) = (
             self.active_account.clone(),
@@ -2911,7 +2911,7 @@ impl ChatState {
 
     /// Adds an account with no backend and feeds it canned events.
     /// Feeds one canned event to the first account of `protocol`.
-    #[cfg(feature = "demo")]
+    #[cfg(any(test, feature = "demo"))]
     pub fn demo_event(&mut self, protocol: Protocol, event: BackendEvent, cx: &mut Context<Self>) {
         if let Some(id) = self
             .accounts

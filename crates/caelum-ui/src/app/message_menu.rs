@@ -158,6 +158,7 @@ impl CaelumApp {
                         format!("react-{}-{key}", message.id).into(),
                         format!("React {key}").into(),
                     )
+                    // layout: the emoji is a picture
                     .text_xl()
                     .on_click(move |_, _, cx| {
                         entity.update(cx, |this, cx| this.react(id.clone(), key.to_owned(), cx))

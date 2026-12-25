@@ -229,6 +229,39 @@ pub fn font_fallbacks() -> gpui::FontFallbacks {
     )
 }
 
+/// The distances that repeat, in logical pixels. [`crate::layout`] has what
+/// is laid out by them.
+pub mod space {
+    /// From a pane's edge to its text.
+    pub const GUTTER: f32 = 16.;
+    /// From the sidebar's edge to the fill of its rows; their text is on
+    /// the gutter.
+    pub const SIDEBAR_INSET: f32 = 8.;
+    /// How high a pane's header is, and what stands beside or in place of it.
+    pub const HEADER: f32 = 48.;
+    /// The least a finger needs.
+    pub const TOUCH: f32 = 44.;
+    /// The side of an icon button.
+    pub const ICON_BUTTON: f32 = 32.;
+    /// From a pane's edge to the middle of the icon buttons that stand
+    /// there, which puts their icons on the gutter.
+    pub const ICON_COLUMN: f32 = 24.;
+    /// How high a field is, and a button beside it.
+    pub const FIELD: f32 = 36.;
+    /// Beside a button's words.
+    pub const BUTTON_PADDING: f32 = 12.;
+    /// How high a chip is.
+    pub const CHIP: f32 = 28.;
+    /// Beside a chip's words.
+    pub const CHIP_PADDING: f32 = 8.;
+    /// Between chips.
+    pub const CHIP_GAP: f32 = 8.;
+    /// How wide a card in a message gets.
+    pub const CARD_WIDTH: f32 = 420.;
+    /// The rounding of that card and of the tile in it.
+    pub const CARD_RADIUS: f32 = 8.;
+}
+
 /// The type scale, from the tokens: 11px details and category labels,
 /// 12.5px secondary lines, 14px message text and names, 16px titles. Two
 /// weights only, regular and medium.
@@ -258,6 +291,11 @@ pub trait Type: gpui::Styled + Sized {
         self.text_size(crate::zoom::px(16.))
             .line_height(crate::zoom::px(21.))
             .font_weight(gpui::FontWeight::MEDIUM)
+    }
+    /// Digits to read out or type on another device.
+    fn t_code(self) -> Self {
+        self.text_size(crate::zoom::px(24.))
+            .line_height(crate::zoom::px(38.))
     }
     /// A dialog's or screen's heading.
     fn t_heading(self) -> Self {

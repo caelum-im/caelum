@@ -4,6 +4,8 @@
 //! and read it, encryption and upgrades. Also the banners a replaced room
 //! and pinned messages put over the timeline, and the report dialog.
 
+use super::choice_chip;
+use crate::layout::{Edge as _, chip_row, reach, word_chip_row};
 use crate::zoom::px;
 use caelum_core::{
     Conversation, ConversationId, ConversationKind, ConversationTag, HistoryVisibility, JoinRule,
@@ -468,10 +470,7 @@ impl CaelumApp {
             .filter(|t| !own.contains(t))
             .collect();
         let grouped = !own.is_empty() || !others.is_empty();
-        let groups = div()
-            .flex()
-            .flex_wrap()
-            .gap_2()
+        let groups = chip_row()
             .children(own.iter().map(|tag| {
                 let name = tag.clone();
                 action_chip(
@@ -575,7 +574,7 @@ impl CaelumApp {
                             .flex_col()
                             .flex_1()
                             .min_w_0()
-                            .ml(px(-8.))
+                            .chip_words_at_start()
                             .px_2()
                             .py_1()
                             .rounded(px(8.))
@@ -601,24 +600,27 @@ impl CaelumApp {
                             ),
                     )
                     .when(can_pin, |d| {
-                        d.child(crate::widgets::icon_button_in(
-                            gpui::ElementId::Name(format!("unpin-{event_id}").into()),
-                            Icon::PinOff,
-                            15.,
-                            palette.muted_foreground,
-                            "Unpin",
-                            palette,
-                            cx.listener(move |this, _, _, cx| {
-                                let event_id = event_id.clone();
-                                this.command(cx, |conversation| {
-                                    caelum_core::RoomCommand::SetPinned {
-                                        conversation,
-                                        event_id,
-                                        pinned: false,
-                                    }
-                                })
-                            }),
-                        ))
+                        d.child(
+                            crate::widgets::icon_button_in(
+                                gpui::ElementId::Name(format!("unpin-{event_id}").into()),
+                                Icon::PinOff,
+                                15.,
+                                palette.muted_foreground,
+                                "Unpin",
+                                palette,
+                                cx.listener(move |this, _, _, cx| {
+                                    let event_id = event_id.clone();
+                                    this.command(cx, |conversation| {
+                                        caelum_core::RoomCommand::SetPinned {
+                                            conversation,
+                                            event_id,
+                                            pinned: false,
+                                        }
+                                    })
+                                }),
+                            )
+                            .icon_at_end(),
+                        )
                     }),
             );
         }
@@ -632,7 +634,7 @@ impl CaelumApp {
         }
         if total > PINNED_SHOWN && !self.open.all_pinned {
             list = list.child(
-                div().flex().ml(px(-8.)).pt_1().child(
+                word_chip_row().pt_1().child(
                     action_chip(
                         "info-all-pinned".into(),
                         "Show all",
@@ -791,7 +793,7 @@ impl CaelumApp {
         let user = member.id.clone();
         let name = member.name.clone();
         // The labels under the member's name, not the chips' edges.
-        let mut actions = div().flex().flex_wrap().gap_2().ml(px(-8.));
+        let mut actions = word_chip_row();
         if self.open.confirm
             == Some(Confirm::SetLevel {
                 user: member.id.clone(),
@@ -1260,6 +1262,8 @@ impl CaelumApp {
                                     None,
                                     palette,
                                 )
+                                // Its words end where "Main address" does.
+                                .chip_words_at_end()
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
                                         let alias = make_main.clone();
@@ -1274,23 +1278,26 @@ impl CaelumApp {
                             )
                         })
                         .when(can, |d| {
-                            d.child(crate::widgets::icon_button_in(
-                                gpui::ElementId::Name(format!("alias-remove-{alias}").into()),
-                                Icon::X,
-                                14.,
-                                muted,
-                                "Remove the address",
-                                palette,
-                                cx.listener(move |this, _, _, cx| {
-                                    let alias = remove.clone();
-                                    this.command(cx, |conversation| {
-                                        caelum_core::RoomCommand::RemoveAlias {
-                                            conversation,
-                                            alias,
-                                        }
-                                    })
-                                }),
-                            ))
+                            d.child(
+                                crate::widgets::icon_button_in(
+                                    gpui::ElementId::Name(format!("alias-remove-{alias}").into()),
+                                    Icon::X,
+                                    14.,
+                                    muted,
+                                    "Remove the address",
+                                    palette,
+                                    cx.listener(move |this, _, _, cx| {
+                                        let alias = remove.clone();
+                                        this.command(cx, |conversation| {
+                                            caelum_core::RoomCommand::RemoveAlias {
+                                                conversation,
+                                                alias,
+                                            }
+                                        })
+                                    }),
+                                )
+                                .icon_at_end(),
+                            )
                         }),
                 );
             }
@@ -1666,13 +1673,8 @@ impl CaelumApp {
                 true => spaces.retain(|space| *space != id),
                 false => spaces.push(id.clone()),
             }
-            action_chip(format!("join-space-{id}"), name, mark, palette)
-                .when(on, |chip| {
-                    chip.colors(palette.primary, palette.primary_hover)
-                        .press(palette.primary_pressed)
-                        .text_color(palette.primary_foreground)
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
+            choice_chip(format!("join-space-{id}"), name, mark, on, palette).on_click(cx.listener(
+                move |this, _, _, cx| {
                     // One has to stay: without any, nobody could join so.
                     if !spaces.is_empty() {
                         this.open.restricting = None;
@@ -1684,7 +1686,8 @@ impl CaelumApp {
                         });
                     }
                     cx.notify();
-                }))
+                },
+            ))
         });
         div()
             .flex()
@@ -1696,7 +1699,7 @@ impl CaelumApp {
                     false => "Members of these spaces may join",
                 },
             ))
-            .child(div().flex().flex_wrap().gap_1().children(chips))
+            .child(chip_row().children(chips))
     }
 
     /// Over the timeline: that the room was replaced, and its latest pinned
@@ -2094,6 +2097,9 @@ fn history_meaning(history: HistoryVisibility) -> &'static str {
     }
 }
 
+/// How high a chip that filters the list is.
+const FILTER: f32 = 26.;
+
 impl CaelumApp {
     /// Chips over an account's list that show only some of it: unread,
     /// favourites, one of the user's groups, low priority. Without
@@ -2128,10 +2134,15 @@ impl CaelumApp {
         if any_low || *chosen == ListFilter::LowPriority {
             filters.push((ListFilter::LowPriority, "Low priority".to_owned()));
         }
+        // It clips what it scrolls, so what a finger reaches past the chips
+        // is inside it.
+        let reach = reach(FILTER);
         let mut row = div()
             .id("list-filters")
             .flex()
             .gap(px(2.))
+            .py(reach)
+            .my(-reach)
             .overflow_x_scroll();
         for (ix, (filter, label)) in filters.into_iter().enumerate() {
             let on = filter == *chosen;
@@ -2143,7 +2154,6 @@ impl CaelumApp {
                     .flex_none()
                     .items_center()
                     .px_2()
-                    .h(crate::widgets::target_size(26.))
                     .rounded(px(6.))
                     .t_small()
                     .font_weight(FontWeight::MEDIUM)
@@ -2165,6 +2175,7 @@ impl CaelumApp {
                             palette.fill_hover
                         },
                     )
+                    .tap_height(FILTER)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let filter = filter.clone();
                         this.chat

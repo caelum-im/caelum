@@ -18,13 +18,13 @@ use super::CaelumApp;
 use super::video::render_image;
 use crate::VideoFrame;
 use crate::icons::{Icon, icon};
+use crate::layout::slot_bar;
 use crate::motion::HoverFade;
 use crate::state::ChatState;
 use crate::state::calls::{Current, Person, Phase, Ringing, Shows, warning};
 use crate::theme::{Palette, Type as _};
 use crate::widgets::{
     ButtonKind, Tone, avatar_or_image, button, icon_button_in, icon_label_button, notice,
-    target_size,
 };
 use crate::zoom::px;
 
@@ -430,15 +430,8 @@ impl CallView {
             None => format!("Show the call with {}", call.name),
         };
         Some(
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .size_full()
-                .px_3()
+            slot_bar(palette)
                 .bg(palette.accent_subtle)
-                .border_b_1()
-                .border_color(palette.border)
                 .child(
                     crate::widgets::Button::new("call-show")
                         .accessibility_label(label)
@@ -448,7 +441,7 @@ impl CallView {
                         .h_full()
                         .items_center()
                         .justify_start()
-                        .gap_2()
+                        .gap_3()
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
                             let narrow = this.narrow;
@@ -539,11 +532,13 @@ impl CallView {
                         .rounded(px(6.))
                         .object_fit(ObjectFit::Contain),
                 )
+                // In line with the user's own picture, which has no border
+                // around, as the other one below is.
                 .child(
                     div()
                         .absolute()
-                        .left(px(8.))
-                        .bottom(px(8.))
+                        .left(px(6.))
+                        .bottom(px(6.))
                         .max_w(relative(0.8))
                         .px_2()
                         .py_1()
@@ -551,7 +546,6 @@ impl CallView {
                         .bg(gpui::black().opacity(0.55))
                         .child(name(gpui::white())),
                 )
-                // In line with the user's own, which has no border around.
                 .children(camera.map(|picture| {
                     self.corner(picture, ObjectFit::Cover, palette)
                         .top(px(6.))
@@ -708,6 +702,7 @@ impl CallView {
         Some(
             div()
                 .id("call-stage")
+                .debug_selector(|| "call-stage".into())
                 .occlude()
                 .flex()
                 .flex_col()
@@ -757,11 +752,12 @@ impl CallView {
                         .flex_none()
                         .items_center()
                         .child(
+                            // As wide as what is after the buttons, which
+                            // padding here would make it wider than.
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .pl_2()
-                                .when(tells && !self.narrow, |d| d.child(told(false))),
+                                .when(tells && !self.narrow, |d| d.child(told(false).pl_2())),
                         )
                         .children(self.controls(button, palette, cx))
                         .child(div().flex().flex_1().justify_end().child(resize)),
@@ -796,7 +792,7 @@ fn flat_columns(people: usize) -> usize {
     ((people as f32).sqrt() * 1.6).ceil().max(5.) as usize
 }
 
-#[cfg(feature = "demo")]
+#[cfg(any(test, feature = "demo"))]
 impl CallView {
     /// Shows these pictures rather than those of a call.
     pub(super) fn demo(&mut self, theirs: VideoFrame, own: VideoFrame, id: &str) {
@@ -853,11 +849,7 @@ impl CaelumApp {
     }
 
     pub(super) fn render_call_bar(&self) -> impl IntoElement {
-        div()
-            .flex_none()
-            .w_full()
-            .h(px(48.).max(target_size(40.)))
-            .child(self.call.clone())
+        div().flex_none().w_full().child(self.call.clone())
     }
 
     /// The call above the messages of its conversation.

@@ -277,20 +277,7 @@ pub fn design_details() -> Vec<BackendEvent> {
         caelum_core::Member::new(&address, name)
     };
     vec![
-        BackendEvent::Room(RoomEvent::Details(caelum_core::ConversationDetails {
-            conversation: conversation.clone(),
-            topic: Some("Screens before they ship".into()),
-            can_rename: true,
-            can_set_topic: true,
-            can_set_avatar: true,
-            can_invite: true,
-            can_remove: false,
-            can_configure: false,
-            can_destroy: false,
-            nickname: None,
-            voice: Default::default(),
-            room: None,
-        })),
+        details(Default::default(), None),
         BackendEvent::Room(RoomEvent::Members {
             conversation,
             members: ["Me", "Ana", "Kofi", "Lee", "Mira", "Sam"]
@@ -298,6 +285,86 @@ pub fn design_details() -> Vec<BackendEvent> {
                 .to_vec(),
         }),
     ]
+}
+
+/// The design review room's details for an administrator, with addresses, who
+/// may join and what is pinned.
+pub fn room_settings() -> BackendEvent {
+    let settings = caelum_core::RoomSettings {
+        main_alias: Some("#design:example.org".into()),
+        alt_aliases: vec!["#design-review:example.org".into()],
+        can_change_aliases: true,
+        published: Some(false),
+        can_publish: true,
+        join_rule: caelum_core::JoinRule::Restricted,
+        can_change_join_rule: true,
+        join_spaces: vec![caelum_core::JoinSpace {
+            id: space(),
+            name: Some("Anemo".into()),
+        }],
+        can_restrict: true,
+        can_knock_restrict: true,
+        can_change_history: true,
+        can_encrypt: true,
+        version: "10".into(),
+        can_upgrade: true,
+        pinned: vec!["$4".into()],
+        can_pin: true,
+        own_power: 100,
+        kick_power: 50,
+        ban_power: 50,
+        change_power: 100,
+        ..Default::default()
+    };
+    details(Default::default(), Some(settings))
+}
+
+/// The message pinned there.
+pub fn pinned() -> BackendEvent {
+    let mut message = Message::text("$4", "@ana:example.org", "The screens to review", 0);
+    message.event_id = Some("$4".into());
+    message.sender_name = "Ana".into();
+    BackendEvent::Room(RoomEvent::Pinned {
+        conversation: design_room(),
+        messages: vec![message],
+    })
+}
+
+/// The design review room, where the user may only read.
+pub fn read_only() -> BackendEvent {
+    details(caelum_core::Voice::Missing, None)
+}
+
+fn details(voice: caelum_core::Voice, room: Option<caelum_core::RoomSettings>) -> BackendEvent {
+    BackendEvent::Room(RoomEvent::Details(caelum_core::ConversationDetails {
+        conversation: design_room(),
+        topic: Some("Screens before they ship".into()),
+        can_rename: true,
+        can_set_topic: true,
+        can_set_avatar: true,
+        can_invite: true,
+        can_remove: false,
+        can_configure: false,
+        can_destroy: false,
+        nickname: None,
+        voice,
+        room,
+    }))
+}
+
+/// Who `@a` in the design review room may mean.
+pub fn mention_matches() -> BackendEvent {
+    let member =
+        |id: &str, name: &str| caelum_core::Member::new(format!("@{id}:example.org"), name);
+    BackendEvent::Room(RoomEvent::MemberMatches {
+        conversation: design_room(),
+        query: "a".into(),
+        members: vec![
+            member("ana", "Ana"),
+            member("amir", "Amir Haddad"),
+            member("astrid", "Astrid"),
+        ],
+    })
 }
 
 /// What each thing in the design review room takes, for a moderator.

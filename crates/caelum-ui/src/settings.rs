@@ -6,6 +6,8 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::layout::{Edge as _, chip_row, row_gap};
+use crate::theme::space;
 use crate::zoom::px;
 use caelum_core::{
     AccountCommand, AccountId, Alert, BackendCommand, Device, LinkedAddress, NotifyAbout,
@@ -1400,7 +1402,7 @@ impl SettingsPanel {
                 .text_color(palette.muted_foreground)
                 .child(text)
         };
-        let mut section = div().flex().flex_col().gap_3();
+        let mut section = div().flex().flex_col().gap_4();
         let mut all = crate::widgets::radio_list();
         for (off, name, meaning) in [
             (false, "Notify me", "As set below and in each chat"),
@@ -1463,7 +1465,7 @@ impl SettingsPanel {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap_2()
                     .child(label(title))
                     .child(list),
             );
@@ -1477,7 +1479,7 @@ impl SettingsPanel {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap(row_gap(space::CHIP, 4.))
                     .child(label("How they notify"))
                     .children(alerts),
             );
@@ -1490,12 +1492,12 @@ impl SettingsPanel {
                 .items_center()
                 .gap_1()
                 .max_w_full()
-                .h(px(28.))
                 .pl_3()
                 .pr_2()
                 .rounded_full()
                 .cursor_pointer()
                 .hover_fade(palette.muted, palette.fill_hover)
+                .tap_height(space::CHIP)
                 .child(
                     div()
                         .min_w_0()
@@ -1536,7 +1538,7 @@ impl SettingsPanel {
                     ),
             )
             .when(!defaults.keywords.is_empty(), |d| {
-                d.child(div().flex().flex_wrap().gap_2().children(keywords))
+                d.child(chip_row().children(keywords))
             })
     }
 
@@ -1559,16 +1561,11 @@ impl SettingsPanel {
             NotifyAbout::Call => "Calls",
         };
         let choice = |label: &'static str, on: bool, changed: Alert| {
-            crate::app::action_chip(format!("alert-{about:?}-{label}"), label, None, palette)
+            crate::app::choice_chip(format!("alert-{about:?}-{label}"), label, None, on, palette)
                 .accessibility_label(format!(
                     "{name}: {label}, {}",
                     if on { "on" } else { "off" }
                 ))
-                .when(on, |chip| {
-                    chip.colors(palette.primary, palette.primary_hover)
-                        .press(palette.primary_pressed)
-                        .text_color(palette.primary_foreground)
-                })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let alert = changed;
                     this.send(AccountCommand::SetAlert { about, alert }, cx);
@@ -2501,16 +2498,19 @@ impl Render for SettingsPanel {
                                     .text_color(palette.foreground)
                                     .child("Account settings"),
                             )
-                            .child(icon_button(
-                                "settings-close",
-                                Icon::X,
-                                "Close",
-                                &palette,
-                                cx.listener(|this, _, _, cx| {
-                                    this.open = None;
-                                    cx.notify();
-                                }),
-                            )),
+                            .child(
+                                icon_button(
+                                    "settings-close",
+                                    Icon::X,
+                                    "Close",
+                                    &palette,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.open = None;
+                                        cx.notify();
+                                    }),
+                                )
+                                .icon_at_end(),
+                            ),
                     )
                     .child(
                         div()

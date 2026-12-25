@@ -5,6 +5,8 @@
 use std::collections::HashSet;
 use std::rc::Rc;
 
+use crate::layout::{Edge as _, sidebar_form, target_size};
+use crate::theme::space;
 use crate::zoom::px;
 use caelum_core::{Conversation, ConversationId, ConversationKind, NotifyLevel, Protocol, Space};
 use gpui::{
@@ -31,7 +33,6 @@ const ROOM_ROW: f32 = 34.;
 const PERSON_ROW: f32 = 46.;
 const SECTION_ROW: f32 = 36.;
 /// The height of the sidebar's and the chat's headers.
-pub(super) const HEADER_HEIGHT: f32 = 48.;
 const TILE: f32 = 48.;
 /// The rounding of the sidebar's corners against the rail's frame.
 const SIDEBAR_RADIUS: f32 = 12.;
@@ -500,9 +501,9 @@ impl CaelumApp {
             .flex_none()
             .items_center()
             .gap_1()
-            .h(px(HEADER_HEIGHT))
+            .h(px(space::HEADER))
             .pl_4()
-            .pr(button_inset(8.))
+            .pr(button_inset())
             .border_b_1()
             .border_color(palette.border)
             .child(
@@ -584,6 +585,7 @@ impl CaelumApp {
                                     .update(cx, |input, cx| input.set_value("", window, cx));
                             }),
                         )
+                        // layout: without a fill, in a field that is as high as a finger
                         .size(crate::widgets::target_size(22.)),
                     )
                 })
@@ -985,10 +987,7 @@ impl CaelumApp {
             ),
             _ => None,
         };
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
+        sidebar_form()
             .child(
                 div()
                     .flex()
@@ -1023,8 +1022,10 @@ impl CaelumApp {
                             }),
                         )
                         // As tall as the field and the button beside it.
-                        .size(crate::widgets::target_size(36.))
-                        .ml(px(-4.)),
+                        .size(target_size(space::FIELD))
+                        // layout: the gap before it is a field's, too wide for an icon
+                        .ml(px(-4.))
+                        .icon_box_at_end(target_size(space::FIELD)),
                     ),
             )
             .children(extra)
@@ -1075,7 +1076,7 @@ impl CaelumApp {
             .gap_1()
             .h(px(56.))
             .pl_2()
-            .pr(button_inset(8.))
+            .pr(button_inset())
             .child(
                 Button::new("account-panel")
                     .accessibility_label(format!(
@@ -1424,6 +1425,7 @@ impl CaelumApp {
                         .flex_1()
                         .min_w_0()
                         .child(name)
+                        // layout: between two styles, for as much of the message as fits
                         .child(second.text_size(px(12.)).line_height(px(16.)).text_color(
                             if unread {
                                 palette.muted_foreground

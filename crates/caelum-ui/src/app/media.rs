@@ -15,6 +15,8 @@ use std::time::Duration;
 
 use web_time::Instant;
 
+use crate::layout::{Edge as _, slot_bar, target_size};
+use crate::theme::space;
 use crate::zoom::px;
 use caelum_core::{
     AccountId, Arriving, Attachment, ConversationId, Message, MessageState, WAVEFORM_MAX,
@@ -854,26 +856,20 @@ impl CaelumApp {
         };
         let label = format!("Show {}", playing.title);
         Some(
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap_2()
-                .w_full()
-                .h(px(48.).max(crate::widgets::target_size(40.)))
-                .px_3()
+            slot_bar(palette)
                 .bg(palette.surface)
-                .border_b_1()
-                .border_color(palette.border)
-                .child(icon_button_in(
-                    "playing-toggle",
-                    mark,
-                    16.,
-                    palette.primary,
-                    says,
-                    palette,
-                    cx.listener(|this, _, _, cx| this.toggle_playing(cx)),
-                ))
+                .child(
+                    icon_button_in(
+                        "playing-toggle",
+                        mark,
+                        16.,
+                        palette.primary,
+                        says,
+                        palette,
+                        cx.listener(|this, _, _, cx| this.toggle_playing(cx)),
+                    )
+                    .icon_flush(target_size(space::ICON_BUTTON), 16.),
+                )
                 .child(
                     crate::widgets::Button::new("playing-show")
                         .accessibility_label(label)
@@ -902,15 +898,18 @@ impl CaelumApp {
                                 .child(time),
                         ),
                 )
-                .child(icon_button_in(
-                    "playing-stop",
-                    Icon::X,
-                    16.,
-                    palette.muted_foreground,
-                    "Stop",
-                    palette,
-                    cx.listener(|this, _, _, cx| this.stop_audio(cx)),
-                ))
+                .child(
+                    icon_button_in(
+                        "playing-stop",
+                        Icon::X,
+                        16.,
+                        palette.muted_foreground,
+                        "Stop",
+                        palette,
+                        cx.listener(|this, _, _, cx| this.stop_audio(cx)),
+                    )
+                    .icon_flush(target_size(space::ICON_BUTTON), 16.),
+                )
                 .into_any_element(),
         )
     }
@@ -1169,6 +1168,34 @@ impl CaelumApp {
                 .press(palette.primary_pressed),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(any(test, feature = "demo"))]
+impl CaelumApp {
+    /// Has a voice message of another conversation playing.
+    pub(super) fn play_elsewhere(&mut self, cx: &mut Context<Self>) {
+        let Some(account) = self.chat.read(cx).active_account.clone() else {
+            return;
+        };
+        self.media.playing = Some(Playing {
+            key: MediaKey {
+                account,
+                conversation: ConversationId("!elsewhere:example.org".into()),
+                message_id: "1".into(),
+                event_id: None,
+            },
+            thread: None,
+            mime: "audio/ogg".into(),
+            title: "Voice message from Ana".into(),
+            status: Some(PlaybackStatus {
+                position_ms: 4_000,
+                duration_ms: Some(12_000),
+                playing: true,
+                finished: false,
+            }),
+        });
+        cx.notify();
     }
 }
 

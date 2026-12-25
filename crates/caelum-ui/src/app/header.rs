@@ -9,9 +9,10 @@ use gpui::{
 };
 
 use super::open::Panel;
-use super::{CaelumApp, MEMBERS_LAYOUT, MenuKind, sidebar};
+use super::{CaelumApp, MEMBERS_LAYOUT, MenuKind};
 use crate::icons::{Icon, icon};
 use crate::motion::HoverFadeExt as _;
+use crate::theme::space;
 use crate::theme::{Palette, Type as _};
 use crate::widgets::{
     Button, avatar_or_image, button_inset, icon_button_in, selectable, with_status_dot,
@@ -60,13 +61,13 @@ impl CaelumApp {
             .flex()
             .items_center()
             .gap_1()
-            .h(px(sidebar::HEADER_HEIGHT))
+            .h(px(space::HEADER))
             .pl(if narrow || in_thread {
-                button_inset(8.)
+                button_inset()
             } else {
                 px(8.)
             })
-            .pr(button_inset(8.))
+            .pr(button_inset())
             .flex_none()
             .border_b_1()
             .border_color(palette.border)
@@ -103,7 +104,7 @@ impl CaelumApp {
                     .min_w_0()
                     .flex_shrink_0()
                     .when(!narrow, |d| d.max_w(relative(0.5)))
-                    .h(px(36.))
+                    .tap_height(36.)
                     .px_2()
                     .rounded(px(6.))
                     .when(narrow, |d| d.flex_1())

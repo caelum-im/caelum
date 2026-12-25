@@ -34,6 +34,14 @@ impl Button {
     pub fn new(id: impl Into<ElementId>) -> gpui_base::Button {
         use gpui::InteractiveElement as _;
         let ring = FOCUS_RING.read().ok().and_then(|r| *r);
+        // Tests find where a button is by its id.
+        #[cfg(test)]
+        let button = {
+            let id = id.into();
+            let name = id.to_string();
+            gpui_base::Button::new(id).debug_selector(|| name)
+        };
+        #[cfg(not(test))]
         let button = gpui_base::Button::new(id);
         match ring {
             Some((gap, color)) => button.focus_visible(move |style| {
@@ -52,8 +60,10 @@ impl Button {
 }
 
 use crate::icons::{self, Icon};
+use crate::layout::Edge as _;
+pub use crate::layout::{button_inset, target_size};
 use crate::motion::{HoverFade, HoverFadeExt as _};
-use crate::theme::{Palette, Type as _};
+use crate::theme::{Palette, Type as _, space};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum ButtonKind {
@@ -63,22 +73,6 @@ pub enum ButtonKind {
     /// Ghost with a hairline border, for a second choice on a tinted strip.
     Outline,
     Danger,
-}
-
-/// Preserve desktop density while giving touch controls room for a finger.
-pub fn target_size(desktop: f32) -> gpui::Pixels {
-    px(if cfg!(target_os = "android") {
-        desktop.max(44.)
-    } else {
-        desktop
-    })
-}
-
-/// The padding beside an icon button at a pane's edge: `desktop`, or on
-/// touch screens, where the button is larger, less by as much as keeps its
-/// icon in the same place.
-pub fn button_inset(desktop: f32) -> gpui::Pixels {
-    px(desktop) - (target_size(32.) - px(32.)) / 2.
 }
 
 /// The least width of the button that submits the field beside it, so that
@@ -155,10 +149,10 @@ fn button_frame(
         .items_center()
         .justify_center()
         .px_3()
-        .h(target_size(36.))
+        .h(target_size(space::FIELD))
         .rounded(px(8.))
         .text_color(fg)
-        .text_sm()
+        .t_body()
         .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
         .styles(move |s| s.disabled(move |d| d.text_color(muted)))
@@ -210,7 +204,7 @@ pub fn icon_button_in(
             .flex_none()
             .items_center()
             .justify_center()
-            .size(target_size(32.))
+            .size(target_size(space::ICON_BUTTON))
             .rounded(px(8.))
             .text_color(palette.foreground)
             .cursor_pointer()
@@ -756,10 +750,17 @@ pub fn on_long_press(
     .inset_0()
 }
 
-/// Holds [`radio_row`]s. Their hover fill reaches 8px past the text above
-/// and below, so the dots line up with it.
+/// Above and below a [`radio_row`]'s words.
+const RADIO_PADDING: f32 = 6.;
+
+/// Holds [`radio_row`]s. Their hover fill reaches past the content on every
+/// side, so that the dots and the words are on its edges.
 pub fn radio_list() -> gpui::Div {
-    div().flex().flex_col().mx(px(-8.))
+    div()
+        .flex()
+        .flex_col()
+        .fill_past_edges()
+        .my(px(-RADIO_PADDING))
 }
 
 /// One choice of a list to pick one from: a dot, its name and, unless
@@ -795,7 +796,7 @@ pub fn radio_row(
         .gap_3()
         .w_full()
         .px_2()
-        .py(px(6.))
+        .py(px(RADIO_PADDING))
         .rounded(px(8.))
         .cursor_pointer()
         .hover_fade(gpui::transparent_black(), palette.accent)
@@ -1030,6 +1031,7 @@ fn inked_avatar(name: &str, size: f32, fill: Hsla, ink: Hsla) -> impl IntoElemen
         .rounded_full()
         .bg(fill)
         .text_color(ink)
+        // layout: the initials fill the picture, however large
         .text_size(px((size * 0.4).round().clamp(10., 18.)))
         .font_weight(FontWeight::MEDIUM)
         .child(initials)

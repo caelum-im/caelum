@@ -109,6 +109,7 @@ pub fn render(
                     .rounded(px(6.))
                     .bg(colors.code)
                     .font_family(mono.clone())
+                    // layout: the code font is wider than the text's
                     .text_size(px(13.))
                     .line_height(px(19.)),
             }

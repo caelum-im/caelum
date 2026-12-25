@@ -3,6 +3,7 @@
 
 use std::rc::Rc;
 
+use crate::theme::space;
 use crate::zoom::px;
 use caelum_core::{Member, Membership};
 use gpui::{
@@ -11,7 +12,6 @@ use gpui::{
 };
 use gpui_base::v_virtual_list;
 
-use super::sidebar::HEADER_HEIGHT;
 use super::{CaelumApp, MEMBERS_WIDTH};
 use crate::theme::{Palette, Type as _};
 use crate::widgets::avatar_or_image;
@@ -139,7 +139,7 @@ impl CaelumApp {
                     .flex()
                     .flex_none()
                     .items_center()
-                    .h(px(HEADER_HEIGHT))
+                    .h(px(space::HEADER))
                     .px_4()
                     .border_b_1()
                     .border_color(palette.border)

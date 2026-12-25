@@ -229,6 +229,41 @@ impl CaelumApp {
         }
     }
 
+    /// Opens the editor of a new poll.
+    pub fn demo_poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_poll(window, cx);
+    }
+
+    /// Opens the editor to share a place.
+    pub fn demo_location(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_location(window, cx);
+    }
+
+    /// Writes `@a` and has the server answer whom that may mean.
+    pub fn demo_mention(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer.update(cx, |composer, cx| {
+            composer.replace("@a", window, cx);
+        });
+        self.chat.update(cx, |chat, cx| {
+            chat.demo_event(Protocol::Matrix, crate::demo::mention_matches(), cx)
+        });
+    }
+
+    /// Puts the rooms of the browsed space in order.
+    pub fn demo_arrange(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_space_edit(crate::state::SpaceEdit::Order, window, cx);
+    }
+
+    /// Opens the box to create a group chat.
+    pub fn demo_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_add_box(super::add::AddBox::Create, window, cx);
+    }
+
+    /// Plays a voice message of a conversation that is not the open one.
+    pub fn demo_playing(&mut self, cx: &mut Context<Self>) {
+        self.play_elsewhere(cx);
+    }
+
     /// Asks whether to leave the open room.
     pub fn demo_leave(&mut self, cx: &mut Context<Self>) {
         self.ask_to_leave();

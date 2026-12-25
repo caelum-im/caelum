@@ -2,6 +2,7 @@
 //! directory or an XMPP group chat service's rooms, to find by name or
 //! topic, on the account's server or another, and join.
 
+use crate::layout::sub_header;
 use crate::zoom::px;
 use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -142,8 +143,7 @@ impl CaelumApp {
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(px(12.))
-                                    .line_height(px(16.))
+                                    .t_small()
                                     .text_color(palette.muted_foreground)
                                     .child(detail),
                             ),
@@ -181,14 +181,7 @@ impl CaelumApp {
             .flex_1()
             .min_h_0()
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .pl(button_inset(8.))
-                    .pr_4()
-                    .py_1()
-                    .border_b_1()
-                    .border_color(palette.border)
+                sub_header(palette)
                     .child(icon_button(
                         "close-directory",
                         Icon::ArrowLeft,
@@ -202,7 +195,7 @@ impl CaelumApp {
                         div()
                             .flex_1()
                             // Over the rooms' names, past their pictures.
-                            .pl(px(64.) - button_inset(8.) - target_size(32.))
+                            .pl(px(64.) - button_inset() - target_size(32.))
                             .truncate()
                             .t_name()
                             .font_weight(FontWeight::MEDIUM)

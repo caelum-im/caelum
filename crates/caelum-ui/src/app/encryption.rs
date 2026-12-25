@@ -13,11 +13,11 @@ use gpui::{
 
 use super::{CaelumApp, action_chip};
 use crate::icons::{Icon, icon};
+use crate::layout::{Edge as _, chip_row};
 use crate::motion::HoverFadeExt as _;
 use crate::theme::{Palette, Type as _};
 use crate::widgets::{
-    Button, ButtonKind, Tone, badge, button, button_inset, icon_button_in, notice, selectable,
-    target_size,
+    Button, ButtonKind, Tone, badge, button, icon_button_in, notice, selectable, target_size,
 };
 use crate::zoom::px;
 
@@ -219,7 +219,7 @@ impl CaelumApp {
                     .items_start()
                     .gap_3()
                     // The close button under the header's last one.
-                    .mr(button_inset(8.) - px(16.))
+                    .icon_at_end()
                     .child(icon(mark, 18., color).flex_none())
                     .child(
                         div()
@@ -335,7 +335,8 @@ impl CaelumApp {
                 label.push_str(" · no longer in use");
             }
             let key = format!("{}/{}", device.owner, device.device);
-            let mut chips = div().flex().flex_none().gap_1();
+            // Their words end where the close button above does.
+            let mut chips = chip_row().flex_none().flex_nowrap().chip_words_at_end();
             if device.fingerprint.is_some() {
                 for (trust, text) in [
                     (KeyTrust::Verified, "Verify"),
@@ -348,10 +349,7 @@ impl CaelumApp {
                     let danger = trust == KeyTrust::Untrusted;
                     chips = chips.child(
                         action_chip(format!("trust-{text}-{key}"), text, None, palette)
-                            .when(danger, |d| {
-                                d.text_color(palette.destructive)
-                                    .border_color(palette.destructive.opacity(0.4))
-                            })
+                            .when(danger, |d| d.text_color(palette.destructive))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let (owner, id) = (owner.clone(), id.clone());
                                 this.chat
@@ -485,7 +483,7 @@ impl CaelumApp {
                     // the devices' does below.
                     .gap_1()
                     // The close button under the header's last one.
-                    .mr(button_inset(8.) - px(16.))
+                    .icon_at_end()
                     .child(icon(
                         if enabled { Icon::Lock } else { Icon::LockOpen },
                         18.,

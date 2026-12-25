@@ -12,9 +12,10 @@ use super::setup::{new_field, on_enter};
 use super::{CaelumApp, format_time};
 use crate::icons::{Icon, icon};
 use crate::ime::Field;
+use crate::layout::{attachment_card, card_tile};
 use crate::motion::HoverFadeExt as _;
 use crate::theme::{Palette, Type as _};
-use crate::widgets::{Button, ButtonKind, Tone, button, notice, target_size, text_field};
+use crate::widgets::{Button, ButtonKind, Tone, button, notice, text_field};
 use crate::zoom::px;
 
 /// How long a live location can go on: its button, what that says, and the
@@ -375,35 +376,23 @@ impl CaelumApp {
             false => palette.muted_foreground,
         };
         let link = place.map_link();
-        Button::new(gpui::ElementId::Name(
-            format!("place-{}", message.id).into(),
-        ))
+        attachment_card(
+            Button::new(gpui::ElementId::Name(
+                format!("place-{}", message.id).into(),
+            )),
+            palette,
+        )
         .accessibility_label(format!("{title}: open the map"))
-        .flex()
         .items_center()
-        .gap_3()
-        .max_w(px(360.))
-        .p_3()
-        .rounded(px(10.))
-        .border_1()
-        .border_color(palette.border)
+        .justify_start()
+        .min_w(px(220.))
         .cursor_pointer()
-        .hover_fade(palette.elevated, palette.accent)
+        .hover_fade(palette.field, palette.accent)
         .on_click(cx.listener(move |this, _, _, cx| {
             this.hooks.open_url(&link, cx);
             cx.stop_propagation();
         }))
-        .child(
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(target_size(36.))
-                .rounded(px(18.))
-                .bg(palette.muted)
-                .child(icon(Icon::MapPin, 18., color)),
-        )
+        .child(card_tile(icon(Icon::MapPin, 18., color), palette))
         .child(
             div()
                 .flex()
@@ -413,7 +402,7 @@ impl CaelumApp {
                 .gap(px(2.))
                 .child(
                     div()
-                        .t_body()
+                        .t_name()
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .line_clamp(2)
                         .child(title),

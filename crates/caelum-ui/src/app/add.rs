@@ -5,8 +5,10 @@ use caelum_core::{Protocol, Space};
 use gpui::{Context, Entity, IntoElement, ParentElement as _, Styled as _, Window, div};
 use gpui_base::input::InputState;
 
-use super::{CaelumApp, action_chip, rooms};
+use super::choice_chip;
+use super::{CaelumApp, rooms};
 use crate::icons::{Icon, icon};
+use crate::layout::{chip_row, sidebar_form};
 use crate::theme::{Palette, Type as _};
 use crate::widgets::{ButtonKind, button, text_field};
 
@@ -141,15 +143,10 @@ impl CaelumApp {
         window: &Window,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let mut choices = div().flex().flex_wrap().gap_2();
+        let mut choices = chip_row();
         for (private, label) in [(true, "Private"), (false, "Public")] {
-            let mut chip = action_chip(format!("create-{label}"), label, None, palette);
-            if self.create_private == private {
-                chip = chip
-                    .colors(palette.primary, palette.primary_hover)
-                    .press(palette.primary_pressed)
-                    .text_color(palette.primary_foreground);
-            }
+            let on = self.create_private == private;
+            let chip = choice_chip(format!("create-{label}"), label, None, on, palette);
             choices = choices.child(chip.on_click(cx.listener(move |this, _, _, cx| {
                 this.create_private = private;
                 cx.notify();
@@ -177,10 +174,7 @@ impl CaelumApp {
             (false, Protocol::Matrix) => "Anyone with the room's address can join.",
             (false, Protocol::Xmpp) => "Anyone can find the room on your server and join it.",
         };
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
+        sidebar_form()
             .child(text_field(
                 "create-name",
                 match kind {
@@ -197,13 +191,7 @@ impl CaelumApp {
                 let label = format!("In {}", space.name);
                 let on = self.create_in_space;
                 let mark = on.then(|| icon(Icon::Check, 14., palette.primary_foreground));
-                let mut chip = action_chip("create-in-space".into(), label, mark, palette);
-                if on {
-                    chip = chip
-                        .colors(palette.primary, palette.primary_hover)
-                        .press(palette.primary_pressed)
-                        .text_color(palette.primary_foreground);
-                }
+                let chip = choice_chip("create-in-space".into(), label, mark, on, palette);
                 div()
                     .flex()
                     .child(chip.on_click(cx.listener(move |this, _, _, cx| {

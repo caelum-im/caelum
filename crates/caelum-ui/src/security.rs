@@ -4,6 +4,7 @@
 
 use std::time::Duration;
 
+use crate::layout::Edge as _;
 use crate::zoom::px;
 use caelum_core::{
     AccountId, DeviceTrust, EncryptionStatus, GrantAction, LoginGrant, RecoveryStatus,
@@ -345,7 +346,7 @@ impl SecurityPanel {
         cx.notify();
     }
 
-    #[cfg(feature = "demo")]
+    #[cfg(any(test, feature = "demo"))]
     pub fn demo_open(&mut self, account: AccountId, cx: &mut Context<Self>) {
         self.open = Some(account);
         cx.notify();
@@ -538,6 +539,7 @@ impl SecurityPanel {
         account: &AccountId,
         stage: &VerificationStage,
         peer: &VerificationPeer,
+        phone: bool,
         palette: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -655,7 +657,7 @@ impl SecurityPanel {
                         .flex()
                         .justify_center()
                         .gap_4()
-                        .text_2xl()
+                        .t_code()
                         .font_weight(FontWeight::MEDIUM)
                         .children(decimals.iter().map(|n| div().child(format!("{n:04}"))))
                         .into_any_element()
@@ -671,10 +673,12 @@ impl SecurityPanel {
                                 .flex_col()
                                 .items_center()
                                 .w(px(64.))
+                                // layout: the emoji is a picture
                                 .child(div().text_3xl().child(emoji.symbol.clone()))
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .t_meta()
+                                        .text_center()
                                         .text_color(palette.muted_foreground)
                                         .child(emoji.name.clone()),
                                 )
@@ -721,7 +725,7 @@ impl SecurityPanel {
                             confirm(false),
                         )
                         // Narrow, so both answers fit side by side on a phone.
-                        .px_2()
+                        .when(phone, |b| b.px_2())
                         .into_any_element(),
                         button(
                             "verify-match",
@@ -731,7 +735,7 @@ impl SecurityPanel {
                             confirm(true),
                         )
                         // Narrow, so both answers fit side by side on a phone.
-                        .px_2()
+                        .when(phone, |b| b.px_2())
                         .into_any_element(),
                     ],
                 )
@@ -856,7 +860,7 @@ impl SecurityPanel {
                             confirm(false),
                         )
                         // Narrow, so both answers fit side by side on a phone.
-                        .px_2()
+                        .when(phone, |b| b.px_2())
                         .into_any_element(),
                         button(
                             "verify-qr-yes",
@@ -866,7 +870,7 @@ impl SecurityPanel {
                             confirm(true),
                         )
                         // Narrow, so both answers fit side by side on a phone.
-                        .px_2()
+                        .when(phone, |b| b.px_2())
                         .into_any_element(),
                     ],
                 )
@@ -1026,7 +1030,7 @@ impl SecurityPanel {
                 cx.listener(|this, _, _, cx| this.close(cx)),
             )
             // On its own, its words on the dialog's edge.
-            .when(alone, |b| b.mr(px(-12.)))
+            .when(alone, |b| b.button_words_at_end())
             .into_any_element(),
         ];
         let mut body = None;
@@ -1070,7 +1074,7 @@ impl SecurityPanel {
                         .bg(palette.muted)
                         .flex()
                         .justify_center()
-                        .text_2xl()
+                        .t_code()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(palette.foreground)
                         .child(format!("{digits:02}"))
@@ -1417,7 +1421,7 @@ impl SecurityPanel {
                 )
                 .text_color(palette.brand)
                 // Its words, and Cancel's, on the dialog's edges.
-                .ml(px(-12.))
+                .button_words_at_start()
                 .mr_auto()
                 .disabled(unlocking)
                 .into_any_element(),
@@ -1428,7 +1432,7 @@ impl SecurityPanel {
                     palette,
                     cx.listener(|this, _, _, cx| this.close(cx)),
                 )
-                .mr(px(-12.))
+                .button_words_at_end()
                 .into_any_element(),
             ],
         )
@@ -1597,7 +1601,10 @@ impl Render for SecurityPanel {
                 account,
                 stage,
                 peer,
-            } => self.render_verification(&account, &stage, &peer, &palette, cx),
+            } => {
+                let phone = crate::zoom::viewport_width(window) < crate::app::WIDE_LAYOUT;
+                self.render_verification(&account, &stage, &peer, phone, &palette, cx)
+            }
             Shown::NewKey { account, key } => self.render_new_key(&account, &key, &palette, cx),
             Shown::Unlock {
                 account,

@@ -12,8 +12,10 @@ use gpui::{
 use super::rooms::field_row;
 use super::{CaelumApp, action_chip};
 use crate::icons::{Icon, icon};
+use crate::layout::{Edge as _, row_gap, sub_header, word_chip_row};
 use crate::motion::HoverFadeExt as _;
 use crate::state::{Account, SpaceEdit, SpaceRooms};
+use crate::theme::space;
 use crate::theme::{Palette, Type as _};
 use crate::widgets::{
     ButtonKind, avatar_or_image, button, button_inset, icon_button, icon_button_in, target_size,
@@ -107,8 +109,7 @@ impl CaelumApp {
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(px(12.))
-                                    .line_height(px(16.))
+                                    .t_small()
                                     .text_color(palette.muted_foreground)
                                     .child(match &room.topic {
                                         Some(topic) => format!("{members} · {topic}"),
@@ -144,18 +145,21 @@ impl CaelumApp {
                         .into_any_element()
                     })
                     .when(can_edit && !ordering, |d| {
-                        d.child(icon_button_in(
-                            gpui::ElementId::Name(format!("unlist-{}", room.id).into()),
-                            Icon::X,
-                            14.,
-                            palette.muted_foreground,
-                            "Take it out of the space",
-                            palette,
-                            cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.list_in_space(id.clone(), false, cx);
-                            }),
-                        ))
+                        d.child(
+                            icon_button_in(
+                                gpui::ElementId::Name(format!("unlist-{}", room.id).into()),
+                                Icon::X,
+                                14.,
+                                palette.muted_foreground,
+                                "Take it out of the space",
+                                palette,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.list_in_space(id.clone(), false, cx);
+                                }),
+                            )
+                            .icon_at_end(),
+                        )
                     })
             })
             .collect::<Vec<_>>();
@@ -165,14 +169,7 @@ impl CaelumApp {
             .flex_1()
             .min_h_0()
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .pl(button_inset(8.))
-                    .pr_4()
-                    .py_1()
-                    .border_b_1()
-                    .border_color(palette.border)
+                sub_header(palette)
                     .child(icon_button(
                         "close-space-rooms",
                         Icon::ArrowLeft,
@@ -187,7 +184,7 @@ impl CaelumApp {
                             .flex_1()
                             .min_w_0()
                             // Over the rooms' names, past their pictures.
-                            .pl(px(64.) - button_inset(8.) - target_size(32.))
+                            .pl(px(64.) - button_inset() - target_size(32.))
                             .child(
                                 div()
                                     .truncate()
@@ -198,8 +195,7 @@ impl CaelumApp {
                             .children(topic.map(|topic| {
                                 div()
                                     .truncate()
-                                    .text_size(px(12.))
-                                    .line_height(px(16.))
+                                    .t_small()
                                     .text_color(palette.muted_foreground)
                                     .child(topic)
                             })),
@@ -293,6 +289,7 @@ impl CaelumApp {
         div()
             .flex()
             .flex_none()
+            .icon_at_end()
             .child(icon_button_in(
                 gpui::ElementId::Name(format!("suggest-{}", room.id).into()),
                 if suggested { Icon::StarOff } else { Icon::Star },
@@ -457,7 +454,7 @@ impl CaelumApp {
             .py_2()
             .border_b_1()
             .border_color(palette.border)
-            .child(div().flex().flex_wrap().gap_1().ml(px(-8.)).children(chips))
+            .child(word_chip_row().children(chips))
             .children(form)
     }
 
@@ -553,7 +550,7 @@ impl CaelumApp {
                         palette,
                         cx.listener(move |this, _, _, cx| this.list_in_space(id.clone(), true, cx)),
                     )
-                    .h(target_size(28.))
+                    .tap_height(space::CHIP)
                     .flex_none(),
                 )
         });
@@ -561,7 +558,7 @@ impl CaelumApp {
             .id("outside-rooms")
             .flex()
             .flex_col()
-            .gap_1()
+            .gap(row_gap(space::CHIP, 4.))
             .max_h(px(220.))
             .overflow_y_scroll()
             .children(rows)

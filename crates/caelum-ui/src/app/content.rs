@@ -1,6 +1,8 @@
 //! What a message shows beyond its text: a poll to vote in, and what its
 //! link points at.
 
+use crate::layout::{attachment_card, word_chip_row};
+use crate::theme::space;
 use crate::widgets::Button;
 use crate::zoom::px;
 use caelum_core::{Message, Poll};
@@ -171,7 +173,7 @@ impl CaelumApp {
             .gap_1()
             .min_w(px(220.))
             .w_full()
-            .max_w(px(420.))
+            .max_w(px(space::CARD_WIDTH))
             .my_1()
             .child(
                 div()
@@ -202,9 +204,7 @@ impl CaelumApp {
                 let changed = message.clone();
                 d.child(
                     // The label under the votes, not the chip's edge.
-                    div()
-                        .flex()
-                        .ml(px(-8.))
+                    word_chip_row()
                         .when(change, |d| {
                             d.child(
                                 action_chip(
@@ -213,7 +213,6 @@ impl CaelumApp {
                                     None,
                                     palette,
                                 )
-                                .h(crate::widgets::target_size(28.))
                                 .on_click(cx.listener(
                                     move |this, _, window, cx| {
                                         this.change_poll(&changed, window, cx);
@@ -229,7 +228,6 @@ impl CaelumApp {
                                 None,
                                 palette,
                             )
-                            .h(crate::widgets::target_size(28.))
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     this.chat.update(cx, |chat, _| chat.end_poll(id.clone()));
@@ -301,17 +299,8 @@ impl CaelumApp {
                         .rounded(px(8.))
                 });
                 Some(
-                    div()
+                    attachment_card(div(), palette)
                         .id(gpui::ElementId::Name(format!("link-{}", message.id).into()))
-                        .flex()
-                        .gap_3()
-                        .my_1()
-                        .max_w(px(420.))
-                        .p_3()
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(palette.border)
-                        .bg(palette.field)
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.hooks.open_url(&open, cx);
@@ -341,12 +330,12 @@ impl CaelumApp {
                             .items_center()
                             .gap_1()
                             .px_2()
-                            .h(crate::widgets::target_size(26.))
                             .rounded(px(6.))
                             .t_small()
                             .text_color(palette.foreground)
                             .cursor_pointer()
                             .hover_fade(palette.muted, palette.fill_selected)
+                            .tap_height(26.)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.chat
                                     .update(cx, |chat, _| chat.show_link_preview(url.clone()));

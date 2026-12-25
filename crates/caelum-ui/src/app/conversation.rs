@@ -18,10 +18,11 @@ use gpui::{
 use super::{
     CaelumApp, MEMBERS_LAYOUT, MenuKind,
     header::{beside_title, title_lines},
-    sidebar,
 };
 use crate::icons::{Icon, icon};
+use crate::layout::Edge as _;
 use crate::motion::HoverFadeExt as _;
+use crate::theme::space;
 use crate::theme::{Palette, Type as _};
 use crate::widgets::{
     Button, ButtonKind, Tone, badge, button, button_inset, empty_state, icon_button_in, notice,
@@ -237,7 +238,7 @@ impl CaelumApp {
                     .flex()
                     .items_center()
                     // The close button under the header's last one.
-                    .mr(button_inset(8.) - px(16.))
+                    .icon_at_end()
                     .child(
                         div()
                             .flex_1()
@@ -489,13 +490,18 @@ impl CaelumApp {
         });
         div()
             .pb(px(self.hooks.keyboard_height()))
-            .child(notice(
-                Tone::Info,
-                Icon::Eye,
-                text.to_owned(),
-                ask.into_iter().collect(),
-                palette,
-            ))
+            .child(
+                notice(
+                    Tone::Info,
+                    Icon::Eye,
+                    text.to_owned(),
+                    ask.into_iter().collect(),
+                    palette,
+                )
+                // At the pane's foot, its line is on the messages' side.
+                .border_b_0()
+                .border_t_1(),
+            )
             .into_any_element()
     }
 
@@ -819,8 +825,8 @@ impl CaelumApp {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .h(px(sidebar::HEADER_HEIGHT))
-                    .pl(button_inset(8.))
+                    .h(px(space::HEADER))
+                    .pl(button_inset())
                     .pr_2()
                     .flex_none()
                     .border_b_1()

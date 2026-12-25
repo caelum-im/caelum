@@ -546,31 +546,41 @@ impl CaelumApp {
         let gap = px(4.);
         // Rightward from the pointer or the button's left edge, else
         // leftward from the pointer or its right edge, as the widest menu
-        // fits; on a phone, where neither may, across the middle.
+        // fits; on a phone, where neither may, from the edge nearer to the
+        // window's, and moved in by as much as this menu needs.
         let edge = px(8.);
         let aside = if context { px(2.) } else { px(0.) };
-        let (from_left, left, right) = if at.left() + aside + max_width <= viewport.width - edge {
-            (true, at.left() + aside, px(0.))
-        } else if at.right() - aside - max_width >= edge {
-            (false, px(0.), viewport.width - at.right() + aside)
-        } else {
-            (true, ((viewport.width - max_width) / 2.).max(edge), px(0.))
-        };
+        let rightward = at.left() + aside + max_width <= viewport.width - edge
+            || at.right() - aside - max_width < edge && at.center().x < viewport.width / 2.;
         // Near the bottom, as from the account panel, it opens upward.
         let upward = at.center().y > viewport.height * 0.6;
         // It grows out of where it was opened from.
         let drift = px(6. * (1. - shown)) * if upward { 1. } else { -1. };
-        let placed = div()
-            .absolute()
-            .when(from_left, |d| d.left(left))
-            .when(!from_left, |d| d.right(right))
-            .when(upward, |d| d.bottom(viewport.height - at.top() + gap))
-            .when(!upward, |d| d.top(at.bottom() + gap))
+        let corner = gpui::point(
+            match rightward {
+                true => at.left() + aside,
+                false => at.right() - aside,
+            },
+            match upward {
+                true => at.top() - gap,
+                false => at.bottom() + gap,
+            },
+        );
+        let placed = gpui::anchored()
+            .position(corner)
+            .anchor(match (rightward, upward) {
+                (true, true) => gpui::Anchor::BottomLeft,
+                (true, false) => gpui::Anchor::TopLeft,
+                (false, true) => gpui::Anchor::BottomRight,
+                (false, false) => gpui::Anchor::TopRight,
+            })
+            .snap_to_window_with_margin(edge)
             .child(
                 div()
                     .relative()
                     .top(drift)
                     .opacity(shown)
+                    .debug_selector(|| "open-menu".into())
                     .child(
                         menu(items, palette)
                             .max_w(max_width)

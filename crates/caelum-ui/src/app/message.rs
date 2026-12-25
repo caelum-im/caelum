@@ -16,8 +16,10 @@ use gpui::{
 
 use super::{CaelumApp, action_chip, day, format_day, format_time, media, message_order};
 use crate::icons::{Icon, icon};
+use crate::layout::{attachment_card, card_tile, row_gap};
 use crate::motion::HoverFadeExt as _;
 use crate::state::Preview;
+use crate::theme::space;
 use crate::theme::{Palette, Type as _};
 use crate::widgets::{
     Button, ButtonKind, avatar_or_image, button, on_long_press, selectable_in_order, target_size,
@@ -35,6 +37,9 @@ pub(super) const EMOTICON_REACTION: f32 = 18.;
 pub(super) const STICKER_MAX: f32 = 160.;
 /// Largest size an image shows at in a bubble.
 pub(super) const IMAGE_MAX: (f32, f32) = (260., 320.);
+
+/// How high a reaction under a message is.
+const REACTION: f32 = 24.;
 
 impl CaelumApp {
     /// Shows the hidden text of a message, until the conversation closes.
@@ -160,13 +165,7 @@ impl CaelumApp {
         let selected = (actionable && self.menu_open_for(&message.id)) || jumped;
         let group = SharedString::from(format!("msg-row-{}", message.id));
         let (_, gap) = self.message_columns();
-        // At the row's end: who read up to here, or that it arrived. The line
-        // that opens the decryption help is taller than a line of text.
-        let lift = if message.kind == MessageKind::Undecryptable && self.device_verified(cx) {
-            (target_size(28.) - px(20.)) / 2.
-        } else {
-            px(0.)
-        };
+        // At the row's end: who read up to here, or that it arrived.
         let receipts = self.render_receipts(ix, message, selected, &group, palette, cx);
         let hover = palette.fill_hover;
         let message_id = message.id.clone();
@@ -195,7 +194,7 @@ impl CaelumApp {
             })
             .child(self.render_message_lead(message, first, selected, group, palette, cx))
             .child(self.render_message_content(ix, message, first, palette, cx))
-            .children(receipts.map(|r| div().flex_none().self_end().mb(lift).child(r)))
+            .children(receipts.map(|r| div().flex_none().self_end().child(r)))
             .when(actionable, |d| {
                 let id = message_id.clone();
                 let app = cx.entity().downgrade();
@@ -498,6 +497,7 @@ impl CaelumApp {
             );
 
         let status = if own_verified {
+            let past = (target_size(28.) - px(20.)) / 2.;
             let label = if expanded {
                 "Hide decryption help"
             } else {
@@ -509,9 +509,10 @@ impl CaelumApp {
                 .items_center()
                 .gap_2()
                 .max_w_full()
-                // The text wraps beside the receipts on a phone, with
-                // the same space around it.
-                .py((target_size(28.) - px(20.)) / 2.)
+                // The text wraps beside the receipts on a phone. It is where
+                // any message's is, and what reacts reaches past it.
+                .py(past)
+                .my(-past)
                 .cursor_pointer()
                 .rounded(px(6.))
                 .child(status)
@@ -717,6 +718,7 @@ impl CaelumApp {
                 .when(!selected, |d| {
                     d.group_hover(group.clone(), move |s| s.border_color(hover))
                 })
+                // layout: the pictures cover part of each other
                 .when(!first, |d| d.ml(px(-OVERLAP)))
                 .child(child)
         };
@@ -760,6 +762,7 @@ impl CaelumApp {
                     .px(px(2.))
                     .rounded_full()
                     .bg(palette.muted)
+                    // layout: the count fits a circle as large as a small picture
                     .text_size(px(9.))
                     .line_height(px(SIDE))
                     .font_weight(FontWeight::SEMIBOLD)
@@ -976,7 +979,7 @@ impl CaelumApp {
                     frame
                         // At least what the reason and the button take.
                         .w(px(w.max(160.)))
-                        .h(px(h).max(px(66.) + target_size(28.)))
+                        .h(px(h).max(px(66. + space::CHIP)))
                         .p_2()
                         .child(icon(Icon::Image, 22., palette.muted_foreground))
                         .child(
@@ -993,7 +996,6 @@ impl CaelumApp {
                                 None,
                                 palette,
                             )
-                            .h(target_size(28.))
                             .colors(palette.background, palette.fill_selected)
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
@@ -1050,19 +1052,10 @@ impl CaelumApp {
         let openable =
             message.state != MessageState::Sending && media::openable_mime(attachment).is_some();
         let tap = message.clone();
-        div()
+        attachment_card(div(), palette)
             .id(gpui::ElementId::Name(format!("open-{}", message.id).into()))
-            .my_1()
-            .flex()
             .items_center()
-            .gap_3()
             .min_w(px(220.))
-            .max_w(px(420.))
-            .p_3()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(palette.border)
-            .bg(palette.field)
             .when(openable, |d| {
                 d.cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -1070,26 +1063,20 @@ impl CaelumApp {
                         cx.stop_propagation();
                     }))
             })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(36.))
-                    .rounded(px(8.))
-                    .bg(palette.muted)
-                    .child(icon(
-                        match attachment.kind {
-                            AttachmentKind::Image => Icon::Image,
-                            AttachmentKind::Video if plays => Icon::Play,
-                            AttachmentKind::Video => Icon::Video,
-                            AttachmentKind::Audio => Icon::Music,
-                            AttachmentKind::File => Icon::File,
-                        },
-                        18.,
-                        palette.muted_foreground,
-                    )),
-            )
+            .child(card_tile(
+                icon(
+                    match attachment.kind {
+                        AttachmentKind::Image => Icon::Image,
+                        AttachmentKind::Video if plays => Icon::Play,
+                        AttachmentKind::Video => Icon::Video,
+                        AttachmentKind::Audio => Icon::Music,
+                        AttachmentKind::File => Icon::File,
+                    },
+                    18.,
+                    palette.muted_foreground,
+                ),
+                palette,
+            ))
             .child(
                 div()
                     .flex()
@@ -1125,7 +1112,13 @@ impl CaelumApp {
         if message.reactions.is_empty() {
             return None;
         }
-        let mut row = div().flex().flex_wrap().gap_1().pt_1().w_full();
+        let mut row = div()
+            .flex()
+            .flex_wrap()
+            .gap_x_1()
+            .gap_y(row_gap(REACTION, 4.))
+            .pt_1()
+            .w_full();
         let chat = self.chat.read(cx);
         let account = chat.active();
         // What custom emoji are called, from the packs of the conversation.
@@ -1169,7 +1162,6 @@ impl CaelumApp {
                 .items_center()
                 .gap_1()
                 .px(px(6.))
-                .h(target_size(24.))
                 .rounded(px(8.))
                 .border_1()
                 .border_color(if reaction.own {
@@ -1189,6 +1181,7 @@ impl CaelumApp {
                         (false, false) => palette.muted,
                     },
                 )
+                .tap_height(REACTION)
                 .t_small()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(if reaction.own {

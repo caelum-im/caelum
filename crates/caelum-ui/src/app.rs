@@ -5,6 +5,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::layout::{Edge as _, reach};
+use crate::theme::space;
 use crate::widgets::Button;
 use crate::zoom::{self, px};
 use caelum_core::{AccountId, ConversationKind};
@@ -105,7 +107,7 @@ fn account_avatar(
 }
 
 /// Windows narrower than this use the stacked phone layout.
-const WIDE_LAYOUT: f32 = 720.;
+pub(crate) const WIDE_LAYOUT: f32 = 720.;
 const RAIL_WIDTH: f32 = 72.;
 const SIDEBAR_WIDTH: f32 = 240.;
 const MEMBERS_WIDTH: f32 = 240.;
@@ -145,7 +147,7 @@ mod camera;
 mod composer;
 mod content;
 mod conversation;
-#[cfg(feature = "demo")]
+#[cfg(any(test, feature = "demo"))]
 mod demo;
 mod directory;
 mod emoji;
@@ -153,6 +155,8 @@ mod encryption;
 mod files;
 mod header;
 mod info;
+#[cfg(test)]
+mod layout_tests;
 mod location;
 mod media;
 mod members;
@@ -440,12 +444,12 @@ impl CaelumApp {
                         .gap_3()
                         .w_full()
                         .max_w(px(560.))
-                        .px_4()
+                        .px(px(space::GUTTER))
                         .py_2()
                         .rounded(px(10.))
                         .bg(background)
                         .text_color(foreground)
-                        .text_sm()
+                        .t_body()
                         .shadow_md()
                         .child(selectable("banner-text", text).flex_1().min_w_0())
                         .child(
@@ -456,8 +460,10 @@ impl CaelumApp {
                                 .items_center()
                                 .justify_center()
                                 // Room for a finger without a taller banner.
+                                // layout: without a fill, and `my` gives the room back
                                 .size(target_size(24.))
-                                .m((px(24.) - target_size(24.)) / 2.)
+                                .my(-reach(24.))
+                                .icon_flush(target_size(24.), 16.)
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.chat.update(cx, |chat, cx| {
@@ -706,14 +712,36 @@ pub(crate) fn action_chip(
         .flex()
         .items_center()
         .gap_1()
-        .px_2()
-        .h(target_size(28.))
+        .px(px(space::CHIP_PADDING))
+        .tap_height(space::CHIP)
         .rounded(px(6.))
         .t_small()
         .text_color(palette.foreground)
         .cursor_pointer()
         .children(leading)
         .child(label)
+}
+
+/// An [`action_chip`] that is chosen or not: filled when `on` and outlined
+/// when not, so that its edge shows and lines up either way.
+pub(crate) fn choice_chip(
+    id: String,
+    label: impl Into<SharedString>,
+    leading: Option<gpui::Svg>,
+    on: bool,
+    palette: &Palette,
+) -> crate::motion::HoverFade<gpui_base::Button> {
+    let chip = action_chip(id, label, leading, palette)
+        .selected(on)
+        .border_1();
+    if on {
+        chip.border_color(palette.primary)
+            .colors(palette.primary, palette.primary_hover)
+            .press(palette.primary_pressed)
+            .text_color(palette.primary_foreground)
+    } else {
+        chip.border_color(palette.border)
+    }
 }
 
 fn local(ms: i64) -> Option<chrono::DateTime<Local>> {

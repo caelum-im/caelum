@@ -419,6 +419,7 @@ fn seek_bar(film: &Film, seekable: bool, cx: &App) -> impl IntoElement {
                                     .absolute()
                                     .left(played)
                                     .top(px(-5.))
+                                    // layout: the middle of the thumb is where the video is
                                     .ml(px(-7.))
                                     .size(px(14.))
                                     .rounded_full()

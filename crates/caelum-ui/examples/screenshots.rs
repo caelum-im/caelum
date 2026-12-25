@@ -13,7 +13,7 @@ use caelum_core::{
     VerificationStage,
 };
 use caelum_ui::{CaelumApp, ChatState, PlatformHooks};
-use gpui::{AppContext as _, HeadlessAppContext, WindowAppearance, px, size};
+use gpui::{App, AppContext as _, Entity, HeadlessAppContext, Window, WindowAppearance, px, size};
 
 struct Shot {
     name: &'static str,
@@ -94,6 +94,22 @@ enum Security {
     Ongoing,
     /// Not a prompt: someone calls.
     Ringing,
+    /// Not a prompt: a new poll.
+    Poll,
+    /// Not a prompt: a place to share.
+    Location,
+    /// Not a prompt: whom an @ may mean.
+    Mentions,
+    /// Not a prompt: a room the user may not write in.
+    ReadOnly,
+    /// Not a prompt: a room's details for its administrator.
+    RoomSettings,
+    /// Not a prompt: the rooms of a space, with what can be changed.
+    SpaceEdit,
+    /// Not a prompt: a new group chat.
+    Create,
+    /// Not a prompt: a voice message goes on elsewhere.
+    Playing,
 }
 
 const SHOTS: &[Shot] = &[
@@ -637,6 +653,141 @@ const SHOTS: &[Shot] = &[
         open: false,
         security: Security::Ringing,
     },
+    Shot {
+        name: "poll-editor",
+        width: 1100.,
+        height: 700.,
+        dark: false,
+        demo: true,
+        open: true,
+        security: Security::Poll,
+    },
+    Shot {
+        name: "location-editor",
+        width: 1100.,
+        height: 700.,
+        dark: false,
+        demo: true,
+        open: true,
+        security: Security::Location,
+    },
+    Shot {
+        name: "mentions",
+        width: 1100.,
+        height: 700.,
+        dark: false,
+        demo: true,
+        open: true,
+        security: Security::Mentions,
+    },
+    Shot {
+        name: "read-only",
+        width: 1100.,
+        height: 700.,
+        dark: false,
+        demo: true,
+        open: true,
+        security: Security::ReadOnly,
+    },
+    Shot {
+        name: "room-settings",
+        width: 1100.,
+        height: 2600.,
+        dark: false,
+        demo: true,
+        open: true,
+        security: Security::RoomSettings,
+    },
+    Shot {
+        name: "space-edit",
+        width: 1100.,
+        height: 700.,
+        dark: false,
+        demo: true,
+        open: true,
+        security: Security::SpaceEdit,
+    },
+    Shot {
+        name: "create",
+        width: 1100.,
+        height: 700.,
+        dark: false,
+        demo: true,
+        open: true,
+        security: Security::Create,
+    },
+    Shot {
+        name: "playing",
+        width: 1100.,
+        height: 700.,
+        dark: false,
+        demo: true,
+        open: true,
+        security: Security::Playing,
+    },
+    Shot {
+        name: "touch-list",
+        width: 390.,
+        height: 800.,
+        dark: true,
+        demo: true,
+        open: false,
+        security: Security::None,
+    },
+    Shot {
+        name: "touch-chat",
+        width: 390.,
+        height: 800.,
+        dark: true,
+        demo: true,
+        open: true,
+        security: Security::Room,
+    },
+    Shot {
+        name: "touch-login",
+        width: 390.,
+        height: 800.,
+        dark: true,
+        demo: false,
+        open: false,
+        security: Security::None,
+    },
+    Shot {
+        name: "touch-settings",
+        width: 390.,
+        height: 1600.,
+        dark: true,
+        demo: true,
+        open: true,
+        security: Security::Settings,
+    },
+    Shot {
+        name: "touch-room-settings",
+        width: 390.,
+        height: 3000.,
+        dark: true,
+        demo: true,
+        open: true,
+        security: Security::RoomSettings,
+    },
+    Shot {
+        name: "touch-poll-editor",
+        width: 390.,
+        height: 800.,
+        dark: true,
+        demo: true,
+        open: true,
+        security: Security::Poll,
+    },
+    Shot {
+        name: "touch-message-menu",
+        width: 390.,
+        height: 800.,
+        dark: true,
+        demo: true,
+        open: true,
+        security: Security::MessageMenu,
+    },
 ];
 
 /// Canned events for a shot's encryption prompt.
@@ -671,10 +822,18 @@ fn security_events(security: Security) -> Vec<BackendEvent> {
         | Security::VideoCall
         | Security::GroupCall
         | Security::Ongoing
-        | Security::Ringing => vec![],
+        | Security::Ringing
+        | Security::Poll
+        | Security::Location
+        | Security::Mentions
+        | Security::ReadOnly
+        | Security::SpaceEdit
+        | Security::Create
+        | Security::Playing => vec![],
         // The member list shows beside the room on wide windows.
         Security::None
         | Security::RoomInfo
+        | Security::RoomSettings
         | Security::CallMenu
         | Security::RoomMenu
         | Security::Leave
@@ -745,6 +904,36 @@ fn security_events(security: Security) -> Vec<BackendEvent> {
     }
 }
 
+/// Opens what belongs to the open conversation, once it is.
+fn open_late(
+    security: Security,
+    view: &Entity<CaelumApp>,
+    chat: &Entity<ChatState>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let event = |event, cx: &mut App| {
+        chat.update(cx, |chat, cx| chat.demo_event(Protocol::Matrix, event, cx));
+    };
+    match security {
+        Security::ReadOnly => event(caelum_ui::demo::read_only(), cx),
+        Security::RoomSettings => {
+            event(caelum_ui::demo::room_settings(), cx);
+            event(caelum_ui::demo::pinned(), cx);
+            view.update(cx, |view, cx| view.demo_details(window, cx));
+        }
+        Security::Poll => view.update(cx, |view, cx| view.demo_poll(window, cx)),
+        Security::Location => view.update(cx, |view, cx| view.demo_location(window, cx)),
+        Security::Mentions => {
+            view.update(cx, |view, cx| view.demo_mention(window, cx));
+        }
+        Security::SpaceEdit => view.update(cx, |view, cx| view.demo_arrange(window, cx)),
+        Security::Create => view.update(cx, |view, cx| view.demo_create(window, cx)),
+        Security::Playing => view.update(cx, |view, cx| view.demo_playing(cx)),
+        _ => {}
+    }
+}
+
 /// Whether the shot shows something the app's protocol has, with the demo's
 /// data for it.
 fn is_of(shot: &Shot, protocol: Protocol) -> bool {
@@ -783,6 +972,8 @@ fn main() -> anyhow::Result<()> {
             });
         let data = tempfile::tempdir()?;
         let storage = Storage::new(data.path(), false)?;
+        // Android's control sizes, whatever this runs on.
+        caelum_ui::set_touch(shot.name.starts_with("touch-"));
         cx.update(|cx| {
             caelum_ui::init(cx);
             // One frame is taken: animations show where they end.
@@ -796,6 +987,7 @@ fn main() -> anyhow::Result<()> {
                 cx,
             );
         });
+        let mut opened = None;
         let window = cx.open_window(size(px(shot.width), px(shot.height)), |window, cx| {
             let chat = cx.new(|cx| ChatState::new(storage, cx));
             let room = shot.demo.then(|| caelum_ui::demo::populate(&chat, cx));
@@ -804,6 +996,7 @@ fn main() -> anyhow::Result<()> {
             }
             let view =
                 cx.new(|cx| CaelumApp::new(chat.clone(), PlatformHooks::default(), window, cx));
+            opened = Some((view.clone(), chat.clone()));
             if let Some(room) = room.filter(|_| shot.open) {
                 view.update(cx, |view, cx| view.demo_open(room, cx));
             }
@@ -1011,7 +1204,7 @@ fn main() -> anyhow::Result<()> {
             if shot.security == Security::Viewer {
                 view.update(cx, |view, cx| view.demo_view("4b", window, cx));
             }
-            if shot.security == Security::SpaceRooms {
+            if matches!(shot.security, Security::SpaceRooms | Security::SpaceEdit) {
                 chat.update(cx, |chat, cx| {
                     let space = caelum_ui::demo::space();
                     chat.select_space(Some(space.clone()), cx);
@@ -1033,6 +1226,13 @@ fn main() -> anyhow::Result<()> {
                 cx,
             )
         });
+        // What opening the conversation would close is opened after it.
+        if let Some((view, chat)) = opened {
+            cx.update_window(window.into(), |_, window, cx| {
+                open_late(shot.security, &view, &chat, window, cx)
+            })?;
+            cx.run_until_parked();
+        }
         // Two frames: the first lays out lists, the second paints them measured.
         for _ in 0..2 {
             cx.update_window(window.into(), |_, window, _| window.refresh())?;

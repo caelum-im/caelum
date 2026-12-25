@@ -977,7 +977,7 @@ fn people(members: &[CallMember], heard: Vec<caelum_call::Participant>) -> Vec<P
         .collect()
 }
 
-#[cfg(feature = "demo")]
+#[cfg(any(test, feature = "demo"))]
 mod demo {
     use super::*;
 

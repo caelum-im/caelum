@@ -28,8 +28,10 @@ use super::CaelumApp;
 use super::media::MediaKey;
 use super::video::{self, Film};
 use crate::icons::{Icon, icon};
+use crate::layout::{icon_inset, target_size};
 use crate::motion::HoverFade;
 use crate::state::Preview;
+use crate::theme::space;
 use crate::theme::{Palette, Type as _};
 use crate::widgets::{avatar_or_image, icon_button_in};
 use crate::zoom::{self, px};
@@ -96,6 +98,8 @@ const KEY_STEP: f32 = 1.5;
 const ZOOMED: f32 = 1.01;
 /// The bar over the picture, in UI pixels.
 const BAR_HEIGHT: f32 = 56.;
+/// Side of the buttons in it.
+const BAR_BUTTON: f32 = 40.;
 /// A finger moving this far is a drag rather than a tap.
 const SLOP: f32 = 8.;
 /// A mouse moving this far while pressed drags rather than clicks.
@@ -324,7 +328,7 @@ pub(super) fn bar_button(
 ) -> HoverFade<gpui_base::Button> {
     let white = gpui::white();
     icon_button_in(id, icon, 20., white, label, palette, on_click)
-        .size(crate::widgets::target_size(40.))
+        .size(target_size(BAR_BUTTON))
         .rounded_full()
         .colors(gpui::transparent_black(), white.opacity(0.14))
         .press(white.opacity(0.22))
@@ -1533,7 +1537,13 @@ impl CaelumApp {
             .items_center()
             .gap_1()
             .h(px(BAR_HEIGHT))
-            .px_2()
+            // The picture on the gutter, 4px of it its own, or the button
+            // back in its column.
+            .pl(match narrow {
+                true => icon_inset(target_size(BAR_BUTTON)),
+                false => px(space::GUTTER - 4.),
+            })
+            .pr(icon_inset(target_size(BAR_BUTTON)))
             .when(narrow, |d| {
                 d.child(bar_button(
                     "viewer-back",

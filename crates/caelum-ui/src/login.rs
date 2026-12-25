@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use crate::layout::reach;
 use crate::zoom::px;
 use caelum_core::{LoginRequest, Protocol, SignInCode, SignInQr};
 use gpui::{
@@ -32,6 +33,8 @@ const XMPP_HOST_PLACEHOLDER: &str = "wss:// or https:// (BOSH) URL";
 const XMPP_HOST_HINT: &str = "Only needed when your server's DNS doesn't name its host.";
 #[cfg(target_family = "wasm")]
 const XMPP_HOST_HINT: &str = "Only needed when your server doesn't publish its address.";
+/// How high the links between the fields are.
+const LINK: f32 = 28.;
 
 /// Signing in on the server's own page: elsewhere in the browser, and in
 /// the browser in a new tab, which it may block as a pop-up.
@@ -539,7 +542,6 @@ impl Render for LoginView {
                 cx.notify();
             }),
         )
-        .size(px(32.))
         .into_any_element();
         let link = |id: &'static str, label: &'static str| {
             let hover = palette.accent;
@@ -547,15 +549,16 @@ impl Render for LoginView {
                 .accessibility_label(label)
                 .self_start()
                 // The words on the labels' edge, and the hover fill past it.
+                // layout: the padding of a link, narrower than a chip's
                 .ml(px(-4.))
                 .px_1()
-                .h(target_size(28.))
                 .rounded(px(6.))
                 .t_small()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette.brand)
                 .cursor_pointer()
                 .hover_fade(gpui::transparent_black(), hover)
+                .tap_height(LINK)
                 .child(label)
         };
         let other_ways = protocol.capabilities().browser_sign_in;
@@ -701,7 +704,7 @@ impl Render for LoginView {
                                     )
                                     // Evenly between the field and the
                                     // buttons.
-                                    .my(px(-8.))
+                                    .my(px(-8.) - reach(LINK))
                                     .on_click(cx.listener(
                                         |this, _, window, cx| {
                                             this.show_server = true;
@@ -858,6 +861,8 @@ impl Render for LoginView {
                                         "Create an account"
                                     },
                                 )
+                                // As far from the card's edge as its top.
+                                .mb(px(-8.) - reach(LINK))
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
                                         this.register = !this.register;
@@ -1016,7 +1021,7 @@ impl LoginView {
                                     .flex()
                                     .justify_center()
                                     .font_family(mono)
-                                    .text_2xl()
+                                    .t_code()
                                     .font_weight(FontWeight::SEMIBOLD),
                             )
                             .when_some(code.qr, |d, (width, modules)| {

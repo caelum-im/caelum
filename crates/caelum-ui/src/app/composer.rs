@@ -9,6 +9,7 @@ use gpui::{
 use super::{BELOW_TIMELINE, emoji};
 use crate::icons::{Icon, icon};
 use crate::motion::{HoverFade, HoverFadeExt as _};
+use crate::theme::space;
 use crate::theme::{Palette, Type as _};
 use crate::widgets::{
     Anchor, avatar, composer_field, icon_button_in, selectable_in_order, target_size,
@@ -483,11 +484,13 @@ impl CaelumApp {
                 };
                 div()
                     .id(("mention", ix))
+                    .debug_selector(|| format!("mention-{ix}"))
                     .flex()
                     .items_center()
                     .gap_2()
                     .px_2()
-                    .py_1()
+                    .py(px(6.))
+                    .min_h(target_size(space::FIELD))
                     .rounded(px(6.))
                     .cursor_pointer()
                     .hover_fade(gpui::transparent_black(), palette.fill_hover)
@@ -500,14 +503,14 @@ impl CaelumApp {
                             .child(
                                 div()
                                     .truncate()
-                                    .text_sm()
+                                    .t_name()
                                     .text_color(palette.foreground)
                                     .child(member.name.clone()),
                             )
                             .children(address.map(|address| {
                                 div()
                                     .truncate()
-                                    .text_xs()
+                                    .t_meta()
                                     .text_color(palette.muted_foreground)
                                     .child(address)
                             })),
