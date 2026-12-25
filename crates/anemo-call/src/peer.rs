@@ -1195,9 +1195,11 @@ impl Task {
 
 /// The description with this side's own names for what it sends. str0m sends
 /// what the other side offered a line for by the other side's name, and that
-/// side may then take it for its own: Element plays nothing of it.
+/// side may then take it for its own: Element plays nothing of it. No two
+/// lines go by the same name, which browsers refuse.
 fn named(sdp: &str, names: &HashMap<Mid, String>) -> String {
     let mut name = String::new();
+    let mut taken = HashSet::new();
     let mut streams: Vec<String> = Vec::new();
     let mut lines = Vec::new();
     let mut semantic = None;
@@ -1210,11 +1212,13 @@ fn named(sdp: &str, names: &HashMap<Mid, String>) -> String {
             };
             let own = NewTrack::own(source);
             name = format!("{} {}", own.stream, own.track);
-        } else if let Some(offered) = line
-            .strip_prefix("a=mid:")
-            .and_then(|mid| names.get(&Mid::from(mid)))
-        {
-            name.clone_from(offered);
+        } else if let Some(mid) = line.strip_prefix("a=mid:") {
+            if let Some(offered) = names.get(&Mid::from(mid)) {
+                name.clone_from(offered);
+            }
+            if !taken.insert(name.clone()) {
+                name = format!("{name}-{mid}");
+            }
         }
         if line.starts_with("a=msid-semantic:") {
             semantic = Some(lines.len());
@@ -1486,6 +1490,18 @@ mod tests {
             m=audio 9 X 1\r\na=mid:0\r\na=msid:anemo anemo-sound\r\n\
             a=ssrc:5 msid:anemo anemo-sound\r\n\
             m=video 9 X 2\r\na=mid:1\r\na=msid:mine v\r\na=ssrc:6 cname:c\r\n"
+        );
+    }
+
+    #[test]
+    fn no_two_lines_go_by_the_same_name() {
+        let sdp = "m=video 9 X 1\r\na=mid:0\r\na=msid:theirs v\r\n\
+            m=video 9 X 1\r\na=mid:1\r\na=msid:screen v\r\na=ssrc:5 msid:screen v\r\n";
+        assert_eq!(
+            named(sdp, &HashMap::new()),
+            "m=video 9 X 1\r\na=mid:0\r\na=msid:anemo anemo-pictures\r\n\
+            m=video 9 X 1\r\na=mid:1\r\na=msid:anemo anemo-pictures-1\r\n\
+            a=ssrc:5 msid:anemo anemo-pictures-1\r\n"
         );
     }
 
