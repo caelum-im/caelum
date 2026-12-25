@@ -1,5 +1,5 @@
 # The one Rust version every build uses, so that a new release's lints or
 # formatting reach Anemo only when this moves. rustup installs it by itself.
 [toolchain]
-channel = "1.100.1"
+channel = "1.101.0"
 components = ["rustfmt", "clippy"]

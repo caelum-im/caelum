@@ -7,7 +7,7 @@ default-members = ["crates/anemo-core", "crates/anemo-matrix", "crates/anemo-ome
 version = "0.1.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
-rust-version = "1.100.1"
+rust-version = "1.101.0"
 
 [workspace.dependencies]
 anemo-core = { path = "crates/anemo-core" }
@@ -58,6 +58,7 @@ panic = "abort"
 strip = true
 overflow-checks = true
 incremental = false
+trim-paths = "object"
 
 # The decoders of videos and their sound: see the ones of the dev profile.
 [profile.release.package.rust_h264]
