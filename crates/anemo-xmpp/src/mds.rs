@@ -26,6 +26,9 @@ pub struct MdsSession {
     /// What this client last published, or learned, for each
     /// conversation: the archive id of the last message read.
     displayed: HashMap<BareJid, String>,
+    /// The archive id of the last message kept from an earlier run in
+    /// conversations that were read, until the archive says it is the last.
+    waiting: HashMap<BareJid, String>,
     /// The server refused the node's options: publishing is off.
     unsupported: bool,
 }
@@ -105,10 +108,15 @@ impl Session {
         if self.mds.unsupported {
             return Ok(());
         }
-        let Some(latest) = self.timelines.latest_archive_id(conversation) else {
+        let Some((latest, kept)) = self.timelines.latest_archive_id(conversation) else {
             return Ok(());
         };
         if self.mds.displayed.get(conversation) == Some(&latest) {
+            return Ok(());
+        }
+        // The user may have read later ones elsewhere.
+        if kept {
+            self.mds.waiting.insert(conversation.clone(), latest);
             return Ok(());
         }
         self.mds
@@ -119,6 +127,17 @@ impl Session {
         self.mds.iqs.insert(id.clone(), MdsIq::Publish);
         let payload = publish_request(conversation, item);
         self.send(crate::iq_set(id, None, payload).into()).await
+    }
+
+    /// Publishes what waited for the archive to say that nothing came since.
+    pub(crate) async fn publish_waiting(&mut self, conversation: &BareJid) -> Result<()> {
+        let Some(read) = self.mds.waiting.remove(conversation) else {
+            return Ok(());
+        };
+        match self.timelines.latest_archive_id(conversation) {
+            Some((latest, false)) if latest == read => self.publish_displayed(conversation).await,
+            _ => Ok(()),
+        }
     }
 
     /// A marker from another of the user's clients; `true` if the message

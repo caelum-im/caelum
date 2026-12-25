@@ -273,6 +273,11 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     the server supports full-text search (XEP-0431). Encrypted messages
     are searched on the device: the newest 10,000 of each chat that it has
     read, kept encrypted.
+  - Chats open at once, without a connection too: the contact list and the
+    newest 5,000 messages of each chat that this device has seen (2,000 on
+    Android and in the browser) are kept on it, encrypted. They also stay
+    where the server has no archive. Leaving a room deletes its messages
+    from the device.
   - Pictures of contacts and of yourself (XEP-0084, or the vCard picture
     of XEP-0153) and of rooms (XEP-0486), each checked against its hash.
     Set your own picture in **Account settings**, and, as a room's owner,

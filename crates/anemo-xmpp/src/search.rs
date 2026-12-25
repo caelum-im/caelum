@@ -78,6 +78,7 @@ pub fn text_field(form: &DataForm) -> Option<String> {
 impl Session {
     /// Answers `Search`.
     pub(crate) async fn search(&mut self, conversation: BareJid, query: String) -> Result<()> {
+        self.load_messages(&conversation);
         let mut loaded = self.timelines.search(&conversation, &query);
         let mut encrypted = self.encryption_enabled(&conversation);
         if let Some(omemo) = &self.e2e.omemo {

@@ -124,6 +124,7 @@ impl Session {
         if asked.is_some_and(|asked| *asked != parsed.conversation) {
             return;
         }
+        self.load_messages(&parsed.conversation);
         let new = asked.is_none()
             && parsed.action == Action::New
             && self

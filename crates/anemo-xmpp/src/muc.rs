@@ -1097,6 +1097,7 @@ impl Session {
                             )));
                     }
                     self.room_joined(&bare).await?;
+                    self.ask_archive(&bare).await?;
                     match creating {
                         Some(private) if created => {
                             let name = self.rooms.get(&bare).and_then(|r| r.name.clone());

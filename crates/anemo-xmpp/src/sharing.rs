@@ -55,13 +55,15 @@ const CIPHERS: [(&str, FileCipher); 3] = [
 
 /// Where a shared file can be downloaded, and how to tell it is the one
 /// that was shared.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Remote {
     /// An `https://`, `http://` or `aesgcm://` address.
     pub url: String,
     /// Decrypts it. (An `aesgcm://` address holds its own.)
+    #[serde(default, with = "crate::serial::file_key")]
     pub key: Option<FileKey>,
     /// Of the file itself, decrypted.
+    #[serde(default, with = "crate::serial::hash")]
     pub hash: Option<Hash>,
     pub size: Option<u64>,
 }
@@ -80,13 +82,16 @@ impl Remote {
 
 /// What a message says of the file it shares, to go by when the file's
 /// address comes in a later message.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Described {
     /// Names the file among those of the message.
     id: Option<String>,
+    #[serde(with = "crate::serial::hash")]
     hash: Option<Hash>,
     size: Option<u64>,
     /// A small picture of it.
+    #[serde(with = "crate::serial::bytes")]
     pub thumbnail: Option<Arc<Vec<u8>>>,
 }
 

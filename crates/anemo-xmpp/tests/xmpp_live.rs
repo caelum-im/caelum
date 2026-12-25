@@ -803,8 +803,12 @@ struct Link {
 
 impl Link {
     async fn to(server: &Server) -> Self {
+        Self::at("127.0.0.1:0", server).await
+    }
+
+    async fn at(address: &str, server: &Server) -> Self {
         let target = server.address.clone();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = tokio::net::TcpListener::bind(address).await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
         let (drops, dropped) = tokio::sync::watch::channel(());
         let task = tokio::spawn(async move {
@@ -832,6 +836,131 @@ impl Drop for Link {
     fn drop(&mut self) {
         self.task.abort();
     }
+}
+
+/// Chats and their messages show before there is a connection, and what came
+/// meanwhile once there is one.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a test XMPP server; see the module docs"]
+async fn chats_show_without_a_connection() {
+    let direct = server();
+    if direct.address.contains("://") {
+        // The link carries plain TCP only.
+        return;
+    }
+    let alice_jid = direct.register("alice").await;
+    let bob_jid = direct.register("bob").await;
+    direct.befriend(&alice_jid, &bob_jid).await;
+    let bob = Anemo::sign_in(&direct, &bob_jid);
+    bob.online().await;
+    let link = Link::to(&direct).await;
+    let mut linked = server();
+    linked.address = link.address.clone();
+    let alice = Anemo::sign_in(&linked, &alice_jid);
+    alice.online().await;
+    for (who, peer) in [(&alice, &bob_jid), (&bob, &alice_jid)] {
+        who.open(peer);
+        who.security("keys", peer, |s| {
+            s.enabled && !Anemo::devices(s, peer).is_empty()
+        })
+        .await;
+    }
+    bob.say_sent(&alice_jid, "tea is ready").await;
+    alice
+        .message("Bob's message", &bob_jid, |m| readable(m, "tea is ready"))
+        .await;
+    alice.say_sent(&bob_jid, "coming").await;
+
+    let (jid, id, dir) = alice.shutdown().await;
+    let address = link.address.clone();
+    drop(link);
+    bob.say_sent(&alice_jid, "it is getting cold").await;
+    let alice = Anemo::start(&jid, id, StartMode::Restore, dir);
+    alice
+        .contact("the chat in the list", &bob_jid, |c| {
+            c.last_message.as_deref() == Some("coming")
+        })
+        .await;
+    alice.open(&bob_jid);
+    alice.send(ConversationCommand::MarkRead(conversation(&bob_jid)));
+    let mut waiting = vec!["tea is ready", "coming"];
+    alice
+        .expect("the messages kept", |e| {
+            assert!(!matches!(e, BackendEvent::LoggedIn { .. }), "a connection");
+            if let BackendEvent::Timeline(TimelineEvent::MessagesUpserted { messages, .. }) = e {
+                waiting.retain(|body| !messages.iter().any(|m| m.body == *body && m.encrypted));
+            }
+            waiting.is_empty().then_some(())
+        })
+        .await;
+
+    let _link = Link::at(&address, &direct).await;
+    alice.online().await;
+    alice
+        .message("what came meanwhile", &bob_jid, |m| {
+            readable(m, "it is getting cold")
+        })
+        .await;
+}
+
+/// What was said in a room while the user was away fills in up to the
+/// messages kept from before, however many pages that takes.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a test XMPP server; see the module docs"]
+async fn a_room_catches_up_with_the_messages_kept() {
+    const MISSED: usize = 70;
+    let server = server();
+    let alice_jid = server.register("alice").await;
+    let bob_jid = server.register("bob").await;
+    let room = server.private_room("Gap", &alice_jid, &[&bob_jid]).await;
+    let bob = Anemo::sign_in(&server, &bob_jid);
+    bob.online().await;
+    let alice = Anemo::sign_in(&server, &alice_jid);
+    alice.online().await;
+    for (who, other) in [(&alice, &bob_jid), (&bob, &alice_jid)] {
+        who.send(RoomCommand::Join(room.clone()));
+        who.expect("the room joined", ready(&room)).await;
+        who.open(&room);
+        who.security("encryption", &room, |s| {
+            s.enabled && !Anemo::devices(s, other).is_empty()
+        })
+        .await;
+    }
+    bob.say(&room, "before");
+    alice
+        .message("the first message", &room, |m| readable(m, "before"))
+        .await;
+    let (jid, id, dir) = alice.shutdown().await;
+    for i in 0..MISSED {
+        let body = format!("missed {i}");
+        bob.say(&room, &body);
+        bob.message("the reflection", &room, |m| {
+            m.body == body && m.state == MessageState::Sent
+        })
+        .await;
+    }
+
+    let alice = Anemo::start(&jid, id, StartMode::Restore, dir);
+    alice.online().await;
+    alice.open(&room);
+    let mut shown = std::collections::BTreeSet::new();
+    alice
+        .expect("everything, without asking for more", |e| {
+            if let BackendEvent::Timeline(TimelineEvent::MessagesUpserted {
+                conversation,
+                messages,
+            }) = e
+                && conversation.0 == room
+            {
+                shown.extend(messages.iter().map(|m| m.body.clone()));
+            }
+            (shown.len() == MISSED + 1).then_some(())
+        })
+        .await;
+    assert!(
+        shown.contains("before") && shown.contains("missed 0"),
+        "{shown:?}"
+    );
 }
 
 /// A connection that drops for a moment resumes its stream. What another
@@ -1371,10 +1500,20 @@ async fn captioned_files_are_one_message() {
             .expect("download");
         assert_eq!(*bytes, contents);
 
-        // It is one message in the archive too.
+        // It is one message in the archive too, and the same as the one kept.
         bob = bob.restart().await;
         bob.open(&alice_jid);
-        let shown = shown_until(&bob, &alice_jid, &done).await;
+        let mut shown = BTreeMap::new();
+        bob.expect("the whole archive", |e| match e {
+            BackendEvent::Timeline(TimelineEvent::MessagesUpserted { messages, .. }) => {
+                shown.extend(messages.iter().map(|m| (m.id.clone(), m.clone())));
+                None
+            }
+            BackendEvent::Timeline(TimelineEvent::HistoryExhausted(_)) => Some(()),
+            _ => None,
+        })
+        .await;
+        assert!(shown.values().any(|m| m.body == done));
         let files = shown.values().filter(|m| m.attachment.is_some());
         assert_eq!(files.count(), 1, "{shown:?}");
 

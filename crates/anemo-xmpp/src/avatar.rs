@@ -358,6 +358,10 @@ impl Session {
         if self.avatars.fetching.contains(&hash) {
             return Ok(());
         }
+        if !self.online {
+            self.avatars.waiting.insert(hash);
+            return Ok(());
+        }
         let Some((jid, source)) = self
             .avatars
             .known

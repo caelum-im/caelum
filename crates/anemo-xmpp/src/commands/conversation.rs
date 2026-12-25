@@ -39,9 +39,10 @@ impl Session {
             }
             ConversationCommand::LoadOlder(id) => {
                 let jid = BareJid::new(&id.0)?;
+                let reachable = self.reachable(&jid);
                 let history = self.history.entry(jid.clone()).or_default();
-                if history.complete {
-                    self.ctx.events.send(TimelineEvent::HistoryExhausted(id));
+                if history.complete || !reachable {
+                    self.show_older_kept(&jid);
                 } else if !history.in_flight {
                     self.query_archive(jid).await?;
                 }
@@ -81,7 +82,8 @@ impl Session {
                     return self.answer_invitation(room, false).await;
                 }
                 self.require_room(&room)?;
-                self.leave_room(room).await?;
+                self.leave_room(room.clone()).await?;
+                self.forget_messages(&room);
             }
             ConversationCommand::SetNotify {
                 conversation,
@@ -126,10 +128,8 @@ impl Session {
         if let Some(c) = self.roster.get_mut(&jid) {
             c.unread = 0;
         }
-        let history = self.history.entry(jid.clone()).or_default();
-        if history.oldest.is_none() && !history.complete && !history.in_flight {
-            self.query_archive(jid.clone()).await?;
-        }
+        self.show_kept(&jid);
+        self.ask_archive(&jid).await?;
         self.conversation_opened(&jid).await?;
         self.send_details(&jid);
         Ok(())

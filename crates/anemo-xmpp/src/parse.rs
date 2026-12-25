@@ -210,7 +210,7 @@ pub enum Action {
 }
 
 /// The message a reply answers (XEP-0461).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ReplyRef {
     pub id: String,
     /// The quote the sender put in front of the reply, without `> `.

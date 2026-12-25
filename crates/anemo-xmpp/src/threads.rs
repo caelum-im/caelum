@@ -158,7 +158,7 @@ impl Session {
     /// Every thread of a conversation known here, the one with the latest
     /// message first.
     fn all_threads(&mut self, conversation: &BareJid) -> Vec<ThreadEntry> {
-        self.read_kept_threads(conversation);
+        self.load_messages(conversation);
         let mut ids = self.timelines.thread_ids(conversation);
         if let Some(omemo) = &self.e2e.omemo {
             ids.extend(self.threads.index.threads(omemo, conversation).into_keys());
@@ -368,10 +368,15 @@ impl Session {
                 open.stale |= stale;
             }
         }
-        self.ctx.events.send(TimelineEvent::MessagesUpserted {
-            conversation: ConversationId(conversation.to_string()),
-            messages,
-        });
+        // Of those kept from before, the UI gets a change with the message.
+        let mut messages = messages;
+        messages.retain(|m| !self.timelines.is_hidden(conversation, &m.id));
+        if !messages.is_empty() {
+            self.ctx.events.send(TimelineEvent::MessagesUpserted {
+                conversation: ConversationId(conversation.to_string()),
+                messages,
+            });
+        }
         // A page of history may bring much of them: show it at its end.
         if !paging {
             self.show_open_thread(conversation);
@@ -455,12 +460,13 @@ impl Session {
 
     pub(crate) async fn list_threads(&mut self, conversation: BareJid, more: bool) -> Result<()> {
         self.threads.list = Some(conversation.clone());
+        let reachable = self.reachable(&conversation);
         let history = self.history.entry(conversation.clone()).or_default();
         // With the end of the page that is coming.
         if history.in_flight {
             return Ok(());
         }
-        if more && !history.complete {
+        if more && !history.complete && reachable {
             return self.query_archive(conversation).await;
         }
         self.show_thread_list(&conversation);
@@ -499,6 +505,7 @@ impl Session {
             Some(thread) => self.whole_thread(conversation, &thread).1,
             None => false,
         };
+        let reachable = self.reachable(conversation);
         let Some(open) = &mut self.threads.open else {
             return Ok(());
         };
@@ -509,7 +516,7 @@ impl Session {
         let start = history.complete
             || pages == 0 && !start_missing
             || self.timelines.thread_starts_here(conversation, &open.root);
-        let found = found || pages == 0;
+        let found = found || pages == 0 || !reachable;
         let id = ConversationId(conversation.to_string());
         if start || found {
             open.pages = None;

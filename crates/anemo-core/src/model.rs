@@ -1006,7 +1006,7 @@ impl Presence {
 
 /// How far a message got. For own messages the last two come from the
 /// recipient: a delivery receipt, then a read receipt or chat marker.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MessageState {
     /// Local echo, not yet acknowledged by the server.
     Sending,
@@ -1042,7 +1042,7 @@ pub struct ReplyPreview {
     pub body: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MessageKind {
     Text,
     Notice,
@@ -1223,7 +1223,7 @@ impl Message {
 }
 
 /// What kind of file an attachment is, for how to show it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum AttachmentKind {
     Image,
     Video,
@@ -1262,7 +1262,8 @@ impl AttachmentKind {
 
 /// A file attached to a message. The backend that made the message knows
 /// how to fetch its content (`FetchMedia`, `SaveMedia`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Attachment {
     pub kind: AttachmentKind,
     /// File name, for display and as the suggested name when saving.

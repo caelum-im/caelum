@@ -1,4 +1,5 @@
-//! The messages of each conversation seen this session, so that later
+//! The messages of each conversation, those seen this session and those kept
+//! from before (see `saved` and `crate::messages`), so that later
 //! stanzas can change them: corrections (XEP-0308), retractions (XEP-0424)
 //! and reactions (XEP-0444), and so replies (XEP-0461) can quote them.
 //!
@@ -11,9 +12,12 @@
 //!
 //! Threads (XEP-0201) are in `threads`.
 
+mod saved;
 mod threads;
 
-use std::collections::HashMap;
+pub use saved::SavedRecord;
+
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use anemo_core::markup::Rich;
@@ -57,6 +61,10 @@ struct Conversation {
     /// What each thread kept from before starts with, by the thread's id:
     /// a message that may not be loaded. `None` until that was read.
     starts: Option<HashMap<String, String>>,
+    /// The last [`Record::order`] given.
+    order: u64,
+    /// The records to write, by the id the UI knows.
+    changed: HashSet<String>,
 }
 
 /// Someone who writes, reacts or reads in a conversation.
@@ -128,6 +136,12 @@ struct Record {
     reactions: Vec<Reacted>,
     /// How the call went, if it is one.
     call: CallCourse,
+    /// Its place among those sent in the same millisecond.
+    order: u64,
+    /// It is as an earlier run kept it: nothing brought it since.
+    kept: bool,
+    /// The UI does not have it yet.
+    hidden: bool,
 }
 
 /// A message that shows as part of another.
@@ -221,6 +235,7 @@ impl Timelines {
                 id.clone()
             })
             .collect();
+        conversation.changed.extend(changed.iter().cloned());
         changed.iter().map(|id| conversation.render(id)).collect()
     }
 
@@ -237,8 +252,39 @@ impl Timelines {
         state: MessageState,
     ) -> Option<Message> {
         let conversation = self.conversations.get_mut(conversation)?;
-        conversation.records.get_mut(id)?.message.state = state;
+        let known = &mut conversation.records.get_mut(id)?.message.state;
+        // The receipt may come before the server's word.
+        if !(known.is_receipt() && state == MessageState::Sent) {
+            *known = state;
+        }
+        conversation.changed.insert(id.to_owned());
         Some(conversation.render(id))
+    }
+
+    /// Notes the recipient's receipt for the own message `id`, as the UI
+    /// does: `Read` also counts for those before it.
+    pub fn receipt(&mut self, conversation: &BareJid, id: &str, state: MessageState) {
+        let Some(conversation) = self.conversations.get_mut(conversation) else {
+            return;
+        };
+        let Some(id) = conversation.ids.get(id) else {
+            return;
+        };
+        let Some(until) = conversation.records.get(id).map(Record::when) else {
+            return;
+        };
+        for (other, record) in &mut conversation.records {
+            let counts = other == id || state == MessageState::Read && record.when() < until;
+            let further = match record.message.state {
+                MessageState::Sent => true,
+                MessageState::Delivered => state == MessageState::Read,
+                _ => false,
+            };
+            if counts && further && record.message.own {
+                record.message.state = state;
+                conversation.changed.insert(other.clone());
+            }
+        }
     }
 
     /// Where a message's attachment can be downloaded, or the one of its
@@ -275,10 +321,17 @@ impl Timelines {
             && record.message.kind != MessageKind::Redacted
         {
             record.media = Some(media);
+            self.touch(conversation, id);
         }
     }
 
-    /// The messages of `conversation` seen this session that hold every
+    fn touch(&mut self, conversation: &BareJid, id: &str) {
+        if let Some(conversation) = self.conversations.get_mut(conversation) {
+            conversation.changed.insert(id.to_owned());
+        }
+    }
+
+    /// The messages of `conversation` known here that hold every
     /// word of `query`, newest first.
     pub fn search(&self, conversation: &BareJid, query: &str) -> Vec<Message> {
         let mut found: Vec<Message> = self
@@ -365,20 +418,25 @@ impl Timelines {
     }
 
     /// The archive id of the latest message in a conversation that has
-    /// one: what a displayed marker for all of it names (XEP-0490).
-    pub fn latest_archive_id(&self, conversation: &BareJid) -> Option<String> {
+    /// one: what a displayed marker for all of it names (XEP-0490). And
+    /// whether it is only known from an earlier run, so that the archive may
+    /// have later ones.
+    pub fn latest_archive_id(&self, conversation: &BareJid) -> Option<(String, bool)> {
         self.conversations
             .get(conversation)?
             .records
             .values()
             .filter(|r| r.message.kind != MessageKind::Redacted)
             .flat_map(|r| {
-                std::iter::once((r.message.timestamp_ms, &r.archive_id))
-                    .chain(r.links.iter().map(|link| (link.at, &link.archive_id)))
+                std::iter::once((r.message.timestamp_ms, &r.archive_id, r.kept)).chain(
+                    r.links
+                        .iter()
+                        .map(|link| (link.at, &link.archive_id, r.kept)),
+                )
             })
-            .filter_map(|(at, id)| Some((at, id.as_ref()?)))
-            .max_by_key(|(at, _)| *at)
-            .map(|(_, id)| id.clone())
+            .filter_map(|(at, id, kept)| Some((at, id.as_ref()?, kept)))
+            .max_by_key(|(at, ..)| *at)
+            .map(|(_, id, kept)| (id.clone(), kept))
     }
 
     /// The ids of the messages that show as part of `id`, as for
@@ -469,6 +527,11 @@ impl Record {
         message
     }
 
+    /// Its place in the conversation.
+    fn when(&self) -> (i64, u64) {
+        (self.message.timestamp_ms, self.order)
+    }
+
     fn remove_files(&mut self) {
         self.message.attachment = None;
         self.message.more_files.clear();
@@ -498,6 +561,9 @@ impl Conversation {
         });
         if let Some(id) = known {
             let record = self.records.get_mut(&id).expect("indexed record");
+            let before = SavedRecord::of(record);
+            record.kept = false;
+            record.hidden = false;
             record.stanza_id = record.stanza_id.take().or(parsed.stanza_id);
             record.room_id = record.room_id.take().or(parsed.room_id);
             record.archive_id = record.archive_id.take().or(parsed.archive_id);
@@ -516,6 +582,9 @@ impl Conversation {
                 MessageState::Sending | MessageState::Failed
             ) {
                 record.message.state = parsed.message.state;
+            }
+            if SavedRecord::of(record) != before {
+                self.changed.insert(id.clone());
             }
             for i in &ids {
                 self.ids.entry(i.clone()).or_insert_with(|| id.clone());
@@ -549,6 +618,8 @@ impl Conversation {
         }
         let (thread, at) = (parsed.thread.clone(), parsed.message.timestamp_ms);
         self.group = parsed.group;
+        self.order += 1;
+        self.changed.insert(id.clone());
         self.records.insert(
             id.clone(),
             Record {
@@ -568,6 +639,9 @@ impl Conversation {
                 corrected_at: i64::MIN,
                 reactions: Vec::new(),
                 call: CallCourse::default(),
+                order: self.order,
+                kept: false,
+                hidden: false,
             },
         );
         for i in &ids {
@@ -710,6 +784,7 @@ impl Conversation {
         let Some(record) = self.records.get_mut(id) else {
             return;
         };
+        self.changed.insert(id.to_owned());
         for i in [&stanza_id, &archive_id].into_iter().flatten() {
             self.ids.entry(i.clone()).or_insert_with(|| id.to_owned());
         }
@@ -732,6 +807,14 @@ impl Conversation {
 
     /// Applies an action to message `id`. Returns whether it changed.
     fn act(&mut self, id: &str, action: Waiting) -> bool {
+        let changed = self.change(id, action);
+        if changed {
+            self.changed.insert(id.to_owned());
+        }
+        changed
+    }
+
+    fn change(&mut self, id: &str, action: Waiting) -> bool {
         let Some(record) = self.records.get_mut(id) else {
             return false;
         };
@@ -1127,7 +1210,10 @@ mod tests {
         assert!(t.media(&room(), "m1").is_some());
         assert!(t.apply(source("s1", FRIEND, "m1")).is_empty());
         // It is read, deleted and answered with the message.
-        assert_eq!(t.latest_archive_id(&room()).as_deref(), Some("arch-s1"));
+        assert_eq!(
+            t.latest_archive_id(&room()),
+            Some(("arch-s1".into(), false))
+        );
         assert_eq!(t.link_references(&room(), "m1", false), ["s1"]);
         assert_eq!(t.get(&room(), "s1").unwrap().id, "m1");
 

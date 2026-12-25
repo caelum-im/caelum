@@ -27,6 +27,7 @@ mod manage;
 mod mds;
 mod media;
 mod mention;
+mod messages;
 mod moderation;
 mod muc;
 mod nick;
@@ -43,6 +44,7 @@ mod preview;
 mod push;
 mod readers;
 mod search;
+mod serial;
 mod sharing;
 mod spoiler;
 mod stickers;
@@ -167,6 +169,10 @@ struct History_ {
     oldest: Option<String>,
     complete: bool,
     in_flight: bool,
+    /// When the oldest message fetched so far was sent.
+    reached: Option<i64>,
+    /// Pages asked for.
+    pages: u32,
 }
 
 struct MamQuery {
@@ -277,6 +283,8 @@ struct Session {
     server: String,
     password: String,
     ever_online: bool,
+    /// There is a stream now: what is sent need not wait for one.
+    online: bool,
     /// Connection attempts reported by [`ReportingConnector`].
     attempts: mpsc::UnboundedReceiver<Attempt>,
     /// Attempts started since the stream was last online.
@@ -299,8 +307,12 @@ struct Session {
     mam_iqs: HashMap<String, String>,
     /// Sent messages not yet confirmed, for error reporting.
     pending: HashMap<String, BareJid>,
-    /// Messages seen this session, for corrections, reactions and replies.
+    /// Messages known here, for corrections, reactions and replies.
     timelines: Timelines,
+    /// What is kept of them on this device.
+    messages: messages::MessageStore,
+    /// Conversations read while offline, for others to be told.
+    read_offline: HashSet<BareJid>,
     http: reqwest::Client,
     upload: Option<UploadService>,
     /// disco#info queries looking for an upload service.
@@ -436,6 +448,7 @@ impl Session {
             server,
             password,
             ever_online: false,
+            online: false,
             attempts,
             attempts_since_online: 0,
             drops_told: 0,
@@ -450,6 +463,8 @@ impl Session {
             mam_iqs: HashMap::new(),
             pending: HashMap::new(),
             timelines: Timelines::default(),
+            messages: Default::default(),
+            read_offline: HashSet::new(),
             http: media::client(),
             upload: None,
             upload_probes: HashSet::new(),
@@ -511,6 +526,10 @@ impl Session {
         self.load_nicknames();
         self.load_pack_order();
         self.load_follows();
+        if matches!(self.ctx.mode, StartMode::Restore) {
+            self.open_omemo_early();
+            self.load_chats();
+        }
         let mut tick = anemo_core::rt::time::interval(Duration::from_secs(5));
         let mut look = anemo_core::rt::time::interval(Duration::from_secs(1));
         loop {
@@ -524,6 +543,7 @@ impl Session {
                         log::warn!("xmpp: {e:#}");
                     }
                     self.save_omemo_history();
+                    self.save_messages();
                     self.save_seen();
                 }
                 _ = look.tick(), if self.calls.are_any() => self.follow_network(),
@@ -570,6 +590,7 @@ impl Session {
         }
         self.finish_calls().await;
         self.save_omemo_history();
+        self.save_messages();
         self.save_seen();
         if self.should_hibernate() {
             // Pushes wake the app for what arrives; the next run resumes.
@@ -632,6 +653,7 @@ impl Session {
     async fn handle_event(&mut self, event: Event) -> Result<bool> {
         match event {
             Event::Online { resumed, .. } => {
+                self.online = true;
                 self.attempts_since_online = 0;
                 self.last_attempt_failed = false;
                 let reconnected = self.ever_online;
@@ -648,7 +670,6 @@ impl Session {
                     }
                     self.push_stream_started();
                     self.on_new_stream().await?;
-                    self.fetch_waiting_avatars().await?;
                 } else if let Some(saved) = saved {
                     // A stream an earlier run left to the server.
                     log::info!("resumed the session left to the server");
@@ -660,11 +681,13 @@ impl Session {
                     self.catch_up.stream_started();
                     self.catch_up().await?;
                 }
+                self.catch_up_open().await?;
             }
             // The connection dropped (see `Connection`). Sign-in failures
             // come from the connection attempts instead. The stream may
             // still resume, so its state is kept until a new one starts.
             Event::Disconnected(error) => {
+                self.online = false;
                 // A server may close the stream of an account it closed
                 // instead of answering (XEP-0077 §3.2).
                 if self.account.removing() {
@@ -985,6 +1008,13 @@ impl Session {
         {
             return Ok(());
         }
+        self.load_messages(&parsed.conversation);
+        if archive_query.is_some()
+            && let Some(history) = self.history.get_mut(&parsed.conversation)
+        {
+            let at = parsed.message.timestamp_ms;
+            history.reached = Some(history.reached.map_or(at, |reached| reached.min(at)));
+        }
         // Anyone may write an occupant id: only rooms that set it replace
         // what the sender wrote (XEP-0421 §4).
         if !self
@@ -1097,7 +1127,7 @@ impl Session {
         }
         let conversation = parsed.conversation.clone();
         let group = parsed.group;
-        self.read_kept_threads(&conversation);
+        self.load_messages(&conversation);
         self.index_change(&parsed);
         let messages = self.timelines.apply(parsed);
         self.index_messages(&conversation, &messages);
@@ -1251,7 +1281,7 @@ impl Session {
     }
 
     async fn edit_message(&mut self, to: BareJid, id: String, body: String) -> Result<()> {
-        self.require_encryption_state()?;
+        self.require_sendable(&to)?;
         let original = self.own_message(&to, &id)?;
         if original.kind == anemo_core::MessageKind::Redacted {
             anyhow::bail!("that message was deleted");
@@ -1379,7 +1409,11 @@ impl Session {
                     self.set_typing(&peer, name, typing);
                 }
                 let conversation = ConversationId(peer.to_string());
+                if signals.received.is_some() || signals.displayed.is_some() {
+                    self.load_messages(&peer);
+                }
                 if let Some(id) = signals.received {
+                    self.timelines.receipt(&peer, &id, MessageState::Delivered);
                     self.ctx.events.send(TimelineEvent::Receipt {
                         conversation: conversation.clone(),
                         message_id: id,
@@ -1387,6 +1421,7 @@ impl Session {
                     });
                 }
                 if let Some(id) = signals.displayed {
+                    self.timelines.receipt(&peer, &id, MessageState::Read);
                     self.ctx.events.send(TimelineEvent::Receipt {
                         conversation,
                         message_id: id,
@@ -1731,12 +1766,7 @@ impl Session {
                         let history = self.history.entry(query.conversation.clone()).or_default();
                         history.complete = true;
                         history.in_flight = false;
-                        self.ctx
-                            .events
-                            .send(TimelineEvent::HistoryExhausted(ConversationId(
-                                query.conversation.to_string(),
-                            )));
-                        self.page_finished(&query.conversation).await?;
+                        self.archive_answered(&query.conversation).await?;
                     }
                 } else if id == "carbons" {
                     log::info!("server refused carbons: {error:?}");
@@ -2068,7 +2098,7 @@ impl Session {
     /// voice message comes with how long it lasts and its waveform, which
     /// only the own message shows.
     async fn send_file(&mut self, to: BareJid, outgoing: Outgoing) -> Result<()> {
-        self.require_encryption_state()?;
+        self.require_sendable(&to)?;
         if self.upload.is_none() && self.discovering() {
             self.waiting_files.push((to, outgoing));
             return Ok(());
@@ -2443,6 +2473,22 @@ impl Session {
     }
 
     fn set_roster(&mut self, roster: Roster, full: bool) {
+        if full {
+            // Those removed on another device meanwhile.
+            let listed: HashSet<&BareJid> = roster.items.iter().map(|item| &item.jid).collect();
+            let gone: Vec<BareJid> = self
+                .subscriptions
+                .keys()
+                .filter(|jid| !listed.contains(jid))
+                .cloned()
+                .collect();
+            for jid in gone {
+                self.roster.remove(&jid);
+                self.subscriptions.remove(&jid);
+                self.listed.remove(&jid);
+                self.asking.remove(&jid);
+            }
+        }
         for item in roster.items {
             if item.subscription == Subscription::Remove {
                 self.roster.remove(&item.jid);
@@ -2671,6 +2717,10 @@ impl Session {
                 .events
                 .send(RoomEvent::ConversationUpserted(c.clone()));
         }
+        if !self.online {
+            self.read_offline.insert(jid);
+            return Ok(());
+        }
         if self.rooms.contains_key(&jid) {
             self.mark_room_read(&jid).await?;
         } else if let Some(id) = self.unmarked.get(&jid).cloned()
@@ -2760,7 +2810,7 @@ impl Session {
         thread: Option<String>,
         mentions: &[Member],
     ) -> Result<()> {
-        self.require_encryption_state()?;
+        self.require_sendable(&to)?;
         let group = self.rooms.contains_key(&to);
         let id = self.next_id("msg");
         let (draft, shown, reply) = self.compose(&to, &id, body, reply_to, thread, mentions)?;
@@ -2803,6 +2853,9 @@ impl Session {
     /// that cannot see our presence and rooms not joined get nothing, and
     /// "paused" only follows "composing".
     async fn set_own_typing(&mut self, to: BareJid, typing: bool) -> Result<()> {
+        if !self.online {
+            return Ok(());
+        }
         let group = match self.rooms.get(&to) {
             Some(room) if room.joined => true,
             Some(_) => return Ok(()),
@@ -2835,6 +2888,7 @@ impl Session {
         let group = self.rooms.contains_key(&conversation);
         let history = self.history.entry(conversation.clone()).or_default();
         history.in_flight = true;
+        history.pages += 1;
         let before = history.oldest.clone().unwrap_or_default();
 
         let query_id = self.next_id("q");
@@ -2909,14 +2963,7 @@ impl Session {
             }
             None => history.complete = true,
         }
-        if history.complete {
-            self.ctx
-                .events
-                .send(TimelineEvent::HistoryExhausted(ConversationId(
-                    query.conversation.to_string(),
-                )));
-        }
-        self.page_finished(&query.conversation).await
+        self.archive_answered(&query.conversation).await
     }
 
     async fn logout(self) {
@@ -2939,6 +2986,7 @@ impl Session {
                 return;
             }
             self.drops_told += 1;
+            self.online = false;
             if let Some(event) = connection_lost(error, self.ever_online) {
                 self.ctx.events.send(event);
             }

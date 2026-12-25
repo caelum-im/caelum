@@ -442,6 +442,18 @@ impl Session {
         Ok(())
     }
 
+    /// Whether it is known how to send to a conversation. Only a room that
+    /// was joined says whether it is private, and so whether what the user
+    /// writes there has to be encrypted.
+    pub(crate) fn require_sendable(&self, to: &BareJid) -> Result<()> {
+        self.require_encryption_state()?;
+        anyhow::ensure!(
+            self.rooms.get(to).is_none_or(|room| room.joined),
+            "Not connected to that group chat yet. Try again in a moment."
+        );
+        Ok(())
+    }
+
     /// Opens the OMEMO state once signed in.
     pub(crate) fn open_omemo(&mut self) {
         if self.e2e.omemo.is_some() {
@@ -457,6 +469,15 @@ impl Session {
                     "OMEMO encryption is unavailable: {e:#}. Sending is paused."
                 ));
             }
+        }
+    }
+
+    /// Opens the OMEMO state before there is a connection, for what is kept
+    /// with it. If that fails, signing in tries again and tells the user.
+    pub(crate) fn open_omemo_early(&mut self) {
+        match open(&self.ctx) {
+            Ok(omemo) => self.e2e.omemo = Some(omemo),
+            Err(e) => log::warn!("opening the OMEMO state: {e:#}"),
         }
     }
 
@@ -698,7 +719,8 @@ impl Session {
     /// Starts fetching keys for a conversation as it opens, so the first
     /// message need not wait.
     pub(crate) async fn conversation_opened(&mut self, jid: &BareJid) -> Result<()> {
-        if self.omemo().is_none() || self.rooms.get(jid).is_some_and(|r| !r.private) {
+        if !self.online || self.omemo().is_none() || self.rooms.get(jid).is_some_and(|r| !r.private)
+        {
             return Ok(());
         }
         self.notify_security(jid);

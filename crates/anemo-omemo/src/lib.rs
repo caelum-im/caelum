@@ -477,6 +477,14 @@ impl Omemo {
         }
     }
 
+    /// Deletes a file of [`Omemo::write_file`], if it is there.
+    pub fn delete_file(&self, name: &str) -> Result<(), Error> {
+        match &self.files {
+            Some(files) => remove_file(files, name),
+            None => Ok(()),
+        }
+    }
+
     /// This device's bundle, after topping up pre keys and replacing an old
     /// signed pre key.
     pub fn bundle(&mut self, version: Version) -> Bundle {

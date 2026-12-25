@@ -92,13 +92,13 @@ pub enum CallEnd {
 }
 
 /// How a call went, as its conversation keeps it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CallRecord {
     pub video: bool,
     pub outcome: CallOutcome,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CallOutcome {
     /// It rings, or nobody said what became of it.
     Unknown,
@@ -133,7 +133,7 @@ impl CallRecord {
 
 /// What is known of how a call went, in the order it was learned, which need
 /// not be that in which it happened. All times are in milliseconds.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CallCourse {
     /// When someone took it.
     pub taken: Option<i64>,

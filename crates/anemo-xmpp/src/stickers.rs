@@ -38,10 +38,11 @@ pub const NS_STICKERS: &str = "urn:xmpp:stickers:0";
 const MAX_SIZE: u64 = 4 * 1024 * 1024;
 
 /// A pack a sticker says it is from.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PackRef {
     pub id: String,
     /// Who publishes it, `None` for the sender.
+    #[serde(default, with = "crate::serial::jid")]
     jid: Option<BareJid>,
     node: Option<String>,
 }
@@ -1084,7 +1085,7 @@ impl Session {
         shortcode: &str,
         thread: Option<String>,
     ) -> Result<()> {
-        self.require_encryption_state()?;
+        self.require_sendable(&to)?;
         let sticker = self
             .stickers
             .packs
