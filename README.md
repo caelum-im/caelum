@@ -68,7 +68,8 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
     hear it in an encrypted room. Your camera goes out in up to three
     sizes, so someone with a slow connection makes the picture smaller
     only for themselves.
-  - On Android, a call rings over the lock screen, goes on in the
+  - On Android, a call rings over the lock screen, where you can answer,
+    mute yourself and hang up without unlocking. It goes on in the
     background with a notification to hang up from, and rings while Anemo
     is closed if it stays connected or is woken by a push.
 - Link previews: a message's first link shows the page's title,
@@ -857,7 +858,9 @@ scripts/try-screen.py cargo test -p anemo-camera -- --ignored screen
     missing there.
   - **Desktop:** sharing the screen needs macOS 14 or later, or on Linux a
     desktop with the ScreenCast portal and PipeWire, as GNOME and KDE have.
-  - **Android:** answering on a locked phone asks to unlock it first.
+  - **Android:** a call answered on a locked phone starts with sound only.
+    Pictures, and your camera, need the phone unlocked. Until Anemo may use
+    the microphone, answering asks to unlock it too.
 - **Live locations:** on Android, sharing yours goes on once you close the
   app only if you let Anemo know where you are "all the time". Otherwise,
   and in the browser, where the page has to stay open, closing it early

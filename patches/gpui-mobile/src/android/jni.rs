@@ -59,6 +59,18 @@ use std::{
 /// recreated on resume the init callbacks run again.
 static INIT_WINDOW_DONE: AtomicBool = AtomicBool::new(false);
 
+/// Whether GPUI launches before there is a window.
+static LAUNCH_WITHOUT_WINDOW: AtomicBool = AtomicBool::new(false);
+
+/// Launches GPUI now, unless it has, though the activity has no window: one
+/// that starts behind the lock screen gets none until the user unlocks. The
+/// platform's `on_init_window` callback tells when a window can open.
+/// Callable from any thread.
+pub fn launch_without_window() {
+    LAUNCH_WITHOUT_WINDOW.store(true, Ordering::Release);
+    super::frame_source::wake();
+}
+
 /// Whether the GPUI native library has completed initialization.
 ///
 /// Set to `true` after the first frame is rendered. This can be queried
@@ -880,6 +892,18 @@ pub fn run_event_loop(app: &AndroidApp) {
 
         // Process input events.
         process_input_events(app);
+
+        // Launching without a window; what follows waits for one.
+        if LAUNCH_WITHOUT_WINDOW.load(Ordering::Acquire) {
+            if let Some(platform) = PLATFORM.get() {
+                if platform.primary_window().is_none() {
+                    if let Some(finish_cb) = platform.take_finish_launching_callback() {
+                        log::info!("launching without a window (iter={})", iteration);
+                        finish_cb();
+                    }
+                }
+            }
+        }
 
         // Deferred initialisation callbacks (runs once).
         if !INIT_WINDOW_DONE.load(Ordering::Relaxed) {

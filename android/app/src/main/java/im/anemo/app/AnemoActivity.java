@@ -179,8 +179,12 @@ public class AnemoActivity extends GpuiInputActivity {
         if (tag != null) {
             // Only once, though the activity may see this intent again.
             intent.removeExtra(Notifications.EXTRA_TAG);
-            boolean takes = Notifications.ANSWER_TAKE.equals(
-                    intent.getStringExtra(Notifications.EXTRA_ANSWER));
+            String answer = intent.getStringExtra(Notifications.EXTRA_ANSWER);
+            if (Notifications.ANSWER_TAKE_LOCKED.equals(answer)) {
+                IncomingCallActivity.appStarted(this, tag);
+                return;
+            }
+            boolean takes = Notifications.ANSWER_TAKE.equals(answer);
             nativeNotificationOpened(tag, takes);
         }
     }

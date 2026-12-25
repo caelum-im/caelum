@@ -3,7 +3,8 @@
 //! pushed account starts without the UI, notifies what the push was about
 //! and stops again a little later. A new push endpoint starts the account
 //! the same way, to tell its server, and so does a notification's Mark as
-//! read, Reply or Decline. A call rings here too; to take it, the app opens.
+//! read, Reply or Decline. A call rings here too; to take it, the app starts,
+//! behind the lock screen if the device is locked.
 //! An account's stores take one user at a
 //! time, so when the activity opens meanwhile, the background run stops
 //! before the UI starts its accounts.

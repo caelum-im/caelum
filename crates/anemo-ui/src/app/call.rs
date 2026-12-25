@@ -19,7 +19,7 @@ use crate::VideoFrame;
 use crate::icons::{Icon, icon};
 use crate::motion::HoverFade;
 use crate::state::ChatState;
-use crate::state::calls::{Current, Person, Phase, Ringing, Shows};
+use crate::state::calls::{Current, Person, Phase, Ringing, Shows, warning};
 use crate::theme::{Palette, Type as _};
 use crate::widgets::{
     ButtonKind, Tone, avatar_or_image, button, icon_button_in, icon_label_button, notice,
@@ -231,22 +231,14 @@ fn standing(call: &Current, cx: &App) -> String {
 
 /// What the user is told of who could listen in.
 fn vouched(by: Voucher, palette: &Palette) -> (Icon, Hsla, &'static str) {
-    let quiet = palette.muted_foreground;
-    let trust = match by {
-        Voucher::Key(trust) => trust,
-        Voucher::Servers => {
-            let says = "Without OMEMO: servers could listen in";
-            return (Icon::ShieldAlert, palette.warning, says);
+    if let Some(says) = warning(by) {
+        return (Icon::ShieldAlert, palette.warning, says);
+    }
+    match by {
+        Voucher::Key(KeyTrust::Verified) => {
+            (Icon::ShieldCheck, palette.success, "Verified with OMEMO")
         }
-    };
-    match trust {
-        KeyTrust::Verified => (Icon::ShieldCheck, palette.success, "Verified with OMEMO"),
-        KeyTrust::Blind => (Icon::Lock, quiet, "Encrypted with OMEMO"),
-        KeyTrust::Undecided | KeyTrust::Untrusted => (
-            Icon::ShieldAlert,
-            palette.warning,
-            "From a device you do not trust",
-        ),
+        _ => (Icon::Lock, palette.muted_foreground, "Encrypted with OMEMO"),
     }
 }
 

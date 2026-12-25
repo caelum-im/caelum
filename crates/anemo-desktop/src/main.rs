@@ -56,7 +56,7 @@ fn main() -> anyhow::Result<()> {
         let hidden = hidden && (running.state)().after_close;
         let hooks = hooks(running);
         if hidden {
-            anemo_ui::prepare_main_window(storage, hooks, cx);
+            anemo_ui::prepare_main_window(storage, hooks, false, cx);
         } else {
             let window = anemo_ui::open_main_window(storage, hooks, false, cx);
             cx.spawn(async move |cx| {

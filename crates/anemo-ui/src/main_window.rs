@@ -68,8 +68,8 @@ pub fn open_main_window(
 }
 
 /// Starts the accounts without a window, which [`show_main_window`] opens.
-pub fn prepare_main_window(storage: Storage, hooks: PlatformHooks, cx: &mut App) {
-    start(storage, hooks, false, cx);
+pub fn prepare_main_window(storage: Storage, hooks: PlatformHooks, fullscreen: bool, cx: &mut App) {
+    start(storage, hooks, fullscreen, cx);
     let chat = cx.global::<MainWindow>().chat.clone();
     // Nobody sees the messages.
     chat.update(cx, |chat, cx| chat.set_window_active(false, cx));
@@ -299,6 +299,8 @@ fn notification_action(
                     chat.notification_answered(account, conversation, thread, cx);
                     return true;
                 }
+                NotificationAction::Take => chat.notification_taken(thread, cx),
+                NotificationAction::Mute(muted) => chat.notification_muted(thread, muted, cx),
                 NotificationAction::Decline => chat.notification_declined(thread, cx),
                 NotificationAction::MarkRead => {
                     chat.notification_mark_read(account, conversation, thread, cx)

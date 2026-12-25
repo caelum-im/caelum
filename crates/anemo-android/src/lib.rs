@@ -73,18 +73,39 @@ mod android {
         };
 
         // Blocks until the activity is destroyed. The closure runs once the
-        // native window exists.
+        // native window exists, or the user took a call with the device
+        // locked.
         Application::with_platform(shared.into_rc())
             .with_assets(anemo_ui::Assets)
             .run(move |cx: &mut App| {
                 anemo_ui::init(cx);
-                use_night_mode(cx);
                 if animations_off() {
                     log::info!("the system turned animations off");
                     cx.set_reduce_motion(true);
                 }
                 anemo_ui::observe_theme(color_system_bars, cx);
-                anemo_ui::open_main_window(storage, hooks(), true, cx).detach_and_log_err(cx);
+                let platform = jni::platform();
+                let Some(platform) = platform.filter(|p| p.primary_window().is_none()) else {
+                    use_night_mode(cx);
+                    let window = anemo_ui::open_main_window(storage, hooks(), true, cx);
+                    return window.detach_and_log_err(cx);
+                };
+                // Behind the lock screen, for a call the user took there: the
+                // window opens once they unlock.
+                let (there_tx, there) = async_channel::bounded(1);
+                platform.set_on_init_window(move |_| {
+                    there_tx.try_send(()).ok();
+                });
+                anemo_ui::prepare_main_window(storage, hooks(), true, cx);
+                cx.spawn(async move |cx| {
+                    if there.recv().await.is_ok() {
+                        cx.update(|cx| {
+                            use_night_mode(cx);
+                            anemo_ui::show_main_window(cx).detach_and_log_err(cx);
+                        });
+                    }
+                })
+                .detach();
             });
         // GPUI makes its App once per process, so a later activity in this
         // process could not start. Android keeps a process whose connection
@@ -294,6 +315,36 @@ mod android {
             false => NotificationAction::Open,
         };
         notification_answered(tag, action);
+    }
+
+    /// A String argument that Java gave a native method.
+    fn argument(env: &mut ::jni::EnvUnowned<'_>, text: &::jni::objects::JString<'_>) -> String {
+        env.with_env(|env| -> ::jni::errors::Result<_> { text.try_to_string(env) })
+            .resolve::<::jni::errors::LogErrorAndDefault>()
+    }
+
+    /// Called by `im.anemo.app.IncomingCallActivity` when the user takes the
+    /// call under `tag` with the device locked.
+    #[unsafe(no_mangle)]
+    extern "system" fn Java_im_anemo_app_IncomingCallActivity_nativeTake<'local>(
+        mut env: ::jni::EnvUnowned<'local>,
+        _class: ::jni::objects::JClass<'local>,
+        tag: ::jni::objects::JString<'local>,
+    ) {
+        notification_answered(argument(&mut env, &tag), NotificationAction::Take);
+        jni::launch_without_window();
+    }
+
+    /// Called by `im.anemo.app.IncomingCallActivity` when the user turns the
+    /// microphone off or on in the call under `tag`.
+    #[unsafe(no_mangle)]
+    extern "system" fn Java_im_anemo_app_IncomingCallActivity_nativeMute<'local>(
+        mut env: ::jni::EnvUnowned<'local>,
+        _class: ::jni::objects::JClass<'local>,
+        tag: ::jni::objects::JString<'local>,
+        muted: ::jni::sys::jboolean,
+    ) {
+        notification_answered(argument(&mut env, &tag), NotificationAction::Mute(muted));
     }
 
     /// Shows a notification through `im.anemo.app.Notifications`, replacing

@@ -1392,7 +1392,7 @@ fn a_camera_plugged_in_later_is_noticed(cx: &mut TestAppContext) {
 
 /// Notes what it is asked for.
 #[derive(Default)]
-struct Bell(RefCell<Vec<String>>);
+struct Bell(RefCell<Vec<String>>, RefCell<Option<crate::InCall>>);
 
 impl crate::CallDevice for Bell {
     fn devices(&self) -> anemo_call::Devices {
@@ -1406,6 +1406,66 @@ impl crate::CallDevice for Bell {
             told.push(now.into());
         }
     }
+
+    fn in_call(&self, call: Option<crate::InCall>) {
+        *self.1.borrow_mut() = call;
+    }
+}
+
+#[gpui::test]
+fn a_call_taken_on_a_locked_device_opens_no_chat(cx: &mut TestAppContext) {
+    use anemo_core::{CallCommand, CallEvent, CallId, IncomingCall, Voucher};
+
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::new(dir.path(), false).unwrap();
+    let chat = cx.new(|cx| ChatState::new(storage, cx));
+    let bell = Rc::new(Bell::default());
+    let juliet = ConversationId("juliet@example.net".into());
+    chat.update(cx, |chat, cx| {
+        let (id, commands) = chat.add_offline_account(
+            Protocol::Xmpp,
+            "me@example.net",
+            vec![listed(&juliet.0)],
+            cx,
+        );
+        chat.set_call_device(Some(bell.clone()));
+        chat.set_window_active(false, cx);
+        let call = CallId("a".into());
+        let thread = Some(anemo_core::call_thread(&call));
+        // The app only starts, so it does not ring here yet.
+        chat.notification_taken(thread.clone(), cx);
+        assert!(bell.1.borrow().is_none());
+        let event = CallEvent::Incoming(IncomingCall {
+            call: call.clone(),
+            conversation: juliet.clone(),
+            from: "Juliet".into(),
+            video: false,
+            group: false,
+            replaces: None,
+        });
+        chat.apply(id.clone(), BackendEvent::Call(event), cx);
+        let accepts = |c: BackendCommand| matches!(c, BackendCommand::Call(CallCommand::Accept(_)));
+        assert!(std::iter::from_fn(|| commands.try_recv().ok()).any(accepts));
+        assert!(chat.active_conversation.is_none(), "nobody unlocked it");
+        let shown = || bell.1.borrow().clone().unwrap();
+        assert!(!shown().muted && !shown().talks && shown().warning.is_none());
+
+        chat.notification_muted(Some(anemo_core::call_thread(&CallId("b".into()))), true, cx);
+        assert!(!shown().muted, "another call");
+        chat.notification_muted(thread.clone(), true, cx);
+        assert!(shown().muted);
+        let by = Voucher::Servers;
+        let event = CallEvent::Vouched {
+            call: call.clone(),
+            by,
+        };
+        chat.apply(id.clone(), BackendEvent::Call(event), cx);
+        assert!(shown().warning.is_some());
+        chat.engine_says(&call, anemo_call::Event::Connected, cx);
+        assert!(shown().talks);
+        chat.notification_declined(thread, cx);
+        assert!(bell.1.borrow().is_none());
+    });
 }
 
 #[gpui::test]

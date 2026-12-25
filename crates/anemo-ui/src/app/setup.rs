@@ -325,6 +325,12 @@ impl AnemoApp {
             NotificationAction::Decline => self
                 .chat
                 .update(cx, |chat, cx| chat.notification_declined(thread, cx)),
+            NotificationAction::Take => self
+                .chat
+                .update(cx, |chat, cx| chat.notification_taken(thread, cx)),
+            NotificationAction::Mute(muted) => self
+                .chat
+                .update(cx, |chat, cx| chat.notification_muted(thread, muted, cx)),
             NotificationAction::Open | NotificationAction::Compose | NotificationAction::Answer => {
                 self.leave_timeline(window, cx);
                 self.open = Default::default();

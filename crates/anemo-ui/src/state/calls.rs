@@ -9,7 +9,7 @@ use std::time::Duration;
 use anemo_call::View;
 use anemo_core::{
     AccountHandle, AccountId, CallCommand, CallEnd, CallEvent, CallId, CallMember, ConversationId,
-    ConversationKind, IncomingCall, Voucher, call_thread, called, notification_tag,
+    ConversationKind, IncomingCall, KeyTrust, Voucher, call_thread, called, notification_tag,
 };
 use gpui::{Context, Task};
 use web_time::Instant;
@@ -204,6 +204,17 @@ impl Current {
     }
 }
 
+/// What the user should know of who could listen in to a call.
+pub(crate) fn warning(vouched: Voucher) -> Option<&'static str> {
+    match vouched {
+        Voucher::Servers => Some("Without OMEMO: servers could listen in"),
+        Voucher::Key(KeyTrust::Undecided | KeyTrust::Untrusted) => {
+            Some("From a device you do not trust")
+        }
+        Voucher::Key(KeyTrust::Verified | KeyTrust::Blind) => None,
+    }
+}
+
 impl ChatState {
     pub(crate) fn set_call_device(&mut self, device: Option<Rc<dyn CallDevice>>) {
         self.calls.device = device;
@@ -362,6 +373,28 @@ impl ChatState {
         self.notification_opened(account, conversation, None, cx);
     }
 
+    /// The user answered with the device locked, where nobody is to see the
+    /// conversation.
+    pub fn notification_taken(&mut self, thread: Option<String>, cx: &mut Context<Self>) {
+        if let Some(id) = thread.as_deref().and_then(called) {
+            self.answer_or_wait(id, Answer::Take, cx);
+        }
+    }
+
+    /// The user turned the microphone off or on where the platform shows the
+    /// call.
+    pub fn notification_muted(
+        &mut self,
+        thread: Option<String>,
+        muted: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let id = thread.as_deref().and_then(called);
+        if id.is_some() && self.calls.current.as_ref().map(|c| &c.id) == id.as_ref() {
+            self.set_muted(muted, cx);
+        }
+    }
+
     /// The user declined from a call's notification, or hung up from that of
     /// the call they are in.
     pub fn notification_declined(&mut self, thread: Option<String>, cx: &mut Context<Self>) {
@@ -440,6 +473,7 @@ impl ChatState {
         if let Some(call) = &self.calls.current {
             call.tell_sending();
         }
+        self.tell_device();
         cx.notify();
     }
 
@@ -515,6 +549,9 @@ impl ChatState {
         device.in_call(self.calls.current.as_ref().map(|call| InCall {
             name: call.name.clone(),
             pictures: call.camera != Shows::Off,
+            muted: call.muted,
+            talks: call.phase == Phase::On,
+            warning: call.vouched.and_then(warning),
             tag: notification_tag(
                 &call.account,
                 &call.conversation,
@@ -624,6 +661,7 @@ impl ChatState {
             CallEvent::Vouched { call, by } => {
                 if let Some(call) = self.current(&account, &call) {
                     call.vouched = Some(by);
+                    self.tell_device();
                 }
             }
             CallEvent::Join { call, room } => {
@@ -644,6 +682,7 @@ impl ChatState {
                 if let Some(call) = self.current(&account, &call) {
                     call.members = members;
                     call.settle(now);
+                    self.tell_device();
                 }
             }
             CallEvent::Ongoing {
@@ -803,10 +842,14 @@ impl ChatState {
                         call.since.get_or_insert(now);
                     }
                 }
+                self.tell_device();
             }
             // While they ring, it does not matter to the user.
             Event::Interrupted if call.since.is_none() => {}
-            Event::Interrupted => call.phase = Phase::Interrupted,
+            Event::Interrupted => {
+                call.phase = Phase::Interrupted;
+                self.tell_device();
+            }
             Event::Camera(Ok(on)) => {
                 call.camera = match on {
                     true => Shows::On,

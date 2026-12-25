@@ -39,6 +39,8 @@ public final class Notifications {
     static final String ANSWER_REPLY = "reply";
     /** The user takes a call, which opens the activity. */
     static final String ANSWER_TAKE = "take";
+    /** Takes a call while the device stays locked (see {@link IncomingCallActivity}). */
+    static final String ANSWER_TAKE_LOCKED = "take-locked";
     /** The user declines a call, or hangs up. */
     static final String ANSWER_DECLINE = "decline";
     /** The key of the reply's text in the reply action's results. */
@@ -114,11 +116,7 @@ public final class Notifications {
         ensureChannels(context, manager);
         int fixed = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
         PendingIntent open = PendingIntent.getActivity(context, tag.hashCode(),
-                new Intent(context, AnemoActivity.class)
-                        .putExtra(EXTRA_TAG, tag)
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
-                                | Intent.FLAG_ACTIVITY_SINGLE_TOP),
-                fixed);
+                opening(context, tag), fixed);
         PendingIntent take = PendingIntent.getActivity(context,
                 (tag + "\n" + ANSWER_TAKE).hashCode(), answering(context, tag), fixed);
         PendingIntent decline = answerIntent(
@@ -154,12 +152,16 @@ public final class Notifications {
         manager.notify(tag, CALL_ID, notification);
     }
 
-    /** Opens the app and takes the call. */
-    static Intent answering(Context context, String tag) {
+    /** Opens the app where the notification under the tag is about. */
+    static Intent opening(Context context, String tag) {
         return new Intent(context, AnemoActivity.class)
                 .putExtra(EXTRA_TAG, tag)
-                .putExtra(EXTRA_ANSWER, ANSWER_TAKE)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+    }
+
+    /** Opens the app and takes the call. */
+    static Intent answering(Context context, String tag) {
+        return opening(context, tag).putExtra(EXTRA_ANSWER, ANSWER_TAKE);
     }
 
     /**

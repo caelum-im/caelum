@@ -7,7 +7,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, s
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
-use ::jni::objects::{JByteBuffer, JClass, JValue};
+use ::jni::objects::{JByteBuffer, JClass, JObject, JValue};
 use ::jni::sys::{jboolean, jint, jlong};
 use anemo_call::Devices;
 use anemo_call::peer::Turned;
@@ -126,14 +126,19 @@ impl CallDevice for AndroidCalls {
         let done = with_class(CALLS, |env, class| {
             let name = env.new_string(&call.name)?;
             let tag = env.new_string(&call.tag)?;
+            let none = JObject::null();
+            let warning = call.warning.map(|w| env.new_string(w)).transpose()?;
             env.call_static_method(
                 class,
                 ::jni::jni_str!("goesOn"),
-                ::jni::jni_sig!("(Ljava/lang/String;ZLjava/lang/String;)V"),
+                ::jni::jni_sig!("(Ljava/lang/String;ZLjava/lang/String;ZZLjava/lang/String;)V"),
                 &[
                     JValue::Object(&name),
                     JValue::Bool(call.pictures),
                     JValue::Object(&tag),
+                    JValue::Bool(call.muted),
+                    JValue::Bool(call.talks),
+                    JValue::Object(warning.as_deref().unwrap_or(&none)),
                 ],
             )
             .map(drop)

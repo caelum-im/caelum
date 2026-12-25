@@ -11,7 +11,7 @@ copy through `[patch."https://github.com/itsbalamurali/gpui-mobile"]`, so it
 must stay at the rev the workspace pins (see the GPUI pins in `Cargo.toml`).
 
 Every change is in `patches/gpui-mobile.patch`, which `scripts/vendor.py` checks and
-applies. Besides leaving out `components`, there are three.
+applies. Besides leaving out `components`, there are four.
 
 ## Text fields after the app was in the background
 
@@ -63,3 +63,14 @@ open; the play and pause keys of a headset were lost the same way.
 keys reach the native input queue before that method.
 
 Drop this patch when upstream leaves these keys unhandled.
+
+## Launching without a window
+
+An activity that starts behind the lock screen gets no surface until the user
+unlocks, and the event loop in `src/android/jni.rs` launched GPUI only once
+there was one. A call answered on the lock screen could therefore not begin
+where Anemo was not running yet. `launch_without_window()` has the loop
+launch GPUI anyway. The `on_init_window` callback then says when a window can
+be opened. Nothing changes for apps that do not call it.
+
+Drop this patch when upstream can launch without a surface.

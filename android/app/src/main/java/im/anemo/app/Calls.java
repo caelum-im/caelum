@@ -124,16 +124,29 @@ public final class Calls {
     private static String name;
     private static String tag;
     private static boolean pictures;
+    private static boolean muted;
+    /** They hear each other now. */
+    private static boolean talks;
+    /** Since when they do, by the clock that counts from the start; 0 before. */
+    private static long since;
+    /** What the user should know of who could listen in, or null. */
+    private static String warning;
     /** The user is asked whether Anemo may use the microphone or camera. */
     private static boolean asking;
 
-    /** A call goes on, or its camera was turned on or off. */
-    public static void goesOn(String with, boolean films, String notificationTag) {
+    /** A call goes on, or something about it changed. */
+    public static void goesOn(String with, boolean films, String notificationTag,
+            boolean mutes, boolean hears, String warns) {
         List<String> missing = new ArrayList<>();
         AnemoActivity activity = AnemoActivity.current();
         synchronized (Calls.class) {
             boolean starts = name == null;
             boolean turnedOn = films && !pictures;
+            if (!notificationTag.equals(tag)) since = 0;
+            if (hears && since == 0) since = SystemClock.elapsedRealtime();
+            muted = mutes;
+            talks = hears;
+            warning = warns;
             name = with;
             tag = notificationTag;
             pictures = films;
@@ -161,6 +174,10 @@ public final class Calls {
             name = null;
             tag = null;
             pictures = false;
+            muted = false;
+            talks = false;
+            since = 0;
+            warning = null;
             asking = false;
             Calls.class.notifyAll();
         }
@@ -173,6 +190,22 @@ public final class Calls {
 
     static synchronized String notificationTag() {
         return tag;
+    }
+
+    static synchronized boolean isMuted() {
+        return muted;
+    }
+
+    static synchronized boolean talks() {
+        return talks;
+    }
+
+    static synchronized long since() {
+        return since;
+    }
+
+    static synchronized String warning() {
+        return warning;
     }
 
     static synchronized boolean films() {
@@ -235,6 +268,7 @@ public final class Calls {
             routes.choose();
         }
         ConnectionService.callChanged(context);
+        IncomingCallActivity.settle();
         AnemoActivity activity = AnemoActivity.current();
         if (activity == null) return;
         // The volume keys are for the call then.
@@ -243,6 +277,15 @@ public final class Calls {
         int awake = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON;
         if (films() || CallScreen.isOn()) activity.getWindow().addFlags(awake);
         else activity.getWindow().clearFlags(awake);
+    }
+
+    /** Whether the user can choose the loudspeaker, and whether it is on. */
+    static boolean canChoose() {
+        return routes != null && routes.choice;
+    }
+
+    static boolean isLoud() {
+        return routes != null && routes.loud;
     }
 
     /** The user chose the loudspeaker, or not to use it. */
@@ -282,6 +325,8 @@ public final class Calls {
         /** Whether the user wants the loudspeaker; null if they did not say. */
         private Boolean chosen;
         private int modeBefore;
+        private boolean choice;
+        private boolean loud;
 
         @SuppressLint("WakelockTimeout")
         Routes(Context context) {
@@ -354,7 +399,7 @@ public final class Calls {
             }
             AudioDeviceInfo quiet = headset != null ? headset : ear;
             boolean wants = chosen != null ? chosen : headset == null && films();
-            boolean loud = speaker != null && (wants || quiet == null);
+            loud = speaker != null && (wants || quiet == null);
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 AudioDeviceInfo to = loud ? speaker : quiet;
                 AudioDeviceInfo now = manager.getCommunicationDevice();
@@ -369,7 +414,9 @@ public final class Calls {
             }
             hold(near, !loud && headset == null && ear != null && !films()
                     && !CallScreen.isOn());
-            routed(speaker != null && quiet != null, loud);
+            choice = speaker != null && quiet != null;
+            routed(choice, loud);
+            IncomingCallActivity.settle();
         }
 
         /** Before Android 12 a Bluetooth headset has to be asked for calls. */

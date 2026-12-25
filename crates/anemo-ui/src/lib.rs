@@ -70,6 +70,10 @@ pub enum NotificationAction {
     Reply(String),
     /// Took the call that it is about.
     Answer,
+    /// Took it without opening its conversation: the device stays locked.
+    Take,
+    /// Turned the microphone off in the call that it is about, or on.
+    Mute(bool),
     Decline,
 }
 
@@ -219,6 +223,12 @@ pub struct InCall {
     pub name: String,
     /// The camera is on.
     pub pictures: bool,
+    /// The microphone is off.
+    pub muted: bool,
+    /// They are connected, and hear each other.
+    pub talks: bool,
+    /// What the user should know of who could listen in.
+    pub warning: Option<&'static str>,
     /// For a notification about it: [`NotificationAction::Decline`] with this
     /// tag hangs up.
     pub tag: String,
