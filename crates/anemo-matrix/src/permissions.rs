@@ -2,6 +2,8 @@
 //! may take part (`m.room.server_acl`), as a form for the UI to show. What
 //! the user may not change shows as it is.
 
+use std::time::Duration;
+
 use anemo_core::{ConversationId, RoomEvent, SettingsField, SettingsForm, SettingsInput};
 use anyhow::{Context as _, Result, anyhow, bail};
 use matrix_sdk::ruma::api::client::state::get_state_event_for_key;
@@ -289,10 +291,24 @@ async fn server_acl(room: &Room) -> Result<RoomServerAclEventContent> {
     }
 }
 
+/// How long to wait for the first sync of a room.
+const FIRST_SYNC: Duration = Duration::from_secs(10);
+
+/// Waits until it is known who created a room and which version it has. A
+/// room the user made a moment ago is there before a sync tells of either.
+async fn until_synced(room: &Room) -> Result<()> {
+    let mut info = room.subscribe_info();
+    let synced = async { while room.creators().is_none() && info.next().await.is_some() {} };
+    anemo_core::rt::time::timeout(FIRST_SYNC, synced)
+        .await
+        .map_err(|_| anyhow!("the room is not loaded yet"))
+}
+
 /// The room's levels as its server has them. Changing those last synced
 /// would undo a change made a moment ago.
 pub(crate) async fn current_levels(room: &Room) -> Result<RoomPowerLevels> {
-    let mut levels = room.power_levels().await.into_anyhow()?;
+    until_synced(room).await?;
+    let mut levels = room.power_levels_or_default().await;
     let request = get_state_event_for_key::v3::Request::new(
         room.room_id().to_owned(),
         StateEventType::RoomPowerLevels,

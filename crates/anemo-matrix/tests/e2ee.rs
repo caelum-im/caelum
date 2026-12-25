@@ -5845,6 +5845,8 @@ async fn permissions_and_servers_of_a_room_are_shown_and_changed() {
         space: None,
     });
     let room = alice_anemo.ready("the new room").await;
+    // They can be asked for before a sync tells of the room.
+    permissions(&alice_anemo, &room).await;
     alice_anemo
         .handle
         .send(ConversationCommand::OpenConversation(room.clone()));
