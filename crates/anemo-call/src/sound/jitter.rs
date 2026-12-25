@@ -302,8 +302,9 @@ mod tests {
             .collect();
         let out = play(&mut jitter, &arrivals, 900);
         for piece in out[100 * MS..].chunks(STEP) {
-            // What is made up is quieter, but no gap.
-            assert!(loudness(piece) > 0.05, "{}", loudness(piece));
+            // What is made up is quieter, but no gap. How quiet differs a
+            // little between libopus on x86_64 and on arm64.
+            assert!(loudness(piece) > 0.03, "{}", loudness(piece));
         }
     }
 
