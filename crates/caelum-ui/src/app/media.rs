@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use web_time::Instant;
 
-use crate::layout::{Edge as _, slot_bar, target_size};
+use crate::layout::{Edge as _, slot_bar, target_size, touch_screen};
 use crate::theme::space;
 use crate::zoom::px;
 use caelum_core::{
@@ -997,7 +997,8 @@ impl CaelumApp {
                 } else {
                     Icon::Play
                 },
-                16.,
+                // In proportion to the button, which touch screens enlarge.
+                if touch_screen() { 20. } else { 16. },
                 button_fg,
             ));
         let shown = bars(&attachment.waveform, BARS);
