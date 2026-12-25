@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package im.caelum.app;
 
+import android.annotation.TargetApi;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -9,6 +10,10 @@ import android.app.Person;
 import android.app.RemoteInput;
 import android.content.Context;
 import android.content.Intent;
+import android.content.LocusId;
+import android.content.pm.ShortcutInfo;
+import android.content.pm.ShortcutManager;
+import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.drawable.Icon;
 import android.media.AudioAttributes;
@@ -17,6 +22,9 @@ import android.os.Bundle;
 import android.provider.Settings;
 import android.service.notification.StatusBarNotification;
 import android.util.Log;
+
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * Message notifications, one per conversation or thread under its tag, with
@@ -59,15 +67,19 @@ public final class Notifications {
     /** Silence and vibration in turn, in milliseconds. */
     static final long[] VIBRATION = {0, 1000, 1000};
 
+    private static final int ALL_SHORTCUTS =
+            ShortcutManager.FLAG_MATCH_DYNAMIC | ShortcutManager.FLAG_MATCH_CACHED;
+
     private Notifications() {}
 
     /**
      * Shows a message notification, replacing the one under the same tag.
      * An actionable one has the buttons, and one without sound goes to a
      * channel of its own; the picture, of who it is from, is a PNG or null.
+     * The sender is null where the title already names them.
      */
-    public static void show(String tag, String title, String body, boolean actionable,
-            boolean sound, byte[] picture) {
+    public static void show(String tag, String title, String sender, String text,
+            boolean actionable, boolean sound, byte[] picture) {
         Context context = MainActivity.appContext();
         if (context == null) {
             Log.w(BuildConfig.FLAVOR, "no context to notify from");
@@ -75,12 +87,14 @@ public final class Notifications {
         }
         NotificationManager manager = context.getSystemService(NotificationManager.class);
         ensureChannels(context, manager);
-        Intent open = new Intent(context, MainActivity.class)
-                .putExtra(EXTRA_TAG, tag)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
         // One pending intent per conversation or thread, each with its own tag.
-        PendingIntent pending = PendingIntent.getActivity(context, tag.hashCode(), open,
+        PendingIntent pending = PendingIntent.getActivity(context, tag.hashCode(),
+                opening(context, tag),
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        String body = sender == null ? text : sender + ": " + text;
+        // Null, for no icon, if it cannot be read.
+        Bitmap face = picture == null
+                ? null : BitmapFactory.decodeByteArray(picture, 0, picture.length);
         Notification.Builder builder = new Notification.Builder(
                 context, sound ? MESSAGES : QUIET_MESSAGES)
                 .setSmallIcon(R.drawable.ic_notification)
@@ -91,15 +105,95 @@ public final class Notifications {
                 .setShowWhen(true)
                 .setAutoCancel(true)
                 .setContentIntent(pending);
-        if (picture != null) {
-            // Null, for no icon, if it cannot be read.
-            builder.setLargeIcon(BitmapFactory.decodeByteArray(picture, 0, picture.length));
-        }
+        if (face != null) builder.setLargeIcon(face);
         if (actionable) {
+            // Invitations and the like are not from a conversation yet.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                asConversation(context, builder, tag, title, sender, text, face);
+            }
             builder.addAction(markReadAction(context, tag))
                     .addAction(replyAction(context, tag));
         }
         manager.notify(tag, MESSAGE_ID, builder.build());
+    }
+
+    /**
+     * Has a notification show as Android does conversations: with the picture
+     * in front and the app's icon in its corner. From Android 11 on, that
+     * takes a shortcut to the conversation too.
+     */
+    @TargetApi(Build.VERSION_CODES.P)
+    private static void asConversation(Context context, Notification.Builder builder,
+            String tag, String title, String sender, String text, Bitmap face) {
+        boolean group = sender != null;
+        String name = group ? sender : title;
+        Person.Builder from = new Person.Builder().setName(name.isEmpty() ? "?" : name);
+        if (face != null) from.setIcon(Icon.createWithBitmap(face));
+        Person person = from.build();
+        Person user = new Person.Builder().setName(context.getString(R.string.you)).build();
+        Notification.MessagingStyle style = new Notification.MessagingStyle(user)
+                .setGroupConversation(group)
+                .addMessage(text, System.currentTimeMillis(), person);
+        if (group) style.setConversationTitle(title);
+        builder.setStyle(style);
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return;
+
+        ShortcutManager shortcuts = context.getSystemService(ShortcutManager.class);
+        // Threads belong to their conversation.
+        String[] parts = tag.split("\n");
+        String conversation = parts[0] + "\n" + parts[1];
+        String id = shortcutId(conversation);
+        LocusId locus = new LocusId(id);
+        ShortcutInfo.Builder shortcut = new ShortcutInfo.Builder(context, id)
+                .setShortLabel(title.isEmpty() ? "?" : title)
+                .setLongLived(true)
+                .setLocusId(locus)
+                .setIntent(opening(context, conversation).setAction(Intent.ACTION_VIEW));
+        if (!group) {
+            shortcut.setPerson(person);
+            // A group's would be whoever wrote last.
+            if (face != null) shortcut.setIcon(Icon.createWithBitmap(face));
+        }
+        try {
+            // Without a picture this time, the shortcut keeps the one it has.
+            if (group || face != null || !hasShortcut(shortcuts, id)) {
+                shortcuts.pushDynamicShortcut(shortcut.build());
+            }
+            builder.setShortcutId(id).setLocusId(locus);
+        } catch (RuntimeException e) {
+            // As when the user has not unlocked the device since it started.
+            Log.w(BuildConfig.FLAVOR, "no shortcut to the conversation", e);
+        }
+    }
+
+    /** The shortcut to the conversation that a tag without a thread names. */
+    private static String shortcutId(String conversation) {
+        return conversation.replace('\n', ' ');
+    }
+
+    @TargetApi(Build.VERSION_CODES.R)
+    private static boolean hasShortcut(ShortcutManager shortcuts, String id) {
+        for (ShortcutInfo shortcut : shortcuts.getShortcuts(ALL_SHORTCUTS)) {
+            if (shortcut.getId().equals(id)) return true;
+        }
+        return false;
+    }
+
+    /** Removes the shortcuts to the account's conversations. */
+    static void forgetAccount(Context context, String account) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return;
+        ShortcutManager shortcuts = context.getSystemService(ShortcutManager.class);
+        try {
+            List<String> ids = new ArrayList<>();
+            for (ShortcutInfo shortcut : shortcuts.getShortcuts(ALL_SHORTCUTS)) {
+                if (shortcut.getId().startsWith(shortcutId(account + "\n"))) {
+                    ids.add(shortcut.getId());
+                }
+            }
+            if (!ids.isEmpty()) shortcuts.removeLongLivedShortcuts(ids);
+        } catch (RuntimeException e) {
+            Log.w(BuildConfig.FLAVOR, "cannot remove the account's shortcuts", e);
+        }
     }
 
     /**
@@ -289,12 +383,18 @@ public final class Notifications {
         NotificationManager manager = context.getSystemService(NotificationManager.class);
         for (StatusBarNotification shown : manager.getActiveNotifications()) {
             if (shown.getId() != MESSAGE_ID || !tag.equals(shown.getTag())) continue;
-            Notification updated = Notification.Builder
+            Notification.Builder updated = Notification.Builder
                     .recoverBuilder(context, shown.getNotification())
-                    .setRemoteInputHistory(new CharSequence[] {reply})
-                    .setOnlyAlertOnce(true)
-                    .build();
-            manager.notify(tag, MESSAGE_ID, updated);
+                    .setOnlyAlertOnce(true);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                    && updated.getStyle() instanceof Notification.MessagingStyle) {
+                // No sender: the user.
+                ((Notification.MessagingStyle) updated.getStyle())
+                        .addMessage(reply, System.currentTimeMillis(), (Person) null);
+            } else {
+                updated.setRemoteInputHistory(new CharSequence[] {reply});
+            }
+            manager.notify(tag, MESSAGE_ID, updated.build());
         }
         manager.cancel(tag, MESSAGE_ID);
     }

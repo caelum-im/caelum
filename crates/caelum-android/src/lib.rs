@@ -390,14 +390,26 @@ mod android {
                 })?;
                 return Ok(());
             }
+            let sender = match &notification.sender {
+                Some(sender) => Some(env.new_string(sender).map_err(|e| e.to_string())?),
+                None => None,
+            };
+            let text = env
+                .new_string(&notification.text)
+                .map_err(|e| e.to_string())?;
             env.call_static_method(
                 &class,
                 ::jni::jni_str!("show"),
-                ::jni::jni_sig!("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZZ[B)V"),
+                ::jni::jni_sig!(
+                    "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZZ[B)V"
+                ),
                 &[
                     JValue::Object(&tag),
                     JValue::Object(&title),
-                    JValue::Object(&body),
+                    sender
+                        .as_ref()
+                        .map_or(JValue::Object(&none), |sender| JValue::Object(sender)),
+                    JValue::Object(&text),
                     JValue::Bool(notification.actionable),
                     JValue::Bool(notification.sound),
                     picture

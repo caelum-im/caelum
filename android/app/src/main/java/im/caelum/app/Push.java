@@ -77,6 +77,7 @@ public final class Push {
         Context context = MainActivity.appContext();
         if (context == null) return;
         Notifications.dismissAccount(context, account);
+        Notifications.forgetAccount(context, account);
         registered.remove(account);
         keys(context).edit().remove(account).apply();
         accountsKept(context).edit().remove(account).apply();

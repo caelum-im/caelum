@@ -30,4 +30,5 @@
     <string name="connecting">Connecting…</string>
     <string name="in_call">In a call</string>
     <string name="reply_label">Message</string>
+    <string name="you">You</string>
 </resources>
