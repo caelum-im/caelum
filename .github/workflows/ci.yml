@@ -15,8 +15,14 @@ env:
 
 jobs:
   linux:
-    name: Linux (fmt, clippy, test)
-    runs-on: ubuntu-24.04
+    name: ${{ matrix.name }} (fmt, clippy, test)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux, os: ubuntu-24.04 }
+          - { name: Linux arm64, os: ubuntu-24.04-arm }
     steps:
       - name: Free disk space
         run: |
@@ -63,8 +69,14 @@ jobs:
       - run: scripts/build-macos.sh --debug
 
   windows:
-    name: Windows (build)
-    runs-on: windows-latest
+    name: ${{ matrix.name }} (build)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Windows, os: windows-latest }
+          - { name: Windows arm64, os: windows-11-arm }
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install
