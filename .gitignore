@@ -1,5 +1,5 @@
 target/
-/android/app/src/main/jniLibs/
+/android/app/src/*/jniLibs/
 /android/.gradle/
 /android/app/build/
 /android/build/

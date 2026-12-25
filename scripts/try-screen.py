@@ -7,7 +7,7 @@ The second time it gets GStreamer's test pattern, until the desktop ends that
 after three seconds. From then on it gets the pattern until its window is
 "closed", ten seconds later.
 
-    scripts/try-screen.py cargo test -p anemo-camera -- --ignored screen
+    scripts/try-screen.py cargo test -p caelum-camera -- --ignored screen
 
 Needs pipewire, wireplumber, gst-launch-1.0 with pipewiresink, and dbus and gi
 for Python.
@@ -173,8 +173,8 @@ def portal(ready):
 def main():
     if len(sys.argv) < 2:
         sys.exit(__doc__)
-    if "ANEMO_TRY_SCREEN" not in os.environ:
-        os.environ["ANEMO_TRY_SCREEN"] = "1"
+    if "CAELUM_TRY_SCREEN" not in os.environ:
+        os.environ["CAELUM_TRY_SCREEN"] = "1"
         os.execvp("dbus-run-session", ["dbus-run-session", "--", *sys.argv])
     with tempfile.TemporaryDirectory() as runtime:
         os.environ["XDG_RUNTIME_DIR"] = runtime

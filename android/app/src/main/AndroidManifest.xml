@@ -13,14 +13,9 @@
     <!-- Sharing where the user is; asked for the first time they do. -->
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
-    <!-- Going on with a live location while the app is closed; asked for only
-         when the user wants that. -->
-    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
     <!-- The foreground service that keeps chats connected in the background. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
-    <!-- The same service, while the user shares their live location. -->
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
     <!-- The same service, in a call. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
@@ -58,13 +53,13 @@
         android:icon="@drawable/ic_launcher"
         android:label="@string/app_name"
         android:supportsRtl="true"
-        android:theme="@style/AnemoTheme">
+        android:theme="@style/AppTheme">
 
-        <!-- AnemoActivity extends gpui-mobile's GpuiInputActivity, a
+        <!-- MainActivity extends gpui-mobile's GpuiInputActivity, a
              NativeActivity with the soft-keyboard (IME) bridge, and reports
              the keyboard height to the Rust side. -->
         <activity
-            android:name=".AnemoActivity"
+            android:name=".MainActivity"
             android:enableOnBackInvokedCallback="true"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density"
             android:exported="true"
@@ -83,10 +78,10 @@
         <service
             android:name=".ConnectionService"
             android:exported="false"
-            android:foregroundServiceType="specialUse|location|microphone|camera|mediaProjection">
+            android:foregroundServiceType="specialUse|microphone|camera|mediaProjection">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Keeps Matrix and XMPP connections open to receive chat messages" />
+                android:value="Keeps ${protocol} connections open to receive chat messages" />
         </service>
 
         <!-- Connects again after the device started or the app was updated,
@@ -104,7 +99,7 @@
              opens them in. -->
         <provider
             android:name=".MediaProvider"
-            android:authorities="im.anemo.app.media"
+            android:authorities="${applicationId}.media"
             android:exported="false"
             android:grantUriPermissions="true" />
 

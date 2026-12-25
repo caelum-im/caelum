@@ -1,0 +1,31 @@
+// Embedded into vireo.exe by the build script. GPUI's Windows backend loads icon
+// resource 1 for the window and taskbar; Explorer shows the first icon too.
+// VERSION_MAJOR, VERSION_MINOR, VERSION_PATCH and VERSION_STR come from
+// the build script.
+#include <winver.h>
+
+1 ICON "vireo.ico"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION VERSION_MAJOR, VERSION_MINOR, VERSION_PATCH, 0
+PRODUCTVERSION VERSION_MAJOR, VERSION_MINOR, VERSION_PATCH, 0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "Vireo"
+            VALUE "ProductName", "Vireo"
+            VALUE "InternalName", "vireo"
+            VALUE "OriginalFilename", "vireo.exe"
+            VALUE "FileVersion", VERSION_STR
+            VALUE "ProductVersion", VERSION_STR
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

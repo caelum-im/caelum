@@ -768,7 +768,7 @@ fn filter_any_message_like_event_content(
         // `org.matrix.msc3381.poll.start` `m.call.invite` `m.rtc.notification`
         // `m.sticker`
         //
-        // Anemo patch: also `m.poll.start`.
+        // Caelum patch: also `m.poll.start`.
         AnyMessageLikeEventContent::UnstablePollStart(_)
         | AnyMessageLikeEventContent::PollStart(_)
         | AnyMessageLikeEventContent::CallInvite(_)

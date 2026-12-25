@@ -72,10 +72,10 @@ pub use gpui;
 
 // ── shared modules ───────────────────────────────────────────────────────────
 
-// Anemo: `components` is left out (see README.anemo.md).
+// Caelum: `components` is left out (see README.caelum.md).
 #[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
 pub(crate) mod fling_guard;
-// Anemo: two-finger pinches on Android.
+// Caelum: two-finger pinches on Android.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) mod pinch;
 #[cfg_attr(not(target_os = "ios"), allow(dead_code))]

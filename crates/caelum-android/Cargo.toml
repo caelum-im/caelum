@@ -1,0 +1,33 @@
+[package]
+name = "caelum-android"
+description = "What Anemo and Vireo share on Android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+# Everything is Android-only; on other hosts this crate is empty.
+[target.'cfg(target_os = "android")'.dependencies]
+caelum-ui.workspace = true
+caelum-core.workspace = true
+caelum-call.workspace = true
+tokio.workspace = true
+async-channel.workspace = true
+log.workspace = true
+gpui.workspace = true
+# `clipboard` puts copied text on the system clipboard, through the vendored
+# android/app/src/main/java/dev/gpui/mobile/GpuiClipboard.java; without it,
+# copies stay inside the app.
+gpui-mobile = { workspace = true, default-features = false, features = ["clipboard"] }
+android-activity = { version = "0.6.1", features = ["native-activity"] }
+android_logger = "0.15"
+anyhow.workspace = true
+# The version gpui-mobile uses, for its JNI helpers.
+jni = "0.22"
+# Patched (patches/ndk-context): a push sets it when no activity has.
+ndk-context = "0.1.1"
+caelum-image.workspace = true
+
+[dev-dependencies]
+rqrr = "0.11"
+qrcode = { version = "0.15", default-features = false }

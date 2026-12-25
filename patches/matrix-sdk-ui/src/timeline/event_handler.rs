@@ -423,7 +423,7 @@ impl TimelineAction {
         thread_root: Option<OwnedEventId>,
         thread_summary: Option<ThreadSummary>,
     ) -> Self {
-        // Anemo patch: stable poll events are handled as unstable ones.
+        // Caelum patch: stable poll events are handled as unstable ones.
         let stable_poll = matches!(content, AnyMessageLikeEventContent::PollStart(_));
         match stable_poll_as_unstable(content) {
             AnyMessageLikeEventContent::Reaction(c) => {

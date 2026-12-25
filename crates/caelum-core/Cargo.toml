@@ -1,0 +1,75 @@
+[package]
+name = "caelum-core"
+description = "Protocol-agnostic chat model and backend bridge for Caelum"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+caelum-image.workspace = true
+anyhow.workspace = true
+async-channel.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+# Passphrase-locked secrets (the browser).
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"] }
+argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
+base64 = "0.22"
+getrandom = "0.3"
+imagesize = "0.14"
+mime_guess = "2"
+web-time.workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "time", "fs"] }
+tempfile = "3"
+# The addresses of this device.
+if-addrs = "0.16"
+# Certificates and the lists of revoked ones (see tls.rs), with the versions
+# and the crypto library reqwest and tokio-xmpp use.
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["aws-lc-rs", "std"] }
+x509-cert = { version = "0.3", default-features = false, features = ["std"] }
+
+[target.'cfg(not(any(target_os = "android", target_family = "wasm")))'.dependencies]
+dirs = "6"
+keyring = { version = "3", features = ["apple-native", "windows-native", "linux-native-sync-persistent", "crypto-rust"] }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+# Randomness from the browser's crypto.getRandomValues, for every getrandom
+# the dependencies use.
+getrandom02 = { package = "getrandom", version = "0.2", features = ["js"] }
+getrandom = { version = "0.3", features = ["wasm_js"] }
+getrandom04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
+uuid = { version = "1", features = ["js"] }
+futures-util.workspace = true
+# 0.4.5 stops waking timers after some have been cancelled.
+wasmtimer = "0.4.6"
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+js-sys.workspace = true
+web-sys = { workspace = true, features = [
+    "DomException",
+    "DomStringList",
+    "Event",
+    "EventTarget",
+    "IdbDatabase",
+    "IdbFactory",
+    "IdbObjectStore",
+    "IdbOpenDbRequest",
+    "IdbRequest",
+    "IdbTransaction",
+    "IdbTransactionMode",
+    "Window",
+] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
+tokio = { workspace = true, features = ["net", "io-util", "macros", "rt"] }

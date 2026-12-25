@@ -302,373 +302,40 @@ dependencies = [
 name = "anemo-android"
 version = "0.1.0"
 dependencies = [
- "android-activity",
- "android_logger",
- "anemo-call",
- "anemo-core",
- "anemo-image",
- "anemo-matrix",
- "anemo-ui",
- "anemo-xmpp",
- "anyhow",
- "async-channel",
- "gpui",
- "gpui-mobile",
- "jni 0.22.4",
- "log",
- "ndk-context",
- "qrcode",
- "rqrr",
- "tokio",
-]
-
-[[package]]
-name = "anemo-audio"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "lewton",
- "log",
- "ogg",
- "opus",
- "rodio",
- "symphonia",
-]
-
-[[package]]
-name = "anemo-call"
-version = "0.1.0"
-dependencies = [
- "anemo-core",
- "anyhow",
- "async-channel",
- "aws-lc-rs",
- "base64 0.22.1",
- "cpal",
- "crc32fast",
- "env_logger",
- "futures-util",
- "getrandom 0.3.4",
- "hmac 0.13.0",
- "js-sys",
- "log",
- "md-5",
- "opus",
- "prost",
- "rustls-platform-verifier",
- "serde_json",
- "sha1 0.11.0",
- "sha2 0.11.3",
- "sonora",
- "str0m",
- "tokio",
- "tokio-rustls",
- "tokio-tungstenite",
- "url",
- "vp8-decoder",
- "vp8-encoder",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
- "web-time",
- "yuv",
-]
-
-[[package]]
-name = "anemo-camera"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "ashpd 0.13.13",
- "async-io",
- "block2 0.6.2",
- "cameras",
- "dispatch2",
- "futures-util",
- "image",
- "libloading",
- "linuxvideo",
- "log",
- "objc2 0.6.5",
- "objc2-av-foundation",
- "objc2-core-audio-types",
- "objc2-core-media",
- "objc2-core-video",
- "objc2-foundation 0.3.2",
- "objc2-screen-capture-kit",
- "rustix 1.1.6",
- "windows 0.62.2",
- "windows-core 0.62.2",
- "yuv",
-]
-
-[[package]]
-name = "anemo-core"
-version = "0.1.0"
-dependencies = [
- "aes-gcm",
- "anemo-image",
- "anyhow",
- "argon2",
- "async-channel",
- "base64 0.22.1",
- "dirs",
- "futures-util",
- "getrandom 0.2.17",
- "getrandom 0.3.4",
- "getrandom 0.4.4",
- "if-addrs",
- "imagesize 0.14.0",
- "js-sys",
- "keyring",
- "log",
- "mime_guess",
- "rcgen",
- "reqwest",
- "rustls",
- "rustls-webpki",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "uuid",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "wasmtimer",
- "web-sys",
- "web-time",
- "x509-cert",
+ "caelum-android",
+ "caelum-core",
+ "caelum-matrix",
 ]
 
 [[package]]
 name = "anemo-desktop"
 version = "0.1.0"
 dependencies = [
- "anemo-audio",
- "anemo-call",
- "anemo-camera",
- "anemo-core",
- "anemo-image",
- "anemo-ui",
- "anemo-video",
  "anyhow",
- "async-channel",
- "async-io",
+ "caelum-core",
+ "caelum-desktop",
+ "caelum-matrix",
  "embed-resource",
- "env_logger",
- "futures-util",
- "gpui",
- "gpui_platform",
- "log",
- "qrcode",
- "serde",
- "serde_json",
- "tray-icon",
- "windows 0.62.2",
- "windows-registry 0.6.1",
- "zbus 5.19.0",
-]
-
-[[package]]
-name = "anemo-image"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "avif-rust",
- "fast_image_resize",
- "image",
- "imagesize 0.14.0",
- "qrcode",
- "rqrr",
- "web-time",
-]
-
-[[package]]
-name = "anemo-matrix"
-version = "0.1.0"
-dependencies = [
- "anemo-call",
- "anemo-core",
- "anemo-image",
- "anyhow",
- "async-channel",
- "base64 0.22.1",
- "env_logger",
- "eyeball-im",
- "futures-util",
- "getrandom 0.3.4",
- "image",
- "js-sys",
- "log",
- "matrix-sdk",
- "matrix-sdk-base",
- "matrix-sdk-common",
- "matrix-sdk-crypto",
- "matrix-sdk-ui",
- "mime",
- "qrcode",
- "reqwest",
- "rqrr",
- "ruma-html",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "tempfile",
- "tokio",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
- "web-time",
-]
-
-[[package]]
-name = "anemo-omemo"
-version = "0.1.0"
-dependencies = [
- "aes 0.9.4",
- "aes-gcm",
- "anemo-core",
- "base64 0.22.1",
- "cbc 0.2.1",
- "curve25519-dalek",
- "getrandom 0.3.4",
- "hkdf 0.13.0",
- "hmac 0.13.0",
- "log",
- "minidom",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "tempfile",
- "thiserror 2.0.21",
- "x25519-dalek",
- "zeroize",
-]
-
-[[package]]
-name = "anemo-ui"
-version = "0.1.0"
-dependencies = [
- "anemo-call",
- "anemo-core",
- "anemo-image",
- "anemo-matrix",
- "anemo-xmpp",
- "anyhow",
- "async-channel",
- "chrono",
- "emojis",
- "fontconfig",
- "gpui",
- "gpui-base",
- "gpui-icons",
- "gpui_platform",
- "gpui_renderer_wgpu",
- "image",
- "imagesize 0.14.0",
- "log",
- "serde",
- "serde_json",
- "tempfile",
- "web-time",
-]
-
-[[package]]
-name = "anemo-video"
-version = "0.1.0"
-dependencies = [
- "anemo-audio",
- "anemo-core",
- "anyhow",
- "av1oxide",
- "fast_image_resize",
- "gpu-video",
- "log",
- "matroska-demuxer",
- "rust_h264",
- "rust_h265",
- "rusty_vp9",
- "tempfile",
- "vp8-decoder",
- "yuv",
 ]
 
 [[package]]
 name = "anemo-web"
 version = "0.1.0"
 dependencies = [
- "anemo-call",
- "anemo-core",
- "anemo-image",
- "anemo-ui",
- "async-channel",
- "base64 0.22.1",
- "console_error_panic_hook",
- "futures-util",
- "gpui",
- "gpui_platform",
- "js-sys",
- "log",
- "matroska-demuxer",
- "ogg",
+ "caelum-core",
+ "caelum-matrix",
+ "caelum-web",
  "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
 ]
 
 [[package]]
 name = "anemo-web-wake"
 version = "0.1.0"
 dependencies = [
- "anemo-core",
- "anemo-matrix",
- "anemo-xmpp",
- "async-channel",
- "console_error_panic_hook",
- "js-sys",
- "log",
- "tokio",
+ "caelum-core",
+ "caelum-matrix",
+ "caelum-web-wake",
  "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
-]
-
-[[package]]
-name = "anemo-xmpp"
-version = "0.1.0"
-dependencies = [
- "anemo-call",
- "anemo-core",
- "anemo-image",
- "anemo-omemo",
- "anyhow",
- "async-channel",
- "base64 0.22.1",
- "bytes",
- "env_logger",
- "futures-util",
- "getrandom 0.3.4",
- "hickory-resolver",
- "http-body",
- "idna",
- "js-sys",
- "log",
- "reqwest",
- "rustls-platform-verifier",
- "sasl",
- "serde",
- "serde_json",
- "sha1 0.10.7",
- "tempfile",
- "tokio",
- "tokio-tungstenite",
- "tokio-xmpp",
- "url",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
- "web-time",
- "xso",
 ]
 
 [[package]]
@@ -1691,6 +1358,372 @@ name = "c-enum"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cd17eb909a8c6a894926bfcc3400a4bb0e732f5a57d37b1f14e8b29e329bace8"
+
+[[package]]
+name = "caelum-android"
+version = "0.1.0"
+dependencies = [
+ "android-activity",
+ "android_logger",
+ "anyhow",
+ "async-channel",
+ "caelum-call",
+ "caelum-core",
+ "caelum-image",
+ "caelum-ui",
+ "gpui",
+ "gpui-mobile",
+ "jni 0.22.4",
+ "log",
+ "ndk-context",
+ "qrcode",
+ "rqrr",
+ "tokio",
+]
+
+[[package]]
+name = "caelum-audio"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "lewton",
+ "log",
+ "ogg",
+ "opus",
+ "rodio",
+ "symphonia",
+]
+
+[[package]]
+name = "caelum-call"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "aws-lc-rs",
+ "base64 0.22.1",
+ "caelum-core",
+ "cpal",
+ "crc32fast",
+ "env_logger",
+ "futures-util",
+ "getrandom 0.3.4",
+ "hmac 0.13.0",
+ "js-sys",
+ "log",
+ "md-5",
+ "opus",
+ "prost",
+ "rustls-platform-verifier",
+ "serde_json",
+ "sha1 0.11.0",
+ "sha2 0.11.3",
+ "sonora",
+ "str0m",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "url",
+ "vp8-decoder",
+ "vp8-encoder",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "web-time",
+ "yuv",
+]
+
+[[package]]
+name = "caelum-camera"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ashpd 0.13.13",
+ "async-io",
+ "block2 0.6.2",
+ "cameras",
+ "dispatch2",
+ "futures-util",
+ "image",
+ "libloading",
+ "linuxvideo",
+ "log",
+ "objc2 0.6.5",
+ "objc2-av-foundation",
+ "objc2-core-audio-types",
+ "objc2-core-media",
+ "objc2-core-video",
+ "objc2-foundation 0.3.2",
+ "objc2-screen-capture-kit",
+ "rustix 1.1.6",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
+ "yuv",
+]
+
+[[package]]
+name = "caelum-core"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "anyhow",
+ "argon2",
+ "async-channel",
+ "base64 0.22.1",
+ "caelum-image",
+ "dirs",
+ "futures-util",
+ "getrandom 0.2.17",
+ "getrandom 0.3.4",
+ "getrandom 0.4.4",
+ "if-addrs",
+ "imagesize 0.14.0",
+ "js-sys",
+ "keyring",
+ "log",
+ "mime_guess",
+ "rcgen",
+ "reqwest",
+ "rustls",
+ "rustls-webpki",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "wasmtimer",
+ "web-sys",
+ "web-time",
+ "x509-cert",
+]
+
+[[package]]
+name = "caelum-desktop"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "async-io",
+ "caelum-audio",
+ "caelum-call",
+ "caelum-camera",
+ "caelum-core",
+ "caelum-image",
+ "caelum-ui",
+ "caelum-video",
+ "env_logger",
+ "futures-util",
+ "gpui",
+ "gpui_platform",
+ "log",
+ "qrcode",
+ "serde",
+ "serde_json",
+ "tray-icon",
+ "windows 0.62.2",
+ "windows-registry 0.6.1",
+ "zbus 5.19.0",
+]
+
+[[package]]
+name = "caelum-image"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "avif-rust",
+ "fast_image_resize",
+ "image",
+ "imagesize 0.14.0",
+ "qrcode",
+ "rqrr",
+ "web-time",
+]
+
+[[package]]
+name = "caelum-matrix"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "base64 0.22.1",
+ "caelum-call",
+ "caelum-core",
+ "caelum-image",
+ "env_logger",
+ "eyeball-im",
+ "futures-util",
+ "getrandom 0.3.4",
+ "image",
+ "js-sys",
+ "log",
+ "matrix-sdk",
+ "matrix-sdk-base",
+ "matrix-sdk-common",
+ "matrix-sdk-crypto",
+ "matrix-sdk-ui",
+ "mime",
+ "qrcode",
+ "reqwest",
+ "rqrr",
+ "ruma-html",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "tokio",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "web-time",
+]
+
+[[package]]
+name = "caelum-omemo"
+version = "0.1.0"
+dependencies = [
+ "aes 0.9.4",
+ "aes-gcm",
+ "base64 0.22.1",
+ "caelum-core",
+ "cbc 0.2.1",
+ "curve25519-dalek",
+ "getrandom 0.3.4",
+ "hkdf 0.13.0",
+ "hmac 0.13.0",
+ "log",
+ "minidom",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "thiserror 2.0.21",
+ "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
+name = "caelum-ui"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "caelum-call",
+ "caelum-core",
+ "caelum-image",
+ "chrono",
+ "emojis",
+ "fontconfig",
+ "gpui",
+ "gpui-base",
+ "gpui-icons",
+ "gpui_platform",
+ "gpui_renderer_wgpu",
+ "image",
+ "imagesize 0.14.0",
+ "log",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "web-time",
+]
+
+[[package]]
+name = "caelum-video"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "av1oxide",
+ "caelum-audio",
+ "caelum-core",
+ "fast_image_resize",
+ "gpu-video",
+ "log",
+ "matroska-demuxer",
+ "rust_h264",
+ "rust_h265",
+ "rusty_vp9",
+ "tempfile",
+ "vp8-decoder",
+ "yuv",
+]
+
+[[package]]
+name = "caelum-web"
+version = "0.1.0"
+dependencies = [
+ "async-channel",
+ "base64 0.22.1",
+ "caelum-call",
+ "caelum-core",
+ "caelum-image",
+ "caelum-ui",
+ "console_error_panic_hook",
+ "futures-util",
+ "gpui",
+ "gpui_platform",
+ "js-sys",
+ "log",
+ "matroska-demuxer",
+ "ogg",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
+name = "caelum-web-wake"
+version = "0.1.0"
+dependencies = [
+ "async-channel",
+ "caelum-core",
+ "console_error_panic_hook",
+ "js-sys",
+ "log",
+ "tokio",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
+name = "caelum-xmpp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "base64 0.22.1",
+ "bytes",
+ "caelum-call",
+ "caelum-core",
+ "caelum-image",
+ "caelum-omemo",
+ "env_logger",
+ "futures-util",
+ "getrandom 0.3.4",
+ "hickory-resolver",
+ "http-body",
+ "idna",
+ "js-sys",
+ "log",
+ "reqwest",
+ "rustls-platform-verifier",
+ "sasl",
+ "serde",
+ "serde_json",
+ "sha1 0.10.7",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite",
+ "tokio-xmpp",
+ "url",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "web-time",
+ "xso",
+]
 
 [[package]]
 name = "calloop"
@@ -11634,6 +11667,46 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "vireo-android"
+version = "0.1.0"
+dependencies = [
+ "caelum-android",
+ "caelum-core",
+ "caelum-xmpp",
+]
+
+[[package]]
+name = "vireo-desktop"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "caelum-core",
+ "caelum-desktop",
+ "caelum-xmpp",
+ "embed-resource",
+]
+
+[[package]]
+name = "vireo-web"
+version = "0.1.0"
+dependencies = [
+ "caelum-core",
+ "caelum-web",
+ "caelum-xmpp",
+ "wasm-bindgen",
+]
+
+[[package]]
+name = "vireo-web-wake"
+version = "0.1.0"
+dependencies = [
+ "caelum-core",
+ "caelum-web-wake",
+ "caelum-xmpp",
+ "wasm-bindgen",
+]
 
 [[package]]
 name = "vk-mem"

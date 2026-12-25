@@ -1,0 +1,17 @@
+[package]
+name = "vireo-web-wake"
+description = "Reads the messages pushed to Vireo in the browser's service worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+# Wasm-only; on other targets this crate is empty.
+[target.'cfg(target_family = "wasm")'.dependencies]
+caelum-core.workspace = true
+caelum-xmpp.workspace = true
+caelum-web-wake.workspace = true
+wasm-bindgen.workspace = true

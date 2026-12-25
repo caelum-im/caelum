@@ -1,0 +1,99 @@
+[package]
+name = "caelum-web"
+description = "What Anemo and Vireo share in the browser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+# For src/webm.rs, which tests/webm.rs tries on other targets too.
+[dependencies]
+matroska-demuxer = "0.8"
+ogg = "0.9"
+
+# Everything else is wasm-only; on other targets this crate is empty.
+[target.'cfg(target_family = "wasm")'.dependencies]
+caelum-call.workspace = true
+caelum-ui.workspace = true
+caelum-core.workspace = true
+caelum-image.workspace = true
+async-channel.workspace = true
+base64 = "0.22"
+futures-util.workspace = true
+log.workspace = true
+gpui.workspace = true
+# Single-threaded: the multithreaded web platform needs nightly Rust and a
+# cross-origin isolated page.
+gpui_platform = { workspace = true, default-features = false }
+console_error_panic_hook = "0.1.7"
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+js-sys.workspace = true
+web-sys = { workspace = true, features = [
+    "console",
+    "AnalyserNode",
+    "AudioBuffer",
+    "AudioBufferSourceNode",
+    "AudioContext",
+    "AudioDestinationNode",
+    "AudioNode",
+    "BeforeUnloadEvent",
+    "BroadcastChannel",
+    "Blob",
+    "BlobEvent",
+    "BlobPropertyBag",
+    "CanvasRenderingContext2d",
+    "Coordinates",
+    "Document",
+    "Element",
+    "EventTarget",
+    "File",
+    "FileList",
+    "Geolocation",
+    "HtmlAnchorElement",
+    "HtmlAudioElement",
+    "HtmlCanvasElement",
+    "HtmlElement",
+    "HtmlInputElement",
+    "HtmlMediaElement",
+    "HtmlVideoElement",
+    "History",
+    "ImageData",
+    "Location",
+    "KeyboardEvent",
+    "MediaDeviceInfo",
+    "MediaDeviceKind",
+    "MediaDevices",
+    "MediaError",
+    "MediaQueryList",
+    "MediaRecorder",
+    "MediaRecorderOptions",
+    "MediaStream",
+    "MediaStreamAudioSourceNode",
+    "MediaStreamConstraints",
+    "MediaStreamTrack",
+    "MessageEvent",
+    "MessagePort",
+    "Notification",
+    "NotificationAction",
+    "NotificationOptions",
+    "Navigator",
+    "NotificationPermission",
+    "Position",
+    "PositionError",
+    "PositionOptions",
+    "PushEncryptionKeyName",
+    "PushManager",
+    "PushSubscription",
+    "PushSubscriptionOptions",
+    "PushSubscriptionOptionsInit",
+    "RegistrationOptions",
+    "RecordingState",
+    "Response",
+    "ServiceWorker",
+    "ServiceWorkerContainer",
+    "ServiceWorkerRegistration",
+    "StorageManager",
+    "Url",
+    "Window",
+] }

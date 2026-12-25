@@ -29,7 +29,7 @@ index 7b15403..35b39f7 100644
 -    "jni",
 -]
 +edition = "2021"
-+description = "Handles for accessing Android APIs (Anemo patch: may be set more than once)"
++description = "Handles for accessing Android APIs (Caelum patch: may be set more than once)"
  license = "MIT OR Apache-2.0"
  repository = "https://github.com/rust-windowing/android-ndk-rs"
 +publish = false
@@ -59,7 +59,7 @@ index 1e1e54f..ad398ce 100644
 -//!     )?
 -//!     .l()?;
 -//! ```
-+//! Anemo patch: the context is kept behind a lock and may be set more than once (the last
++//! Caelum patch: the context is kept behind a lock and may be set more than once (the last
 +//! one wins), so code that runs without an activity can set it before an activity does.
  use std::ffi::c_void;
 +use std::sync::RwLock;

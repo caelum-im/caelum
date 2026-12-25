@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Writes crates/anemo-ui/assets/emoticon/AnemoEmoticon.ttf.
+"""Writes crates/caelum-ui/assets/emoticon/CaelumEmoticon.ttf.
 
 GPUI lays out text without pictures in it, so a custom emoji among words keeps
 its `:shortcode:` as text, drawn in this font, with its picture painted over
@@ -14,9 +14,9 @@ line holding one is as tall as any other.
 import struct
 from pathlib import Path
 
-OUT = Path(__file__).resolve().parent.parent / "crates/anemo-ui/assets/emoticon/AnemoEmoticon.ttf"
+OUT = Path(__file__).resolve().parent.parent / "crates/caelum-ui/assets/emoticon/CaelumEmoticon.ttf"
 
-FAMILY = "Anemo Emoticon"
+FAMILY = "Caelum Emoticon"
 UNITS_PER_EM = 2048
 # Inter's, from its hhea and OS/2 tables.
 ASCENDER, DESCENDER = 1984, -494

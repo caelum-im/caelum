@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Vireo
+GenericName=Chat
+Comment=Chat over XMPP
+Exec=vireo
+Icon=im.caelum.Vireo
+Terminal=false
+Categories=Network;InstantMessaging;Chat;
+Keywords=XMPP;Jabber;Messenger;
+StartupNotify=true
+StartupWMClass=im.caelum.Vireo

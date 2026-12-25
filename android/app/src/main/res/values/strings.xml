@@ -1,23 +1,22 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Anemo</string>
     <string name="channel_messages">Messages</string>
     <string name="channel_messages_description">New messages in your chats</string>
     <string name="channel_quiet_messages">Messages without sound</string>
     <string name="channel_quiet_messages_description">New messages that your account\'s settings give no sound</string>
     <string name="channel_connection">Connection</string>
-    <string name="channel_connection_description">Shown while Anemo stays connected in the background</string>
+    <string name="channel_connection_description">Shown while the app stays connected in the background</string>
     <string name="channel_calls">Calls</string>
     <string name="channel_calls_description">Someone calls you</string>
     <string name="channel_in_call">Ongoing call</string>
     <string name="channel_in_call_description">Shown while you are in a call</string>
     <string name="connected">Connected</string>
-    <string name="connected_detail">Anemo stays connected to receive messages</string>
+    <string name="connected_detail">Staying connected to receive messages</string>
     <string name="following_detail">Sharing your live location</string>
     <string name="checking">Checking for messages</string>
-    <string name="checking_detail">Anemo was told of a new message</string>
+    <string name="checking_detail">A new message is waiting</string>
     <string name="answering">Updating your chat</string>
-    <string name="answering_detail">Anemo is passing on what you did in a notification</string>
+    <string name="answering_detail">Passing on what you did in a notification</string>
     <string name="action_mark_read">Mark as read</string>
     <string name="action_reply">Reply</string>
     <string name="action_answer">Answer</string>
@@ -27,7 +26,7 @@
     <string name="action_unmute">Unmute</string>
     <string name="action_loudspeaker_on">Loudspeaker on</string>
     <string name="action_loudspeaker_off">Loudspeaker off</string>
-    <string name="action_open">Open Anemo</string>
+    <string name="action_open">Open the app</string>
     <string name="connecting">Connecting…</string>
     <string name="in_call">In a call</string>
     <string name="reply_label">Message</string>

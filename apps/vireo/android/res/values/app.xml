@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Vireo</string>
+    <!-- Behind the launcher icon's picture. -->
+    <color name="ic_launcher_background">#FFE270</color>
+    <!-- The screen of an incoming call, dark in both modes. -->
+    <color name="call_background">#1A2A10</color>
+    <color name="call_answer">#3F7A16</color>
+    <color name="call_control">#33471F</color>
+</resources>

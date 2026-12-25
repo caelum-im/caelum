@@ -1,0 +1,35 @@
+[package]
+name = "caelum-video"
+description = "Video playback for Caelum on Linux, macOS and Windows"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+# Debug builds optimize this crate and its decoders (see the workspace
+# Cargo.toml).
+
+[dependencies]
+caelum-audio.workspace = true
+caelum-core.workspace = true
+anyhow.workspace = true
+log.workspace = true
+# The pictures of the formats chat clients send, decoded in Rust: the files
+# come from other people. None needs a library of the system.
+rust_h264 = "0.6"
+rust_h265 = "0.4"
+rusty_vp9 = "0.4"
+vp8-decoder = "0.1"
+av1oxide = "0.6.2"
+# H.264 by the graphics card: Vulkan's video extensions on Linux and Windows,
+# VideoToolbox on macOS. It runs in a process of its own (helper.rs).
+gpu-video = { version = "0.5", default-features = false }
+# WebM and Matroska files. MP4 is read by mp4.rs.
+matroska-demuxer = "0.8"
+# From the decoders' YUV to GPUI's BGRA.
+yuv = "0.8"
+# Shrinks a large picture on several cores.
+fast_image_resize = { version = "5.5", features = ["rayon"] }
+
+[dev-dependencies]
+tempfile = "3"

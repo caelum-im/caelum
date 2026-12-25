@@ -121,14 +121,14 @@ pub async fn establish_tls_connection<S: TlsAsyncStream>(
 }
 
 /// The TLS client configuration set for the whole process, if any
-/// (Anemo patch).
+/// (Caelum patch).
 #[cfg(all(feature = "rustls-any-backend", not(feature = "native-tls")))]
 static CLIENT_CONFIG: std::sync::OnceLock<Arc<ClientConfig>> = std::sync::OnceLock::new();
 
 /// Sets the TLS client configuration every connection of this process
 /// uses from now on, instead of one built from the root certificates the
 /// crate's features name; for example one with the platform's verifier
-/// (Anemo patch). Only the first call counts; returns whether it was
+/// (Caelum patch). Only the first call counts; returns whether it was
 /// this one.
 #[cfg(all(feature = "rustls-any-backend", not(feature = "native-tls")))]
 pub fn set_client_config(config: Arc<ClientConfig>) -> bool {

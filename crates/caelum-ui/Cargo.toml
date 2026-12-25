@@ -1,0 +1,51 @@
+[package]
+name = "caelum-ui"
+description = "GPUI interface for Caelum"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+# Lucide icons. 0.11.0 is the release built on gpui 0.3.0; see the pins.
+gpui-icons = "=0.11.0"
+caelum-call.workspace = true
+caelum-core.workspace = true
+caelum-image.workspace = true
+anyhow.workspace = true
+async-channel.workspace = true
+log.workspace = true
+gpui.workspace = true
+gpui-base.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# The emoji picker's emojis, names and groups.
+emojis = "0.9"
+imagesize = "0.14"
+# The window icon. Pictures are decoded by caelum-image.
+image = { version = "0.25", default-features = false, features = ["png"] }
+serde.workspace = true
+serde_json.workspace = true
+web-time.workspace = true
+
+# Local time in the browser comes from JavaScript's Date.
+[target.'cfg(target_family = "wasm")'.dependencies]
+chrono = { version = "0.4", default-features = false, features = ["wasmbind"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+# Finds the desktop's monospace font (see theme::mono_font_family).
+fontconfig = "0.10"
+
+[features]
+# Fake accounts and conversations, for screenshots and UI work without a server.
+demo = []
+
+[dev-dependencies]
+caelum-call = { workspace = true, features = ["testing"] }
+gpui = { workspace = true, features = ["test-support"] }
+gpui_platform = { workspace = true, features = ["test-support"] }
+gpui_wgpu = { package = "gpui_renderer_wgpu", version = "=0.3.0", features = ["test-support"] }
+tempfile = "3"
+
+[[example]]
+name = "screenshots"
+required-features = ["demo"]

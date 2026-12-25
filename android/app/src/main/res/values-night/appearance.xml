@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- The dark theme's background (the Anemo tokens' dark surface-chat token). -->
+    <!-- The dark theme's background (the dark surface-chat token). -->
     <color name="background">#222225</color>
     <bool name="light_background">false</bool>
 </resources>

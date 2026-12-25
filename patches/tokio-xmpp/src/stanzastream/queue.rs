@@ -359,7 +359,7 @@ impl TransmitQueue<QueueEntry> {
     }
 
     /// Fails every item queued now or later with `error`, until the
-    /// sending side closes (Anemo patch).
+    /// sending side closes (Caelum patch).
     pub async fn fail_until_closed(&mut self, error: &OpaqueIoError) {
         self.fail(error);
         while let Some(item) = self.inner.recv().await {

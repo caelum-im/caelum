@@ -3,7 +3,7 @@
     <!-- Background matches the first rendered frame to avoid a flash; the
          colors per mode are in appearance.xml. The app recolors the bars
          when the mode changes while it runs. -->
-    <style name="AnemoTheme" parent="@android:style/Theme.Material.NoActionBar">
+    <style name="AppTheme" parent="@android:style/Theme.Material.NoActionBar">
         <item name="android:windowBackground">@color/background</item>
         <item name="android:windowIsTranslucent">false</item>
         <item name="android:statusBarColor">@color/background</item>
@@ -17,8 +17,5 @@
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
     </style>
-    <color name="call_background">#0B2F2C</color>
-    <color name="call_answer">#1D7A70</color>
-    <color name="call_control">#1F4744</color>
     <color name="call_decline">#B3372B</color>
 </resources>

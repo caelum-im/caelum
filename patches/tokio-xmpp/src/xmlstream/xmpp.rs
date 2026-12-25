@@ -44,7 +44,7 @@ pub enum XmppStreamElement {
     #[xml(transparent)]
     StreamError(ReceivedStreamError),
 
-    /// XEP-0198 `<failed/>`, also without `h` (Anemo patch)
+    /// XEP-0198 `<failed/>`, also without `h` (Caelum patch)
     #[xml(transparent)]
     SmFailed(SmFailed),
 
@@ -52,24 +52,24 @@ pub enum XmppStreamElement {
     #[xml(transparent)]
     SM(sm::Nonza),
 
-    /// XEP-0352 `<active/>` (Anemo patch)
+    /// XEP-0352 `<active/>` (Caelum patch)
     #[xml(transparent)]
     CsiActive(csi::Active),
 
-    /// XEP-0352 `<inactive/>` (Anemo patch)
+    /// XEP-0352 `<inactive/>` (Caelum patch)
     #[xml(transparent)]
     CsiInactive(csi::Inactive),
 
-    /// SASL2-related nonza (Anemo patch)
+    /// SASL2-related nonza (Caelum patch)
     #[xml(transparent)]
     Sasl2(Sasl2Nonza),
 
-    /// Stream features without a new stream, after SASL2 (Anemo patch)
+    /// Stream features without a new stream, after SASL2 (Caelum patch)
     #[xml(transparent)]
     Features(StreamFeatures),
 }
 
-/// The elements signing in with SASL2 (XEP-0388) takes (Anemo patch).
+/// The elements signing in with SASL2 (XEP-0388) takes (Caelum patch).
 #[derive(FromXml, AsXml, Debug)]
 #[xml()]
 pub enum Sasl2Nonza {
@@ -98,7 +98,7 @@ pub enum Sasl2Nonza {
     Continue(sasl2::Continue),
 }
 
-/// XEP-0198 `<failed/>`, whose `h` is optional (Anemo patch).
+/// XEP-0198 `<failed/>`, whose `h` is optional (Caelum patch).
 /// xmpp-parsers 0.23 requires it, so a server's `<failed/>` without one
 /// broke the stream, and the next connection tried to resume again.
 #[derive(FromXml, AsXml, Debug, PartialEq, Clone)]

@@ -1,7 +1,8 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
-default-members = ["crates/anemo-core", "crates/anemo-matrix", "crates/anemo-omemo", "crates/anemo-xmpp", "crates/anemo-ui", "crates/anemo-desktop"]
+# The shared code, and the programs of each app.
+members = ["crates/*", "apps/*/desktop", "apps/*/android", "apps/*/web", "apps/*/web-wake"]
+default-members = ["crates/caelum-core", "crates/caelum-matrix", "crates/caelum-omemo", "crates/caelum-xmpp", "crates/caelum-ui", "crates/caelum-desktop", "apps/*/desktop"]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,16 +11,20 @@ license = "AGPL-3.0-or-later"
 rust-version = "1.101.0"
 
 [workspace.dependencies]
-anemo-core = { path = "crates/anemo-core" }
-anemo-matrix = { path = "crates/anemo-matrix" }
-anemo-omemo = { path = "crates/anemo-omemo" }
-anemo-xmpp = { path = "crates/anemo-xmpp" }
-anemo-ui = { path = "crates/anemo-ui" }
-anemo-audio = { path = "crates/anemo-audio" }
-anemo-call = { path = "crates/anemo-call" }
-anemo-camera = { path = "crates/anemo-camera" }
-anemo-image = { path = "crates/anemo-image" }
-anemo-video = { path = "crates/anemo-video" }
+caelum-core = { path = "crates/caelum-core" }
+caelum-matrix = { path = "crates/caelum-matrix" }
+caelum-omemo = { path = "crates/caelum-omemo" }
+caelum-xmpp = { path = "crates/caelum-xmpp" }
+caelum-ui = { path = "crates/caelum-ui" }
+caelum-audio = { path = "crates/caelum-audio" }
+caelum-call = { path = "crates/caelum-call" }
+caelum-camera = { path = "crates/caelum-camera" }
+caelum-image = { path = "crates/caelum-image" }
+caelum-video = { path = "crates/caelum-video" }
+caelum-desktop = { path = "crates/caelum-desktop" }
+caelum-android = { path = "crates/caelum-android" }
+caelum-web = { path = "crates/caelum-web" }
+caelum-web-wake = { path = "crates/caelum-web-wake" }
 
 # UI. These pins must move together: gpui-mobile and gpui-base 1.0.0 both
 # require the official gpui =0.3.0. See README "Dependency pins".
@@ -40,7 +45,7 @@ log = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # What also builds for the browser. Native crates add "rt-multi-thread", "time"
-# and "fs" for their target (see anemo_core::rt for the browser's runtime).
+# and "fs" for their target (see caelum_core::rt for the browser's runtime).
 tokio = { version = "1", features = ["rt", "macros", "sync"] }
 # Browser builds: std::time panics on wasm32-unknown-unknown, so time comes
 # from web-time, which is std::time elsewhere.
@@ -114,10 +119,10 @@ debug-assertions = false
 # Reading a camera frame for a QR code should not take a debug build seconds.
 [profile.dev.package.rqrr]
 opt-level = 3
-[profile.dev.package.anemo-camera]
+[profile.dev.package.caelum-camera]
 opt-level = 3
 # Nor would a call sound right in a debug build.
-[profile.dev.package.anemo-call]
+[profile.dev.package.caelum-call]
 opt-level = 3
 [profile.dev.package.sonora]
 opt-level = 3
@@ -137,7 +142,7 @@ opt-level = 3
 opt-level = 3
 # Unoptimized, a short animated GIF or WebP takes many seconds to decode,
 # and the browser build does that on its only thread.
-[profile.dev.package.anemo-image]
+[profile.dev.package.caelum-image]
 opt-level = 3
 [profile.dev.package.image]
 opt-level = 3
@@ -165,10 +170,10 @@ opt-level = 3
 [profile.dev.package.blake2]
 opt-level = 3
 # Nor would a video play in a debug build.
-[profile.dev.package.anemo-video]
+[profile.dev.package.caelum-video]
 opt-level = 3
 # A damaged file can make a decoder's numbers overflow. That should spoil a
-# picture or a sound, not end Anemo, in release builds too (see below).
+# picture or a sound, not end Caelum, in release builds too (see below).
 [profile.dev.package.rust_h264]
 opt-level = 3
 overflow-checks = false
@@ -216,7 +221,7 @@ debug-assertions = false
 [profile.web-release]
 inherits = "release"
 opt-level = "s"
-[profile.web-release.package.anemo-image]
+[profile.web-release.package.caelum-image]
 opt-level = 3
 [profile.web-release.package.image]
 opt-level = 3
@@ -274,20 +279,20 @@ inherits = "dev"
 debug = false
 
 [patch.crates-io]
-# ndk-context may be set more than once: see patches/ndk-context/README.anemo.md.
+# ndk-context may be set more than once: see patches/ndk-context/README.caelum.md.
 ndk-context = { path = "patches/ndk-context" }
-# Streams left for the server to resume: see patches/tokio-xmpp/README.anemo.md.
+# Streams left for the server to resume: see patches/tokio-xmpp/README.caelum.md.
 tokio-xmpp = { path = "patches/tokio-xmpp" }
-# Emoji fonts as font fallbacks: see patches/gpui_renderer_wgpu/README.anemo.md.
+# Emoji fonts as font fallbacks: see patches/gpui_renderer_wgpu/README.caelum.md.
 gpui_renderer_wgpu = { path = "patches/gpui_renderer_wgpu" }
-# "The chunk is not found" panics: see patches/matrix-sdk-common/README.anemo.md.
+# "The chunk is not found" panics: see patches/matrix-sdk-common/README.caelum.md.
 matrix-sdk-common = { path = "patches/matrix-sdk-common" }
-# Threads followed again at any reply: see patches/matrix-sdk/README.anemo.md.
+# Threads followed again at any reply: see patches/matrix-sdk/README.caelum.md.
 matrix-sdk = { path = "patches/matrix-sdk" }
-# Polls by their stable names: see patches/matrix-sdk-ui/README.anemo.md.
+# Polls by their stable names: see patches/matrix-sdk-ui/README.caelum.md.
 matrix-sdk-ui = { path = "patches/matrix-sdk-ui" }
 
 [patch."https://github.com/itsbalamurali/gpui-mobile"]
 # Text fields dead after the app was in the background, and two-finger pinches:
-# see patches/gpui-mobile/README.anemo.md.
+# see patches/gpui-mobile/README.caelum.md.
 gpui-mobile = { path = "patches/gpui-mobile" }

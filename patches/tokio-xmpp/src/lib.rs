@@ -120,7 +120,7 @@ pub mod connect;
 /// Detailed error types
 pub mod error;
 mod event;
-// Anemo patch: tasks and timers that also run in the browser.
+// Caelum patch: tasks and timers that also run in the browser.
 mod rt;
 pub mod stanzastream;
 pub mod xmlstream;
@@ -135,7 +135,7 @@ pub use client::{
     IqRequest, IqResponse, IqResponseToken,
 };
 
-// Anemo patch: signing in with SASL2.
+// Caelum patch: signing in with SASL2.
 pub use client::sasl2::{FastToken, Sasl2};
 
 #[cfg(feature = "insecure-tcp")]

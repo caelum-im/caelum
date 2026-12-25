@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#222225" media="(prefers-color-scheme: dark)">
+<title>@NAME@</title>
+<!-- scripts/build-web.sh fills in the app's name, colors and so on. -->
+<!-- Matrix: -->
+<!-- The push gateway for messages that come while the app is closed: the
+     anemo-push server's HTTPS address. Without one, there is no push. XMPP
+     accounts find their app server themselves. -->
+<meta name="push-gateway" content="https://push.anemo.im">
+<!-- :Matrix -->
+<link rel="icon" type="image/svg+xml" href="favicon.svg">
+<!-- To install it as an app: on iPhones and iPads, only one on the Home
+     Screen gets push. -->
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<meta name="apple-mobile-web-app-title" content="@NAME@">
+<style>
+  @font-face {
+    font-family: Inter;
+    src: url("fonts/Inter-Regular.ttf") format("truetype");
+    font-display: swap;
+  }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #ffffff; color: #1b1b1d; }
+  @media (prefers-color-scheme: dark) { html, body { background: #222225; color: #ececee; } }
+  #status, #lock {
+    position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+    font: 16px Inter, system-ui, sans-serif; text-align: center; padding: 1em;
+  }
+  #lock { flex-direction: column; gap: 12px; }
+  [hidden] { display: none !important; }
+  #lock h1 { font-size: 20px; margin: 0; }
+  #lock p { margin: 0; max-width: 22rem; }
+  #lock input, #lock button {
+    box-sizing: border-box; width: 100%; max-width: 20rem; min-height: 44px; padding: 0 12px;
+    font: inherit; color: inherit; border-radius: 10px; border: 1px solid #8a8a93; background: none;
+  }
+  #lock button { cursor: pointer; }
+  #lock button[type=submit] { background: @ACCENT_LIGHT@; border-color: @ACCENT_LIGHT@; color: #ffffff; }
+  #lock button[type=button] { border-color: transparent; font-size: 14px; }
+  #lock :focus-visible { outline: 2px solid @ACCENT_DARK@; outline-offset: 2px; }
+  #problem { min-height: 1.4em; }
+  #camera {
+    position: fixed; inset: 0; z-index: 1; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 16px; padding: 16px;
+    font: 16px Inter, system-ui, sans-serif; text-align: center;
+    background: #000000; color: #ffffff;
+  }
+  #camera p { margin: 0; max-width: 22rem; }
+  #camera video { min-height: 0; max-width: 100%; flex: 0 1 auto; border-radius: 12px; }
+  #camera button {
+    min-width: 10rem; min-height: 44px; padding: 0 12px; font: inherit; color: inherit;
+    border-radius: 10px; border: 1px solid #8a8a93; background: none; cursor: pointer;
+  }
+  #camera :focus-visible { outline: 2px solid @ACCENT_DARK@; outline-offset: 2px; }
+</style>
+</head>
+<body>
+<div id="status">Loading @NAME@…</div>
+<form id="lock" hidden>
+  <h1>@NAME@ is locked</h1>
+  <label for="passphrase">Enter the passphrase you set for @NAME@ in this browser.</label>
+  <input type="text" name="username" value="@NAME@" autocomplete="username" hidden>
+  <input type="password" id="passphrase" autocomplete="current-password" required>
+  <button type="submit">Unlock</button>
+  <p id="problem" role="alert"></p>
+  <button type="button" id="forgot">Forgot the passphrase?</button>
+</form>
+<!-- Shows while a QR code is scanned (src/camera.rs). -->
+<div id="camera" role="dialog" aria-modal="true" aria-labelledby="camera-text" hidden>
+  <p id="camera-text" role="status"></p>
+  <video playsinline muted></video>
+  <button type="button">Cancel</button>
+</div>
+<script type="module">
+  const status = document.getElementById('status');
+  const lock = document.getElementById('lock');
+  const problem = document.getElementById('problem');
+  const RESET = '@APP@-reset';
+
+  // Resolves once the user typed the right passphrase, and @NAME@ runs.
+  function unlock(run) {
+    const field = document.getElementById('passphrase');
+    const submit = lock.querySelector('[type=submit]');
+    status.hidden = true;
+    lock.hidden = false;
+    field.focus();
+    document.getElementById('forgot').onclick = () => {
+      if (confirm('Remove all your accounts from this browser, with their messages and ' +
+          'encryption keys? Without another device or a recovery key, encrypted messages ' +
+          'cannot be read again. Your accounts themselves stay, and you can sign in again.')) {
+        sessionStorage.setItem(RESET, 'yes');
+        location.reload();
+      }
+    };
+    return new Promise((resolve, reject) => {
+      lock.onsubmit = (event) => {
+        event.preventDefault();
+        submit.disabled = true;
+        problem.textContent = 'Unlocking…';
+        // Making the key holds the page up, so let it draw that first.
+        setTimeout(async () => {
+          try {
+            if (await run(field.value)) {
+              field.value = '';
+              lock.remove();
+              resolve();
+              return;
+            }
+            problem.textContent = 'That is not the passphrase.';
+            submit.disabled = false;
+            field.select();
+          } catch (error) {
+            lock.remove();
+            status.hidden = false;
+            reject(error);
+          }
+        }, 50);
+      };
+    });
+  }
+
+  // The service worker may be reading messages for a push, with accounts
+  // that take one user at a time: has it stop, and holds the lock that
+  // keeps it from starting while this page is open. Tabs share it.
+  function takeAccounts() {
+    if (!navigator.locks) return;
+    const channel = new BroadcastChannel('@APP@-wake');
+    const ask = () => channel.postMessage('stop');
+    const asking = setInterval(ask, 500);
+    ask();
+    return new Promise((resolve) => {
+      const done = () => {
+        clearInterval(asking);
+        channel.close();
+        resolve();
+      };
+      navigator.locks.request('@APP@-accounts', { mode: 'shared' }, () => {
+        done();
+        return new Promise(() => {});
+      }).catch(done);
+    });
+  }
+
+  // Deletes what @NAME@ keeps here, before anything of it is open.
+  async function reset() {
+    // Accounts that are gone need no push.
+    const workers = await navigator.serviceWorker?.getRegistrations() ?? [];
+    const ours = new URL('push/', location.href).href;
+    await Promise.all(workers.filter((w) => w.scope.startsWith(ours)).map(async (worker) => {
+      await (await worker.pushManager?.getSubscription())?.unsubscribe();
+      await worker.unregister();
+    }));
+    const databases = (await indexedDB.databases()).map((d) => d.name)
+      .filter((name) => name.startsWith('@APP@-') || name.startsWith('/@APP@/'));
+    await Promise.all(databases.map((name) => new Promise((resolve, reject) => {
+      const request = indexedDB.deleteDatabase(name);
+      request.onsuccess = resolve;
+      request.onerror = () => reject(request.error);
+      request.onblocked = () => {
+        status.textContent = 'Close the other tabs @NAME@ is open in.';
+      };
+    })));
+    sessionStorage.removeItem(RESET);
+  }
+
+  const params = new URLSearchParams(location.search);
+  if ((params.has('state') && (params.has('code') || params.has('error'))) ||
+      params.has('loginToken')) {
+    // An OAuth 2.0 server sent the sign-in window back here: hand the
+    // result to the tab that waits for it (caelum-matrix web.rs).
+    const channel = new BroadcastChannel('@APP@-oauth');
+    channel.postMessage(location.search.slice(1));
+    channel.close();
+    status.textContent = 'Back to @NAME@. You can close this page.';
+    window.close();
+  } else {
+    try {
+      await takeAccounts();
+      if (sessionStorage.getItem(RESET)) await reset();
+      const { default: init, load, run } = await import('./app.js');
+      await init();
+      // Another tab set, changed or removed the passphrase.
+      new BroadcastChannel('@APP@-lock').onmessage = () => location.reload();
+      if (await load()) await unlock(run);
+      else await run();
+      status.remove();
+    } catch (error) {
+      console.error(error);
+      status.textContent = '@NAME@ could not start in this browser: ' + error;
+    }
+  }
+</script>
+</body>
+</html>

@@ -7,11 +7,11 @@
 # Without names, all of them run. What follows `--` goes to the test programs,
 # such as part of a test's name. Needs Podman (or Docker, or whatever PODMAN
 # says, options included), curl and openssl, and for the tests against
-# python-omemo either python3 with venv or ANEMO_OMEMO_PYTHON, a Python that
+# python-omemo either python3 with venv or CAELUM_OMEMO_PYTHON, a Python that
 # has slixmpp-omemo, oldmemo[xml] and twomemo[xml].
 #
-# ANEMO_LIVE_DIR keeps the servers' files and logs there rather than in a
-# temporary folder. ANEMO_TEST_XMPP picks another way to the XMPP server:
+# CAELUM_LIVE_DIR keeps the servers' files and logs there rather than in a
+# temporary folder. CAELUM_TEST_XMPP picks another way to the XMPP server:
 # xmpps://127.0.0.1:5223, wss://localhost:5443/ws or https://localhost:5443/bosh.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -45,9 +45,9 @@ if [ -z "${PODMAN:-}" ]; then
 fi
 read -ra podman <<<"$PODMAN"
 
-if [ -n "${ANEMO_LIVE_DIR:-}" ]; then
-  mkdir -p "$ANEMO_LIVE_DIR"
-  dir=$(realpath "$ANEMO_LIVE_DIR")
+if [ -n "${CAELUM_LIVE_DIR:-}" ]; then
+  mkdir -p "$CAELUM_LIVE_DIR"
+  dir=$(realpath "$CAELUM_LIVE_DIR")
 else
   dir=$(mktemp -d)
 fi
@@ -58,14 +58,14 @@ stop() {
     "${podman[@]}" logs "$name" >"$dir/$name.log" 2>&1 || true
     "${podman[@]}" rm -f -v "$name" >/dev/null 2>&1 || true
   done
-  [ -n "${ANEMO_LIVE_DIR:-}" ] || rm -rf "$dir"
+  [ -n "${CAELUM_LIVE_DIR:-}" ] || rm -rf "$dir"
 }
 trap stop EXIT
 
 # Containers share the machine's network, so that servers and tests find each
 # other at the same loopback addresses.
 start() {
-  local name=anemo-live-$1
+  local name=caelum-live-$1
   shift
   "${podman[@]}" run -d --name "$name" --network host "$@" >/dev/null
   started+=("$name")
@@ -90,7 +90,7 @@ wait_for() {
     sleep 1
   done
   echo "$what did not start:" >&2
-  "${podman[@]}" logs --tail 40 "anemo-live-$what" >&2 || true
+  "${podman[@]}" logs --tail 40 "caelum-live-$what" >&2 || true
   exit 1
 }
 
@@ -151,7 +151,7 @@ sys.exit(subprocess.run(run).returncode)'
 # Passes the packets of calls on, for those who know TURN_SECRET.
 TURN_SECRET=$(secret)
 start_turn() {
-  [[ " ${started[*]} " == *" anemo-live-coturn "* ]] && return
+  [[ " ${started[*]} " == *" caelum-live-coturn "* ]] && return
   free 3478
   start coturn "$COTURN" -n --log-file=stdout --realm=localhost \
     --listening-ip=127.0.0.1 --relay-ip=127.0.0.1 --allow-loopback-peers \
@@ -163,7 +163,7 @@ start_turn() {
 LIVEKIT_KEY=anemo-test
 LIVEKIT_SECRET=$(secret)
 start_livekit() {
-  [[ " ${started[*]} " == *" anemo-live-livekit "* ]] && return
+  [[ " ${started[*]} " == *" caelum-live-livekit "* ]] && return
   free 7880 7881 7882
   cat >"$dir/livekit.yaml" <<YAML
 port: 7880
@@ -179,8 +179,8 @@ YAML
   chmod 644 "$dir/livekit.yaml"
   start livekit -v "$dir/livekit.yaml:/livekit.yaml:ro,z" "$LIVEKIT" --config /livekit.yaml
   wait_for livekit curl -fsS http://127.0.0.1:7880
-  export ANEMO_TEST_LIVEKIT=ws://127.0.0.1:7880
-  export ANEMO_TEST_LIVEKIT_KEY=$LIVEKIT_KEY ANEMO_TEST_LIVEKIT_SECRET=$LIVEKIT_SECRET
+  export CAELUM_TEST_LIVEKIT=ws://127.0.0.1:7880
+  export CAELUM_TEST_LIVEKIT_KEY=$LIVEKIT_KEY CAELUM_TEST_LIVEKIT_SECRET=$LIVEKIT_SECRET
 }
 
 start_matrix() {
@@ -197,7 +197,7 @@ turn_uris: ["turn:127.0.0.1:3478?transport=udp", "turn:127.0.0.1:3478?transport=
 turn_shared_secret: $TURN_SECRET
 YAML
   wait_for synapse curl -fsS http://localhost:8008/_matrix/client/versions
-  export ANEMO_TEST_HOMESERVER=http://localhost:8008
+  export CAELUM_TEST_HOMESERVER=http://localhost:8008
 }
 
 # A Synapse at http://localhost:PORT whose calls go through the media server.
@@ -220,7 +220,7 @@ io.element.msc4512.proxy_url: http://127.0.0.1:$service
 YAML
   chmod 644 "$home/service.yaml"
   if [ "$how" = url ]; then
-    transport="{type: m.livekit, url: $ANEMO_TEST_LIVEKIT}"
+    transport="{type: m.livekit, url: $CAELUM_TEST_LIVEKIT}"
   else
     transport="{type: livekit, livekit_service_url: \"http://127.0.0.1:$service\"}"
     # The service asks the homeserver who someone is as other homeservers do.
@@ -255,7 +255,7 @@ rc_delayed_event_mgmt: {per_second: 1000, burst_count: 1000}$listeners
 YAML
   wait_for "$name" curl -fsS "http://localhost:$port/_matrix/client/versions"
   start "lk-jwt-$how" -v "$home/service.yaml:/service.yaml:ro,z" \
-    -e LIVEKIT_URL="$ANEMO_TEST_LIVEKIT" -e LIVEKIT_KEY="$LIVEKIT_KEY" \
+    -e LIVEKIT_URL="$CAELUM_TEST_LIVEKIT" -e LIVEKIT_KEY="$LIVEKIT_KEY" \
     -e LIVEKIT_SECRET="$LIVEKIT_SECRET" -e LIVEKIT_HS_SERVER_NAME=localhost \
     -e LIVEKIT_AS_REGISTRATION_FILE=/service.yaml \
     -e LIVEKIT_CS_API_URL_OVERRIDES="localhost=http://localhost:$port" \
@@ -269,7 +269,7 @@ start_rtc() {
   start_livekit
   rtc_synapse url 8028 8090
   rtc_synapse service 8029 8091
-  export ANEMO_TEST_RTC_HOMESERVERS="http://localhost:8028 http://localhost:8029"
+  export CAELUM_TEST_RTC_HOMESERVERS="http://localhost:8028 http://localhost:8029"
 }
 
 start_oauth() {
@@ -279,7 +279,7 @@ start_oauth() {
   start postgres -e POSTGRES_PASSWORD="$PASSWORD" -e PGPORT=5433 \
     "$POSTGRES" -c listen_addresses=localhost
   # Its first start sets the database up, listening on no port meanwhile.
-  wait_for postgres "${podman[@]}" exec anemo-live-postgres pg_isready -h localhost
+  wait_for postgres "${podman[@]}" exec caelum-live-postgres pg_isready -h localhost
   cat >"$dir/mas.yaml" <<YAML
 http:
   public_base: http://localhost:8080/
@@ -333,9 +333,9 @@ experimental_features: {msc4108_enabled: true}
 public_baseurl: http://localhost:8018/
 YAML
   wait_for synapse-oauth curl -fsS http://localhost:8018/_matrix/client/versions
-  "${podman[@]}" exec anemo-live-mas mas-cli manage register-user --yes \
+  "${podman[@]}" exec caelum-live-mas mas-cli manage register-user --yes \
     -p "$PASSWORD" oidcuser >/dev/null
-  export ANEMO_TEST_OAUTH_HOMESERVER=http://localhost:8018
+  export CAELUM_TEST_OAUTH_HOMESERVER=http://localhost:8018
 }
 
 start_xmpp() {
@@ -346,7 +346,7 @@ start_xmpp() {
   (
     umask 077
     cd "$dir"
-    openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=Anemo test CA" \
+    openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=Caelum test CA" \
       -keyout ca.key -out ca.pem \
       -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign"
     openssl req -newkey rsa:2048 -nodes -subj /CN=localhost -keyout server.key -out server.csr
@@ -360,23 +360,23 @@ authorityKeyIdentifier=keyid'
     chmod 644 server.pem
   ) >/dev/null 2>&1
   start ejabberd -e EJABBERD_MACRO_TURN_SECRET="$TURN_SECRET" \
-    -v "$PWD/crates/anemo-xmpp/tests/ejabberd.yml:/home/ejabberd/conf/ejabberd.yml:ro,z" \
+    -v "$PWD/crates/caelum-xmpp/tests/ejabberd.yml:/home/ejabberd/conf/ejabberd.yml:ro,z" \
     -v "$dir/server.pem:/home/ejabberd/conf/server.pem:ro,z" "$EJABBERD"
   wait_for ejabberd curl -fsS --cacert "$dir/ca.pem" https://localhost:5443/.well-known/host-meta
   export SSL_CERT_FILE=$dir/ca.pem
-  export ANEMO_TEST_XMPP=${ANEMO_TEST_XMPP:-127.0.0.1:5222}
+  export CAELUM_TEST_XMPP=${CAELUM_TEST_XMPP:-127.0.0.1:5222}
 }
 
 # python-omemo, the other implementation the OMEMO tests talk to.
 prepare_python() {
-  [ -z "${ANEMO_OMEMO_PYTHON:-}" ] || return 0
+  [ -z "${CAELUM_OMEMO_PYTHON:-}" ] || return 0
   python3 -m venv "$dir/python"
   "$dir/python/bin/pip" install -q 'slixmpp-omemo>=2,<3' 'oldmemo[xml]' 'twomemo[xml]' || {
     echo "python-omemo does not install in $(python3 --version). XEdDSA, which it needs," \
-      "has ready builds only for some versions: set ANEMO_OMEMO_PYTHON to one that works." >&2
+      "has ready builds only for some versions: set CAELUM_OMEMO_PYTHON to one that works." >&2
     exit 1
   }
-  export ANEMO_OMEMO_PYTHON=$dir/python/bin/python
+  export CAELUM_OMEMO_PYTHON=$dir/python/bin/python
 }
 
 # Downloads trust the usual authorities, not only the test's: before servers.
@@ -396,19 +396,19 @@ run() {
   cargo test --locked --no-fail-fast "$@" || failed+=("$suite")
 }
 if wanted omemo; then
-  run omemo -p anemo-omemo --test interop -- --ignored "$@"
+  run omemo -p caelum-omemo --test interop -- --ignored "$@"
 fi
 if wanted livekit; then
-  run livekit -p anemo-call --features testing --test livekit -- --ignored "$@"
+  run livekit -p caelum-call --features testing --test livekit -- --ignored "$@"
 fi
 if wanted matrix; then
-  run matrix -p anemo-matrix --test e2ee --test calls -- --ignored "$@"
+  run matrix -p caelum-matrix --test e2ee --test calls -- --ignored "$@"
 fi
 if wanted oauth; then
-  run oauth -p anemo-matrix --test oauth -- --ignored "$@"
+  run oauth -p caelum-matrix --test oauth -- --ignored "$@"
 fi
 if wanted xmpp; then
-  run xmpp -p anemo-xmpp --lib --test xmpp_live -- --ignored "$@"
+  run xmpp -p caelum-xmpp --lib --test xmpp_live -- --ignored "$@"
 fi
 if [ ${#failed[@]} -gt 0 ]; then
   echo "failed: ${failed[*]}" >&2

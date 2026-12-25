@@ -54,7 +54,7 @@ fn system_time_zone() -> TimeZone {
     TimeZone::system()
 }
 
-/// Anemo patch: the browser's time zone, asked for once a minute. jiff keeps
+/// Caelum patch: the browser's time zone, asked for once a minute. jiff keeps
 /// the system's for a while natively, but in the browser asks `Intl` each
 /// time, which for every item of a timeline on every change took most of a
 /// second with a few thousand of them.

@@ -40,7 +40,7 @@ pub async fn auth<S: AsyncBufRead + AsyncWrite + Unpin>(
 }
 
 /// The mechanisms `offered` that `creds` can be used with, best first
-/// (Anemo patch). SCRAM is also used without channel binding, where the
+/// (Caelum patch). SCRAM is also used without channel binding, where the
 /// server does not offer it with the connection's type. ANONYMOUS never is:
 /// it would sign in as someone else than the user asked for.
 pub(crate) fn password_mechanisms(
@@ -83,7 +83,7 @@ pub(crate) fn password_mechanisms(
     mechanisms
 }
 
-/// Like [`auth`], with the channel bindings the server names (Anemo patch).
+/// Like [`auth`], with the channel bindings the server names (Caelum patch).
 async fn auth_binding<S: AsyncBufRead + AsyncWrite + Unpin>(
     mut stream: XmppStream<S>,
     sasl_mechanisms: BTreeSet<String>,
@@ -168,7 +168,7 @@ type SignedIn<S> = (StreamFeatures, XmppStream<S>, Option<Negotiated>);
 
 /// Authenticate to an XMPP server, but do not bind a resource, unless
 /// `sasl2` is given and the server lets that happen along with it, or
-/// resumes `resumption` (Anemo patch).
+/// resumes `resumption` (Caelum patch).
 pub(crate) async fn client_auth<C: ServerConnector>(
     server: C,
     jid: Jid,

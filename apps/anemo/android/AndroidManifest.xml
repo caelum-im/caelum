@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- What Anemo needs beyond android/app/src/main/AndroidManifest.xml: only
+     Matrix has live locations. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- Going on with a live location while the app is closed; asked for only
+         when the user wants that. -->
+    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
+    <!-- The connection service, while the user shares their live location. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+
+    <application>
+        <service
+            android:name="im.caelum.app.ConnectionService"
+            android:foregroundServiceType="specialUse|location|microphone|camera|mediaProjection"
+            tools:replace="android:foregroundServiceType" />
+    </application>
+</manifest>

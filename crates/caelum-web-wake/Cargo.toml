@@ -1,0 +1,19 @@
+[package]
+name = "caelum-web-wake"
+description = "Reads the messages pushes are about, in Caelum's service worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+# Everything is wasm-only; on other targets this crate is empty.
+[target.'cfg(target_family = "wasm")'.dependencies]
+caelum-core.workspace = true
+async-channel.workspace = true
+log.workspace = true
+tokio.workspace = true
+console_error_panic_hook = "0.1.7"
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+js-sys.workspace = true
+web-sys = { workspace = true, features = ["console"] }

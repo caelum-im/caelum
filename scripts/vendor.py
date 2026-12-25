@@ -5,15 +5,15 @@
     scripts/vendor.py apply [CRATE...]  # write the trees from upstream
     scripts/vendor.py diff  [CRATE...]  # write the patches from the trees
 
-patches/CRATE/ is what Cargo builds. patches/CRATE.patch is every change Anemo
+patches/CRATE/ is what Cargo builds. patches/CRATE.patch is every change Caelum
 makes to it, and patches/upstream.json says where the original comes from and
-which files are left out because Anemo does not build them.
+which files are left out because Caelum does not build them.
 
 To change a crate, edit its tree and run `diff`. To move to a new version, set
 it in upstream.json (with the new checksum) and run `apply`: hunks that no
 longer fit are reported, and nothing is written.
 
-README.anemo.md, which says why each patch exists, is ours and left alone.
+README.caelum.md, which says why each patch exists, is ours and left alone.
 """
 
 import hashlib
@@ -28,7 +28,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 PATCHES = ROOT / "patches"
-OURS = "README.anemo.md"
+OURS = "README.caelum.md"
 
 
 def fetch(name, spec, work):
@@ -86,7 +86,7 @@ def git(*args, cwd, ok=(0,)):
 def patched(name, spec, work):
     """The original crate with our patch applied."""
     tree = fetch(name, spec, work)
-    # A repository of its own, so that git does not look at Anemo's.
+    # A repository of its own, so that git does not look at Caelum's.
     git("init", "-q", cwd=tree)
     git("apply", "--whitespace=nowarn", str(PATCHES / f"{name}.patch"), cwd=tree)
     shutil.rmtree(tree / ".git")

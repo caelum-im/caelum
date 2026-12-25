@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The bird as a status bar icon, which Android draws from the alpha channel alone. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="200"
+    android:viewportHeight="200">
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M22 96a72 72 0 1 0 144 0a72 72 0 1 0 -144 0ZM111 74a13 13 0 1 0 26 0a13 13 0 1 0 -26 0ZM34 92C40 146 96 156 116 110C88 118 56 112 34 92Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M170 73L194 84L171 98A80 80 0 0 0 170 73ZM22 137L12 178L58 167A80 80 0 0 1 22 137Z" />
+</vector>

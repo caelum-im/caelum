@@ -100,7 +100,7 @@ impl ClientWorker {
                 resumed: true,
             },
             StanzaStreamEvent::Stream(StreamEvent::Suspended) => return,
-            // Anemo patch.
+            // Caelum patch.
             StanzaStreamEvent::Stream(StreamEvent::Error(error)) => {
                 Event::Disconnected(crate::Error::StreamError(error))
             }

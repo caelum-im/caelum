@@ -433,7 +433,7 @@ impl TimelineMetadata {
         timeline_items: &Vector<Arc<TimelineItem>>,
         is_thread_focus: bool,
     ) -> (Option<InReplyToDetails>, Option<OwnedEventId>) {
-        // Anemo patch: stable poll events are handled as unstable ones.
+        // Caelum patch: stable poll events are handled as unstable ones.
         let poll;
         let content = if let AnyMessageLikeEventContent::PollStart(_) = content {
             poll = stable_poll_as_unstable(content.clone());

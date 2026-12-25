@@ -1,0 +1,23 @@
+[package]
+name = "caelum-audio"
+description = "Audio playback and voice recording for Caelum on Linux, macOS and Windows"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+log.workspace = true
+# Playback of the formats chat clients send (AAC in MP4, MP3, Vorbis, FLAC,
+# WAV) and the microphone, through cpal. Opus, which voice messages use,
+# goes through libopus below.
+rodio = { version = "0.23", default-features = false, features = ["playback", "recording", "mp3", "mp4", "vorbis", "flac", "wav"] }
+# The same decoders on their own, for the sound of videos, which comes out of
+# the container in packets. The version rodio uses.
+symphonia = { version = "0.5", default-features = false, features = ["aac", "mp3"] }
+# Symphonia's Vorbis panics on damaged files.
+lewton = { version = "0.10", default-features = false }
+# libopus, built from its bundled source, for Ogg Opus voice messages.
+opus = "0.4"
+ogg = "0.9"

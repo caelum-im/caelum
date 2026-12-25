@@ -1,0 +1,68 @@
+[package]
+name = "caelum-matrix"
+description = "Matrix backend for Anemo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+caelum-core.workspace = true
+caelum-image.workspace = true
+anyhow.workspace = true
+async-channel.workspace = true
+futures-util.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+matrix-sdk = { workspace = true, features = ["e2e-encryption", "qrcode", "automatic-room-key-forwarding", "markdown", "experimental-send-custom-to-device", "unstable-msc4354"] }
+matrix-sdk-ui = { workspace = true, features = ["unstable-msc4354"] }
+# For `IdentityState`, which matrix-sdk does not re-export.
+matrix-sdk-common = { version = "0.21", default-features = false }
+matrix-sdk-crypto = { version = "0.21", default-features = false }
+# For how the media store keeps a file, which matrix-sdk does not re-export.
+matrix-sdk-base = { version = "0.21", default-features = false }
+# Reads the HTML of formatted messages; matrix-sdk already depends on it.
+ruma-html = "0.10"
+eyeball-im = "0.9.1"
+getrandom = "0.3"
+sha2 = "0.11"
+mime = "0.3"
+qrcode = { version = "0.15", default-features = false }
+web-time.workspace = true
+
+# Stores in SQLite, a search index on disk, and a loopback server for the
+# OAuth 2.0 redirect.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+matrix-sdk = { workspace = true, features = ["sqlite", "bundled-sqlite", "rustls-aws-lc-rs", "local-server", "experimental-search"] }
+matrix-sdk-ui = { workspace = true, features = ["rustls-aws-lc-rs"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "time", "fs"] }
+
+# In the browser: stores in IndexedDB, HTTP through fetch, and the OAuth 2.0
+# redirect back to Anemo's own page.
+[target.'cfg(target_family = "wasm")'.dependencies]
+matrix-sdk = { workspace = true, features = ["js", "indexeddb"] }
+matrix-sdk-ui = { workspace = true, features = ["js"] }
+matrix-sdk-crypto = { version = "0.21", default-features = false, features = ["js"] }
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+js-sys.workspace = true
+web-sys = { workspace = true, features = ["Window", "Location", "BroadcastChannel", "MessageEvent", "IdbFactory", "IdbOpenDbRequest", "IdbRequest"] }
+
+[dev-dependencies]
+# Both ends of a call.
+caelum-call = { workspace = true, features = ["testing"] }
+async-channel.workspace = true
+# The test push gateway.
+tokio = { workspace = true, features = ["net", "io-util"] }
+tempfile = "3"
+env_logger = "0.11"
+# Plays the browser in the OAuth 2.0 sign-in test.
+reqwest = { version = "0.13", default-features = false, features = ["cookies", "form", "json"] }
+# Mail from the homeserver.
+base64 = "0.22"
+# Reads the QR code Anemo shows, as the other device's camera would.
+rqrr = "0.11"
+# A picture large enough to get a thumbnail.
+image = { version = "0.25", default-features = false, features = ["png"] }

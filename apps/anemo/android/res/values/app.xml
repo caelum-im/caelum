@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Anemo</string>
+    <!-- Behind the launcher icon's picture. -->
+    <color name="ic_launcher_background">#06403D</color>
+    <!-- The screen of an incoming call, dark in both modes. -->
+    <color name="call_background">#0B2F2C</color>
+    <color name="call_answer">#0B7A69</color>
+    <color name="call_control">#1F4744</color>
+</resources>

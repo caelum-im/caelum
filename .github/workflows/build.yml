@@ -1,10 +1,15 @@
 name: Build
 
-# Builds the app for one platform, started by hand from the Actions tab, and
+# Builds an app for one platform, started by hand from the Actions tab, and
 # keeps the result as an artifact of the run.
 on:
   workflow_dispatch:
     inputs:
+      app:
+        description: App
+        type: choice
+        required: true
+        options: [anemo, vireo]
       platform:
         description: Platform
         type: choice
@@ -17,12 +22,13 @@ on:
         default: release
         options: [release, debug]
 
-run-name: Build ${{ inputs.platform }} (${{ inputs.profile }})
+run-name: Build ${{ inputs.app }} for ${{ inputs.platform }} (${{ inputs.profile }})
 
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  APP: ${{ inputs.app }}
   PROFILE: ${{ inputs.profile }}
 
 permissions:
@@ -34,7 +40,7 @@ defaults:
 
 jobs:
   build:
-    name: ${{ inputs.platform }} (${{ inputs.profile }})
+    name: ${{ inputs.app }}, ${{ inputs.platform }} (${{ inputs.profile }})
     runs-on: >-
       ${{ inputs.platform == 'macos' && 'macos-latest'
       || inputs.platform == 'windows' && 'windows-latest'
@@ -60,31 +66,31 @@ jobs:
             build-essential cmake pkg-config libdbus-1-dev libxkbcommon-x11-dev libfontconfig-dev libasound2-dev
           flags=()
           if [[ $PROFILE == release ]]; then flags=(--release); fi
-          cargo build -p anemo-desktop --locked "${flags[@]}"
+          cargo build -p "$APP-desktop" --locked "${flags[@]}"
           # Laid out to unpack into ~/.local, desktop entry and icons included.
           stage="$RUNNER_TEMP/stage"
-          install -Dm755 "target/$PROFILE/anemo" "$stage/bin/anemo"
-          XDG_DATA_HOME="$stage/share" scripts/install-linux.sh
+          install -Dm755 "target/$PROFILE/$APP" "$stage/bin/$APP"
+          XDG_DATA_HOME="$stage/share" scripts/install-linux.sh "$APP"
           rm -f "$stage/share/icons/hicolor/icon-theme.cache" "$stage/share/applications/mimeinfo.cache"
-          tar -czf "dist/anemo-linux-$(uname -m).tar.gz" -C "$stage" bin share
+          tar -czf "dist/$APP-linux-$(uname -m).tar.gz" -C "$stage" bin share
 
       - name: Build for macOS
         if: inputs.platform == 'macos'
         run: |
           if [[ $PROFILE == release ]]; then
-            scripts/build-macos.sh
+            scripts/build-macos.sh "$APP"
           else
-            scripts/build-macos.sh --debug
+            scripts/build-macos.sh "$APP" --debug
           fi
-          tar -czf "dist/anemo-macos-$(uname -m).tar.gz" -C "target/$PROFILE" Anemo.app
+          tar -czf "dist/$APP-macos-$(uname -m).tar.gz" -C "target/$PROFILE" "${APP^}.app"
 
       - name: Build for Windows
         if: inputs.platform == 'windows' || inputs.platform == 'windows-arm64'
         run: |
           flags=()
           if [[ $PROFILE == release ]]; then flags=(--release); fi
-          cargo build -p anemo-desktop --locked "${flags[@]}"
-          cp "target/$PROFILE/anemo.exe" dist/
+          cargo build -p "$APP-desktop" --locked "${flags[@]}"
+          cp "target/$PROFILE/$APP.exe" dist/
 
       - uses: actions/setup-java@v4
         if: inputs.platform == 'android'
@@ -99,10 +105,10 @@ jobs:
           rustup target add aarch64-linux-android
           cargo install cargo-ndk --locked
           if [[ $PROFILE == release ]]; then
-            scripts/build-android.sh --release
+            scripts/build-android.sh "$APP" --release
           else
-            scripts/build-android.sh
-            cp android/app/build/outputs/apk/debug/app-debug.apk dist/anemo-arm64.apk
+            scripts/build-android.sh "$APP"
+            cp "target/apk/$APP-debug.apk" "dist/$APP-arm64.apk"
           fi
 
       # With the release key, so the APK can update other release builds. A step
@@ -121,9 +127,9 @@ jobs:
           apksigner="$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)"
           "$apksigner" sign --ks "$keystore" --ks-key-alias "$KEY_ALIAS" \
             --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEY_PASSWORD \
-            --v4-signing-enabled false --out dist/anemo-arm64.apk \
-            android/app/build/outputs/apk/release/app-release-unsigned.apk
-          "$apksigner" verify --print-certs dist/anemo-arm64.apk
+            --v4-signing-enabled false --out "dist/$APP-arm64.apk" \
+            "target/apk/$APP-release.apk"
+          "$apksigner" verify --print-certs "dist/$APP-arm64.apk"
 
       - name: Build for the web
         if: inputs.platform == 'web'
@@ -132,14 +138,14 @@ jobs:
           version="$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"$/\1/p;}' Cargo.lock)"
           cargo install wasm-bindgen-cli --version "$version" --locked
           if [[ $PROFILE == release ]]; then
-            scripts/build-web.sh --release
+            scripts/build-web.sh "$APP" --release
           else
-            scripts/build-web.sh
+            scripts/build-web.sh "$APP"
           fi
-          cp -r target/web/. dist/
+          cp -r "target/web/$APP/." dist/
 
       - uses: actions/upload-artifact@v4
         with:
-          name: anemo-${{ inputs.platform }}-${{ inputs.profile }}
+          name: ${{ inputs.app }}-${{ inputs.platform }}-${{ inputs.profile }}
           path: dist/
           if-no-files-found: error

@@ -364,7 +364,7 @@ impl CosmicTextSystemState {
                     let fb_ids = if let Some(cached) = self.font_ids_by_family_cache.get(&fb_key) {
                         cached.clone()
                     } else {
-                        // Anemo: a fallback needs no Latin; emoji fonts
+                        // Caelum: a fallback needs no Latin; emoji fonts
                         // have none.
                         let loaded = self.load_family(fallback_name, features, None, false)?;
                         self.font_ids_by_family_cache.insert(fb_key, loaded.clone());
@@ -1066,7 +1066,7 @@ fn compute_run_spans(
 /// As `compute_run_spans`, but a grapheme shown as emoji (see
 /// `wants_emoji_presentation`) goes to the first fallback with color glyphs
 /// that has it, even when the primary font has a plain glyph for it: Inter
-/// draws ❤ (U+2764), so ❤️ came out as a black heart. (Anemo patch.)
+/// draws ❤ (U+2764), so ❤️ came out as a black heart. (Caelum patch.)
 fn compute_run_spans_with_emoji(
     text: &str,
     run_offset: usize,

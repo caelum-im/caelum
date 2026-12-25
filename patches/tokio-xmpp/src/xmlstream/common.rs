@@ -19,7 +19,7 @@ use bytes::{Buf, BytesMut};
 
 use tokio::io::{AsyncBufRead, AsyncWrite};
 
-// Anemo patch: timers that also run in the browser.
+// Caelum patch: timers that also run in the browser.
 use crate::rt::time::Instant;
 
 use xso::{

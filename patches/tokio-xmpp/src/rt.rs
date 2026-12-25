@@ -1,10 +1,10 @@
-// Copyright (c) 2026 Anemo contributors
+// Copyright (c) 2026 Caelum contributors
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//! Anemo patch: tasks and timers that also run in the browser
+//! Caelum patch: tasks and timers that also run in the browser
 //! (`wasm32-unknown-unknown`), where tokio has no runtime. There, tasks run
 //! on the browser's event loop and timers are `wasmtimer`'s, which are
 //! `Send` like tokio's.

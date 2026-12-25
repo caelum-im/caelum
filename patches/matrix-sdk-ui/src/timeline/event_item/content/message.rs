@@ -164,7 +164,7 @@ pub(crate) fn extract_poll_edit_content(
 
         AnySyncMessageLikeEvent::UnstablePollStart(SyncUnstablePollStartEvent::Redacted(_)) => None,
 
-        // Anemo patch: stable poll events are handled as unstable ones.
+        // Caelum patch: stable poll events are handled as unstable ones.
         AnySyncMessageLikeEvent::PollStart(SyncPollStartEvent::Original(ev)) => {
             match stable_poll_as_unstable(AnyMessageLikeEventContent::PollStart(ev.content)) {
                 AnyMessageLikeEventContent::UnstablePollStart(

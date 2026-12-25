@@ -16,7 +16,7 @@ use futures::{ready, SinkExt, StreamExt};
 
 use tokio::sync::{mpsc, oneshot, watch, Notify};
 
-// Anemo patch: timers that also run in the browser.
+// Caelum patch: timers that also run in the browser.
 use crate::rt::time::Instant;
 
 use xmpp_parsers::{
@@ -58,7 +58,7 @@ pub struct Connection {
     /// resource.
     pub identity: Jid,
 
-    /// What was negotiated along with authentication, if anything (Anemo
+    /// What was negotiated along with authentication, if anything (Caelum
     /// patch).
     pub negotiated: Option<Negotiated>,
 }
@@ -70,7 +70,7 @@ pub(super) static REMOTE_SHUTDOWN_TIMEOUT: Duration = Duration::new(5, 0);
 pub(super) static PING_PROBE_ID_PREFIX: &str = "xmpp-rs-stanzastream-liveness-probe";
 
 /// Makes a new connection, along with which the stream named may be resumed
-/// (Anemo patch: upstream passes a preferred location, always `None`).
+/// (Caelum patch: upstream passes a preferred location, always `None`).
 pub(super) type Reconnector =
     Box<dyn FnMut(Option<Resumption>, oneshot::Sender<Connection>) + Send + 'static>;
 
@@ -177,7 +177,7 @@ impl WorkerStream {
                         }) => {
                             let substate = ConnectedState::Negotiating {
                                 substate: match negotiated {
-                                    // Anemo patch: done while signing in.
+                                    // Caelum patch: done while signing in.
                                     Some(negotiated) => NegotiationState::Done {
                                         sm_state: sm_state.take(),
                                         negotiated: Some(negotiated),
@@ -424,7 +424,7 @@ pub(super) fn parse_error_to_stream_error(e: xso::error::Error) -> StreamError {
     StreamError::new(condition, "en", e.to_string())
 }
 
-/// What resuming the stream of `sm_state` takes (Anemo patch).
+/// What resuming the stream of `sm_state` takes (Caelum patch).
 fn resumption(sm_state: &Option<SmState>) -> Option<Resumption> {
     let (id, inbound) = sm_state.as_ref()?.resume_info()?;
     Some(Resumption {
@@ -509,7 +509,7 @@ impl StanzaStreamWorker {
     }
 
     /// Tells the peer whether the client is inactive (XEP-0352) if that
-    /// changed and the stream supports it (Anemo patch). Only on a
+    /// changed and the stream supports it (Caelum patch). Only on a
     /// negotiated stream, unless `any_state` (hibernation, when the stream
     /// is no longer used otherwise). Write errors show on the next read.
     async fn tell_inactive(
@@ -613,7 +613,7 @@ impl StanzaStreamWorker {
                             Self::tell_inactive(&mut self.stream, &mut self.inactive, &mut self.inactive_told, false).await;
                         }
                         WorkerEvent::Disconnected { slot, error } => {
-                            // Anemo patch: tell the frontend what the peer
+                            // Caelum patch: tell the frontend what the peer
                             // ended the stream with.
                             let received = error
                                 .as_ref()

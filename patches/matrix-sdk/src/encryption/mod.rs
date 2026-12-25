@@ -1989,7 +1989,7 @@ impl Encryption {
     /// The room keys, encrypted with the passphrase: what
     /// `export_room_keys` writes to a file elsewhere.
     ///
-    /// Anemo patch: the browser has no files, and upstream no other way to
+    /// Caelum patch: the browser has no files, and upstream no other way to
     /// the keys there.
     #[cfg(target_family = "wasm")]
     pub async fn room_key_export(&self, passphrase: &str) -> Result<String> {
@@ -2001,7 +2001,7 @@ impl Encryption {
 
     /// Imports what [`Self::room_key_export`] made.
     ///
-    /// Anemo patch, as there.
+    /// Caelum patch, as there.
     #[cfg(target_family = "wasm")]
     pub async fn import_room_key_export(
         &self,

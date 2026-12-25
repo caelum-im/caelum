@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The bird, as large in the 72dp an icon shows as in icons/icon.svg. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="768"
+    android:viewportHeight="768">
+    <group
+        android:translateX="214" android:translateY="213"
+        android:scaleX="1.7" android:scaleY="1.7">
+        <path
+            android:fillColor="#F0821E"
+            android:pathData="M148,66L190,84L152,106Z" />
+        <path
+            android:fillColor="#3F7A16"
+            android:pathData="M30,112L12,178L88,160Z" />
+        <path
+            android:fillColor="#5FA522"
+            android:pathData="M22,96a72,72 0 1,0 144,0a72,72 0 1,0 -144,0Z" />
+        <path
+            android:fillColor="#FFF3B8"
+            android:pathData="M165,108A72,72 0,0 1,78 166C112,158 128,118 165,108Z" />
+        <path
+            android:fillColor="#3F7A16"
+            android:pathData="M34,92C40,146 96,156 116,110C88,118 56,112 34,92Z" />
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M107,74a17,17 0 1,0 34,0a17,17 0 1,0 -34,0Z" />
+        <path
+            android:fillColor="#20350C"
+            android:pathData="M119,75a9,9 0 1,0 18,0a9,9 0 1,0 -18,0Z" />
+    </group>
+</vector>

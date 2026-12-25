@@ -3,7 +3,7 @@
 Which Matrix Spec Change proposals (MSCs) and spec features Anemo
 implements. Anemo talks to Matrix through
 [matrix-sdk](https://github.com/matrix-org/matrix-rust-sdk) 0.21 and
-matrix-sdk-ui 0.21 (`crates/anemo-matrix`).
+matrix-sdk-ui 0.21 (`crates/caelum-matrix`).
 
 **Keep this file true.** Update it in the same change as any change in
 protocol behaviour. A row is ✅ only if Anemo uses the feature, not merely

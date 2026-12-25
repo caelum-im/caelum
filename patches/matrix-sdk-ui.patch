@@ -30,7 +30,7 @@ index 174def3..90129d6 100644
          timeline_items: &Vector<Arc<TimelineItem>>,
          is_thread_focus: bool,
      ) -> (Option<InReplyToDetails>, Option<OwnedEventId>) {
-+        // Anemo patch: stable poll events are handled as unstable ones.
++        // Caelum patch: stable poll events are handled as unstable ones.
 +        let poll;
 +        let content = if let AnyMessageLikeEventContent::PollStart(_) = content {
 +            poll = stable_poll_as_unstable(content.clone());
@@ -49,7 +49,7 @@ index b1d6b2a..6b1eeb4 100644
                              }
                          }
  
-+                        // Anemo patch: stable poll events are handled as
++                        // Caelum patch: stable poll events are handled as
 +                        // unstable ones. An edit is applied to its poll.
 +                        AnyMessageLikeEventContent::PollStart(content) => {
 +                            !matches!(content.relates_to, Some(Relation::Replacement(_)))
@@ -78,7 +78,7 @@ index f3e6c5b..cb77908 100644
 +    TimeZone::system()
 +}
 +
-+/// Anemo patch: the browser's time zone, asked for once a minute. jiff keeps
++/// Caelum patch: the browser's time zone, asked for once a minute. jiff keeps
 +/// the system's for a while natively, but in the browser asks `Intl` each
 +/// time, which for every item of a timeline on every change took most of a
 +/// second with a few thousand of them.
@@ -126,7 +126,7 @@ index 442dfb5..179abf5 100644
          thread_summary: Option<ThreadSummary>,
      ) -> Self {
 -        match content {
-+        // Anemo patch: stable poll events are handled as unstable ones.
++        // Caelum patch: stable poll events are handled as unstable ones.
 +        let stable_poll = matches!(content, AnyMessageLikeEventContent::PollStart(_));
 +        match stable_poll_as_unstable(content) {
              AnyMessageLikeEventContent::Reaction(c) => {
@@ -177,7 +177,7 @@ index 71cd4d8..d2442bc 100644
  
          AnySyncMessageLikeEvent::UnstablePollStart(SyncUnstablePollStartEvent::Redacted(_)) => None,
  
-+        // Anemo patch: stable poll events are handled as unstable ones.
++        // Caelum patch: stable poll events are handled as unstable ones.
 +        AnySyncMessageLikeEvent::PollStart(SyncPollStartEvent::Original(ev)) => {
 +            match stable_poll_as_unstable(AnyMessageLikeEventContent::PollStart(ev.content)) {
 +                AnyMessageLikeEventContent::UnstablePollStart(
@@ -241,7 +241,7 @@ index d41c4cf..7634abe 100644
      pub(in crate::timeline) response_data: Vec<ResponseData>,
      pub(in crate::timeline) end_event_timestamp: Option<MilliSecondsSinceUnixEpoch>,
      pub(in crate::timeline) has_been_edited: bool,
-+    /// Anemo patch: see [`PollState::is_stable`].
++    /// Caelum patch: see [`PollState::is_stable`].
 +    pub(in crate::timeline) stable: bool,
  }
  
@@ -254,7 +254,7 @@ index d41c4cf..7634abe 100644
          }
      }
  
-+    /// Anemo patch: whether an `m.poll.start` event started the poll, rather
++    /// Caelum patch: whether an `m.poll.start` event started the poll, rather
 +    /// than its unstable version. Clients that send those count only stable
 +    /// responses and ends.
 +    pub fn is_stable(&self) -> bool {
@@ -268,7 +268,7 @@ index d41c4cf..7634abe 100644
      }
  }
  
-+/// Anemo patch: turns the content of a stable poll event (`m.poll.start`,
++/// Caelum patch: turns the content of a stable poll event (`m.poll.start`,
 +/// `m.poll.response`, `m.poll.end`) into that of its unstable version, which
 +/// is what the timeline handles. Other content stays as it is.
 +pub(in crate::timeline) fn stable_poll_as_unstable(

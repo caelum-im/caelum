@@ -119,7 +119,7 @@ where
     /// This must only be used when the updates do not affect the observed
     /// linked chunk, but would affect the fully-loaded collection.
     ///
-    /// Anemo patch: updates of the observed linked chunk that are still
+    /// Caelum patch: updates of the observed linked chunk that are still
     /// queued are applied first. Otherwise an out-of-band update can name a
     /// chunk the mapper does not know yet, and it panics with "The chunk is
     /// not found" (matrix-rust-sdk#5416, fix from the unmerged #7393).
@@ -570,7 +570,7 @@ mod tests {
         assert_eq!(tracker.ordering(Position::new(ChunkIdentifier::new(2), 1)), Some(1));
     }
 
-    /// Anemo patch: see `map_updates`.
+    /// Caelum patch: see `map_updates`.
     #[async_test]
     async fn test_out_of_band_updates_after_unflushed_in_band_updates() {
         let chunk0 = ChunkIdentifier::new(0);

@@ -38,7 +38,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run
         env:
-          ANEMO_LIVE_DIR: ${{ runner.temp }}/live
+          CAELUM_LIVE_DIR: ${{ runner.temp }}/live
         run: scripts/test-live.sh ${{ matrix.suite }}
       - name: Keep the servers' logs
         if: failure()

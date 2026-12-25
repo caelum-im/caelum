@@ -69,7 +69,7 @@ pub enum StreamEvent {
         features: StreamFeatures,
 
         /// The XEP-0198 id to resume this stream with, if the peer allows
-        /// resuming it (Anemo patch).
+        /// resuming it (Caelum patch).
         resumable: Option<String>,
     },
 
@@ -80,7 +80,7 @@ pub enum StreamEvent {
     /// user that the connection is currently unstable.
     Suspended,
 
-    /// The peer ended the stream with this error (Anemo patch). `Suspended`
+    /// The peer ended the stream with this error (Caelum patch). `Suspended`
     /// follows. After a `conflict` (another connection bound the same
     /// resource) the stream does not reconnect, as that would push the
     /// other connection off in turn; it stays down until closed.
@@ -105,7 +105,7 @@ pub enum Event {
     Stanza(Stanza),
 }
 
-/// What resuming a stream (XEP-0198) in a later process takes (Anemo
+/// What resuming a stream (XEP-0198) in a later process takes (Caelum
 /// patch): its id, from [`StreamEvent::Reset`], and how many stanzas were
 /// received on it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -164,7 +164,7 @@ impl StanzaStream {
     }
 
     /// Like [`Self::new_c2s`], but first tries to resume a stream an earlier
-    /// process left (Anemo patch). If the peer refuses, a new stream is
+    /// process left (Caelum patch). If the peer refuses, a new stream is
     /// set up as usual, with a [`StreamEvent::Reset`]. With `sasl2`, it
     /// signs in with SASL2 where the server offers it.
     pub fn new_c2s_resuming<C: ServerConnector>(
@@ -310,21 +310,21 @@ impl StanzaStream {
     }
 
     /// Tell the peer whether the client is inactive (XEP-0352), if it
-    /// supports that, now and on every new or resumed stream (Anemo
+    /// supports that, now and on every new or resumed stream (Caelum
     /// patch). Inactive, the peer holds back what is not urgent.
     pub fn set_inactive(&self, inactive: bool) {
         self.inactive.send_replace(inactive);
     }
 
     /// Connect again at once, and resume the stream where the peer lets us
-    /// (Anemo patch). For when the device left the network the transport
+    /// (Caelum patch). For when the device left the network the transport
     /// goes over, which may otherwise show only after minutes.
     pub fn reconnect(&self) {
         self.lost.notify_one();
     }
 
     /// Stop using the stream without closing it, so that the peer keeps
-    /// the session for a later [`Self::new_c2s_resuming`] (Anemo patch).
+    /// the session for a later [`Self::new_c2s_resuming`] (Caelum patch).
     /// Stanzas already sent are written out first, then the client is
     /// marked inactive (XEP-0352) if the peer supports that. Without stream
     /// management, the peer ends the session anyway.

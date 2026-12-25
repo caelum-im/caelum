@@ -1,0 +1,23 @@
+[package]
+name = "vireo-desktop"
+description = "Vireo, the XMPP app, for Linux, macOS and Windows"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+build = "../../../crates/caelum-desktop/build-app.rs"
+
+[[bin]]
+name = "vireo"
+path = "src/main.rs"
+
+[build-dependencies]
+# Compiles windows/app.rc (icon, version info) when targeting Windows; a
+# no-op elsewhere. Cross builds use llvm-rc.
+embed-resource = "3"
+
+[dependencies]
+anyhow.workspace = true
+caelum-core.workspace = true
+caelum-desktop.workspace = true
+caelum-xmpp.workspace = true

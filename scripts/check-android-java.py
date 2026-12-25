@@ -17,7 +17,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 JAVA = ROOT / "android/app/src/main/java"
 VENDORED = ROOT / "patches/gpui-mobile/src"
-RUST = [ROOT / "crates/anemo-android/src", VENDORED]
+RUST = [ROOT / "crates/caelum-android/src", VENDORED]
 UNCHANGED = {
     "GpuiPathPicker.java": "android/java/dev/gpui/mobile/GpuiPathPicker.java",
     "GpuiClipboard.java": "packages/clipboard/java/dev/gpui/mobile/GpuiClipboard.java",

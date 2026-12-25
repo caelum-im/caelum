@@ -135,7 +135,7 @@ default-features = false
 [dependencies.unicode-segmentation]
 version = "1.10"
 
-# Anemo patch: emoji presentation, see `wants_emoji_presentation`.
+# Caelum patch: emoji presentation, see `wants_emoji_presentation`.
 [dependencies.unicode-properties]
 version = "0.1"
 default-features = false

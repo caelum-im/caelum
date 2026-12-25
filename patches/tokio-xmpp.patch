@@ -14,7 +14,7 @@ index c3dd5d7..b7f53f9 100644
 +    "sync",
 +]
 +
-+# Anemo patch: no sockets or tokio timers in the browser (see src/rt.rs).
++# Caelum patch: no sockets or tokio timers in the browser (see src/rt.rs).
 +[target.'cfg(not(target_family = "wasm"))'.dependencies.tokio]
 +version = "1"
 +features = [
@@ -77,7 +77,7 @@ index 7d69a2e..5bf5063 100644
 +}
 +
 +/// The mechanisms `offered` that `creds` can be used with, best first
-+/// (Anemo patch). SCRAM is also used without channel binding, where the
++/// (Caelum patch). SCRAM is also used without channel binding, where the
 +/// server does not offer it with the connection's type. ANONYMOUS never is:
 +/// it would sign in as someone else than the user asked for.
 +pub(crate) fn password_mechanisms(
@@ -120,7 +120,7 @@ index 7d69a2e..5bf5063 100644
 +    mechanisms
 +}
 +
-+/// Like [`auth`], with the channel bindings the server names (Anemo patch).
++/// Like [`auth`], with the channel bindings the server names (Caelum patch).
 +async fn auth_binding<S: AsyncBufRead + AsyncWrite + Unpin>(
      mut stream: XmppStream<S>,
      sasl_mechanisms: BTreeSet<String>,
@@ -158,7 +158,7 @@ index 7d69a2e..5bf5063 100644
 +
 +/// Authenticate to an XMPP server, but do not bind a resource, unless
 +/// `sasl2` is given and the server lets that happen along with it, or
-+/// resumes `resumption` (Anemo patch).
++/// resumes `resumption` (Caelum patch).
 +pub(crate) async fn client_auth<C: ServerConnector>(
      server: C,
      jid: Jid,
@@ -329,7 +329,7 @@ index 0000000..cfc7ce6
 +
 +//! Signing in with Extensible SASL Profile (XEP-0388), together with
 +//! resuming (XEP-0198) or binding (XEP-0386) the session, and with a token
-+//! instead of the password (XEP-0484). The whole file is an Anemo patch.
++//! instead of the password (XEP-0484). The whole file is a Caelum patch.
 +
 +use alloc::sync::Arc;
 +use core::fmt;
@@ -1047,7 +1047,7 @@ index ca35765..f727a4b 100644
                  resumed: true,
              },
              StanzaStreamEvent::Stream(StreamEvent::Suspended) => return,
-+            // Anemo patch.
++            // Caelum patch.
 +            StanzaStreamEvent::Stream(StreamEvent::Error(error)) => {
 +                Event::Disconnected(crate::Error::StreamError(error))
 +            }
@@ -1070,7 +1070,7 @@ index dbe0ff7..4ff9032 100644
  };
  #[cfg(feature = "dns")]
  use log::debug;
-+// Anemo patch: the browser has no TCP; streams there come from elsewhere.
++// Caelum patch: the browser has no TCP; streams there come from elsewhere.
 +#[cfg(not(target_family = "wasm"))]
  use tokio::net::TcpStream;
  
@@ -1113,7 +1113,7 @@ index be0c3d7..c04c030 100644
                      StreamHeader {
                          to: Some(Cow::Borrowed(jid.domain().as_str())),
 -                        from: None,
-+                        // Anemo patch: as with direct TLS, for SASL2.
++                        // Caelum patch: as with direct TLS, for SASL2.
 +                        from: Some(Cow::Borrowed(jid.to_bare().as_str())),
                          id: None,
                      },
@@ -1127,14 +1127,14 @@ index bcf4dd6..61231dd 100644
  }
  
 +/// The TLS client configuration set for the whole process, if any
-+/// (Anemo patch).
++/// (Caelum patch).
 +#[cfg(all(feature = "rustls-any-backend", not(feature = "native-tls")))]
 +static CLIENT_CONFIG: std::sync::OnceLock<Arc<ClientConfig>> = std::sync::OnceLock::new();
 +
 +/// Sets the TLS client configuration every connection of this process
 +/// uses from now on, instead of one built from the root certificates the
 +/// crate's features name; for example one with the platform's verifier
-+/// (Anemo patch). Only the first call counts; returns whether it was
++/// (Caelum patch). Only the first call counts; returns whether it was
 +/// this one.
 +#[cfg(all(feature = "rustls-any-backend", not(feature = "native-tls")))]
 +pub fn set_client_config(config: Arc<ClientConfig>) -> bool {
@@ -1197,7 +1197,7 @@ index 58de281..b895bfb 100644
  /// Detailed error types
  pub mod error;
  mod event;
-+// Anemo patch: tasks and timers that also run in the browser.
++// Caelum patch: tasks and timers that also run in the browser.
 +mod rt;
  pub mod stanzastream;
  pub mod xmlstream;
@@ -1206,7 +1206,7 @@ index 58de281..b895bfb 100644
      IqRequest, IqResponse, IqResponseToken,
  };
  
-+// Anemo patch: signing in with SASL2.
++// Caelum patch: signing in with SASL2.
 +pub use client::sasl2::{FastToken, Sasl2};
 +
  #[cfg(feature = "insecure-tcp")]
@@ -1218,13 +1218,13 @@ index 0000000..da83db2
 --- /dev/null
 +++ b/src/rt.rs
 @@ -0,0 +1,58 @@
-+// Copyright (c) 2026 Anemo contributors
++// Copyright (c) 2026 Caelum contributors
 +//
 +// This Source Code Form is subject to the terms of the Mozilla Public
 +// License, v. 2.0. If a copy of the MPL was not distributed with this
 +// file, You can obtain one at http://mozilla.org/MPL/2.0/.
 +
-+//! Anemo patch: tasks and timers that also run in the browser
++//! Caelum patch: tasks and timers that also run in the browser
 +//! (`wasm32-unknown-unknown`), where tokio has no runtime. There, tasks run
 +//! on the browser's event loop and timers are `wasmtimer`'s, which are
 +//! `Send` like tokio's.
@@ -1307,12 +1307,12 @@ index f9648f4..0706872 100644
          };
      }
  
-+    /// Negotiation is done and the stream is in use (Anemo patch).
++    /// Negotiation is done and the stream is in use (Caelum patch).
 +    pub(super) fn is_ready(&self) -> bool {
 +        matches!(self, Self::Ready { .. })
 +    }
 +
-+    /// Take the transport for lost, as after an I/O error (Anemo patch).
++    /// Take the transport for lost, as after an I/O error (Caelum patch).
 +    pub(super) fn lose(&mut self) {
 +        if let Self::Ready { sm_state, .. } = self {
 +            let sm_state = sm_state.take();
@@ -1353,7 +1353,7 @@ index f9648f4..0706872 100644
                          Poll::Ready(None)
                      }
  
-+                    // Anemo patch: the peer ended the stream with an error.
++                    // Caelum patch: the peer ended the stream with an error.
 +                    // It closes the stream after it, so there is nothing
 +                    // to answer; the error goes to the frontend.
 +                    Ok(FallibleStreamElement::Ok(XmppStreamElement::StreamError(error))) => {
@@ -1363,7 +1363,7 @@ index f9648f4..0706872 100644
 +                        Poll::Ready(None)
 +                    }
 +
-+                    // Anemo patch: some servers may send features again
++                    // Caelum patch: some servers may send features again
 +                    // after a stream was resumed while signing in.
 +                    Ok(FallibleStreamElement::Ok(XmppStreamElement::Features(_))) => {
 +                        Poll::Ready(None)
@@ -1439,7 +1439,7 @@ index 91fb5c5..c566cce 100644
          features: StreamFeatures,
 +
 +        /// The XEP-0198 id to resume this stream with, if the peer allows
-+        /// resuming it (Anemo patch).
++        /// resuming it (Caelum patch).
 +        resumable: Option<String>,
      },
  
@@ -1448,7 +1448,7 @@ index 91fb5c5..c566cce 100644
      /// user that the connection is currently unstable.
      Suspended,
  
-+    /// The peer ended the stream with this error (Anemo patch). `Suspended`
++    /// The peer ended the stream with this error (Caelum patch). `Suspended`
 +    /// follows. After a `conflict` (another connection bound the same
 +    /// resource) the stream does not reconnect, as that would push the
 +    /// other connection off in turn; it stays down until closed.
@@ -1461,7 +1461,7 @@ index 91fb5c5..c566cce 100644
      Stanza(Stanza),
  }
  
-+/// What resuming a stream (XEP-0198) in a later process takes (Anemo
++/// What resuming a stream (XEP-0198) in a later process takes (Caelum
 +/// patch): its id, from [`StreamEvent::Reset`], and how many stanzas were
 +/// received on it.
 +#[derive(Clone, Debug, PartialEq, Eq)]
@@ -1499,7 +1499,7 @@ index 91fb5c5..c566cce 100644
 +    }
 +
 +    /// Like [`Self::new_c2s`], but first tries to resume a stream an earlier
-+    /// process left (Anemo patch). If the peer refuses, a new stream is
++    /// process left (Caelum patch). If the peer refuses, a new stream is
 +    /// set up as usual, with a [`StreamEvent::Reset`]. With `sasl2`, it
 +    /// signs in with SASL2 where the server offers it.
 +    pub fn new_c2s_resuming<C: ServerConnector>(
@@ -1618,21 +1618,21 @@ index 91fb5c5..c566cce 100644
 +    }
 +
 +    /// Tell the peer whether the client is inactive (XEP-0352), if it
-+    /// supports that, now and on every new or resumed stream (Anemo
++    /// supports that, now and on every new or resumed stream (Caelum
 +    /// patch). Inactive, the peer holds back what is not urgent.
 +    pub fn set_inactive(&self, inactive: bool) {
 +        self.inactive.send_replace(inactive);
 +    }
 +
 +    /// Connect again at once, and resume the stream where the peer lets us
-+    /// (Anemo patch). For when the device left the network the transport
++    /// (Caelum patch). For when the device left the network the transport
 +    /// goes over, which may otherwise show only after minutes.
 +    pub fn reconnect(&self) {
 +        self.lost.notify_one();
 +    }
 +
 +    /// Stop using the stream without closing it, so that the peer keeps
-+    /// the session for a later [`Self::new_c2s_resuming`] (Anemo patch).
++    /// the session for a later [`Self::new_c2s_resuming`] (Caelum patch).
 +    /// Stanzas already sent are written out first, then the client is
 +    /// marked inactive (XEP-0352) if the peer supports that. Without stream
 +    /// management, the peer ends the session anyway.
@@ -1669,7 +1669,7 @@ index 52f703d..ebd07f1 100644
      /// Receive the bind response.
      ReceiveBindResponse { sm_supported: bool },
 +
-+    /// Everything was negotiated while signing in (Anemo patch).
++    /// Everything was negotiated while signing in (Caelum patch).
 +    Done {
 +        /// The earlier stream's state, to resume it with.
 +        sm_state: Option<SmState>,
@@ -1766,7 +1766,7 @@ index 52f703d..ebd07f1 100644
 -                    Ok(XmppStreamElement::SM(sm::Nonza::Failed(failed))) => match sm_state {
 +                    Ok(
 +                        XmppStreamElement::SM(sm::Nonza::Failed(sm::Failed { h, .. }))
-+                        // Anemo patch: also without `h`.
++                        // Caelum patch: also without `h`.
 +                        | XmppStreamElement::SmFailed(SmFailed { h }),
 +                    ) => match sm_state {
                          Some(sm_state) => {
@@ -1786,7 +1786,7 @@ index 7ba2227..f6f2126 100644
      }
 +
 +    /// Fails every item queued now or later with `error`, until the
-+    /// sending side closes (Anemo patch).
++    /// sending side closes (Caelum patch).
 +    pub async fn fail_until_closed(&mut self, error: &OpaqueIoError) {
 +        self.fail(error);
 +        while let Some(item) = self.inner.recv().await {
@@ -1804,7 +1804,7 @@ index 9ca601b..3e1cc7a 100644
      /// Information about resumability of the stream
      resumption: SmResumeInfo,
  
-+    /// Restored from a [`Resumption`][`super::Resumption`] (Anemo patch):
++    /// Restored from a [`Resumption`][`super::Resumption`] (Caelum patch):
 +    /// the stanzas sent before were not kept, so whatever count the peer
 +    /// reports on resumption is taken as is.
 +    restored: bool,
@@ -1827,7 +1827,7 @@ index 9ca601b..3e1cc7a 100644
  }
  
 +impl SmState {
-+    /// State to resume a stream of an earlier process with (Anemo patch).
++    /// State to resume a stream of an earlier process with (Caelum patch).
 +    pub(super) fn restored(resumption: super::Resumption) -> Self {
 +        Self {
 +            outbound_base: 0,
@@ -1886,7 +1886,7 @@ index a214bf4..d38dcb5 100644
 -};
 +use tokio::sync::{mpsc, oneshot, watch, Notify};
 +
-+// Anemo patch: timers that also run in the browser.
++// Caelum patch: timers that also run in the browser.
 +use crate::rt::time::Instant;
  
  use xmpp_parsers::{
@@ -1918,7 +1918,7 @@ index a214bf4..d38dcb5 100644
      /// resource.
      pub identity: Jid,
 +
-+    /// What was negotiated along with authentication, if anything (Anemo
++    /// What was negotiated along with authentication, if anything (Caelum
 +    /// patch).
 +    pub negotiated: Option<Negotiated>,
  }
@@ -1929,7 +1929,7 @@ index a214bf4..d38dcb5 100644
  pub(super) static PING_PROBE_ID_PREFIX: &str = "xmpp-rs-stanzastream-liveness-probe";
  
 +/// Makes a new connection, along with which the stream named may be resumed
-+/// (Anemo patch: upstream passes a preferred location, always `None`).
++/// (Caelum patch: upstream passes a preferred location, always `None`).
 +pub(super) type Reconnector =
 +    Box<dyn FnMut(Option<Resumption>, oneshot::Sender<Connection>) + Send + 'static>;
 +
@@ -1958,7 +1958,7 @@ index a214bf4..d38dcb5 100644
 -                                substate: NegotiationState::new(&features, sm_state.take())
 -                                    .expect("Non-negotiable stream"),
 +                                substate: match negotiated {
-+                                    // Anemo patch: done while signing in.
++                                    // Caelum patch: done while signing in.
 +                                    Some(negotiated) => NegotiationState::Done {
 +                                        sm_state: sm_state.take(),
 +                                        negotiated: Some(negotiated),
@@ -1986,7 +1986,7 @@ index a214bf4..d38dcb5 100644
      StreamError::new(condition, "en", e.to_string())
  }
  
-+/// What resuming the stream of `sm_state` takes (Anemo patch).
++/// What resuming the stream of `sm_state` takes (Caelum patch).
 +fn resumption(sm_state: &Option<SmState>) -> Option<Resumption> {
 +    let (id, inbound) = sm_state.as_ref()?.resume_info()?;
 +    Some(Resumption {
@@ -2060,7 +2060,7 @@ index a214bf4..d38dcb5 100644
      }
  
 +    /// Tells the peer whether the client is inactive (XEP-0352) if that
-+    /// changed and the stream supports it (Anemo patch). Only on a
++    /// changed and the stream supports it (Caelum patch). Only on a
 +    /// negotiated stream, unless `any_state` (hibernation, when the stream
 +    /// is no longer used otherwise). Write errors show on the next read.
 +    async fn tell_inactive(
@@ -2150,7 +2150,7 @@ index a214bf4..d38dcb5 100644
 +                            Self::tell_inactive(&mut self.stream, &mut self.inactive, &mut self.inactive_told, false).await;
 +                        }
                          WorkerEvent::Disconnected { slot, error } => {
-+                            // Anemo patch: tell the frontend what the peer
++                            // Caelum patch: tell the frontend what the peer
 +                            // ended the stream with.
 +                            let received = error
 +                                .as_ref()
@@ -2273,7 +2273,7 @@ index 47a5c10..67501b9 100644
 -};
 +use tokio::io::{AsyncBufRead, AsyncWrite};
 +
-+// Anemo patch: timers that also run in the browser.
++// Caelum patch: timers that also run in the browser.
 +use crate::rt::time::Instant;
  
  use xso::{
@@ -2313,7 +2313,7 @@ index 24f8790..3d003a0 100644
      }
 +
 +    /// Box the underlying transport stream, so that connectors with
-+    /// different transports can return one type (Anemo patch).
++    /// different transports can return one type (Caelum patch).
 +    pub fn box_stream(self) -> PendingFeaturesRecv<Box<dyn AsyncReadAndWrite + Send + 'static>>
 +    where
 +        Io: AsyncReadAndWrite + Send + 'static,
@@ -2359,7 +2359,7 @@ index 1836416..52dd4fe 100644
      #[xml(transparent)]
      StreamError(ReceivedStreamError),
  
-+    /// XEP-0198 `<failed/>`, also without `h` (Anemo patch)
++    /// XEP-0198 `<failed/>`, also without `h` (Caelum patch)
 +    #[xml(transparent)]
 +    SmFailed(SmFailed),
 +
@@ -2367,24 +2367,24 @@ index 1836416..52dd4fe 100644
      #[xml(transparent)]
      SM(sm::Nonza),
 +
-+    /// XEP-0352 `<active/>` (Anemo patch)
++    /// XEP-0352 `<active/>` (Caelum patch)
 +    #[xml(transparent)]
 +    CsiActive(csi::Active),
 +
-+    /// XEP-0352 `<inactive/>` (Anemo patch)
++    /// XEP-0352 `<inactive/>` (Caelum patch)
 +    #[xml(transparent)]
 +    CsiInactive(csi::Inactive),
 +
-+    /// SASL2-related nonza (Anemo patch)
++    /// SASL2-related nonza (Caelum patch)
 +    #[xml(transparent)]
 +    Sasl2(Sasl2Nonza),
 +
-+    /// Stream features without a new stream, after SASL2 (Anemo patch)
++    /// Stream features without a new stream, after SASL2 (Caelum patch)
 +    #[xml(transparent)]
 +    Features(StreamFeatures),
 +}
 +
-+/// The elements signing in with SASL2 (XEP-0388) takes (Anemo patch).
++/// The elements signing in with SASL2 (XEP-0388) takes (Caelum patch).
 +#[derive(FromXml, AsXml, Debug)]
 +#[xml()]
 +pub enum Sasl2Nonza {
@@ -2413,7 +2413,7 @@ index 1836416..52dd4fe 100644
 +    Continue(sasl2::Continue),
 +}
 +
-+/// XEP-0198 `<failed/>`, whose `h` is optional (Anemo patch).
++/// XEP-0198 `<failed/>`, whose `h` is optional (Caelum patch).
 +/// xmpp-parsers 0.23 requires it, so a server's `<failed/>` without one
 +/// broke the stream, and the next connection tried to resume again.
 +#[derive(FromXml, AsXml, Debug, PartialEq, Clone)]

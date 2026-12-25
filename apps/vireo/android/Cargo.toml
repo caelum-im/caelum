@@ -1,0 +1,16 @@
+[package]
+name = "vireo-android"
+description = "Vireo, the XMPP app, for Android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+# Android-only; on other hosts this crate is empty.
+[target.'cfg(target_os = "android")'.dependencies]
+caelum-android.workspace = true
+caelum-core.workspace = true
+caelum-xmpp.workspace = true

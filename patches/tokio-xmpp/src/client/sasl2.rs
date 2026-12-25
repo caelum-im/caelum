@@ -4,7 +4,7 @@
 
 //! Signing in with Extensible SASL Profile (XEP-0388), together with
 //! resuming (XEP-0198) or binding (XEP-0386) the session, and with a token
-//! instead of the password (XEP-0484). The whole file is an Anemo patch.
+//! instead of the password (XEP-0484). The whole file is a Caelum patch.
 
 use alloc::sync::Arc;
 use core::fmt;

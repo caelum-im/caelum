@@ -58,7 +58,7 @@ pub(super) enum NegotiationState {
     /// Receive the bind response.
     ReceiveBindResponse { sm_supported: bool },
 
-    /// Everything was negotiated while signing in (Anemo patch).
+    /// Everything was negotiated while signing in (Caelum patch).
     Done {
         /// The earlier stream's state, to resume it with.
         sm_state: Option<SmState>,
@@ -495,7 +495,7 @@ impl NegotiationState {
 
                     Ok(
                         XmppStreamElement::SM(sm::Nonza::Failed(sm::Failed { h, .. }))
-                        // Anemo patch: also without `h`.
+                        // Caelum patch: also without `h`.
                         | XmppStreamElement::SmFailed(SmFailed { h }),
                     ) => match sm_state {
                         Some(sm_state) => {

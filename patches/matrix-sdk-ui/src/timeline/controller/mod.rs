@@ -341,7 +341,7 @@ pub fn default_event_filter(event: &AnySyncTimelineEvent, rules: &RoomVersionRul
                             }
                         }
 
-                        // Anemo patch: stable poll events are handled as
+                        // Caelum patch: stable poll events are handled as
                         // unstable ones. An edit is applied to its poll.
                         AnyMessageLikeEventContent::PollStart(content) => {
                             !matches!(content.relates_to, Some(Relation::Replacement(_)))

@@ -1,0 +1,127 @@
+[package]
+name = "caelum-call"
+description = "Voice and video calls for Caelum: WebRTC, sound and pictures"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+# Debug builds optimize this crate and its codecs (see the workspace
+# Cargo.toml).
+
+[features]
+# Devices that are not there, for the tests of the backends too.
+testing = []
+
+[dependencies]
+caelum-core.workspace = true
+anyhow.workspace = true
+async-channel.workspace = true
+log.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+web-time.workspace = true
+# LiveKit's messages (livekit/proto.rs); vodozemac already uses it.
+prost = { version = "0.14", default-features = false, features = ["derive", "std"] }
+url = "2"
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+tokio = { workspace = true, features = ["net", "time", "io-util", "rt-multi-thread"] }
+# WebRTC without a network of its own: ICE, DTLS, SRTP, RTP and SDP. The
+# cryptography is the one rustls uses here.
+str0m = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
+# The socket to a LiveKit server, as in caelum-xmpp.
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+futures-util.workspace = true
+# The encryption of group calls; rustls already builds it.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "alloc"] }
+# TLS to TURN and media servers.
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+# STUN and TURN messages (stun.rs).
+crc32fast = "1"
+hmac = "0.13"
+md-5 = "0.11"
+sha1 = "0.11"
+getrandom = "0.3"
+# libopus, as in caelum-audio.
+opus = "0.4"
+# WebRTC's audio processing in Rust: it takes the other side's voice, noise
+# and uneven loudness out of what the microphone hears.
+sonora = "0.3"
+# VP8, which everyone's WebRTC speaks. The two come together.
+vp8-decoder = "=0.1.3"
+vp8-encoder = "=0.1.3"
+# From the camera's colors to VP8's, and back to GPUI's.
+yuv = "0.8"
+
+# The microphone and the speakers; Android has its own for calls (see
+# sound/device.rs).
+[target.'cfg(not(any(target_family = "wasm", target_os = "android")))'.dependencies]
+cpal = "0.18"
+rustls-platform-verifier = "0.7"
+
+# The browser has all of it.
+[target.'cfg(target_family = "wasm")'.dependencies]
+js-sys.workspace = true
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+web-sys = { workspace = true, features = [
+    "AnalyserNode",
+    "AudioContext",
+    "AudioNode",
+    "BinaryType",
+    "Blob",
+    "BlobPropertyBag",
+    "CanvasRenderingContext2d",
+    "CloseEvent",
+    "DisplayMediaStreamConstraints",
+    "Document",
+    "HtmlAudioElement",
+    "HtmlCanvasElement",
+    "HtmlMediaElement",
+    "HtmlVideoElement",
+    "ImageData",
+    "MediaDevices",
+    "MediaStream",
+    "MediaStreamAudioDestinationNode",
+    "MediaStreamAudioSourceNode",
+    "MediaStreamConstraints",
+    "MediaStreamTrack",
+    "MediaStreamTrackState",
+    "MediaTrackSupportedConstraints",
+    "MessageEvent",
+    "Navigator",
+    "RtcBundlePolicy",
+    "RtcConfiguration",
+    "RtcIceCandidate",
+    "RtcIceCandidateInit",
+    "RtcIceServer",
+    "RtcOfferOptions",
+    "RtcPeerConnection",
+    "RtcPeerConnectionIceEvent",
+    "RtcPeerConnectionState",
+    "RtcRtpCapabilities",
+    "RtcRtpReceiver",
+    "RtcRtpSender",
+    "RtcRtpTransceiver",
+    "RtcRtpTransceiverDirection",
+    "RtcRtpTransceiverInit",
+    "RtcSdpType",
+    "RtcSessionDescriptionInit",
+    "RtcSignalingState",
+    "RtcTrackEvent",
+    "Url",
+    "WebSocket",
+    "Window",
+    "Worker",
+] }
+
+[dev-dependencies]
+env_logger = "0.11"
+# Lets the test into a LiveKit server.
+sha2 = "0.11"
+base64 = "0.22"
+
+[[test]]
+name = "livekit"
+required-features = ["testing"]

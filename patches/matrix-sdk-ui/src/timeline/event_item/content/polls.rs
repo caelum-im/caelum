@@ -51,7 +51,7 @@ pub struct PollState {
     pub(in crate::timeline) response_data: Vec<ResponseData>,
     pub(in crate::timeline) end_event_timestamp: Option<MilliSecondsSinceUnixEpoch>,
     pub(in crate::timeline) has_been_edited: bool,
-    /// Anemo patch: see [`PollState::is_stable`].
+    /// Caelum patch: see [`PollState::is_stable`].
     pub(in crate::timeline) stable: bool,
 }
 
@@ -77,7 +77,7 @@ impl PollState {
         }
     }
 
-    /// Anemo patch: whether an `m.poll.start` event started the poll, rather
+    /// Caelum patch: whether an `m.poll.start` event started the poll, rather
     /// than its unstable version. Clients that send those count only stable
     /// responses and ends.
     pub fn is_stable(&self) -> bool {
@@ -211,7 +211,7 @@ impl From<PollState> for NewUnstablePollStartEventContent {
     }
 }
 
-/// Anemo patch: turns the content of a stable poll event (`m.poll.start`,
+/// Caelum patch: turns the content of a stable poll event (`m.poll.start`,
 /// `m.poll.response`, `m.poll.end`) into that of its unstable version, which
 /// is what the timeline handles. Other content stays as it is.
 pub(in crate::timeline) fn stable_poll_as_unstable(

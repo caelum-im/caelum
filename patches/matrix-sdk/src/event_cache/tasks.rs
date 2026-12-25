@@ -414,7 +414,7 @@ async fn handle_thread_subscriber_linked_chunk_update(
     // user, iterating from the end of the new events towards the oldest, so we
     // can find the most recent event to subscribe to.
     //
-    // Anemo patch: a mention highlights. Upstream takes any event that
+    // Caelum patch: a mention highlights. Upstream takes any event that
     // notifies, which in a room that notifies of every message is any reply:
     // the user could not unsubscribe from a thread for longer than until the
     // next one.

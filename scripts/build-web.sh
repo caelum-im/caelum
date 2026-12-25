@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Builds Anemo for the browser into target/web, ready to serve as static
-# files.
+# Builds an app for the browser into target/web/<app>, ready to serve as
+# static files.
 #
-#   scripts/build-web.sh            # debug build
-#   scripts/build-web.sh --release  # release build, optimized for size
+#   scripts/build-web.sh anemo            # debug build
+#   scripts/build-web.sh vireo --release  # release build, optimized for size
 #
-# Serve target/web over HTTPS, or from localhost, for example with
-# `python3 -m http.server -d target/web 8000`.
+# Serve the directory over HTTPS, or from localhost, for example with
+# `python3 -m http.server -d target/web/anemo 8000`. Give each app an origin
+# of its own: what a page keeps in the browser goes by origin.
 #
 # Needs: rustup target wasm32-unknown-unknown, and wasm-bindgen-cli at the
 # version of wasm-bindgen in Cargo.lock:
@@ -17,6 +18,7 @@
 # modules compressed.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/app.sh
 
 profile=web-dev
 cargo_flags=(--profile web-dev)
@@ -35,26 +37,33 @@ if [[ "$have" != "$wanted" ]]; then
     exit 1
 fi
 
-cargo build -p anemo-web -p anemo-web-wake --target wasm32-unknown-unknown "${cargo_flags[@]}"
+cargo build -p "$app-web" -p "$app-web-wake" --target wasm32-unknown-unknown "${cargo_flags[@]}"
 
-out=target/web
+out=target/web/$app
 rm -rf "$out"
-wasm-bindgen --target web --no-typescript --out-dir "$out" \
-    "target/wasm32-unknown-unknown/$profile/anemo_web.wasm"
+wasm-bindgen --target web --no-typescript --out-name app --out-dir "$out" \
+    "target/wasm32-unknown-unknown/$profile/${app}_web.wasm"
 # What the service worker runs, as a script: Firefox has no modules there.
-wasm-bindgen --target no-modules --no-typescript --out-dir "$out" \
-    "target/wasm32-unknown-unknown/$profile/anemo_web_wake.wasm"
-cp crates/anemo-web/index.html crates/anemo-web/manifest.webmanifest "$out/"
-cp -r crates/anemo-web/icons "$out/"
+wasm-bindgen --target no-modules --no-typescript --out-name wake --out-dir "$out" \
+    "target/wasm32-unknown-unknown/$profile/${app}_web_wake.wasm"
+cp -r "apps/$app/web/icons" "$out/"
+cp "apps/$app/icons/icon.svg" "$out/favicon.svg"
 # The service worker keeps the module it goes with, by this name.
-build="$(cat "$out/anemo_web_wake_bg.wasm" "$out/anemo_web_wake.js" | sha256sum | cut -c1-16)"
-sed "s/__BUILD__/$build/" crates/anemo-web/sw.js >"$out/sw.js"
-cp crates/anemo-ui/assets/logo.svg "$out/favicon.svg"
+build="$(cat "$out/wake_bg.wasm" "$out/wake.js" | sha256sum | cut -c1-16)"
+# The page is the same for every app but for these, and only Matrix needs the
+# address of a push gateway.
+fill=(-e "s/@BUILD@/$build/g" -e "s/@APP@/$app/g" -e "s/@NAME@/$name/g"
+    -e "s/@PROTOCOL@/$protocol/g"
+    -e "s/@ACCENT_LIGHT@/$accent_light/g" -e "s/@ACCENT_DARK@/$accent_dark/g")
+[[ "$protocol" == Matrix ]] || fill+=(-e '/<!-- Matrix: -->/,/<!-- :Matrix -->/d')
+for file in index.html manifest.webmanifest sw.js; do
+    sed "${fill[@]}" "crates/caelum-web/$file" >"$out/$file"
+done
 
 # Serve the same Inter faces as the native builds.
 mkdir -p "$out/fonts"
-cp crates/anemo-ui/assets/inter/*.ttf "$out/fonts/"
-cp crates/anemo-ui/assets/inter/LICENSE.txt "$out/fonts/Inter-OFL.txt"
+cp crates/caelum-ui/assets/inter/*.ttf "$out/fonts/"
+cp crates/caelum-ui/assets/inter/LICENSE.txt "$out/fonts/Inter-OFL.txt"
 
 # GPUI's fallback and monospace fonts (SIL OFL 1.1), pinned and cached.
 noto=https://raw.githubusercontent.com/notofonts/notofonts.github.io/0e03236297f1d4827976821753e93efc2bce365a/fonts

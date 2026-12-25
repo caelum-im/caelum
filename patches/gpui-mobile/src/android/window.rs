@@ -609,7 +609,7 @@ impl AndroidWindow {
         self.force_render_once
             .store(true, std::sync::atomic::Ordering::Relaxed);
         drop(state);
-        // Anemo: go through set_active, which tells GPUI. Storing `active`
+        // Caelum: go through set_active, which tells GPUI. Storing `active`
         // directly made the Resume that follows a new surface a no-op, so GPUI
         // kept the window inactive and dropped every focus event after the app
         // had been in the background (e.g. behind the file picker).
@@ -1673,7 +1673,7 @@ impl PlatformWindow for AndroidPlatformWindow {
             };
             let mut active_touches = HashMap::new();
             let mut fling_guard = crate::fling_guard::FlingGuard::new();
-            // Anemo: two fingers pinch, see `crate::pinch`.
+            // Caelum: two fingers pinch, see `crate::pinch`.
             let mut pinch = crate::pinch::PinchTracker::new();
             self.window.on_touch(move |touch| {
                 let phase = match touch.action {

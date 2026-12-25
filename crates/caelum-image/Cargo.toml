@@ -1,0 +1,31 @@
+[package]
+name = "caelum-image"
+description = "Decoding of avatars and inline pictures, animations included, for Caelum"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+# Debug builds optimize this crate and its decoders (see the workspace
+# Cargo.toml): the decoders are generic over the reader, so most of their
+# code is compiled here.
+
+[dependencies]
+anyhow.workspace = true
+imagesize = "0.14"
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
+fast_image_resize = { version = "5.5", features = ["image"] }
+avif-rust = "0.3"
+# Reads QR codes from camera frames.
+rqrr = "0.11"
+
+[dev-dependencies]
+qrcode = { version = "0.15", default-features = false }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+web-time.workspace = true
+
+# Less to download where nothing else needs more of it: on the desktop,
+# caelum-video does, and features count for all of a program.
+[target.'cfg(any(target_family = "wasm", target_os = "android"))'.dependencies]
+fast_image_resize = { version = "5.5", features = ["only_u8x4"] }

@@ -152,12 +152,12 @@ impl ConnectedState {
         };
     }
 
-    /// Negotiation is done and the stream is in use (Anemo patch).
+    /// Negotiation is done and the stream is in use (Caelum patch).
     pub(super) fn is_ready(&self) -> bool {
         matches!(self, Self::Ready { .. })
     }
 
-    /// Take the transport for lost, as after an I/O error (Anemo patch).
+    /// Take the transport for lost, as after an I/O error (Caelum patch).
     pub(super) fn lose(&mut self) {
         if let Self::Ready { sm_state, .. } = self {
             let sm_state = sm_state.take();
@@ -607,7 +607,7 @@ impl ConnectedState {
                         Poll::Ready(None)
                     }
 
-                    // Anemo patch: the peer ended the stream with an error.
+                    // Caelum patch: the peer ended the stream with an error.
                     // It closes the stream after it, so there is nothing
                     // to answer; the error goes to the frontend.
                     Ok(FallibleStreamElement::Ok(XmppStreamElement::StreamError(error))) => {
@@ -617,7 +617,7 @@ impl ConnectedState {
                         Poll::Ready(None)
                     }
 
-                    // Anemo patch: some servers may send features again
+                    // Caelum patch: some servers may send features again
                     // after a stream was resumed while signing in.
                     Ok(FallibleStreamElement::Ok(XmppStreamElement::Features(_))) => {
                         Poll::Ready(None)

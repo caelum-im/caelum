@@ -141,7 +141,7 @@ index 9af99a0..b863913 100644
          self.force_render_once
              .store(true, std::sync::atomic::Ordering::Relaxed);
          drop(state);
-+        // Anemo: go through set_active, which tells GPUI. Storing `active`
++        // Caelum: go through set_active, which tells GPUI. Storing `active`
 +        // directly made the Resume that follows a new surface a no-op, so GPUI
 +        // kept the window inactive and dropped every focus event after the app
 +        // had been in the background (e.g. behind the file picker).
@@ -153,7 +153,7 @@ index 9af99a0..b863913 100644
              };
              let mut active_touches = HashMap::new();
              let mut fling_guard = crate::fling_guard::FlingGuard::new();
-+            // Anemo: two fingers pinch, see `crate::pinch`.
++            // Caelum: two fingers pinch, see `crate::pinch`.
 +            let mut pinch = crate::pinch::PinchTracker::new();
              self.window.on_touch(move |touch| {
                  let phase = match touch.action {
@@ -222,10 +222,10 @@ index 796200c..f959491 100644
  // ── shared modules ───────────────────────────────────────────────────────────
  
 -pub mod components;
-+// Anemo: `components` is left out (see README.anemo.md).
++// Caelum: `components` is left out (see README.caelum.md).
  #[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
  pub(crate) mod fling_guard;
-+// Anemo: two-finger pinches on Android.
++// Caelum: two-finger pinches on Android.
 +#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 +pub(crate) mod pinch;
  #[cfg_attr(not(target_os = "ios"), allow(dead_code))]

@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "Anemo"
+rootProject.name = "Caelum"
 include(":app")
