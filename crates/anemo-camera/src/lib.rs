@@ -34,6 +34,13 @@ const WANTED: (u32, u32) = (1280, 720);
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const SCREEN_RATE: u32 = 15;
 
+/// How many samples a second [`Screen::listen`] hands over.
+pub const SOUND_RATE: u32 = 48_000;
+
+/// Takes sound: one channel at [`SOUND_RATE`]. Called on any thread, and not
+/// to wait.
+pub type Listen = std::sync::Arc<dyn Fn(&[f32]) + Send + Sync>;
+
 /// What the camera saw, or what is on the screen: rows of BGRA pixels without padding.
 #[derive(Debug, PartialEq)]
 pub struct Picture {
@@ -168,6 +175,13 @@ impl Screen {
     /// last change is never left out.
     pub fn next(&mut self, wait: Duration) -> Result<Option<Picture>, ScreenProblem> {
         self.0.next(wait)
+    }
+
+    /// Hands over what plays on it from now on, without what Anemo plays
+    /// itself. Says whether it can: some systems do not say what belongs to
+    /// a window, and then there is only silence rather than everything.
+    pub fn listen(&mut self, to: Listen) -> bool {
+        self.0.listen(to)
     }
 
     /// Whether it ended outside of Anemo: the user closed the window, or

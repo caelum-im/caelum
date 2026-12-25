@@ -50,12 +50,12 @@ Windows, Android and the web. Written in Rust with [GPUI](https://www.gpui.rs/),
   Whoever calls rings on all of your devices until you answer or decline on
   one. The call shows over its conversation, or as a bar over the others
   while you read elsewhere, and can fill the window. Mute yourself, turn
-  your camera on or off, share your screen or a single window or app, and on
-  a phone change between its cameras and turn the loudspeaker on. The
-  devices take out echo and noise, and send smaller pictures where the
-  connection is slow. A call goes on when you leave the Wi-Fi, and its
-  conversation says how each one went: how long you talked, or that you
-  missed it.
+  your camera on or off, share your screen or a single window or app with
+  what plays there, and on a phone change between its cameras and turn the
+  loudspeaker on. The devices take out echo and noise, and send smaller
+  pictures where the connection is slow. A call goes on when you leave the
+  Wi-Fi, and its conversation says how each one went: how long you talked,
+  or that you missed it.
   - Two people's devices connect to each other where they can, through the
     server's STUN and TURN servers where they cannot, encrypted from one to
     the other. On XMPP, OMEMO keeps the servers from listening in, with
@@ -829,10 +829,11 @@ cargo test -p anemo-camera -- --ignored camera
 #### Sharing the screen on Linux
 
 `scripts/try-screen.py` runs a command where a desktop seems to share its
-screen, with a portal and a PipeWire server of its own, for one more test:
+screen, with a portal and a PipeWire server of its own, for a few more tests:
 
 ```sh
-scripts/try-screen.py cargo test -p anemo-camera -- --ignored screen
+scripts/try-screen.py cargo test -p anemo-camera -- --ignored screen --test-threads=1
+scripts/try-screen.py cargo test -p anemo-desktop -- --ignored screen
 ```
 
 ## Known limitations
@@ -845,11 +846,11 @@ scripts/try-screen.py cargo test -p anemo-camera -- --ignored screen
   to another network, such as from Wi-Fi to mobile data, after a few seconds
   without sound; with Dino only if the other side can still be reached the
   way it was, or by an address found since, as Dino does not start over.
-  A shared screen goes out with its sound only from the browser. In calls
-  between two that do not go through a media server it takes the place of
-  your camera until you stop, unless the other side's app can show both, as
-  Anemo and Element's legacy calls can. How long a past call took is left out
-  of the conversation where the other client does not say when it ended.
+  In calls between two that do not go through a media server, a shared
+  screen takes the place of your camera until you stop, unless the other
+  side's app can show both, as Anemo and Element's legacy calls can. How long
+  a past call took is left out of the conversation where the other client
+  does not say when it ended.
   - **Matrix:** where your homeserver has a media server, calls between two
     go through it as well, as in Element X, so someone whose client has only
     the older calls (`m.call.invite`) does not ring. For them, and where there
@@ -868,9 +869,14 @@ scripts/try-screen.py cargo test -p anemo-camera -- --ignored screen
     only that of a shared tab. Firefox and Safari have none.
   - **Desktop:** sharing the screen needs macOS 14 or later, or on Linux a
     desktop with the ScreenCast portal and PipeWire, as GNOME and KDE have.
+    What plays goes out with it: all of the computer's with a whole screen,
+    and only the program's with its window. On Linux a window goes out
+    without sound, as the portal does not say whose it is, and on Windows it
+    needs version 2004 of Windows 10 or later.
   - **Android:** a call answered on a locked phone starts with sound only.
     Pictures, and your camera, need the phone unlocked. Until Anemo may use
-    the microphone, answering asks to unlock it too.
+    the microphone, answering asks to unlock it too. A shared screen goes
+    out with what other apps play from Android 10 on, where they allow it.
 - **Live locations:** on Android, sharing yours goes on once you close the
   app only if you let Anemo know where you are "all the time". Otherwise,
   and in the browser, where the page has to stay open, closing it early

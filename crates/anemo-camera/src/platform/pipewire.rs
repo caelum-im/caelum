@@ -16,6 +16,10 @@ use libloading::Library;
 use crate::slot::Slot;
 use crate::{Picture, Problem, convert};
 
+/// What the computer plays.
+#[path = "pipewire_sound.rs"]
+pub mod sound;
+
 /// How long the server may take to list what it has.
 const PATIENCE: Duration = Duration::from_millis(500);
 
@@ -67,6 +71,7 @@ library! {
     pw_stream_dequeue_buffer(Object) -> *mut Buffer;
     pw_stream_queue_buffer(Object, *mut Buffer) -> c_int;
     pw_stream_destroy(Object);
+    pw_stream_get_node_id(Object) -> u32;
 }
 
 fn functions() -> Option<&'static Functions> {
@@ -134,7 +139,7 @@ struct Interface {
     data: *mut c_void,
 }
 
-/// The first methods of a core; the library's table goes on.
+/// The first methods of a core, and of a registry below; the library's table goes on.
 #[repr(C)]
 struct CoreMethods {
     version: u32,
@@ -146,6 +151,16 @@ struct CoreMethods {
     pong: Option<unsafe extern "C" fn(*mut c_void, u32, c_int) -> c_int>,
     error: Option<unsafe extern "C" fn(*mut c_void, u32, c_int, c_int, *const c_char) -> c_int>,
     get_registry: Option<unsafe extern "C" fn(*mut c_void, u32, usize) -> Object>,
+    create_object: Option<
+        unsafe extern "C" fn(
+            *mut c_void,
+            *const c_char,
+            *const c_char,
+            u32,
+            *const Dict,
+            usize,
+        ) -> Object,
+    >,
 }
 
 /// Up to version 0 of `struct pw_core_events`.
@@ -168,6 +183,7 @@ struct RegistryMethods {
     add_listener: Option<
         unsafe extern "C" fn(*mut c_void, *mut Hook, *const RegistryEvents, *mut c_void) -> c_int,
     >,
+    bind: Option<unsafe extern "C" fn(*mut c_void, u32, *const c_char, u32, usize) -> Object>,
 }
 
 #[repr(C)]
@@ -575,24 +591,13 @@ fn list() -> Option<bool> {
     let mut registry_hook = Hook::new();
     let connection = Connection::new(None)?;
     let data = (&raw const listed_tx).cast_mut().cast::<c_void>();
-    // SAFETY: a core and a registry begin as `Interface`, with tables as
-    // declared above. The thread does not run yet.
+    // SAFETY: a core begins as `Interface`, with a table as declared above.
+    // The thread does not run yet.
     let registry = unsafe {
         let core = &*connection.core.cast::<Interface>();
         let methods = &*core.methods.cast::<CoreMethods>();
         (methods.add_listener?)(core.data, &raw mut core_hook, &CORE_EVENTS, data);
-        let registry = (methods.get_registry?)(core.data, 3, 0);
-        if registry.is_null() {
-            return None;
-        }
-        let interface = &*registry.cast::<Interface>();
-        let methods_of = &*interface.methods.cast::<RegistryMethods>();
-        (methods_of.add_listener?)(
-            interface.data,
-            &raw mut registry_hook,
-            &REGISTRY_EVENTS,
-            data,
-        );
+        let registry = registry(&connection, &REGISTRY_EVENTS, &raw mut registry_hook, data)?;
         // Answered after everything there is was listed.
         (methods.sync?)(core.data, 0, 0);
         registry
@@ -623,6 +628,33 @@ struct Shared {
     screen: bool,
     connected: bool,
     pictures: Arc<Slot>,
+}
+
+/// Hears of the server's objects from now on.
+///
+/// # Safety
+/// The connection's thread must not run yet, and `hook` and `data` have to
+/// outlive the connection.
+unsafe fn registry(
+    connection: &Connection,
+    events: &'static RegistryEvents,
+    hook: *mut Hook,
+    data: *mut c_void,
+) -> Option<Object> {
+    // SAFETY: a core and a registry begin as `Interface`, with tables as
+    // declared above.
+    unsafe {
+        let core = &*connection.core.cast::<Interface>();
+        let methods = &*core.methods.cast::<CoreMethods>();
+        let registry = (methods.get_registry?)(core.data, 3, 0);
+        if registry.is_null() {
+            return None;
+        }
+        let interface = &*registry.cast::<Interface>();
+        let methods = &*interface.methods.cast::<RegistryMethods>();
+        (methods.add_listener?)(interface.data, hook, events, data);
+        Some(registry)
+    }
 }
 
 /// Pictures of a camera or of a screen, until this is dropped.

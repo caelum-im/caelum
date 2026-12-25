@@ -368,10 +368,10 @@ impl CallView {
                     let share = control(
                         "call-screen",
                         Icon::ScreenShare,
-                        if shares {
-                            "Stop sharing your screen"
-                        } else {
-                            "Share your screen"
+                        match (shares, call.screen_sounds) {
+                            (true, true) => "Stop sharing your screen and its sound",
+                            (true, false) => "Stop sharing your screen",
+                            (false, _) => "Share your screen",
                         },
                         (rest, hover, ink),
                         size,

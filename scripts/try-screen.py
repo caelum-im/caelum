@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Runs a command where a desktop seems to share its screen.
 
-It gets a PipeWire server and a D-Bus session of its own, with a portal that
-asks nobody. The first time an app asks for a screen, the user "declines".
+It gets a PipeWire server and a D-Bus session of its own, with speakers that
+are not there and a portal that asks nobody. The first time an app asks for a screen, the user "declines".
 The second time it gets GStreamer's test pattern, until the desktop ends that
 after three seconds. From then on it gets the pattern until its window is
 "closed", ten seconds later.
@@ -30,6 +30,11 @@ SOURCE = (
     "video/x-raw,format=BGRx,width=1366,height=768,framerate=30/1 ! "
     "pipewiresink mode=provide "
     "stream-properties=props,media.class=Video/Source,node.name=screen"
+)
+
+SPEAKERS = (
+    "{ factory.name=support.null-audio-sink node.name=speakers "
+    "media.class=Audio/Sink audio.position=[FL FR] object.linger=true }"
 )
 
 
@@ -126,7 +131,7 @@ def portal(ready):
             else:
                 GLib.timeout_add(10000, lambda: self.pattern.terminate())
             stream = dbus.Struct(
-                (dbus.UInt32(shown), dbus.Dictionary(signature="sv")), signature="ua{sv}"
+                (dbus.UInt32(shown), dbus.Dictionary({"source_type": dbus.UInt32(1)}, signature="sv")), signature="ua{sv}"
             )
             streams = dbus.Array([stream], signature="(ua{sv})")
             return self.answer(sender, options, dbus.UInt32(0), {"streams": streams})
@@ -176,6 +181,8 @@ def main():
         started = [quiet("pipewire")]
         time.sleep(0.5)
         started.append(quiet("wireplumber"))
+        # Without speakers, programs that play something give up.
+        quiet("pw-cli", "create-node", "adapter", SPEAKERS).wait()
         is_ready, ready = os.pipe()
         child = os.fork()
         if child == 0:

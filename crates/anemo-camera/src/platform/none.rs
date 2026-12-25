@@ -3,7 +3,7 @@
 use std::convert::Infallible;
 use std::time::Duration;
 
-use crate::{Picture, Problem, ScreenProblem};
+use crate::{Listen, Picture, Problem, ScreenProblem};
 
 pub fn is_there() -> bool {
     false
@@ -29,6 +29,10 @@ impl Screen {
     }
 
     pub fn next(&mut self, _: Duration) -> Result<Option<Picture>, ScreenProblem> {
+        match self.0 {}
+    }
+
+    pub fn listen(&mut self, _: Listen) -> bool {
         match self.0 {}
     }
 

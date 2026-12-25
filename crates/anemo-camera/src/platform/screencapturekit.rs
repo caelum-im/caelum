@@ -1,8 +1,9 @@
 //! The screens and windows of macOS, through ScreenCaptureKit. Its picker,
 //! which asks the user, came with macOS 14. It needs no permission besides.
 
-use std::sync::Arc;
+use std::ptr::NonNull;
 use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use anyhow::anyhow;
@@ -11,7 +12,8 @@ use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AllocAnyThread, DefinedClass, Message, define_class, msg_send};
-use objc2_core_media::{CMSampleBuffer, CMTime};
+use objc2_core_audio_types::{kAudioFormatFlagIsFloat, kAudioFormatLinearPCM};
+use objc2_core_media::{CMAudioFormatDescriptionGetStreamBasicDescription, CMSampleBuffer, CMTime};
 use objc2_core_video::{
     CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight,
     CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
@@ -25,7 +27,7 @@ use objc2_screen_capture_kit::{
 };
 
 use crate::slot::Slot;
-use crate::{Picture, ScreenProblem, convert};
+use crate::{Listen, Picture, ScreenProblem, convert};
 
 /// What the user chose, on its way from the picker's thread.
 struct Chosen(Retained<SCContentFilter>);
@@ -67,11 +69,25 @@ define_class!(
     }
 );
 
+/// Where what comes goes.
+#[derive(Clone, Default)]
+struct To {
+    pictures: Arc<Slot>,
+    /// The sound, once someone listens.
+    sound: Arc<Mutex<Option<Listen>>>,
+}
+
+impl To {
+    fn sound(&self) -> MutexGuard<'_, Option<Listen>> {
+        self.sound.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 define_class!(
     #[unsafe(super(NSObject))]
     #[thread_kind = AllocAnyThread]
     #[name = "AnemoScreenPictures"]
-    #[ivars = Arc<Slot>]
+    #[ivars = To]
     struct Pictures;
 
     unsafe impl NSObjectProtocol for Pictures {}
@@ -82,7 +98,12 @@ define_class!(
             if kind == SCStreamOutputType::Screen
                 && let Some(picture) = picture(sample)
             {
-                self.ivars().put(picture);
+                self.ivars().pictures.put(picture);
+            } else if kind == SCStreamOutputType::Audio
+                && let Some(listen) = &*self.ivars().sound()
+                && let Some(samples) = samples(sample)
+            {
+                listen(&samples);
             }
         }
     }
@@ -92,7 +113,7 @@ define_class!(
         unsafe fn stopped(&self, _: &SCStream, error: &NSError) {
             // The user stops it in the menu bar, or closed the window.
             log::info!("the screen is no longer shared: {error}");
-            self.ivars().end(None);
+            self.ivars().pictures.end(None);
         }
     }
 );
@@ -124,8 +145,33 @@ fn picture(sample: &CMSampleBuffer) -> Option<Picture> {
     }
 }
 
+/// The sound in a sample, as it was asked for: one channel of floats.
+fn samples(sample: &CMSampleBuffer) -> Option<Vec<f32>> {
+    // SAFETY: the sample is there, with what it says of itself, and there is
+    // room for all that is copied.
+    unsafe {
+        let format = sample.format_description()?;
+        let format = CMAudioFormatDescriptionGetStreamBasicDescription(&format).as_ref()?;
+        let as_asked = format.mFormatID == kAudioFormatLinearPCM
+            && format.mFormatFlags & kAudioFormatFlagIsFloat != 0
+            && format.mBitsPerChannel == 32
+            && format.mChannelsPerFrame == 1
+            && format.mSampleRate == f64::from(crate::SOUND_RATE);
+        if !as_asked {
+            log::debug!("sound of the screen in {format:?}");
+            return None;
+        }
+        let data = sample.data_buffer()?;
+        let mut samples = vec![0f32; data.data_length() / 4];
+        let to = NonNull::new(samples.as_mut_ptr())?.cast();
+        (data.copy_data_bytes(0, samples.len() * 4, to) == 0).then_some(samples)
+    }
+}
+
 pub struct Screen {
-    pictures: Arc<Slot>,
+    to: To,
+    /// The system hands over what plays there too.
+    sounds: bool,
     stream: Retained<SCStream>,
     /// The stream keeps no hold of it as its delegate.
     _output: Retained<Pictures>,
@@ -144,8 +190,8 @@ impl Screen {
     }
 
     fn share(filter: &SCContentFilter) -> Result<Self, ScreenProblem> {
-        let pictures = Arc::new(Slot::default());
-        let output = Pictures::alloc().set_ivars(pictures.clone());
+        let to = To::default();
+        let output = Pictures::alloc().set_ivars(to.clone());
         // SAFETY: the classes are there, as the picker's is, and the calls
         // are as their headers say.
         unsafe {
@@ -159,6 +205,12 @@ impl Screen {
             settings.setPixelFormat(kCVPixelFormatType_32BGRA);
             // Others are to see what the user points at.
             settings.setShowsCursor(true);
+            // For a window that is the sound of its program. The voices of
+            // the call are not to go back to the others.
+            settings.setCapturesAudio(true);
+            settings.setExcludesCurrentProcessAudio(true);
+            settings.setSampleRate(crate::SOUND_RATE as isize);
+            settings.setChannelCount(1);
             let stream = SCStream::initWithFilter_configuration_delegate(
                 SCStream::alloc(),
                 filter,
@@ -172,6 +224,14 @@ impl Screen {
                     Some(&DispatchQueue::new("im.anemo.screen", None)),
                 )
                 .map_err(|e| ScreenProblem::Other(anyhow!("{e}")))?;
+            let sounds = stream
+                .addStreamOutput_type_sampleHandlerQueue_error(
+                    ProtocolObject::from_ref(&*output),
+                    SCStreamOutputType::Audio,
+                    Some(&DispatchQueue::new("im.anemo.screen-sound", None)),
+                )
+                .inspect_err(|e| log::warn!("no sound of the screen: {e}"))
+                .is_ok();
             let (started_tx, started) = channel();
             let done = RcBlock::new(move |error: *mut NSError| {
                 // SAFETY: null, or an error that is there for this call.
@@ -188,7 +248,8 @@ impl Screen {
                 Err(_) => return Err(ScreenProblem::Other(anyhow!("it does not start"))),
             }
             Ok(Self {
-                pictures,
+                to,
+                sounds,
                 stream,
                 _output: output,
             })
@@ -196,12 +257,17 @@ impl Screen {
     }
 
     pub fn next(&mut self, wait: Duration) -> Result<Option<Picture>, ScreenProblem> {
-        let next = self.pictures.take(wait);
+        let next = self.to.pictures.take(wait);
         next.map_err(|why| ScreenProblem::Other(anyhow!("{why}")))
     }
 
+    pub fn listen(&mut self, to: Listen) -> bool {
+        *self.to.sound() = Some(to);
+        self.sounds
+    }
+
     pub fn is_over(&self) -> bool {
-        self.pictures.is_over()
+        self.to.pictures.is_over()
     }
 }
 

@@ -150,7 +150,7 @@ pub struct Current {
     pub camera: Shows,
     pub screen: Shows,
     /// What plays there goes out too.
-    screen_sounds: bool,
+    pub screen_sounds: bool,
     /// This device has a way to share a screen.
     pub can_share: bool,
     theirs: Sending,

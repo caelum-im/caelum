@@ -11,7 +11,7 @@ use ::jni::objects::{JByteBuffer, JClass, JObject, JValue};
 use ::jni::sys::{jboolean, jint, jlong};
 use anemo_call::Devices;
 use anemo_call::peer::Turned;
-use anemo_call::picture::{Camera, I420};
+use anemo_call::picture::{Camera, I420, Listen};
 use anemo_call::sound::{self, Io, Open, Opened};
 use anemo_ui::{CallDevice, InCall};
 
@@ -65,10 +65,16 @@ fn tell(class: &str, method: &'static ::jni::strings::JNIStr, on: bool) {
 
 /// Opens what goes by `id`; the error is for the user.
 fn open(class: &str, id: u64) -> Result<(), String> {
+    start(class, ::jni::jni_str!("open"), id)
+}
+
+/// Has a class start something that goes by the number. It answers with what
+/// is wrong, if anything is.
+fn start(class: &str, method: &::jni::strings::JNIStr, id: u64) -> Result<(), String> {
     let problem = with_class(class, |env, class| {
         let value = env.call_static_method(
             class,
-            ::jni::jni_str!("open"),
+            method,
             ::jni::jni_sig!("(J)Ljava/lang/String;"),
             &[JValue::Long(id as jlong)],
         )?;
@@ -464,6 +470,8 @@ extern "system" fn Java_im_anemo_app_CallCamera_lost<'local>(
 
 /// Where the pictures of the screen go, by its number.
 static SHARED: Mutex<Option<(u64, Sender<I420>)>> = Mutex::new(None);
+/// And where what plays there goes.
+static HEARD: Mutex<Option<(u64, Listen)>> = Mutex::new(None);
 
 /// The screen the user shares.
 struct Screen {
@@ -494,6 +502,7 @@ impl Screen {
 impl Drop for Screen {
     fn drop(&mut self) {
         lock(&SHARED).take_if(|(id, _)| *id == self.id);
+        lock(&HEARD).take_if(|(id, _)| *id == self.id);
         close(SCREEN, self.id);
     }
 }
@@ -514,6 +523,43 @@ impl Camera for Screen {
     fn is_over(&self) -> bool {
         self.over
     }
+
+    fn listen(&mut self, to: Listen) -> bool {
+        *lock(&HEARD) = Some((self.id, to));
+        let started = start(SCREEN, ::jni::jni_str!("listen"), self.id);
+        if let Err(why) = &started {
+            log::info!("no sound of the screen: {why}");
+        }
+        started.is_ok()
+    }
+}
+
+/// Called by `im.anemo.app.CallScreen` with what other apps play: samples of
+/// one channel.
+#[unsafe(no_mangle)]
+extern "system" fn Java_im_anemo_app_CallScreen_sound<'local>(
+    mut env: ::jni::EnvUnowned<'local>,
+    _class: JClass<'local>,
+    id: jlong,
+    samples: JByteBuffer<'local>,
+    length: jint,
+) {
+    let to = lock(&HEARD)
+        .as_ref()
+        .filter(|(screen, _)| *screen == id as u64)
+        .map(|(_, to)| to.clone());
+    let Some(to) = to else { return };
+    env.with_env(|env| -> ::jni::errors::Result<_> {
+        let bytes = bytes(env, &samples)?;
+        let length = usize::try_from(length).unwrap_or(0).min(bytes.len());
+        let samples = bytes[..length].as_chunks::<2>().0.iter();
+        let samples: Vec<f32> = samples
+            .map(|sample| f32::from(i16::from_ne_bytes(*sample)) / 32768.)
+            .collect();
+        to(&samples);
+        Ok(())
+    })
+    .resolve::<::jni::errors::LogErrorAndDefault>();
 }
 
 /// Called by `im.anemo.app.CallScreen` with a picture of the screen.

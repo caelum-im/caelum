@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package im.anemo.app;
 
+import android.annotation.TargetApi;
 import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
@@ -8,22 +9,30 @@ import android.graphics.PixelFormat;
 import android.graphics.Point;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
+import android.media.AudioAttributes;
+import android.media.AudioFormat;
+import android.media.AudioPlaybackCaptureConfiguration;
+import android.media.AudioRecord;
 import android.media.Image;
 import android.media.ImageReader;
 import android.media.projection.MediaProjection;
 import android.media.projection.MediaProjectionManager;
+import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Looper;
+import android.os.Process;
 import android.os.SystemClock;
 import android.util.Log;
 import android.view.Display;
 
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 
 /**
  * The screen, or one app's window, that the user shares in a call. Android
- * asks which, each time anew. The pictures go to the Rust library.
+ * asks which, each time anew. The pictures go to the Rust library, and what
+ * other apps play.
  */
 public final class CallScreen {
     static final int REQUEST = 10;
@@ -32,6 +41,9 @@ public final class CallScreen {
     private static final int MOST_PIXELS = 1920 * 1080;
     /** The least time from one picture to the next, in milliseconds. */
     private static final long APART = 66;
+    /** Of the sound: samples in a second, and bytes at once, which are 20 ms. */
+    private static final int RATE = 48000;
+    private static final int PIECE = RATE / 50 * 2;
     /** What the user chose if they chose nothing. */
     private static final String NOTHING = "";
 
@@ -63,6 +75,9 @@ public final class CallScreen {
     private Image latest;
     private long lastPassed;
 
+    /** What other apps play is passed on. */
+    private volatile boolean hears;
+
     private CallScreen(Context context, long id, MediaProjection projection) {
         this.id = id;
         this.projection = projection;
@@ -75,6 +90,9 @@ public final class CallScreen {
     /** A picture: lines of red, green, blue and nothing, {@code stride} bytes apart. */
     private static native void picture(
             long id, ByteBuffer pixels, int width, int height, int stride);
+
+    /** What other apps play: {@code length} bytes of 16-bit samples, one channel. */
+    private static native void sound(long id, ByteBuffer samples, int length);
 
     /** The user, or Android, ended it. */
     private static native void lost(long id);
@@ -171,11 +189,81 @@ public final class CallScreen {
         }
     }
 
+    /**
+     * Has what other apps play passed on too, for as long as the screen is
+     * shared. Returns why not, or null. Apps can keep theirs to themselves,
+     * and Android leaves calls out.
+     */
+    public static String listen(long id) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return "Android is too old.";
+        CallScreen screen;
+        synchronized (CallScreen.class) {
+            if (current == null || current.id != id) return "The screen is not shared.";
+            screen = current;
+        }
+        try {
+            screen.hear();
+            return null;
+        } catch (RuntimeException e) {
+            Log.w(TAG, "cannot record what plays", e);
+            return "Android does not let Anemo.";
+        }
+    }
+
+    @TargetApi(Build.VERSION_CODES.Q)
+    @SuppressWarnings("MissingPermission")
+    private void hear() {
+        AudioPlaybackCaptureConfiguration what =
+                new AudioPlaybackCaptureConfiguration.Builder(projection)
+                        .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                        .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                        .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                        // The others are not to hear themselves.
+                        .excludeUid(Process.myUid())
+                        .build();
+        AudioFormat format = new AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(RATE)
+                .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                .build();
+        int least = AudioRecord.getMinBufferSize(
+                RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+        AudioRecord record = new AudioRecord.Builder()
+                .setAudioFormat(format)
+                .setBufferSizeInBytes(Math.max(least, PIECE * 4))
+                .setAudioPlaybackCaptureConfig(what)
+                .build();
+        hears = true;
+        new Thread(() -> passOn(record), "anemo-screen-sound").start();
+    }
+
+    private void passOn(AudioRecord record) {
+        Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO);
+        ByteBuffer piece = ByteBuffer.allocateDirect(PIECE).order(ByteOrder.nativeOrder());
+        try {
+            record.startRecording();
+            while (hears) {
+                int length = record.read(piece, PIECE);
+                if (length < 0) {
+                    Log.w(TAG, "what plays is no longer recorded: " + length);
+                    break;
+                }
+                sound(id, piece, length);
+            }
+            record.stop();
+        } catch (IllegalStateException e) {
+            Log.w(TAG, "cannot record what plays", e);
+        } finally {
+            record.release();
+        }
+    }
+
     public static void close(long id) {
         synchronized (CallScreen.class) {
             if (current == null || current.id != id) return;
             CallScreen screen = current;
             current = null;
+            screen.hears = false;
             screen.handler.post(screen::stop);
         }
         turnedOff();

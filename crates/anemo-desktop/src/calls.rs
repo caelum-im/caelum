@@ -42,6 +42,11 @@ impl picture::Camera for Screen {
     fn is_over(&self) -> bool {
         self.0.is_over()
     }
+
+    fn listen(&mut self, to: picture::Listen) -> bool {
+        const { assert!(anemo_camera::SOUND_RATE == anemo_call::sound::RATE) };
+        self.0.listen(to)
+    }
 }
 
 #[derive(Default)]
@@ -71,5 +76,46 @@ impl CallDevice for DesktopCalls {
         } else if ringing.is_none() {
             *ringing = Some(Ringing::start());
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::process::{Command, Stdio};
+    use std::sync::Mutex;
+
+    use super::*;
+
+    /// Needs the desktop of `scripts/try-screen.py`: see the README.
+    #[test]
+    #[ignore]
+    fn what_anemo_plays_does_not_go_out_with_the_screen() {
+        assert!(anemo_camera::Screen::choose().unwrap().is_none());
+        let mut screen = anemo_camera::Screen::choose().unwrap().expect("a screen");
+        let loudest = Arc::new(Mutex::new(0f32));
+        let to = loudest.clone();
+        let listens = screen.listen(Arc::new(move |samples: &[f32]| {
+            let mut loudest = to.lock().unwrap();
+            *loudest = samples.iter().fold(*loudest, |most, s| most.max(s.abs()));
+        }));
+        assert!(listens);
+        let ringing = Ringing::start();
+        std::thread::sleep(Duration::from_millis(2500));
+        let own = std::mem::take(&mut *loudest.lock().unwrap());
+        // It plays, and the same way from another program is heard.
+        let streams = Command::new("pw-cli").args(["ls", "Node"]).output();
+        let streams = String::from_utf8(streams.unwrap().stdout).unwrap();
+        assert!(streams.contains("Stream/Output/Audio"), "{streams}");
+        assert!(own < 0.001, "{own}");
+        let mut noise = Command::new("aplay")
+            .args(["-q", "-f", "S16_LE", "-r", "48000", "/dev/urandom"])
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(1500));
+        noise.kill().unwrap();
+        noise.wait().unwrap();
+        drop(ringing);
+        assert!(*loudest.lock().unwrap() > 0.1);
     }
 }

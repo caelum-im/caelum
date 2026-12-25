@@ -13,7 +13,7 @@ use windows::Graphics::Capture::{
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
-use windows::Win32::Foundation::HMODULE;
+use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
@@ -21,18 +21,25 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
 use windows::Win32::System::WinRT::{RO_INIT_SINGLETHREADED, RoInitialize, RoUninitialize};
 use windows::Win32::UI::Shell::IInitializeWithWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetForegroundWindow, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+    DispatchMessageW, EnumWindows, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
+    IsWindowVisible, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
 };
-use windows::core::{Interface, Result as Outcome};
+use windows::core::{BOOL, Interface, Result as Outcome};
 
 use crate::slot::Slot;
-use crate::{Picture, ScreenProblem, convert};
+use crate::{Listen, Picture, ScreenProblem, convert};
+
+#[path = "process_loopback.rs"]
+mod sound;
+
+use sound::{Sound, Whose};
 
 /// `AsyncStatus.Started`: the user is still choosing.
 const UNDER_WAY: i32 = 0;
@@ -50,7 +57,8 @@ pub struct Screen {
     context: ID3D11DeviceContext,
     /// Where the processor can read a picture, kept for the next one.
     readable: Option<ID3D11Texture2D>,
-    _item: GraphicsCaptureItem,
+    item: GraphicsCaptureItem,
+    sound: Option<Sound>,
 }
 
 fn problem(error: windows::core::Error) -> ScreenProblem {
@@ -117,7 +125,8 @@ impl Screen {
             device,
             context,
             readable: None,
-            _item: item,
+            item,
+            sound: None,
         })
     }
 
@@ -203,6 +212,12 @@ impl Screen {
             .ok_or_else(windows::core::Error::empty)
     }
 
+    /// The sound of a window is that of its program.
+    pub fn listen(&mut self, to: Listen) -> bool {
+        self.sound = whose(&self.item).and_then(|whose| Sound::start(whose, to));
+        self.sound.is_some()
+    }
+
     pub fn is_over(&self) -> bool {
         self.frames.is_over()
     }
@@ -212,6 +227,72 @@ impl Drop for Screen {
     fn drop(&mut self) {
         let _ = self.session.Close();
         let _ = self.pool.Close();
+    }
+}
+
+/// The windows that show, by their titles and processes, and the sizes of the
+/// screens.
+#[derive(Default)]
+struct There {
+    windows: Vec<(String, u32)>,
+    screens: Vec<(i32, i32)>,
+}
+
+/// Whose sound belongs to what the user chose. The system tells only its name
+/// and its size; `None` if those could be of several.
+fn whose(item: &GraphicsCaptureItem) -> Option<Whose> {
+    unsafe extern "system" fn window(window: HWND, there: LPARAM) -> BOOL {
+        // SAFETY: `there` is the one below, for as long as they are listed.
+        unsafe {
+            let there = &mut *(there.0 as *mut There);
+            if IsWindowVisible(window).as_bool() {
+                let mut title = [0; 512];
+                let length = GetWindowTextW(window, &mut title).max(0) as usize;
+                let mut process = 0;
+                GetWindowThreadProcessId(window, Some(&mut process));
+                if length > 0 && process != 0 {
+                    let title = String::from_utf16_lossy(&title[..length]);
+                    there.windows.push((title, process));
+                }
+            }
+        }
+        true.into()
+    }
+    unsafe extern "system" fn screen(_: HMONITOR, _: HDC, place: *mut RECT, there: LPARAM) -> BOOL {
+        // SAFETY: as above.
+        unsafe {
+            let (there, place) = (&mut *(there.0 as *mut There), &*place);
+            let size = (place.right - place.left, place.bottom - place.top);
+            there.screens.push(size);
+        }
+        true.into()
+    }
+    let (name, size) = (
+        item.DisplayName().ok()?.to_string_lossy(),
+        item.Size().ok()?,
+    );
+    let mut there = There::default();
+    let to = LPARAM(&raw mut there as isize);
+    // SAFETY: both are called only until these return.
+    unsafe {
+        EnumWindows(Some(window), to).ok()?;
+        EnumDisplayMonitors(None, None, Some(screen), to)
+            .ok()
+            .ok()?;
+    }
+    belongs(&there, &name, (size.Width, size.Height))
+}
+
+fn belongs(there: &There, name: &str, size: (i32, i32)) -> Option<Whose> {
+    let mut named = there.windows.iter().filter(|(title, _)| title == name);
+    match named.next() {
+        // The others would hear themselves.
+        Some((_, process)) if *process == std::process::id() => None,
+        Some((_, process)) => named
+            .all(|(_, other)| other == process)
+            .then_some(Whose::Of(*process)),
+        None if there.screens.contains(&size) => Some(Whose::Others),
+        None => None,
     }
 }
 
@@ -256,7 +337,7 @@ fn ask(window: usize) -> Outcome<Option<GraphicsCaptureItem>> {
 fn pick(window: usize) -> Outcome<Option<GraphicsCaptureItem>> {
     let picker = GraphicsCapturePicker::new()?;
     let owned: IInitializeWithWindow = picker.cast()?;
-    let window = windows::Win32::Foundation::HWND(window as *mut _);
+    let window = HWND(window as *mut _);
     // SAFETY: a window that is gone is refused.
     unsafe { owned.Initialize(window)? };
     let asked = picker.PickSingleItemAsync()?;
@@ -276,5 +357,38 @@ fn pick(window: usize) -> Outcome<Option<GraphicsCaptureItem>> {
         // Nothing at all is no error, but no choice.
         Err(e) if e.code().is_ok() => Ok(None),
         Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_window_has_the_sound_of_its_program_and_a_screen_all() {
+        let own = std::process::id();
+        let window = |title: &str, process| (title.to_owned(), process);
+        let there = There {
+            windows: vec![
+                window("Music", own + 1),
+                window("Notes", own + 1),
+                window("Notes", own + 2),
+                window("Tabs", own + 3),
+                window("Tabs", own + 3),
+                window("Anemo", own),
+            ],
+            screens: vec![(1920, 1080)],
+        };
+        let of = |name, size| match belongs(&there, name, size) {
+            Some(Whose::Of(process)) => format!("of {}", process - own),
+            Some(Whose::Others) => "all".into(),
+            None => "none".into(),
+        };
+        assert_eq!(of("Music", (800, 600)), "of 1");
+        assert_eq!(of("Tabs", (800, 600)), "of 3");
+        assert_eq!(of("Notes", (800, 600)), "none", "of one of two");
+        assert_eq!(of("Anemo", (1920, 1080)), "none");
+        assert_eq!(of("Display 1", (1920, 1080)), "all");
+        assert_eq!(of("Closed", (800, 600)), "none");
     }
 }

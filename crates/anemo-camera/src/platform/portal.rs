@@ -14,7 +14,8 @@ use ashpd::desktop::{PersistMode, ResponseError};
 use futures_util::{FutureExt as _, StreamExt as _};
 
 use super::pipewire::Capture;
-use crate::{Picture, ScreenProblem};
+use super::pipewire::sound::Sound;
+use crate::{Listen, Picture, ScreenProblem};
 
 type Session = ashpd::desktop::Session<Screencast>;
 
@@ -24,6 +25,10 @@ pub struct Screen {
     closed: Pin<Box<dyn Future<Output = ()>>>,
     session: Rc<Session>,
     over: bool,
+    /// All of a screen, whose sound is everything that plays. Whose window
+    /// it is otherwise, the portal does not tell.
+    whole: bool,
+    sound: Option<Sound>,
 }
 
 impl Screen {
@@ -41,6 +46,13 @@ impl Screen {
         }
         let next = self.capture.next(wait);
         next.map_err(|why| ScreenProblem::Other(anyhow!("PipeWire: {why}")))
+    }
+
+    pub fn listen(&mut self, to: Listen) -> bool {
+        if self.whole {
+            self.sound = Sound::start(to);
+        }
+        self.sound.is_some()
     }
 
     pub fn is_over(&self) -> bool {
@@ -125,6 +137,8 @@ async fn choose() -> Result<Option<Screen>, ScreenProblem> {
         closed,
         session,
         over: false,
+        whole: stream.source_type() == Some(SourceType::Monitor),
+        sound: None,
     }))
 }
 
