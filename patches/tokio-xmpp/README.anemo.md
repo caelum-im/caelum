@@ -81,6 +81,8 @@ One more signs in faster, in as few round trips as the server allows:
   stream, as the direct TLS one does: servers only offer SASL2 then.
 - SCRAM is also used without channel binding when the server does not offer
   the connection's kind; upstream went straight to PLAIN.
+- A server that offers only ANONYMOUS is refused. Upstream signed in with
+  it, under an address the server made up, though a password was given.
 
 The changes touch `stanzastream/{mod,worker,connected,queue,stream_management}.rs`,
 `stanzastream/negotiation.rs`, `client/{mod,worker,login}.rs`, the new `client/sasl2.rs`, `xmlstream/{mod,xmpp,initiator,common}.rs`,

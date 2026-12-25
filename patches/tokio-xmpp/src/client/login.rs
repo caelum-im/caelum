@@ -1,7 +1,7 @@
 use alloc::borrow::Cow;
 use core::str::FromStr;
 use futures::{SinkExt, StreamExt};
-use sasl::client::mechanisms::{Anonymous, Plain, Scram};
+use sasl::client::mechanisms::{Plain, Scram};
 use sasl::client::Mechanism;
 use sasl::common::scram::{Sha1, Sha256};
 use sasl::common::{ChannelBinding, Credentials};
@@ -41,7 +41,8 @@ pub async fn auth<S: AsyncBufRead + AsyncWrite + Unpin>(
 
 /// The mechanisms `offered` that `creds` can be used with, best first
 /// (Anemo patch). SCRAM is also used without channel binding, where the
-/// server does not offer it with the connection's type.
+/// server does not offer it with the connection's type. ANONYMOUS never is:
+/// it would sign in as someone else than the user asked for.
 pub(crate) fn password_mechanisms(
     creds: Credentials,
     server_binding: Option<&SaslChannelBinding>,
@@ -78,7 +79,6 @@ pub(crate) fn password_mechanisms(
     if let Ok(plain) = Plain::from_credentials(creds.clone()) {
         mechanisms.push(Box::new(plain));
     }
-    mechanisms.push(Box::new(Anonymous::new()));
     mechanisms.retain(|m| offered(m.name()));
     mechanisms
 }
@@ -216,4 +216,80 @@ pub(crate) async fn client_auth<C: ServerConnector>(
         .await?;
     let (features, stream) = stream.recv_features().await?;
     Ok((features, stream, None))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::xmlstream::{accept_stream, initiate_stream};
+
+    fn creds() -> Credentials {
+        Credentials::default()
+            .with_username("juliet")
+            .with_password("secret")
+            .with_channel_binding(ChannelBinding::None)
+    }
+
+    fn names(offered: &[&str]) -> Vec<String> {
+        password_mechanisms(creds(), None, &|name| offered.contains(&name))
+            .iter()
+            .map(|m| m.name().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn a_password_is_never_left_unused() {
+        assert_eq!(
+            names(&["ANONYMOUS", "PLAIN", "SCRAM-SHA-1", "SCRAM-SHA-256"]),
+            ["SCRAM-SHA-256", "SCRAM-SHA-1", "PLAIN"]
+        );
+        assert!(names(&["ANONYMOUS"]).is_empty());
+    }
+
+    /// Signing in as someone else than the user asked for would look like
+    /// their account, but empty.
+    #[tokio::test]
+    async fn a_server_with_only_anonymous_sign_in_is_an_error() {
+        let (client, server) = tokio::io::duplex(16384);
+        let serving = tokio::spawn(async move {
+            let server = tokio::io::BufReader::new(server);
+            let stream = accept_stream(server, ns::JABBER_CLIENT, Timeouts::tight())
+                .await
+                .unwrap();
+            let stream = stream.send_header(StreamHeader::default()).await.unwrap();
+            let features = StreamFeatures {
+                sasl_mechanisms: BTreeSet::from(["ANONYMOUS".to_owned()]),
+                ..StreamFeatures::default()
+            };
+            let mut stream: XmppStream<_> = stream.send_features(&features).await.unwrap();
+            // Whatever the client asks for, it gets.
+            let mut asked = false;
+            while let Some(Ok(XmppStreamElement::Sasl(Nonza::Auth(_)))) = stream
+                .next()
+                .await
+                .map(|v| v.map(|v| v.into_read_error()).flatten())
+            {
+                asked = true;
+                let success = Nonza::Success(xmpp_parsers::sasl::Success { data: Vec::new() });
+                stream
+                    .send(&XmppStreamElement::Sasl(success))
+                    .await
+                    .unwrap();
+            }
+            asked
+        });
+        let stream = initiate_stream(
+            tokio::io::BufReader::new(client),
+            ns::JABBER_CLIENT,
+            StreamHeader::default(),
+            Timeouts::tight(),
+        )
+        .await
+        .unwrap();
+        let (features, stream) = stream.recv_features().await.unwrap();
+        let result = auth(stream, features.sasl_mechanisms, creds()).await;
+        assert!(matches!(result, Err(Error::Auth(AuthError::NoMechanism))));
+        drop(result);
+        assert!(!serving.await.unwrap());
+    }
 }
