@@ -2,25 +2,33 @@
 //! go through them.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use async_channel::Sender;
+use str0m::media::Mid;
 use tokio::sync::mpsc;
 
 use crate::links::{Links, MAIN, Track};
 use crate::peer::{self, Input, Network, Peer};
 use crate::picture::{
-    Arrived, Film, Filmed, MOST_BITRATE, OpenCamera, OpenScreen, Screen, Subject,
+    Arrived, Encoded, Film, Filmed, MOST_BITRATE, OpenCamera, OpenScreen, Screen, Subject,
 };
 use crate::sound::{self, Sound};
-use crate::{CallDescription, Event, IceCandidate, Kind, SdpKind, Setup, View};
+use crate::{
+    CallDescription, Event, IceCandidate, Kind, SdpKind, Setup, Source, View, screen_lines,
+};
 
 /// The other side's voice, of which there is one.
 const THEIRS: sound::Voice = 0;
+/// What their screen plays, if that comes by itself.
+const THEIR_SCREEN: sound::Voice = 1;
 /// What the sound needs, of the bits a second that get through.
 const SOUND_BITRATE: u64 = 60_000;
+
+/// What pictures may go out of.
+const PICTURES: [Source; 2] = [Source::Camera, Source::Screen];
 
 /// What a call uses of this device.
 #[derive(Clone)]
@@ -48,20 +56,85 @@ enum Do {
     Sound(bool),
     Camera(bool),
     Screen(bool),
+    TakeScreen,
 }
 
-/// Where the pictures go, once they can.
+/// Whether the user shares a screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sharing {
+    No,
+    /// Where the camera's pictures would go.
+    Instead,
+    /// In a track of its own.
+    Beside,
+}
+
+/// Where pictures go, once they can.
 #[derive(Default)]
 struct Outlet {
     track: Mutex<Option<(Peer, Track)>>,
     connected: AtomicBool,
-    /// Those of the screen instead of the camera's.
-    screen: AtomicBool,
+}
+
+impl Outlet {
+    /// The connection it goes over, if there is one.
+    fn link(&self) -> Option<usize> {
+        lock(&self.track).as_ref().map(|(_, (link, _))| *link)
+    }
+}
+
+struct Outlets {
+    camera: Outlet,
+    screen: Outlet,
+    /// How the screen is shared, a [`Sharing`].
+    sharing: AtomicU8,
+}
+
+impl Outlets {
+    fn new() -> Self {
+        Self {
+            camera: Outlet::default(),
+            screen: Outlet::default(),
+            sharing: AtomicU8::new(Sharing::No as u8),
+        }
+    }
+
+    fn of(&self, source: Source) -> &Outlet {
+        match source {
+            Source::Screen => &self.screen,
+            _ => &self.camera,
+        }
+    }
+
+    /// Sends a picture of the screen or of the camera, unless it is not to
+    /// go out.
+    fn send(&self, screen: bool, picture: Encoded) {
+        let sharing = self.sharing.load(Ordering::Relaxed);
+        let instead = sharing == Sharing::Instead as u8;
+        let outlet = match screen {
+            true if sharing == Sharing::Beside as u8 => &self.screen,
+            true if instead => &self.camera,
+            false if !instead => &self.camera,
+            _ => return,
+        };
+        if outlet.connected.load(Ordering::Relaxed)
+            && let Some((peer, (_, track))) = &*lock(&outlet.track)
+        {
+            peer.send(Input::Write {
+                track: *track,
+                layer: picture.layer,
+                time: picture.time,
+                loudness: None,
+                data: picture.data,
+            });
+        }
+    }
 }
 
 struct Shared {
     sound: Mutex<Option<Sound>>,
     theirs: Arc<View>,
+    their_screen: Arc<View>,
     own: Arc<View>,
 }
 
@@ -86,6 +159,7 @@ impl Call {
         let shared = Arc::new(Shared {
             sound: Mutex::default(),
             theirs: View::new(),
+            their_screen: View::new(),
             own: View::new(),
         });
         let running = run(devices, setup, events, shared.clone(), todo);
@@ -111,15 +185,26 @@ impl Call {
         self.send(Do::Camera(on));
     }
 
-    /// Shares a screen the user chooses, in place of the camera's pictures,
-    /// or no longer, answered by [`Event::Screen`].
+    /// Shares a screen the user chooses, or no longer, answered by
+    /// [`Event::Screen`]. It takes the place of the camera's pictures unless
+    /// the other side takes both.
     pub fn set_screen(&self, on: bool) {
         self.send(Do::Screen(on));
+    }
+
+    /// The other side takes a screen beside the camera's pictures.
+    pub fn take_screen(&self) {
+        self.send(Do::TakeScreen);
     }
 
     /// The other side's picture.
     pub fn theirs(&self) -> &Arc<View> {
         &self.shared.theirs
+    }
+
+    /// The screen the other side shares beside that.
+    pub fn their_screen(&self) -> &Arc<View> {
+        &self.shared.their_screen
     }
 
     /// What the user shows: what the camera sees, or their screen.
@@ -161,7 +246,9 @@ struct Session {
     /// The user's screen from when they are asked which, and whether they
     /// chose one.
     screen: Option<Film>,
-    sharing: bool,
+    sharing: Sharing,
+    /// The other side takes a screen beside the camera's pictures.
+    takes_screen: bool,
     /// The camera is to come back on once they stop sharing.
     camera_after: bool,
     /// What becomes of the camera or, if so, the screen, by the number of the
@@ -170,7 +257,11 @@ struct Session {
     /// The numbers of the latest films.
     film_number: u64,
     screen_number: u64,
-    outlet: Arc<Outlet>,
+    outlets: Arc<Outlets>,
+    /// What the other side did not take when it was offered.
+    refused: HashSet<Source>,
+    /// The lines the other side has for its screen.
+    their_screens: HashSet<Mid>,
     /// An offer waits for its answer.
     offered: bool,
     /// It is to start over, and may be lost with the network. Another one is
@@ -181,7 +272,8 @@ struct Session {
     /// Where the sound goes, and where it is going already.
     voice: Option<Track>,
     speaking: Option<Track>,
-    screens: HashMap<Track, Screen>,
+    /// What shows each track, and whether that is their screen.
+    screens: HashMap<Track, (bool, Screen)>,
 }
 
 async fn run(
@@ -209,12 +301,15 @@ async fn run(
         camera: false,
         film: None,
         screen: None,
-        sharing: false,
+        sharing: Sharing::No,
+        takes_screen: false,
         camera_after: false,
         filmed,
         film_number: 0,
         screen_number: 0,
-        outlet: Arc::default(),
+        outlets: Arc::new(Outlets::new()),
+        refused: HashSet::new(),
+        their_screens: HashSet::new(),
         offered: false,
         restarting: false,
         connected: HashSet::new(),
@@ -226,12 +321,12 @@ async fn run(
         session.set_camera(true);
     }
     if setup.offers {
-        let kinds: &[Kind] = if setup.pictures {
-            &[Kind::Audio, Kind::Video]
+        let sources: &[Source] = if setup.pictures {
+            &[Source::Microphone, Source::Camera]
         } else {
-            &[Kind::Audio]
+            &[Source::Microphone]
         };
-        session.offer(kinds);
+        session.offer(sources);
     }
     loop {
         tokio::select! {
@@ -262,18 +357,33 @@ impl Session {
         let _ = self.events.try_send(event);
     }
 
-    fn offer(&mut self, kinds: &[Kind]) {
+    fn offer(&mut self, sources: &[Source]) {
         self.offered = true;
-        self.links.offer(kinds);
+        self.links.offer(sources);
     }
 
-    /// Offers a track for the user's pictures where there is none yet.
+    /// Offers tracks for the user's pictures where there are none yet.
     fn offer_pictures(&mut self) {
-        let has_track = lock(&self.outlet.track).is_some();
         let agreeing = self.offered || self.links.is_agreeing();
-        let shows = self.camera || self.sharing;
-        if shows && self.connected.contains(&MAIN) && !agreeing && !has_track {
-            self.offer(&[Kind::Video]);
+        if agreeing || !self.connected.contains(&MAIN) {
+            return;
+        }
+        let shown = [
+            (
+                Source::Camera,
+                self.camera || self.sharing == Sharing::Instead,
+            ),
+            (Source::Screen, self.sharing == Sharing::Beside),
+        ];
+        let missing: Vec<Source> = (shown.into_iter())
+            .filter(|(source, shows)| {
+                let has_track = self.outlets.of(*source).link().is_some();
+                *shows && !has_track && !self.refused.contains(source)
+            })
+            .map(|(source, _)| source)
+            .collect();
+        if !missing.is_empty() {
+            self.offer(&missing);
         }
     }
 
@@ -287,6 +397,8 @@ impl Session {
                 }
                 self.offered = false;
                 self.restarting = false;
+                let screens = screen_lines(&description.sdp);
+                self.their_screens = screens.iter().map(|name| name.as_str().into()).collect();
                 self.links.describe(description);
             }
             Do::Candidates(candidates) => {
@@ -301,7 +413,10 @@ impl Session {
                 }
             }
             Do::Camera(on) => {
-                if on && self.sharing {
+                if on {
+                    self.refused.remove(&Source::Camera);
+                }
+                if on && self.sharing == Sharing::Instead {
                     self.camera_after = false;
                     self.end_screen();
                     self.emit(Event::Screen(Ok(false)));
@@ -315,74 +430,106 @@ impl Session {
                 self.emit(Event::Screen(Ok(false)));
                 self.camera_again();
             }
+            Do::TakeScreen => self.takes_screen = true,
         }
     }
 
-    /// What goes out: the screen, or what the camera sees.
-    fn showing(&self) -> Option<&Film> {
-        match self.sharing {
-            true => self.screen.as_ref(),
-            false => self.film.as_ref(),
+    /// What goes to the camera's track or to the screen's.
+    fn showing(&self, source: Source) -> Option<&Film> {
+        match (source, self.sharing) {
+            (Source::Screen, Sharing::Beside) | (Source::Camera, Sharing::Instead) => {
+                self.screen.as_ref()
+            }
+            (Source::Camera, _) => self.film.as_ref(),
+            _ => None,
         }
     }
 
-    /// Has the pictures' connection find out how much gets through.
+    /// Has the pictures' connections find out how much gets through.
     fn desire(&self) {
-        let shows = self.showing().is_some();
-        let rate = if shows { MOST_BITRATE } else { 0 };
-        if let Some((peer, _)) = &*lock(&self.outlet.track) {
-            peer.send(Input::Desire {
-                bitrate: rate,
-                least: 0,
-            });
+        let mut desired: HashMap<usize, (Peer, u64)> = HashMap::new();
+        for source in PICTURES {
+            if let Some((peer, (link, _))) = &*lock(&self.outlets.of(source).track) {
+                let shows = self.showing(source).is_some();
+                let (_, rate) = desired.entry(*link).or_insert((peer.clone(), 0));
+                *rate += if shows { MOST_BITRATE } else { 0 };
+            }
         }
-    }
-
-    /// Whether the pictures go over this connection.
-    fn films_over(&self, link: usize) -> bool {
-        let track = lock(&self.outlet.track);
-        track.as_ref().is_some_and(|(_, (of, _))| *of == link)
+        for (peer, bitrate) in desired.into_values() {
+            peer.send(Input::Desire { bitrate, least: 0 });
+        }
     }
 
     /// Has the pictures go to this track from now on, if to any.
-    fn film_to(&mut self, track: Option<Track>) {
+    fn film_to(&mut self, source: Source, track: Option<Track>) {
         let to = track.and_then(|track| Some((self.links.peer(track.0)?.clone(), track)));
-        *lock(&self.outlet.track) = to;
+        *lock(&self.outlets.of(source).track) = to;
         self.film_on();
     }
 
     /// Goes on with the pictures after what they go to changed.
     fn film_on(&self) {
-        let connected = self.connected.iter().any(|link| self.films_over(*link));
-        self.outlet.connected.store(connected, Ordering::Relaxed);
-        self.desire();
-        if let Some(film) = self.showing() {
-            film.want_keyframe(None);
+        for source in PICTURES {
+            let outlet = self.outlets.of(source);
+            let connected = (outlet.link()).is_some_and(|link| self.connected.contains(&link));
+            outlet.connected.store(connected, Ordering::Relaxed);
+            if let Some(film) = self.showing(source) {
+                film.want_keyframe(None);
+            }
         }
+        self.desire();
+    }
+
+    /// Divides what gets through a connection among the pictures that go
+    /// over it. Text on a screen needs more than a face.
+    fn share_bitrate(&self, link: usize, rate: u64) {
+        let over = |source: Source| {
+            let film = self.showing(source)?;
+            (self.outlets.of(source).link() == Some(link)).then_some(film)
+        };
+        let rate = rate.saturating_sub(SOUND_BITRATE);
+        match PICTURES.map(over) {
+            [Some(camera), Some(screen)] => {
+                camera.set_bitrate(rate / 3);
+                screen.set_bitrate(rate - rate / 3);
+            }
+            films => {
+                for film in films.into_iter().flatten() {
+                    film.set_bitrate(rate);
+                }
+            }
+        }
+    }
+
+    fn set_sharing(&mut self, sharing: Sharing) {
+        self.sharing = sharing;
+        let told = &self.outlets.sharing;
+        told.store(sharing as u8, Ordering::Relaxed);
+        // The user sees the screen of the two.
+        if let Some(film) = &self.film {
+            film.set_hidden(sharing != Sharing::No);
+        }
+        self.film_on();
+    }
+
+    /// Has the shared screen go out where the camera's pictures would.
+    fn share_instead(&mut self) {
+        self.camera_after = self.camera;
+        if self.camera {
+            self.set_camera(false);
+        }
+        self.set_sharing(Sharing::Instead);
     }
 
     /// Has pictures go out from now on, or once the user chose a screen.
     fn start_film(&self, subject: Subject, number: u64) -> Result<Film, String> {
-        let screen = matches!(subject, Subject::Screen(_));
-        let (outlet, tell) = (self.outlet.clone(), self.filmed.clone());
+        let screen = matches!(subject, Subject::Screen(..));
+        let (outlets, tell) = (self.outlets.clone(), self.filmed.clone());
         let film = Film::start(
             subject,
             self.started,
             self.shared.own.clone(),
-            move |encoded| {
-                if outlet.connected.load(Ordering::Relaxed)
-                    && outlet.screen.load(Ordering::Relaxed) == screen
-                    && let Some((peer, (_, track))) = &*lock(&outlet.track)
-                {
-                    peer.send(Input::Write {
-                        track: *track,
-                        layer: encoded.layer,
-                        time: encoded.time,
-                        loudness: None,
-                        data: encoded.data,
-                    });
-                }
-            },
+            move |encoded| outlets.send(screen, encoded),
             move |filmed| {
                 let _ = tell.send((screen, number, filmed));
             },
@@ -396,7 +543,17 @@ impl Session {
         }
         self.screen_number += 1;
         let film = match self.devices.screen.clone() {
-            Some(open) => self.start_film(Subject::Screen(open), self.screen_number),
+            Some(open) => {
+                let shared = Arc::downgrade(&self.shared);
+                let listen = Arc::new(move |samples: &[f32]| {
+                    if let Some(shared) = shared.upgrade()
+                        && let Some(sound) = &*lock(&shared.sound)
+                    {
+                        sound.send_beside(samples);
+                    }
+                });
+                self.start_film(Subject::Screen(open, listen), self.screen_number)
+            }
             None => Err("Anemo cannot share a screen here.".into()),
         };
         match film {
@@ -407,9 +564,7 @@ impl Session {
 
     fn end_screen(&mut self) {
         self.screen = None;
-        self.sharing = false;
-        self.outlet.screen.store(false, Ordering::Relaxed);
-        self.desire();
+        self.set_sharing(Sharing::No);
     }
 
     /// Turns the camera back on that went off for the screen.
@@ -430,16 +585,15 @@ impl Session {
         }
         match (screen, filmed) {
             (true, Filmed::Began) if self.screen.is_some() => {
-                self.camera_after = self.camera;
-                if self.camera {
-                    self.set_camera(false);
+                if self.takes_screen {
+                    self.set_sharing(Sharing::Beside);
+                } else {
+                    self.share_instead();
                 }
-                self.sharing = true;
-                self.outlet.screen.store(true, Ordering::Relaxed);
-                self.film_on();
                 self.emit(Event::Screen(Ok(true)));
                 self.offer_pictures();
             }
+            (true, Filmed::Sounds) if self.screen.is_some() => self.emit(Event::ScreenSound),
             (true, Filmed::Over(why)) if self.screen.is_some() => {
                 self.end_screen();
                 self.emit(Event::Screen(why.map_or(Ok(false), Err)));
@@ -476,6 +630,7 @@ impl Session {
         let film = self.start_film(Subject::Camera(open), self.film_number);
         match film {
             Ok(film) => {
+                film.set_hidden(self.sharing != Sharing::No);
                 self.film = Some(film);
                 self.desire();
                 self.emit(Event::Camera(Ok(true)));
@@ -535,23 +690,29 @@ impl Session {
                 last: true,
             }),
             peer::Event::Track {
-                id, kind, sends, ..
+                id,
+                kind,
+                sends,
+                own,
+                ..
             } => {
+                let theirs = self.their_screens.contains(&id);
                 match kind {
                     Kind::Audio => {
-                        if sends {
+                        if sends && !theirs {
                             self.voice = Some((link, id));
                         }
                         self.start_sound();
                     }
                     Kind::Video => {
-                        let track = (link, id);
-                        let old = lock(&self.outlet.track).as_ref().map(|(_, old)| *old);
-                        if sends {
-                            self.film_to(Some(track));
-                        } else if old == Some(track) {
-                            self.film_to(None);
-                        }
+                        let screen = own.as_deref() == Some(Source::Screen.track_name());
+                        let source = if screen {
+                            Source::Screen
+                        } else {
+                            Source::Camera
+                        };
+                        // Nothing goes back in the line of their screen.
+                        self.pictures_agreed(source, (link, id), sends && !theirs, own.is_some());
                     }
                 }
                 // What was offered lost to the other side's offer.
@@ -577,44 +738,81 @@ impl Session {
             }
             peer::Event::Frame(frame) => match frame.kind {
                 Kind::Audio => {
+                    let voice = match self.their_screens.contains(&frame.track) {
+                        true => THEIR_SCREEN,
+                        false => THEIRS,
+                    };
                     if let Some(sound) = &*lock(&self.shared.sound) {
-                        sound.receive(THEIRS, frame.time, frame.data);
+                        sound.receive(voice, frame.time, frame.data);
                     }
                 }
                 Kind::Video => self.show(link, frame),
             },
-            peer::Event::KeyframeWanted(_, layer) => {
-                if let Some(film) = self.showing() {
-                    film.want_keyframe(layer);
+            peer::Event::KeyframeWanted(id, layer) => {
+                for source in PICTURES {
+                    let track = lock(&self.outlets.of(source).track);
+                    let wanted = track.as_ref().is_some_and(|(_, one)| *one == (link, id));
+                    if let Some(film) = self.showing(source).filter(|_| wanted) {
+                        film.want_keyframe(layer);
+                    }
                 }
             }
-            peer::Event::Bitrate(rate) => {
-                if let Some(film) = self.showing().filter(|_| self.films_over(link)) {
-                    film.set_bitrate(rate.saturating_sub(SOUND_BITRATE));
-                }
-            }
+            peer::Event::Bitrate(rate) => self.share_bitrate(link, rate),
             peer::Event::Ended(why) if link == MAIN => self.emit(Event::Ended(why)),
             // The sound goes on.
             peer::Event::Ended(_) => {
                 self.connected.remove(&link);
-                if self.films_over(link) {
-                    self.film_to(None);
+                for source in PICTURES {
+                    if self.outlets.of(source).link() == Some(link) {
+                        self.film_to(source, None);
+                    }
                 }
                 self.screens.retain(|(of, _), _| *of != link);
             }
         }
     }
 
+    /// Both sides know a track for pictures now, in which this one may send
+    /// or not. This one may have offered it.
+    fn pictures_agreed(&mut self, source: Source, track: Track, sends: bool, offered: bool) {
+        let old = lock(&self.outlets.of(source).track)
+            .as_ref()
+            .map(|(_, old)| *old);
+        match old {
+            Some(old) if old == track && !sends => self.film_to(source, None),
+            None if sends => self.film_to(source, Some(track)),
+            _ => {}
+        }
+        if sends {
+            self.refused.remove(&source);
+        } else if offered {
+            self.refused.insert(source);
+        }
+        if source == Source::Screen && !sends && old.is_none() {
+            log::debug!("call: the other side takes no screen beside the camera");
+            self.takes_screen = false;
+            self.refused.remove(&source);
+            if self.sharing == Sharing::Beside {
+                self.share_instead();
+            }
+        }
+    }
+
     fn show(&mut self, link: usize, frame: peer::Frame) {
         let id = (link, frame.track);
-        if !self.screens.contains_key(&id) {
+        let is_screen = self.their_screens.contains(&frame.track);
+        if (self.screens.get(&id)).is_none_or(|(was_screen, _)| *was_screen != is_screen) {
             let Some(peer) = self.links.peer(link).cloned() else {
                 return;
             };
             let ask = move || peer.send(Input::WantKeyframe(frame.track));
-            match Screen::start(self.shared.theirs.clone(), ask) {
+            let view = match is_screen {
+                true => &self.shared.their_screen,
+                false => &self.shared.theirs,
+            };
+            match Screen::start(view.clone(), ask) {
                 Ok(screen) => {
-                    self.screens.insert(id, screen);
+                    self.screens.insert(id, (is_screen, screen));
                     self.emit(Event::Pictures);
                 }
                 Err(e) => {
@@ -623,7 +821,7 @@ impl Session {
                 }
             }
         }
-        self.screens[&id].receive(Arrived {
+        self.screens[&id].1.receive(Arrived {
             data: frame.data,
             follows: frame.follows,
             turned: frame.turned,
@@ -818,6 +1016,123 @@ mod tests {
         } else {
             assert_eq!(told[0], ("screen", Ok(true)));
         }
+    }
+
+    /// Where the other side takes both, it sees the camera and the screen,
+    /// and hears what the screen plays from someone who is muted. If it takes
+    /// no screen after all, that takes the place of the camera.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_screen_goes_beside_the_camera() {
+        tokio::join!(
+            screen_beside_camera(false, false),
+            screen_beside_camera(true, false),
+            screen_beside_camera(false, true),
+            screen_beside_camera(true, true),
+        );
+    }
+
+    /// Has the other side want nothing of the screen.
+    fn without_screen(mut answer: CallDescription, screens: &HashSet<String>) -> CallDescription {
+        let sections = answer.sdp.split("m=").map(|section| {
+            let is_it = |name: &String| section.contains(&format!("a=mid:{name}\r\n"));
+            match screens.iter().any(is_it) {
+                true => {
+                    let (_, rest) = section.split_once(' ').unwrap();
+                    let (_, rest) = rest.split_once(' ').unwrap();
+                    format!("video 0 {}", rest.replace("a=recvonly", "a=inactive"))
+                }
+                false => section.to_owned(),
+            }
+        });
+        answer.sdp = sections.collect::<Vec<_>>().join("m=");
+        answer
+    }
+
+    async fn screen_beside_camera(unbundled: bool, refused: bool) {
+        let _ = env_logger::builder().is_test(true).try_init();
+        let ears: [Arc<Mutex<f32>>; 2] = Default::default();
+        let (events, happened): (Vec<_>, Vec<_>) =
+            [async_channel::unbounded(), async_channel::unbounded()]
+                .into_iter()
+                .unzip();
+        let calls = [0, 1].map(|side: usize| {
+            let setup = Setup {
+                servers: Vec::new(),
+                offers: side == 0,
+                sound: side == 0,
+                pictures: true,
+            };
+            let (call, running) =
+                Call::new(devices(ears[side].clone()), setup, events[side].clone());
+            tokio::spawn(running);
+            call
+        });
+        calls[1].take_screen();
+        let red = |p: &crate::Picture| p.bgra[2] > 190 && p.bgra[0] < 60;
+        let blue = |p: &crate::Picture| p.bgra[0] > 190 && p.bgra[2] < 60;
+        let mut screens = HashSet::new();
+        let (mut step, mut sounds, mut camera) = (0, false, true);
+        let mut tick = tokio::time::interval(Duration::from_millis(50));
+        let talk = async {
+            while step < 4 {
+                let (from, event) = tokio::select! {
+                    Ok(event) = happened[0].recv() => (0, event),
+                    Ok(event) = happened[1].recv() => (1, event),
+                    _ = tick.tick() => {
+                        let camera = calls[0].theirs().take();
+                        let screen = calls[0].their_screen().take();
+                        match step {
+                            0 if camera.as_ref().is_some_and(red) => {
+                                assert!(*lock(&ears[0]) < 0.1, "a muted one is heard");
+                                calls[1].set_screen(true);
+                                step = 1;
+                            }
+                            1 if refused && camera.as_ref().is_some_and(blue) => step = 2,
+                            1 if !refused && screen.as_ref().is_some_and(blue) => step = 2,
+                            // The camera went on all along.
+                            2 if (refused || camera.as_ref().is_some_and(red))
+                                && *lock(&ears[0]) > 0.1 =>
+                            {
+                                calls[1].set_screen(false);
+                                step = 3;
+                            }
+                            3 if camera.as_ref().is_some_and(red) => step = 4,
+                            _ => {}
+                        }
+                        continue;
+                    }
+                };
+                let other = &calls[1 - from];
+                match event {
+                    Event::Description(mut description) => {
+                        if from == 1 {
+                            screens.extend(screen_lines(&description.sdp));
+                        } else if refused && description.kind == SdpKind::Answer {
+                            description = without_screen(description, &screens);
+                        }
+                        other.describe(match unbundled {
+                            true => apart(description),
+                            false => description,
+                        });
+                    }
+                    Event::Candidates { candidates, .. } => other.add_candidates(candidates),
+                    Event::ScreenSound => sounds = true,
+                    Event::Camera(on) if from == 1 => camera = on == Ok(true),
+                    Event::Ended(why) => panic!("{from} ended: {why:?}"),
+                    _ => {}
+                }
+                if step == 2 {
+                    assert_eq!(camera, !refused);
+                }
+            }
+        };
+        let talked = tokio::time::timeout(Duration::from_secs(50), talk).await;
+        assert!(
+            talked.is_ok(),
+            "stuck at step {step}, unbundled {unbundled}, refused {refused}"
+        );
+        assert!(sounds);
+        assert_eq!(screens.len(), 1);
     }
 
     /// A video call answered with video needs no second offer: the line for

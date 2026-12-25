@@ -1,9 +1,12 @@
 //! Voice and video calls: WebRTC, sound and pictures. What the two sides
 //! agree on goes through the account's protocol, which is the backends'.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
-pub use anemo_core::{CallDescription, CallKey, IceCandidate, IceServer, MediaRoom, SdpKind};
+pub use anemo_core::{
+    CallDescription, CallKey, IceCandidate, IceServer, MediaRoom, SCREEN_STREAM, SdpKind,
+};
 
 #[cfg(not(target_family = "wasm"))]
 mod group;
@@ -57,14 +60,31 @@ pub enum Source {
     Camera,
     /// A screen or a window, shared.
     Screen,
+    /// What the computer plays while a screen is shared.
+    ScreenSound,
 }
 
 impl Source {
-    pub const ALL: [Self; 3] = [Self::Microphone, Self::Camera, Self::Screen];
+    /// What others see a track of this device called.
+    pub(crate) fn track_name(self) -> &'static str {
+        match self {
+            Self::Microphone => "anemo-sound",
+            Self::Camera => "anemo-pictures",
+            Self::Screen => "anemo-screen",
+            Self::ScreenSound => "anemo-screen-sound",
+        }
+    }
+
+    pub const ALL: [Self; 4] = [
+        Self::Microphone,
+        Self::Camera,
+        Self::Screen,
+        Self::ScreenSound,
+    ];
 
     pub fn kind(self) -> Kind {
         match self {
-            Self::Microphone => Kind::Audio,
+            Self::Microphone | Self::ScreenSound => Kind::Audio,
             Self::Camera | Self::Screen => Kind::Video,
         }
     }
@@ -104,6 +124,25 @@ impl Layer {
     pub(crate) fn smaller(self) -> u32 {
         4 >> self as u32
     }
+}
+
+/// The names of the lines in which a description's author shows a screen
+/// beside the camera's pictures.
+pub(crate) fn screen_lines(sdp: &str) -> HashSet<String> {
+    let sections = sdp.split("\nm=").skip(1);
+    let names = sections.filter_map(|section| {
+        let mut lines = section.lines().map(str::trim_end);
+        let shows = lines.clone().any(|line| {
+            let stream = line
+                .strip_prefix("a=")
+                .and_then(|line| line.split_once("msid:"))
+                .and_then(|(_, rest)| rest.split(' ').next());
+            stream == Some(SCREEN_STREAM)
+        });
+        let name = lines.find_map(|line| line.strip_prefix("a=mid:"))?;
+        shows.then(|| name.to_owned())
+    });
+    names.collect()
 }
 
 /// How a call between two starts.
@@ -160,6 +199,8 @@ pub enum Event {
     /// The same of whether the user shares a screen. One who chose none is
     /// told nothing.
     Screen(Result<bool, String>),
+    /// What the computer plays goes out with the shared screen from now on.
+    ScreenSound,
     /// The other side's pictures started.
     Pictures,
     /// Who is in the group call, or what they send, changed.

@@ -578,7 +578,8 @@ impl Calling {
                 call,
                 sound,
                 pictures,
-            } => self.calls.set_sending(&call, sound, pictures),
+                screen,
+            } => self.calls.set_sending(&call, sound, pictures, screen),
             CallCommand::HangUp { call, .. } if self.rtc.has(&call) => self.rtc.hang_up(&call),
             CallCommand::HangUp { call, failed } => self.calls.hang_up(&call, failed),
         }

@@ -15,7 +15,7 @@ use crate::livekit::room::{self, Room, Side};
 use crate::livekit::socket;
 use crate::peer::{self, Input, NewTrack, Peer};
 use crate::picture::{Arrived, Film, Filmed, MOST_BITRATE, Screen, Subject};
-use crate::sound::{Sound, Voice};
+use crate::sound::{ScreenSound, Sound, Voice};
 use crate::{
     CallKey, Devices, Event, GroupSetup, Kind, Layer, MediaRoom, Participant, SdpKind, Source, View,
 };
@@ -56,6 +56,7 @@ struct Outlets {
     sound: Outlet,
     camera: Outlet,
     screen: Outlet,
+    screen_sound: Outlet,
 }
 
 impl Outlets {
@@ -64,6 +65,7 @@ impl Outlets {
             Source::Microphone => &self.sound,
             Source::Camera => &self.camera,
             Source::Screen => &self.screen,
+            Source::ScreenSound => &self.screen_sound,
         }
     }
 
@@ -237,6 +239,8 @@ struct Session {
     /// chose one.
     screen: Option<Film>,
     sharing: bool,
+    /// What the computer plays goes out with it.
+    sounds: bool,
     /// How many bits a second get through, once that is known.
     bitrate: Option<u64>,
     /// The number of the latest film.
@@ -269,6 +273,7 @@ async fn run(
             sound: Outlet::default(),
             camera: Outlet::default(),
             screen: Outlet::default(),
+            screen_sound: Outlet::default(),
         }),
         started: Instant::now(),
         sound: setup.sound,
@@ -276,6 +281,7 @@ async fn run(
         film: None,
         screen: None,
         sharing: false,
+        sounds: false,
         bitrate: None,
         films: 0,
         numbers: (0, 0),
@@ -413,7 +419,7 @@ impl Session {
         self.films += 1;
         let number = self.films;
         let source = match subject {
-            Subject::Screen(_) => {
+            Subject::Screen(..) => {
                 self.numbers.1 = number;
                 Source::Screen
             }
@@ -440,7 +446,19 @@ impl Session {
             return;
         }
         let film = match self.devices.screen.clone() {
-            Some(open) => self.start_film(Subject::Screen(open)),
+            Some(open) => ScreenSound::new()
+                .map_err(|e| format!("{e:#}"))
+                .and_then(|sound| {
+                    let (sound, outlets) = (Mutex::new(sound), self.outlets.clone());
+                    // Without its loudness, so that the server does not take
+                    // it for speech.
+                    let listen = Arc::new(move |samples: &[f32]| {
+                        lock(&sound).hear(samples, Instant::now(), |one| {
+                            outlets.send(Source::ScreenSound, one.time, None, None, one.data);
+                        });
+                    });
+                    self.start_film(Subject::Screen(open, listen))
+                }),
             None => Err("Anemo cannot share a screen here.".into()),
         };
         match film {
@@ -452,8 +470,12 @@ impl Session {
     fn end_screen(&mut self) {
         self.screen = None;
         self.outlets.screen.off.store(true, Ordering::Relaxed);
+        self.outlets.screen_sound.off.store(true, Ordering::Relaxed);
         if std::mem::take(&mut self.sharing) {
             self.publish(Source::Screen, true);
+        }
+        if std::mem::take(&mut self.sounds) {
+            self.publish(Source::ScreenSound, true);
         }
         self.share_out();
     }
@@ -473,6 +495,13 @@ impl Session {
                 self.share_out();
                 self.publish(Source::Screen, false);
                 self.emit(Event::Screen(Ok(true)));
+            }
+            (Source::Screen, Filmed::Sounds) if self.screen.is_some() => {
+                self.sounds = true;
+                let off = &self.outlets.screen_sound.off;
+                off.store(false, Ordering::Relaxed);
+                self.publish(Source::ScreenSound, false);
+                self.emit(Event::ScreenSound);
             }
             (Source::Screen, Filmed::Over(why)) if self.screen.is_some() => {
                 self.end_screen();
@@ -566,6 +595,9 @@ impl Session {
             }
             if self.sharing {
                 link.room.publish(Source::Screen, false);
+            }
+            if self.sounds {
+                link.room.publish(Source::ScreenSound, false);
             }
             // The server has yet to say who looks at what.
             if let Some(film) = &self.film {
@@ -761,7 +793,7 @@ impl Session {
 
     fn film_of(&self, source: Source) -> Option<&Film> {
         match source {
-            Source::Microphone => None,
+            Source::Microphone | Source::ScreenSound => None,
             Source::Camera => self.film.as_ref(),
             Source::Screen => self.screen.as_ref(),
         }
@@ -847,7 +879,7 @@ impl Session {
                 own: Some(name),
                 ..
             } if side == Side::Publisher => {
-                let named = |source: &Source| room::track_name(*source) == name;
+                let named = |source: &Source| source.track_name() == name;
                 if let Some(source) = Source::ALL.into_iter().find(named) {
                     let to = link.publisher.clone().map(|peer| (peer, id));
                     *lock(&self.outlets.of(source).to) = to;

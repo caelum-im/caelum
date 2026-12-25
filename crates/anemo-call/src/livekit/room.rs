@@ -59,7 +59,7 @@ pub struct Track {
     pub identity: String,
     pub sid: String,
     pub kind: Kind,
-    /// It shows their screen instead of them.
+    /// It is of their screen instead of them.
     pub screen: bool,
     pub muted: bool,
     pub encrypted: bool,
@@ -145,7 +145,7 @@ impl Room {
         }
         self.own.push(Own {
             source,
-            name: track_name(source).to_owned(),
+            name: source.track_name().to_owned(),
             sid: None,
             muted,
             said_muted: muted,
@@ -172,6 +172,7 @@ impl Room {
                 Source::Microphone => proto::MICROPHONE,
                 Source::Camera => proto::CAMERA,
                 Source::Screen => proto::SCREEN,
+                Source::ScreenSound => proto::SCREEN_SOUND,
             },
             layers,
             // Each packet stands for itself, which it has to when encrypted.
@@ -223,7 +224,7 @@ impl Room {
                         proto::VIDEO => Kind::Video,
                         _ => return None,
                     },
-                    screen: track.source == proto::SCREEN,
+                    screen: matches!(track.source, proto::SCREEN | proto::SCREEN_SOUND),
                     muted: track.muted,
                     encrypted: track.encryption != 0,
                 })
@@ -479,15 +480,6 @@ impl Room {
     }
 }
 
-/// What the server and the publisher call a track of this device.
-pub fn track_name(source: Source) -> &'static str {
-    match source {
-        Source::Microphone => "anemo-sound",
-        Source::Camera => "anemo-pictures",
-        Source::Screen => "anemo-screen",
-    }
-}
-
 /// The sizes that pictures go out in at once, the smallest first. A screen
 /// goes out in one, as few would have use for a smaller one.
 fn sizes(source: Source) -> Vec<proto::VideoLayer> {
@@ -499,7 +491,7 @@ fn sizes(source: Source) -> Vec<proto::VideoLayer> {
         rid: layer.id().to_owned(),
     };
     match source {
-        Source::Microphone => Vec::new(),
+        Source::Microphone | Source::ScreenSound => Vec::new(),
         Source::Camera => vec![
             camera(proto::LOW, Layer::Low),
             camera(proto::MEDIUM, Layer::Middle),

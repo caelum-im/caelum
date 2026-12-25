@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use anemo_core::{
     CallDescription, CallEnd, CallEvent, CallId, ConversationId, IceCandidate, IceServer,
-    IncomingCall, SdpKind,
+    IncomingCall, SCREEN_STREAM, SdpKind,
 };
 use matrix_sdk::ruma::{OwnedRoomId, OwnedUserId, RoomId, UserId};
 use serde::{Deserialize, Serialize};
@@ -42,6 +42,10 @@ struct StreamInfo {
 }
 
 type Streams = BTreeMap<String, StreamInfo>;
+
+/// What a stream is for: the user's own sound and pictures, or their screen.
+const USER: &str = "m.usermedia";
+const SCREEN: &str = "m.screenshare";
 
 #[derive(Clone, Debug, Default, Deserialize)]
 struct Description {
@@ -158,8 +162,12 @@ struct Call {
     own_due: Option<i64>,
     sound: bool,
     pictures: bool,
+    screen: bool,
     /// The names of the streams this side sends.
     streams: Vec<String>,
+    /// The other side tells its streams apart, so it can take a screen
+    /// beside the camera's pictures.
+    takes_screen: bool,
 }
 
 impl Call {
@@ -178,20 +186,32 @@ impl Call {
             own_due: None,
             sound: true,
             pictures,
+            screen: false,
             streams: Vec::new(),
+            takes_screen: false,
         }
     }
 
     fn streams(&self) -> Value {
-        let info = StreamInfo {
-            purpose: "m.usermedia".into(),
-            audio_muted: !self.sound,
-            video_muted: !self.pictures,
+        // Without a stream of its own, it takes the camera's place.
+        let apart = self.streams.iter().any(|name| name == SCREEN_STREAM);
+        let info = |name: &String| match name == SCREEN_STREAM {
+            // Its sound is in the user's own.
+            true => StreamInfo {
+                purpose: SCREEN.into(),
+                audio_muted: true,
+                video_muted: !self.screen,
+            },
+            false => StreamInfo {
+                purpose: USER.into(),
+                audio_muted: !self.sound,
+                video_muted: !(self.pictures || self.screen && !apart),
+            },
         };
         json!(
             self.streams
                 .iter()
-                .map(|stream| (stream.clone(), info.clone()))
+                .map(|stream| (stream.clone(), info(stream)))
                 .collect::<Streams>()
         )
     }
@@ -209,6 +229,27 @@ fn stream_names(sdp: &str) -> Vec<String> {
     names.sort();
     names.dedup();
     names
+}
+
+/// A description of the other side's with the streams that show its screen
+/// called what the calls know them by.
+fn name_screens(sdp: &str, streams: Option<&Streams>) -> String {
+    let screens: Vec<&str> = streams
+        .into_iter()
+        .flatten()
+        .filter(|(_, info)| info.purpose == SCREEN)
+        .map(|(name, _)| name.as_str())
+        .collect();
+    let named = |line: &str| {
+        // `a=msid:stream track`, or `a=ssrc:1 msid:stream track`.
+        let (before, rest) = line.split_once("msid:")?;
+        let (stream, track) = rest.split_once(' ')?;
+        let is_screen = before.starts_with("a=") && screens.contains(&stream);
+        is_screen.then(|| format!("{before}msid:{SCREEN_STREAM} {track}"))
+    };
+    sdp.split_inclusive('\n')
+        .map(|line| named(line).unwrap_or_else(|| line.to_owned()))
+        .collect()
 }
 
 /// Whether a description has pictures.
@@ -352,6 +393,9 @@ impl Calls {
             call: id.clone(),
             servers,
         });
+        if self.calls[id].takes_screen {
+            self.tell(CallEvent::TakesScreen(id.clone()));
+        }
         if let Some(sdp) = offer {
             let kind = SdpKind::Offer;
             self.tell(CallEvent::Described {
@@ -466,15 +510,17 @@ impl Calls {
         }
     }
 
-    /// Whether the microphone and the camera are on now.
-    pub fn set_sending(&mut self, id: &CallId, sound: bool, pictures: bool) {
+    /// Whether the microphone and the camera are on now, and a screen is
+    /// shared.
+    pub fn set_sending(&mut self, id: &CallId, sound: bool, pictures: bool, screen: bool) {
         let Some(call) = self.calls.get_mut(id) else {
             return;
         };
-        if (call.sound, call.pictures) == (sound, pictures) {
+        let sends = (sound, pictures, screen);
+        if (call.sound, call.pictures, call.screen) == sends {
             return;
         }
-        (call.sound, call.pictures) = (sound, pictures);
+        (call.sound, call.pictures, call.screen) = sends;
         let told = matches!(call.stage, Stage::Calling { .. } | Stage::On);
         if told && call.modern && !call.streams.is_empty() {
             let streams = call.streams();
@@ -642,7 +688,8 @@ impl Calls {
         call.party = Some(content.party_id.clone());
         // Zero is a number, all others are strings.
         call.modern = content.version.as_ref().is_some_and(Value::is_string);
-        call.offer = Some(offer.sdp.clone());
+        call.offer = Some(name_screens(&offer.sdp, content.streams()));
+        call.takes_screen = call.modern && content.streams().is_some();
         let shows = content
             .streams()
             .is_none_or(|streams| streams.is_empty() || streams.values().any(|s| !s.video_muted));
@@ -671,6 +718,7 @@ impl Calls {
         call.peer = Some(by.to_owned());
         call.party = Some(content.party_id.clone());
         call.modern = content.version.as_ref().is_some_and(Value::is_string);
+        let takes_screen = call.modern && content.streams().is_some();
         let found = call.found.remove(&content.party_id).unwrap_or_default();
         call.found.clear();
         if call.modern
@@ -686,6 +734,9 @@ impl Calls {
                 ..answer
             },
         );
+        if takes_screen {
+            self.tell(CallEvent::TakesScreen(id.clone()));
+        }
         if !found.is_empty() {
             self.tell(CallEvent::Candidates {
                 call: id.clone(),
@@ -704,7 +755,7 @@ impl Calls {
             call: id.clone(),
             description: CallDescription {
                 kind,
-                sdp: description.sdp,
+                sdp: name_screens(&description.sdp, content.streams()),
             },
         });
         self.sending(id, content);
@@ -714,13 +765,17 @@ impl Calls {
         let Some(streams) = content.streams().filter(|s| !s.is_empty()) else {
             return;
         };
-        // What a screen shows is no camera, but pictures all the same.
         let sound = streams.values().any(|s| !s.audio_muted);
-        let pictures = streams.values().any(|s| !s.video_muted);
+        let shows = |screen: bool| {
+            let mut of = streams.values();
+            of.any(|s| (s.purpose == SCREEN) == screen && !s.video_muted)
+        };
+        let (pictures, screen) = (shows(false), shows(true));
         self.tell(CallEvent::Sending {
             call: id.clone(),
             sound,
             pictures,
+            screen,
         });
     }
 
@@ -979,14 +1034,15 @@ mod tests {
         );
 
         // One turns the camera on, which takes another offer.
-        room.sides[1].set_sending(&id, true, true);
+        room.sides[1].set_sending(&id, true, true, false);
         room.describe(1, &id, SdpKind::Offer, VIDEO);
         let news = room.news(0);
         assert_eq!(described(&news), [(SdpKind::Offer, VIDEO)]);
         assert!(news.contains(&CallEvent::Sending {
             call: id.clone(),
             sound: true,
-            pictures: true
+            pictures: true,
+            screen: false,
         }));
         room.describe(0, &id, SdpKind::Answer, VIDEO);
         assert_eq!(described(&room.news(1)), [(SdpKind::Answer, VIDEO)]);
@@ -1002,6 +1058,60 @@ mod tests {
         );
         assert_eq!(room.news(0), []);
         assert!(room.sides.iter().all(|s| s.calls.is_empty()));
+    }
+
+    #[test]
+    fn a_screen_goes_beside_the_camera_or_in_its_place() {
+        let mut room = Room::two();
+        let id = room.call(0, "a");
+        room.sides[1].accept(&id);
+        room.settle();
+        room.describe(1, &id, SdpKind::Answer, OFFER);
+        for side in 0..2 {
+            let takes = CallEvent::TakesScreen(id.clone());
+            assert!(room.news(side).contains(&takes), "{side}");
+        }
+        let told = |room: &mut Room| match &room.news(0)[..] {
+            [
+                ..,
+                CallEvent::Sending {
+                    sound,
+                    pictures,
+                    screen,
+                    ..
+                },
+            ] => (*sound, *pictures, *screen),
+            other => panic!("{other:?}"),
+        };
+        // The one stream there is has it.
+        room.sides[1].set_sending(&id, true, false, true);
+        room.settle();
+        assert_eq!(told(&mut room), (true, true, false));
+        let both = format!("{VIDEO}m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=msid:{SCREEN_STREAM} s\r\n");
+        room.describe(1, &id, SdpKind::Offer, &both);
+        assert_eq!(told(&mut room), (true, false, true));
+        room.sides[1].set_sending(&id, false, true, false);
+        room.settle();
+        assert_eq!(told(&mut room), (false, true, false));
+    }
+
+    /// Other clients call their streams as they like, and say what each is.
+    #[test]
+    fn the_screens_of_others_are_known_by_their_purpose() {
+        let streams: Streams = serde_json::from_value(json!({
+            "a1": { "purpose": "m.usermedia" },
+            "b2": { "purpose": "m.screenshare" },
+        }))
+        .unwrap();
+        let sdp = "m=video 9 x 96\r\na=msid:a1 b2\r\na=ssrc:5 msid:a1 b2\r\n\
+                   m=video 9 x 96\r\na=msid:b2 t\r\na=ssrc:6 msid:b2 t\r\na=ssrc:6 cname:b2\r\n";
+        assert_eq!(
+            name_screens(sdp, Some(&streams)),
+            "m=video 9 x 96\r\na=msid:a1 b2\r\na=ssrc:5 msid:a1 b2\r\n\
+             m=video 9 x 96\r\na=msid:anemo-screen t\r\na=ssrc:6 msid:anemo-screen t\r\n\
+             a=ssrc:6 cname:b2\r\n"
+        );
+        assert_eq!(name_screens(sdp, None), sdp);
     }
 
     #[test]
@@ -1179,7 +1289,7 @@ mod tests {
         let sdp = OFFER.to_owned();
         let kind = SdpKind::Answer;
         bob.describe(&id, CallDescription { kind, sdp }, 0);
-        bob.set_sending(&id, false, false);
+        bob.set_sending(&id, false, false, false);
         bob.take();
         bob.told(
             told(

@@ -273,7 +273,18 @@ pub trait Camera {
     fn is_over(&self) -> bool {
         false
     }
+
+    /// Hands over what the computer plays from now on, besides the call
+    /// itself. Says whether it can. Not asked of a camera.
+    fn listen(&mut self, _: Listen) -> bool {
+        false
+    }
 }
+
+/// Takes sound that is to go out with a screen: mono, with
+/// [`crate::sound::RATE`] samples a second. Called on any thread, and not to
+/// wait.
+pub type Listen = Arc<dyn Fn(&[f32]) + Send + Sync>;
 
 /// Turns a camera on, on the thread that then uses it. The error is for the
 /// user.
@@ -290,12 +301,13 @@ pub enum Subject {
     Camera(OpenCamera),
     /// The same in all of [`Layer`] at once, as far as they get through.
     LayeredCamera(OpenCamera),
-    Screen(OpenScreen),
+    /// With what the computer plays, where it can be had.
+    Screen(OpenScreen, Listen),
 }
 
 impl Subject {
     fn is_screen(&self) -> bool {
-        matches!(self, Self::Screen(_))
+        matches!(self, Self::Screen(..))
     }
 
     fn is_layered(&self) -> bool {
@@ -305,13 +317,13 @@ impl Subject {
     fn open(&self) -> Result<Option<Box<dyn Camera>>, String> {
         match self {
             Self::Camera(open) | Self::LayeredCamera(open) => open().map(Some),
-            Self::Screen(open) => open(),
+            Self::Screen(open, _) => open(),
         }
     }
 
     fn rate(&self) -> u32 {
         match self {
-            Self::Screen(_) => SCREEN_RATE,
+            Self::Screen(..) => SCREEN_RATE,
             _ => RATE,
         }
     }
@@ -320,7 +332,7 @@ impl Subject {
         match self {
             Self::Camera(_) => &SIZES,
             Self::LayeredCamera(_) => &LAYERED_SIZES,
-            Self::Screen(_) => &SCREEN_SIZES,
+            Self::Screen(..) => &SCREEN_SIZES,
         }
     }
 }
@@ -338,6 +350,8 @@ pub struct Encoded {
 pub enum Filmed {
     /// The camera is on, or the user chose what to share.
     Began,
+    /// The screen's sound goes out too.
+    Sounds,
     /// It is over: with what to say to the user, or because they want it so.
     Over(Option<String>),
 }
@@ -392,6 +406,11 @@ impl Film {
                         return Ok(());
                     }
                     tell(Filmed::Began);
+                    if let Subject::Screen(_, listen) = &subject
+                        && camera.listen(listen.clone())
+                    {
+                        tell(Filmed::Sounds);
+                    }
                     film(&mut *camera, &subject, &state, started, &own, &mut send)
                 });
                 if !state.stop.load(Ordering::Relaxed) {
@@ -646,7 +665,7 @@ fn film(
             let fitting = Encoding::fitting(before, layer, &picture, subject.rate(), bitrate);
             let (Some(mut one), Some(view)) = (fitting, picture.view()) else {
                 return Err(match subject {
-                    Subject::Screen(_) => "What you share cannot be sent.".into(),
+                    Subject::Screen(..) => "What you share cannot be sent.".into(),
                     _ => "The camera's pictures cannot be sent.".into(),
                 });
             };
@@ -917,7 +936,7 @@ mod tests {
         let own = View::new();
         let screen = Arc::new(|| Ok(Some(Box::new(Scenes(0, 640, 360)) as Box<dyn Camera>)));
         let film = Film::start(
-            Subject::Screen(screen),
+            Subject::Screen(screen, Arc::new(|_| {})),
             Instant::now(),
             own.clone(),
             |_| {},

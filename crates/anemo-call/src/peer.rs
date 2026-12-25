@@ -29,7 +29,7 @@ use tokio::sync::mpsc;
 
 use crate::stun::{self, Builder, Class, Message, Transaction};
 use crate::turn::{self, Splitter, Turn};
-use crate::{IceCandidate, IceServer, Kind, Layer, SdpKind, tls};
+use crate::{IceCandidate, IceServer, Kind, Layer, SCREEN_STREAM, SdpKind, Source, tls};
 
 /// Longer than any packet of a call.
 const DATAGRAM: usize = 2048;
@@ -67,17 +67,16 @@ pub struct NewTrack {
 }
 
 impl NewTrack {
-    /// The user's sound or pictures in a call between two. All are of one
-    /// stream, as some clients show only one.
-    pub fn own(kind: Kind) -> Self {
+    /// What the user sends in a call between two. The sound and the camera's
+    /// pictures are of one stream, as some clients show only one. A screen
+    /// has its own, in which the other side sends nothing back.
+    pub fn own(source: Source) -> Self {
+        let screen = source == Source::Screen;
         Self {
-            kind,
-            both_ways: true,
-            stream: "anemo".into(),
-            track: match kind {
-                Kind::Audio => "anemo-sound".into(),
-                Kind::Video => "anemo-pictures".into(),
-            },
+            kind: source.kind(),
+            both_ways: !screen,
+            stream: if screen { SCREEN_STREAM } else { "anemo" }.into(),
+            track: source.track_name().into(),
             layered: false,
         }
     }
@@ -1204,12 +1203,12 @@ fn named(sdp: &str, names: &HashMap<Mid, String>) -> String {
     let mut semantic = None;
     for line in sdp.lines() {
         if let Some(media) = line.strip_prefix("m=") {
-            let kind = if media.starts_with("video") {
-                Kind::Video
+            let source = if media.starts_with("video") {
+                Source::Camera
             } else {
-                Kind::Audio
+                Source::Microphone
             };
-            let own = NewTrack::own(kind);
+            let own = NewTrack::own(source);
             name = format!("{} {}", own.stream, own.track);
         } else if let Some(offered) = line
             .strip_prefix("a=mid:")

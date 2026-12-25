@@ -845,10 +845,11 @@ scripts/try-screen.py cargo test -p anemo-camera -- --ignored screen
   to another network, such as from Wi-Fi to mobile data, after a few seconds
   without sound; with Dino only if the other side can still be reached the
   way it was, or by an address found since, as Dino does not start over.
-  A shared screen goes out without the sound of what it shows, and in calls
+  A shared screen goes out with its sound only from the browser. In calls
   between two that do not go through a media server it takes the place of
-  your camera until you stop. How long a past call took is left out of the
-  conversation where the other client does not say when it ended.
+  your camera until you stop, unless the other side's app can show both, as
+  Anemo and Element's legacy calls can. How long a past call took is left out
+  of the conversation where the other client does not say when it ended.
   - **Matrix:** where your homeserver has a media server, calls between two
     go through it as well, as in Element X, so someone whose client has only
     the older calls (`m.call.invite`) does not ring. For them, and where there
@@ -862,7 +863,9 @@ scripts/try-screen.py cargo test -p anemo-camera -- --ignored screen
     in encrypted rooms need a browser that lets pages encrypt what they send
     (`RTCRtpScriptTransform` or `createEncodedStreams`), as current ones do.
     Browsers on phones do not let pages share the screen, so the button is
-    missing there.
+    missing there. Which sound goes out with a screen is up to the browser:
+    Chromium has it, and where it cannot leave out the voices of the call,
+    only that of a shared tab. Firefox and Safari have none.
   - **Desktop:** sharing the screen needs macOS 14 or later, or on Linux a
     desktop with the ScreenCast portal and PipeWire, as GNOME and KDE have.
   - **Android:** a call answered on a locked phone starts with sound only.

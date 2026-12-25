@@ -37,7 +37,7 @@ pub use backend::{
 };
 pub use call::{
     CallCourse, CallDescription, CallEnd, CallId, CallKey, CallMember, CallOutcome, CallRecord,
-    IceCandidate, IceServer, IncomingCall, MediaRoom, SdpKind, Voucher,
+    IceCandidate, IceServer, IncomingCall, MediaRoom, SCREEN_STREAM, SdpKind, Voucher,
 };
 pub use command::{
     AccountCommand, BackendCommand, CallCommand, ConversationCommand, EncryptionCommand,

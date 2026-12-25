@@ -9,7 +9,7 @@ use str0m::media::Mid;
 use tokio::sync::mpsc;
 
 use crate::peer::{Config, Event, Identity, Input, NewTrack, Peer};
-use crate::{CallDescription, IceCandidate, Kind, SdpKind};
+use crate::{CallDescription, IceCandidate, SdpKind, Source};
 
 /// The connection there always is. It has the sound.
 pub const MAIN: usize = 0;
@@ -97,6 +97,8 @@ struct Link {
     known: bool,
     /// Both sides know its track.
     agreed: bool,
+    /// What this side offered to send over it.
+    source: Option<Source>,
 }
 
 pub struct Links {
@@ -160,6 +162,7 @@ impl Links {
             offered: false,
             known: false,
             agreed: false,
+            source: None,
         }));
         ix
     }
@@ -193,19 +196,20 @@ impl Links {
     }
 
     /// Offers these, besides what there is.
-    pub fn offer(&mut self, kinds: &[Kind]) {
+    pub fn offer(&mut self, sources: &[Source]) {
         if self.apart == Some(true) {
-            for kind in kinds {
+            for source in sources {
                 let ix = self.open(Vec::new(), false);
                 if let Some(link) = &mut self.links[ix] {
                     link.offered = true;
-                    link.peer.send(Input::Offer(vec![NewTrack::own(*kind)]));
+                    link.source = Some(*source);
+                    link.peer.send(Input::Offer(vec![NewTrack::own(*source)]));
                 }
             }
             return;
         }
-        let tracks = kinds.iter().map(|kind| NewTrack::own(*kind)).collect();
-        self.send(MAIN, Input::Offer(tracks));
+        let tracks = sources.iter().map(|source| NewTrack::own(*source));
+        self.send(MAIN, Input::Offer(tracks.collect()));
     }
 
     /// Offers to start over looking for a way to the other side, and says
@@ -302,7 +306,18 @@ impl Links {
             let answer = lines.iter().find(|line| link.names.contains(&line.name));
             match answer.filter(|line| !line.is_refused()) {
                 Some(line) => self.tell(ix, SdpKind::Answer, head, std::slice::from_ref(line)),
-                None => self.close(ix),
+                None => {
+                    let refused = link.source.map(|source| Event::Track {
+                        id: link.names.first().map_or("0", String::as_str).into(),
+                        kind: source.kind(),
+                        sends: false,
+                        stream: String::new(),
+                        name: String::new(),
+                        own: Some(source.track_name().to_owned()),
+                    });
+                    self.ready.extend(refused.map(|event| (ix, event)));
+                    self.close(ix);
+                }
             }
         }
         // What the main one offered is answered first, and once.

@@ -32,6 +32,7 @@ use crate::{Session, hint, iq_get, iq_set, pm, reason, result_to};
 
 /// The servers that calls go through (XEP-0215).
 const NS_SERVICES: &str = "urn:xmpp:extdisco:2";
+const NS_DISCO_INFO: &str = "http://jabber.org/protocol/disco#info";
 /// Starts the ids of the messages that ask for a call, as they do in other
 /// clients.
 const PROPOSAL: &str = "jm-propose-";
@@ -43,7 +44,7 @@ const SERVERS: i64 = 5_000;
 const MOST_PASSWORDS: usize = 8;
 
 /// What clients that can take calls support.
-pub(crate) const FEATURES: [&str; 13] = [
+pub(crate) const FEATURES: [&str; 14] = [
     sdp::NS_JINGLE,
     sdp::NS_RTP,
     "urn:xmpp:jingle:apps:rtp:audio",
@@ -54,6 +55,7 @@ pub(crate) const FEATURES: [&str; 13] = [
     sdp::NS_EXTENSIONS,
     sdp::NS_SOURCES,
     sdp::NS_GROUPING,
+    sdp::NS_CATEGORY,
     "urn:ietf:rfc:5888",
     "urn:ietf:rfc:5576",
     jingle::NS_MESSAGE,
@@ -66,6 +68,8 @@ pub(crate) enum CallIq {
     Credentials(CallId),
     /// A request to the other device, by what it does.
     Request(CallId, String),
+    /// What the other device supports.
+    Features(CallId),
 }
 
 /// What the server said of how to connect for a call.
@@ -287,7 +291,8 @@ impl Session {
                 call,
                 sound,
                 pictures,
-            } => calls.set_sending(&call, sound, pictures),
+                screen,
+            } => calls.set_sending(&call, sound, pictures, screen),
             CallCommand::HangUp { call, failed } => calls.hang_up(&call, failed),
         }
         self.carry_out_calls().await
@@ -369,6 +374,12 @@ impl Session {
                     Some(false) => self.fetch_legacy_bundle(&of, device).await?,
                     known => self.calls.calls.key(&call, known.is_some(), now_ms()),
                 }
+            }
+            Do::Features { call, of } => {
+                let id = self.next_id("features");
+                self.calls.iqs.insert(id.clone(), CallIq::Features(call));
+                let query = Element::builder("query", NS_DISCO_INFO).build();
+                self.send(iq_get(id, Some(of), query).into()).await?;
             }
             Do::Servers(call) => {
                 let waits = Services {
@@ -566,6 +577,16 @@ impl Session {
                     if services.waits == 0 {
                         self.connect_call(&call);
                     }
+                }
+            }
+            (CallIq::Features(call), result) => {
+                let takes = |info: Element| {
+                    info.children().any(|c| {
+                        c.is("feature", NS_DISCO_INFO) && c.attr("var") == Some(sdp::NS_CATEGORY)
+                    })
+                };
+                if result.ok().flatten().is_some_and(takes) {
+                    self.calls.calls.takes_screen(&call);
                 }
             }
             (CallIq::Request(call, action), Ok(_)) => self.calls.calls.taken(&call, &action),

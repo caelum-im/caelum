@@ -66,6 +66,11 @@ pub enum SdpKind {
     Answer,
 }
 
+/// The stream of a shared screen that goes out beside the camera's pictures,
+/// by its name in a [`CallDescription`] of either side. The backends turn it
+/// into what their protocol says, and back.
+pub const SCREEN_STREAM: &str = "anemo-screen";
+
 /// What one side of a call can send and receive, and how to reach it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CallDescription {

@@ -82,11 +82,13 @@ pub enum CallCommand {
         /// There are no more.
         last: bool,
     },
-    /// Whether the microphone and the camera are on now.
+    /// Whether there is sound to hear and the camera is on now, and whether
+    /// the user shares a screen.
     SetSending {
         call: CallId,
         sound: bool,
         pictures: bool,
+        screen: bool,
     },
     /// Leave a call, or stop calling. `failed` says that no connection came
     /// about, or that it broke.

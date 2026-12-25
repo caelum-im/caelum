@@ -35,8 +35,26 @@ pub struct Calls {
 pub struct Ringing {
     pub account: AccountId,
     pub call: IncomingCall,
-    /// Whether their microphone and their camera are on.
-    sending: (bool, bool),
+    sending: Sending,
+}
+
+/// What the other side has on.
+#[derive(Clone, Copy)]
+struct Sending {
+    sound: bool,
+    pictures: bool,
+    /// A screen beside the camera's pictures.
+    screen: bool,
+}
+
+impl Default for Sending {
+    fn default() -> Self {
+        Self {
+            sound: true,
+            pictures: false,
+            screen: false,
+        }
+    }
 }
 
 /// What the user does about someone who calls.
@@ -131,11 +149,11 @@ pub struct Current {
     pub muted: bool,
     pub camera: Shows,
     pub screen: Shows,
+    /// What plays there goes out too.
+    screen_sounds: bool,
     /// This device has a way to share a screen.
     pub can_share: bool,
-    /// What the other side has on.
-    their_sound: bool,
-    their_pictures: bool,
+    theirs: Sending,
     /// What says who it is with, once known, where the protocol tells.
     pub vouched: Option<Voucher>,
     /// This side called.
@@ -162,6 +180,14 @@ pub struct Person {
     pub pictures: bool,
     pub level: f32,
     pub view: Option<Arc<View>>,
+    /// The screen they share beside their camera's pictures.
+    pub screen: Option<Arc<View>>,
+}
+
+impl Person {
+    pub fn shows(&self) -> bool {
+        self.pictures || self.screen.is_some()
+    }
 }
 
 impl Current {
@@ -195,10 +221,14 @@ impl Current {
     }
 
     fn tell_sending(&self) {
+        let screen = self.screen == Shows::On;
+        // Clients may play nothing of a sound that is said to be muted.
+        let sounds = screen && self.screen_sounds;
         let command = CallCommand::SetSending {
             call: self.id.clone(),
-            sound: !self.muted,
-            pictures: self.shows(),
+            sound: !self.muted || sounds,
+            pictures: self.camera == Shows::On,
+            screen,
         };
         self.handle.send(command);
     }
@@ -321,9 +351,9 @@ impl ChatState {
                 false => Shows::Off,
             },
             screen: Shows::Off,
+            screen_sounds: false,
             can_share,
-            their_sound: true,
-            their_pictures: false,
+            theirs: Sending::default(),
             vouched: None,
             calls,
             handle,
@@ -352,7 +382,7 @@ impl ChatState {
             cx,
         );
         if let Some(call) = &mut self.calls.current {
-            (call.their_sound, call.their_pictures) = ringing.sending;
+            call.theirs = ringing.sending;
             call.handle.send(CallCommand::Accept(id.clone()));
             call.tell_sending();
         }
@@ -531,10 +561,13 @@ impl ChatState {
             address: call.conversation.0.clone(),
             name: call.name.clone(),
             avatar: conversation.and_then(|c| c.avatar.clone()),
-            muted: !call.their_sound,
-            pictures: call.their_pictures,
+            muted: !call.theirs.sound,
+            pictures: call.theirs.pictures,
             level: engine.map_or(0., |e| e.level()),
             view: engine.map(|e| e.theirs().clone()),
+            screen: engine
+                .filter(|_| call.theirs.screen)
+                .map(|e| e.their_screen().clone()),
         }]
     }
 
@@ -649,13 +682,26 @@ impl ChatState {
                 call,
                 sound,
                 pictures,
+                screen,
             } => {
+                let sending = Sending {
+                    sound,
+                    pictures,
+                    screen,
+                };
                 if let Some(call) = self.current(&account, &call) {
-                    (call.their_sound, call.their_pictures) = (sound, pictures);
+                    call.theirs = sending;
                 } else if let Some(ringing) =
                     self.calls.ringing.iter_mut().find(|r| r.call.call == call)
                 {
-                    ringing.sending = (sound, pictures);
+                    ringing.sending = sending;
+                }
+            }
+            CallEvent::TakesScreen(id) => {
+                if let Some(call) = self.current(&account, &id)
+                    && let Some(Engine::Two(engine)) = &call.engine
+                {
+                    engine.take_screen();
                 }
             }
             CallEvent::Vouched { call, by } => {
@@ -756,7 +802,7 @@ impl ChatState {
         self.calls.ringing.push(Ringing {
             account: account.clone(),
             call,
-            sending: (true, false),
+            sending: Sending::default(),
         });
         let expected = self
             .calls
@@ -869,10 +915,15 @@ impl ChatState {
                     Ok(true) => Shows::On,
                     _ => Shows::Off,
                 };
+                call.screen_sounds = false;
                 call.tell_sending();
                 if let Err(why) = shared {
                     self.error = Some(why);
                 }
+            }
+            Event::ScreenSound => {
+                call.screen_sounds = true;
+                call.tell_sending();
             }
             Event::Pictures | Event::People => {}
             Event::Ended(None) => self.leave_call(false, cx),
@@ -920,6 +971,7 @@ fn people(members: &[CallMember], heard: Vec<anemo_call::Participant>) -> Vec<Pe
                 pictures: theirs.is_some_and(|p| p.pictures),
                 level: theirs.map_or(0., |p| p.level),
                 view: theirs.and_then(|p| p.view.clone()),
+                screen: None,
             }
         })
         .collect()
@@ -953,7 +1005,7 @@ mod demo {
             if let Some(call) = &mut self.calls.current {
                 call.phase = Phase::On;
                 call.since = now.checked_sub(std::time::Duration::from_secs(83));
-                call.their_pictures = pictures;
+                call.theirs.pictures = pictures;
                 call.vouched = Some(Voucher::Key(anemo_core::KeyTrust::Verified));
                 if pictures {
                     call.camera = Shows::On;

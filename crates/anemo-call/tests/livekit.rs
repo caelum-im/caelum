@@ -199,8 +199,8 @@ async fn who_sees_more_people_gets_smaller_pictures() {
     .await;
 }
 
-/// Someone shares a screen besides their camera, which stands still, and
-/// then no longer.
+/// Someone who is muted shares a screen besides their camera, which stands
+/// still but plays something, and then no longer.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a LiveKit server"]
 async fn a_screen_shows_instead_of_who_shares_it() {
@@ -215,8 +215,18 @@ async fn a_screen_shows_instead_of_who_shares_it() {
         one.know("bo", 2);
     }
     until("ann's camera", &mut people, |p| p[1].sees("ann")).await;
+    let muted = |of: &Someone| {
+        let people = of.group.people();
+        people.iter().any(|p| p.identity == "ann" && p.muted)
+    };
+    people[0].group.set_sound(false);
+    until("ann's silence", &mut people, |p| muted(&p[1])).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    *people[1].ears.lock().unwrap() = 0.;
     people[0].group.set_screen(true);
     until("ann's screen", &mut people, |p| p[1].sees_screen("ann")).await;
+    until("what ann's screen plays", &mut people, |p| p[1].hears()).await;
+    assert!(muted(&people[1]), "that is not their voice");
     assert!(people[0].events.contains(&Event::Screen(Ok(true))));
     // Who comes later sees it too, though it does not change.
     people.push(Someone::join("cy", &room, false, true));

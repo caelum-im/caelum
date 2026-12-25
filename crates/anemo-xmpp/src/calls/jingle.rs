@@ -61,6 +61,13 @@ pub(super) enum Do {
         of: BareJid,
         device: u32,
     },
+    /// Ask the other device what it supports, answered by
+    /// [`Calls::takes_screen`] if it can take a screen beside the camera's
+    /// pictures.
+    Features {
+        call: CallId,
+        of: Jid,
+    },
     /// Ask the server how to connect, answered by [`Calls::servers`].
     Servers(CallId),
 }
@@ -165,8 +172,10 @@ struct Call {
     found: Vec<IceCandidate>,
     sound: bool,
     pictures: bool,
+    screen: bool,
     their_sound: bool,
     their_pictures: bool,
+    their_screen: bool,
 }
 
 impl Call {
@@ -193,9 +202,30 @@ impl Call {
             found: Vec::new(),
             sound: true,
             pictures,
+            screen: false,
             their_sound: true,
             their_pictures: false,
+            their_screen: false,
         }
+    }
+
+    /// Whether what this side sends in a content is on.
+    fn is_on(&self, content: &Content) -> bool {
+        // Without a content of its own, a screen takes the camera's place.
+        let apart = self.ours.iter().any(Content::is_screen);
+        if content.is_screen() {
+            self.screen
+        } else if content.is_video() {
+            self.pictures || self.screen && !apart
+        } else {
+            self.sound
+        }
+    }
+
+    /// The other side sends what it just described.
+    fn note_theirs(&mut self, contents: &[Content]) {
+        self.their_screen |= contents.iter().any(Content::is_screen);
+        self.their_pictures |= contents.iter().any(|c| c.is_video() && !c.is_screen());
     }
 
     /// What the other side says, all together.
@@ -449,6 +479,7 @@ impl Calls {
             call: id.clone(),
             sound: call.their_sound,
             pictures: call.their_pictures,
+            screen: call.their_screen,
         }));
     }
 
@@ -560,10 +591,15 @@ impl Calls {
                 let accept = Self::whole(id, "session-accept", &call.ours, call.bundled);
                 self.ask(id, accept);
                 self.say_sending(id);
+                self.ask_features(id);
             }
             (SdpKind::Offer, false) if !new.is_empty() => {
                 call.adding = new.iter().map(|c| c.name.clone()).collect();
                 self.ask(id, Self::whole(id, "content-add", &new, false));
+                // The camera's content may no longer have the screen.
+                if new.iter().any(Content::is_screen) {
+                    self.say_sending(id);
+                }
             }
             (SdpKind::Offer, false) => {
                 let new = said.first().and_then(Content::credentials);
@@ -761,38 +797,42 @@ impl Calls {
         }
     }
 
-    /// Whether the microphone and the camera are on now.
-    pub fn set_sending(&mut self, id: &CallId, sound: bool, pictures: bool) {
+    /// Whether the microphone and the camera are on now, and a screen is
+    /// shared.
+    pub fn set_sending(&mut self, id: &CallId, sound: bool, pictures: bool, screen: bool) {
         let Some(call) = self.calls.get_mut(id) else {
             return;
         };
-        let changed = (call.sound != sound, call.pictures != pictures);
-        (call.sound, call.pictures) = (sound, pictures);
+        let on = |call: &Call| -> Vec<bool> { call.ours.iter().map(|c| call.is_on(c)).collect() };
+        let before = on(call);
+        (call.sound, call.pictures, call.screen) = (sound, pictures, screen);
+        let now = on(call);
         if call.stage == Stage::On {
-            self.say(id, changed);
+            self.say(id, |at| before[at] != now[at]);
         }
     }
 
     /// Says what is off from the start.
     fn say_sending(&mut self, id: &CallId) {
         let call = &self.calls[id];
-        let off = (!call.sound, !call.pictures);
-        self.say(id, off);
+        let off: Vec<bool> = call.ours.iter().map(|c| !call.is_on(c)).collect();
+        self.say(id, |at| off[at]);
     }
 
-    fn say(&mut self, id: &CallId, (sound, pictures): (bool, bool)) {
+    /// Says whether these contents, by their places, are on.
+    fn say(&mut self, id: &CallId, which: impl Fn(usize) -> bool) {
         let call = &self.calls[id];
         let info: Vec<Element> = call
             .ours
             .iter()
-            .filter_map(|content| {
-                let (tell, on) = if content.is_video() {
-                    (pictures, call.pictures)
+            .enumerate()
+            .filter_map(|(at, content)| {
+                let name = if call.is_on(content) {
+                    "unmute"
                 } else {
-                    (sound, call.sound)
+                    "mute"
                 };
-                let name = if on { "unmute" } else { "mute" };
-                tell.then(|| {
+                which(at).then(|| {
                     let what = Element::builder(name, NS_INFO)
                         .attr(xml_ncname!("creator").into(), content.creator.name())
                         .attr(xml_ncname!("name").into(), content.name.as_str());
@@ -802,6 +842,20 @@ impl Calls {
             .collect();
         for one in info {
             self.ask(id, one);
+        }
+    }
+
+    /// Finds out what the other device can take besides.
+    fn ask_features(&mut self, id: &CallId) {
+        let of = self.calls[id].peer.clone();
+        let call = id.clone();
+        self.todo.push(Do::Features { call, of });
+    }
+
+    /// The other device can take a screen beside the camera's pictures.
+    pub fn takes_screen(&mut self, id: &CallId) {
+        if self.calls.contains_key(id) {
+            self.tell(CallEvent::TakesScreen(id.clone()));
         }
     }
 
@@ -991,7 +1045,7 @@ impl Calls {
                 }
                 call.stage = Stage::On;
                 call.bundled = bundled;
-                call.their_pictures = contents.iter().any(Content::is_video);
+                call.note_theirs(&contents);
                 call.their_setup = match contents[0].setup() {
                     Some("passive") => Some("passive"),
                     _ => Some("active"),
@@ -1001,6 +1055,7 @@ impl Calls {
                 self.tell_vouched(&id);
                 self.tell_sending(&id);
                 self.say_sending(&id);
+                self.ask_features(&id);
             }
             "session-terminate" => {
                 let ringing = matches!(call.stage, Stage::Ringing { .. });
@@ -1076,7 +1131,7 @@ impl Calls {
                 }
                 call.asked = contents.iter().map(|c| c.name.clone()).collect();
                 call.note(&contents);
-                call.their_pictures |= contents.iter().any(Content::is_video);
+                call.note_theirs(&contents);
                 call.theirs.extend(contents);
                 let sdp = call.their_sdp().ok_or(Refusal::Bad)?;
                 self.described(&id, SdpKind::Offer, sdp);
@@ -1106,16 +1161,20 @@ impl Calls {
                         _ => continue,
                     };
                     let call = self.calls.get_mut(&id).expect("the call was found");
-                    let video = call
+                    let of = call
                         .theirs
                         .iter()
-                        .find(|c| Some(&*c.name) == info.attr("name"))
-                        .map(Content::is_video);
-                    if video != Some(false) {
-                        call.their_pictures = on;
-                    }
-                    if video != Some(true) {
-                        call.their_sound = on;
+                        .find(|c| Some(&*c.name) == info.attr("name"));
+                    match of {
+                        Some(of) if of.is_screen() => call.their_screen = on,
+                        Some(of) if of.is_video() => call.their_pictures = on,
+                        Some(_) => call.their_sound = on,
+                        // It is about all of them.
+                        None => {
+                            call.their_pictures = on;
+                            call.their_sound = on;
+                            call.their_screen = on && call.theirs.iter().any(Content::is_screen);
+                        }
                     }
                     if call.connecting {
                         self.tell_sending(&id);
@@ -1172,7 +1231,7 @@ impl Calls {
                 }
                 call.bundled = bundled;
                 call.note(&contents);
-                call.their_pictures = video;
+                call.note_theirs(&contents);
                 call.theirs = contents;
                 self.describe_session(&id);
             }
@@ -1192,7 +1251,7 @@ impl Calls {
                 }
                 call.bundled = bundled;
                 call.note(&contents);
-                call.their_pictures = video;
+                call.note_theirs(&contents);
                 call.theirs = contents;
                 self.calls.insert(id.clone(), call);
                 if who.near {
@@ -1317,6 +1376,7 @@ mod tests {
             match todo {
                 Do::Tell(event) => self.events[side].push(event),
                 Do::Servers(id) => self.sides[side].1.servers(&id, Vec::new()),
+                Do::Features { call, .. } => self.sides[side].1.takes_screen(&call),
                 Do::Message { to, payload } => {
                     self.sent.push((side, payload.name().to_owned()));
                     for (ix, (jid, calls)) in self.sides.iter_mut().enumerate() {
@@ -1448,7 +1508,7 @@ mod tests {
             ]
         );
 
-        net.sides[1].1.set_sending(&id, false, false);
+        net.sides[1].1.set_sending(&id, false, false, false);
         net.settle();
         assert!(
             net.events(0)
@@ -1613,6 +1673,49 @@ mod tests {
             matches!(&net.events(0)[..], [CallEvent::Described { description, .. }]
             if description.sdp.contains("m=video 0 "))
         );
+    }
+
+    #[test]
+    fn a_screen_goes_beside_the_camera_or_in_its_place() {
+        let mut net = Net::two();
+        let id = net.talking();
+        let takes = CallEvent::TakesScreen(id.clone());
+        assert!(net.events(0).contains(&takes) && net.events(1).contains(&takes));
+        net.describe(1, &id, SdpKind::Offer, BOTH);
+        net.describe(0, &id, SdpKind::Answer, BOTH);
+        let told = |net: &mut Net| {
+            let events = net.events(0);
+            let mut told = events.iter().rev().filter_map(|event| match event {
+                CallEvent::Sending {
+                    sound,
+                    pictures,
+                    screen,
+                    ..
+                } => Some((*sound, *pictures, *screen)),
+                _ => None,
+            });
+            told.next()
+        };
+        net.sides[1].1.set_sending(&id, true, true, false);
+        net.settle();
+        net.sides[1].1.set_sending(&id, true, false, true);
+        net.settle();
+        assert_eq!(told(&mut net), Some((true, true, false)), "in its place");
+
+        let screen = "m=video 9 UDP/TLS/RTP/SAVPF 100\r\na=mid:2\r\na=ice-ufrag:u\r\n\
+                      a=ice-pwd:p\r\na=fingerprint:sha-256 AA\r\na=setup:actpass\r\n\
+                      a=msid:anemo-screen x\r\na=sendonly\r\na=rtpmap:100 x/48000\r\n";
+        let description = CallDescription {
+            kind: SdpKind::Offer,
+            sdp: sdp(BOTH) + screen,
+        };
+        net.sides[1].1.describe(&id, description, 0);
+        net.settle();
+        assert!(last_sdp(&net.events[0]).contains("a=msid:anemo-screen screen\r\na="));
+        assert_eq!(told(&mut net), Some((true, false, true)), "beside it");
+        net.sides[1].1.set_sending(&id, true, true, false);
+        net.settle();
+        assert_eq!(told(&mut net), Some((true, true, false)));
     }
 
     /// What a side says once it looks for the other anew.

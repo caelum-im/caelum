@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use async_channel::Sender;
 use tokio::sync::mpsc;
+use web_sys::MediaStreamTrack;
 
 use super::media::{Asked, Own, Problem, Voice, ask_for_screen};
 use super::peer::{self, Input, Peer};
@@ -21,12 +22,14 @@ enum Do {
     Camera(bool),
     /// The question which, or none to share no longer.
     Screen(Option<Asked>),
+    TakeScreen,
 }
 
 struct Shared {
     /// What the other side sends, by its line.
     voices: RefCell<HashMap<String, Voice>>,
     theirs: Arc<View>,
+    their_screen: Arc<View>,
     own: Arc<View>,
     problem: Problem,
 }
@@ -48,6 +51,7 @@ impl Call {
         let shared = Rc::new(Shared {
             voices: RefCell::default(),
             theirs: View::new(),
+            their_screen: View::new(),
             own: View::new(),
             problem: Problem::default(),
         });
@@ -74,15 +78,26 @@ impl Call {
         self.send(Do::Camera(on));
     }
 
-    /// Shares a screen the user chooses, in place of the camera's pictures,
-    /// or no longer, answered by [`Event::Screen`].
+    /// Shares a screen the user chooses, or no longer, answered by
+    /// [`Event::Screen`]. It takes the place of the camera's pictures unless
+    /// the other side takes both.
     pub fn set_screen(&self, on: bool) {
         self.send(Do::Screen(on.then(ask_for_screen)));
+    }
+
+    /// The other side takes a screen beside the camera's pictures.
+    pub fn take_screen(&self) {
+        self.send(Do::TakeScreen);
     }
 
     /// The other side's picture.
     pub fn theirs(&self) -> &Arc<View> {
         &self.shared.theirs
+    }
+
+    /// The screen the other side shares beside that.
+    pub fn their_screen(&self) -> &Arc<View> {
+        &self.shared.their_screen
     }
 
     /// What the user shows: what the camera sees, or their screen.
@@ -126,8 +141,20 @@ struct Session {
     /// do that know nothing of starting over.
     apart: bool,
     connected: bool,
-    /// This side can send pictures without another offer.
-    sends_pictures: bool,
+    /// The other side takes a screen beside the camera's pictures, and gets
+    /// one.
+    takes_screen: bool,
+    beside: bool,
+    /// There are lines for pictures and for a screen, and this side can send
+    /// in them without another offer.
+    pictures: Line,
+    screen: Line,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Line {
+    there: bool,
+    sends: bool,
 }
 
 async fn run(
@@ -173,7 +200,10 @@ async fn run(
         restarting: false,
         apart: false,
         connected: false,
-        sends_pictures: false,
+        takes_screen: false,
+        beside: false,
+        pictures: Line::default(),
+        screen: Line::default(),
     };
     session.supply_sound();
     session.supply_pictures();
@@ -203,6 +233,7 @@ async fn run(
     }
     session.shared.voices.borrow_mut().clear();
     session.shared.theirs.show(None);
+    session.shared.their_screen.show(None);
     session.shared.own.show(None);
 }
 
@@ -212,16 +243,24 @@ impl Session {
         let _ = self.events.try_send(event);
     }
 
-    fn supply_sound(&self) {
-        let track = self.own.track(Source::Microphone);
+    fn supply_sound(&mut self) {
+        let track = self.own.sounds();
         self.peer.send(Input::Send(Source::Microphone, track));
     }
 
-    /// The screen goes out where the camera's pictures do, so that the other
-    /// side needs to know of nothing new.
+    /// What goes where the camera's pictures do, which is the screen for those
+    /// who do not know of one beside them, and that one.
+    fn shown(&self) -> [Option<MediaStreamTrack>; 2] {
+        match self.beside {
+            true => [Source::Camera, Source::Screen].map(|source| self.own.track(source)),
+            false => [self.own.pictures(), None],
+        }
+    }
+
     fn supply_pictures(&self) {
-        let track = self.own.pictures();
-        self.peer.send(Input::Send(Source::Camera, track));
+        let [pictures, screen] = self.shown();
+        self.peer.send(Input::Send(Source::Camera, pictures));
+        self.peer.send(Input::Send(Source::Screen, screen));
     }
 
     fn offer(&mut self, sources: &'static [Source]) {
@@ -229,12 +268,40 @@ impl Session {
         self.peer.send(Input::Offer(sources));
     }
 
-    /// Offers to send pictures where that is not agreed on yet.
-    fn offer_pictures(&mut self) {
-        let shows = self.own.pictures().is_some();
-        if shows && self.connected && !self.offered && !self.sends_pictures {
-            self.offer(&[Source::Camera]);
+    /// Offers to send pictures where that is not agreed on yet, and where
+    /// the other side did not want them only if it is to be asked `again`.
+    fn offer_pictures(&mut self, again: bool) {
+        let [pictures, screen] = self.shown();
+        let missing = |line: Line| !line.sends && (again || !line.there);
+        let camera = pictures.is_some() && missing(self.pictures);
+        let screen = screen.is_some() && missing(self.screen);
+        if !self.connected || self.offered {
+            return;
         }
+        match (camera, screen) {
+            (true, true) => self.offer(&[Source::Camera, Source::Screen]),
+            (true, false) => self.offer(&[Source::Camera]),
+            (false, true) => self.offer(&[Source::Screen]),
+            (false, false) => {}
+        }
+    }
+
+    /// Has the shared screen go out where the camera's pictures would.
+    fn share_instead(&mut self) {
+        self.beside = false;
+        self.supply_pictures();
+        self.camera_after = self.own.is_filming();
+        if self.camera_after {
+            self.own.set_pictures(false);
+            self.emit(Event::Camera(Ok(false)));
+        }
+    }
+
+    fn end_screen(&mut self) {
+        self.own.set_screen(None);
+        self.beside = false;
+        self.supply_pictures();
+        self.supply_sound();
     }
 
     /// Turns the camera back on that went off for the screen.
@@ -267,10 +334,9 @@ impl Session {
             }
             Do::Sound(on) => self.own.set_sound(on),
             Do::Camera(on) => {
-                if on && self.own.is_sharing() {
+                if on && self.own.is_sharing() && !self.beside {
                     self.camera_after = false;
-                    self.own.set_screen(None);
-                    self.supply_pictures();
+                    self.end_screen();
                     self.emit(Event::Screen(Ok(false)));
                 }
                 self.own.set_pictures(on);
@@ -281,11 +347,11 @@ impl Session {
             }
             Do::Screen(Some(asked)) => self.own.set_screen(Some(asked)),
             Do::Screen(None) => {
-                self.own.set_screen(None);
-                self.supply_pictures();
+                self.end_screen();
                 self.emit(Event::Screen(Ok(false)));
                 self.camera_again();
             }
+            Do::TakeScreen => self.takes_screen = true,
         }
     }
 
@@ -294,27 +360,31 @@ impl Session {
             return;
         };
         match source {
-            Source::Microphone => return self.supply_sound(),
+            Source::Microphone | Source::ScreenSound => return self.supply_sound(),
             Source::Camera => {
                 self.supply_pictures();
                 self.emit(Event::Camera(there));
             }
             Source::Screen if self.own.is_sharing() => {
-                self.supply_pictures();
-                self.camera_after = self.own.is_filming();
-                if self.camera_after {
-                    self.own.set_pictures(false);
-                    self.emit(Event::Camera(Ok(false)));
+                if self.takes_screen {
+                    self.beside = true;
+                    self.supply_pictures();
+                } else {
+                    self.share_instead();
                 }
+                self.supply_sound();
                 self.emit(Event::Screen(there));
+                if self.own.track(Source::ScreenSound).is_some() {
+                    self.emit(Event::ScreenSound);
+                }
             }
             Source::Screen => {
-                self.supply_pictures();
+                self.end_screen();
                 self.emit(Event::Screen(there));
                 self.camera_again();
             }
         }
-        self.offer_pictures();
+        self.offer_pictures(true);
     }
 
     fn event(&mut self, event: peer::Event) {
@@ -333,18 +403,31 @@ impl Session {
             peer::Event::Agreed {
                 pictures,
                 sends_pictures,
+                screen,
+                sends_screen,
             } => {
-                self.sends_pictures = sends_pictures;
-                // What was offered lost to the other side's offer. Where
-                // there is a line, the other side does not want them.
-                if !pictures {
-                    self.offer_pictures();
+                self.pictures = Line {
+                    there: pictures,
+                    sends: sends_pictures,
+                };
+                let sent = self.screen.sends;
+                self.screen = Line {
+                    there: screen,
+                    sends: sends_screen,
+                };
+                if self.beside && screen && !sends_screen && !sent {
+                    log::debug!("call: the other side takes no screen beside the camera");
+                    self.takes_screen = false;
+                    self.share_instead();
                 }
+                // What was offered may have lost to the other side's offer.
+                self.offer_pictures(false);
             }
             peer::Event::Arrives {
                 line,
                 kind: Kind::Audio,
                 receiver,
+                ..
             } => match Voice::play(&receiver.track(), &self.shared.problem) {
                 Ok(voice) => {
                     self.shared.voices.borrow_mut().insert(line, voice);
@@ -353,15 +436,20 @@ impl Session {
             },
             peer::Event::Arrives {
                 kind: Kind::Video,
+                screen,
                 receiver,
                 ..
             } => {
-                self.shared.theirs.show(Some(&receiver.track()));
+                let view = match screen {
+                    true => &self.shared.their_screen,
+                    false => &self.shared.theirs,
+                };
+                view.show(Some(&receiver.track()));
                 self.emit(Event::Pictures);
             }
             peer::Event::Connected => {
                 self.connected = true;
-                self.offer_pictures();
+                self.offer_pictures(true);
                 self.emit(Event::Connected);
             }
             peer::Event::Interrupted => self.emit(Event::Interrupted),

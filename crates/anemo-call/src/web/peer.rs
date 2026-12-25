@@ -21,7 +21,7 @@ use web_time::{Duration, Instant};
 use super::frames::{self, Frames};
 use super::media::kind_of;
 use super::{describe, error};
-use crate::{IceCandidate, IceServer, Kind, Layer, SdpKind, Source};
+use crate::{IceCandidate, IceServer, Kind, Layer, SCREEN_STREAM, SdpKind, Source, screen_lines};
 
 /// How long the two sides may look for a way to each other, and how long a
 /// lost one may take to come back.
@@ -36,7 +36,7 @@ const STUCK_AGAIN: Duration = Duration::from_secs(8);
 /// What to do with a connection.
 pub enum Input {
     /// Offers to send these, and to receive them if it is a call between
-    /// two, where a shared screen takes the camera's place.
+    /// two, unless that is a screen.
     Offer(&'static [Source]),
     /// Offers to start over looking for a way to each other (an ICE
     /// restart), with all else as it is.
@@ -69,11 +69,16 @@ pub enum Event {
         /// There is a line for pictures, and this side may send in it.
         pictures: bool,
         sends_pictures: bool,
+        /// The same of the line for a screen beside them.
+        screen: bool,
+        sends_screen: bool,
     },
     /// Something is received in this line from now on.
     Arrives {
         line: String,
         kind: Kind,
+        /// It is of a screen beside the camera, in a call between two.
+        screen: bool,
         receiver: RtcRtpReceiver,
     },
     Connected,
@@ -130,6 +135,10 @@ struct Connection {
     events: mpsc::UnboundedSender<Event>,
     /// What says that this side's tracks belong together.
     stream: MediaStream,
+    /// The same for a screen beside them.
+    screen: MediaStream,
+    /// The lines the other side has for its screen.
+    their_screens: HashSet<String>,
     /// What this side sends in, once it does.
     lines: HashMap<Source, RtcRtpTransceiver>,
     wanted: HashMap<Source, MediaStreamTrack>,
@@ -286,6 +295,8 @@ impl Connection {
             config,
             events,
             stream: MediaStream::new()?,
+            screen: MediaStream::new()?,
+            their_screens: HashSet::new(),
             lines: HashMap::new(),
             wanted: HashMap::new(),
             names: HashMap::new(),
@@ -370,16 +381,20 @@ impl Connection {
     /// Has a line to send this in.
     async fn open(&mut self, source: Source) -> Result<(), JsValue> {
         use RtcRtpTransceiverDirection as Direction;
+        let screen = source == Source::Screen;
+        let direction = match self.config.both_ways && !screen {
+            true => Direction::Sendrecv,
+            false => Direction::Sendonly,
+        };
         if let Some(line) = self.lines.get(&source) {
-            line.set_direction(Direction::Sendrecv);
+            line.set_direction(direction);
             return Ok(());
         }
         let init = RtcRtpTransceiverInit::new();
-        init.set_direction(match self.config.both_ways {
-            true => Direction::Sendrecv,
-            false => Direction::Sendonly,
-        });
-        init.set_streams(&Array::of1(&self.stream));
+        init.set_direction(direction);
+        let apart = self.config.both_ways && screen;
+        let stream = if apart { &self.screen } else { &self.stream };
+        init.set_streams(&Array::of1(stream));
         // A media server passes the size on that each viewer has use for.
         if !self.config.both_ways && source.kind() == Kind::Video {
             init.set_send_encodings(&encodings(source));
@@ -421,6 +436,9 @@ impl Connection {
                 told = renamed(&told, &line, name);
             }
         }
+        if self.config.both_ways {
+            told = told.replace(&self.screen.id(), SCREEN_STREAM);
+        }
         self.emit(Event::Description { kind, sdp: told });
         Ok(())
     }
@@ -431,6 +449,7 @@ impl Connection {
             SdpKind::Answer => RtcSdpType::Answer,
         });
         description.set_sdp(sdp);
+        self.their_screens = screen_lines(sdp);
         // Both offered: this side's gives way, which the browser does.
         let gives_way = kind == SdpKind::Offer
             && self.browser.signaling_state() == RtcSignalingState::HaveLocalOffer;
@@ -475,6 +494,8 @@ impl Connection {
         self.emit(Event::Agreed {
             pictures: self.lines.contains_key(&Source::Camera),
             sends_pictures: self.lines.get(&Source::Camera).is_some_and(sends),
+            screen: self.lines.contains_key(&Source::Screen),
+            sends_screen: self.lines.get(&Source::Screen).is_some_and(sends),
         });
         Ok(())
     }
@@ -487,7 +508,12 @@ impl Connection {
                 Kind::Audio => Source::Microphone,
                 Kind::Video => Source::Camera,
             };
-            if line.mid().is_none() || line.stopped() || self.lines.contains_key(&source) {
+            let Some(name) = line.mid() else { continue };
+            // Nothing goes back in the line of their screen.
+            let screen = self.their_screens.contains(&name);
+            let own = |own: &RtcRtpTransceiver| own.mid().as_ref() == Some(&name);
+            let own = self.lines.values().any(own);
+            if screen || own || line.stopped() || self.lines.contains_key(&source) {
                 continue;
             }
             line.set_direction(RtcRtpTransceiverDirection::Sendrecv);
@@ -519,6 +545,7 @@ impl Connection {
             Happened::Arrives(kind, event) => {
                 if let Some(line) = event.transceiver().mid() {
                     self.emit(Event::Arrives {
+                        screen: self.config.both_ways && self.their_screens.contains(&line),
                         line,
                         kind,
                         receiver: event.receiver(),

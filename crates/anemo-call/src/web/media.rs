@@ -9,8 +9,8 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{
     AnalyserNode, AudioContext, DisplayMediaStreamConstraints, HtmlAudioElement, HtmlMediaElement,
-    MediaStream, MediaStreamAudioSourceNode, MediaStreamConstraints, MediaStreamTrack,
-    MediaStreamTrackState,
+    MediaDevices, MediaStream, MediaStreamAudioDestinationNode, MediaStreamAudioSourceNode,
+    MediaStreamConstraints, MediaStreamTrack, MediaStreamTrackState,
 };
 use web_time::{Duration, Instant};
 
@@ -59,6 +59,8 @@ pub struct News(Told);
 
 enum Told {
     Got(Source, Result<Captured, String>),
+    /// A screen, and what plays there if the browser hands that over.
+    GotScreen(Captured, Option<Captured>),
     /// The user wants to share no screen after all.
     ChoseNone,
     Gone(Source),
@@ -84,6 +86,30 @@ pub fn can_share_screen() -> bool {
         .is_some_and(|share| share.is_function())
 }
 
+/// Has the browser hand over what plays along with a screen, but never what
+/// the others in the call say: they would hear themselves. Not every browser
+/// can leave that out, and those can only share the sound of another tab.
+fn with_sound(devices: &MediaDevices, asked: &JsValue) -> Result<(), JsValue> {
+    let set =
+        |of: &JsValue, name: &str, value: JsValue| js_sys::Reflect::set(of, &name.into(), &value);
+    let known = devices.get_supported_constraints();
+    let leaves_out = js_sys::Reflect::get(&known, &"restrictOwnAudio".into())?.is_truthy();
+    let sound = js_sys::Object::new();
+    // It is no microphone.
+    for name in ["echoCancellation", "noiseSuppression", "autoGainControl"] {
+        set(&sound, name, false.into())?;
+    }
+    if leaves_out {
+        set(&sound, "restrictOwnAudio", true.into())?;
+        set(asked, "systemAudio", "include".into())?;
+    } else {
+        set(asked, "systemAudio", "exclude".into())?;
+        set(asked, "windowAudio", "exclude".into())?;
+    }
+    set(asked, "audio", sound.into())?;
+    Ok(())
+}
+
 /// Has the browser ask. Browsers only do so while they handle what the user
 /// pressed, so this is not to wait for anything.
 pub fn ask_for_screen() -> Asked {
@@ -95,9 +121,9 @@ pub fn ask_for_screen() -> Asked {
         js_sys::Reflect::set(&pictures, &"frameRate".into(), &15.into())?;
         let constraints = DisplayMediaStreamConstraints::new();
         constraints.set_video(&pictures);
-        constraints.set_audio(&false.into());
         let window = web_sys::window().ok_or("no window")?;
         let devices = window.navigator().media_devices()?;
+        with_sound(&devices, &constraints)?;
         devices.get_display_media_with_constraints(&constraints)
     };
     Asked {
@@ -107,8 +133,11 @@ pub fn ask_for_screen() -> Asked {
 }
 
 impl Asked {
-    /// The screen, or `None` if the user chose none. The error is for them.
-    async fn answered(self) -> Result<Option<MediaStreamTrack>, String> {
+    /// The screen and what plays there, or `None` if the user chose none. The
+    /// error is for them.
+    async fn answered(
+        self,
+    ) -> Result<Option<(MediaStreamTrack, Option<MediaStreamTrack>)>, String> {
         let answer = match self.answer {
             Ok(answer) => answer.await,
             Err(e) => Err(e),
@@ -116,13 +145,17 @@ impl Asked {
         let e = match answer {
             Ok(stream) => {
                 let stream: MediaStream = stream.unchecked_into();
-                let track = stream.get_tracks().iter().next();
-                let track = track.map(|track| track.unchecked_into::<MediaStreamTrack>());
+                let first = |tracks: js_sys::Array| {
+                    let track = tracks.iter().next();
+                    track.map(|track| track.unchecked_into::<MediaStreamTrack>())
+                };
+                let track = first(stream.get_video_tracks().unchecked_into());
+                let sound = first(stream.get_audio_tracks().unchecked_into());
                 if let Some(track) = &track {
                     // Better fewer pictures than ones nobody can read.
                     let _ = js_sys::Reflect::set(track, &"contentHint".into(), &"detail".into());
                 }
-                return Ok(track);
+                return Ok(track.map(|track| (track, sound)));
             }
             Err(e) => e,
         };
@@ -147,6 +180,9 @@ pub struct Own {
     microphone: Option<Captured>,
     camera: Option<Captured>,
     screen: Option<Captured>,
+    screen_sound: Option<Captured>,
+    /// The microphone and the screen's sound as one, where that is wanted.
+    mixed: Option<Mixed>,
     /// They are to be on.
     sound: bool,
     pictures: bool,
@@ -169,6 +205,8 @@ impl Own {
             microphone: None,
             camera: None,
             screen: None,
+            screen_sound: None,
+            mixed: None,
             sound,
             pictures: false,
             shares: false,
@@ -206,8 +244,29 @@ impl Own {
             Source::Microphone => &self.microphone,
             Source::Camera => &self.camera,
             Source::Screen => &self.screen,
+            Source::ScreenSound => &self.screen_sound,
         };
         captured.as_ref().map(|captured| captured.track.clone())
+    }
+
+    /// The microphone, together with what the shared screen plays.
+    pub fn sounds(&mut self) -> Option<MediaStreamTrack> {
+        let microphone = self.track(Source::Microphone);
+        let Some(screen) = self.track(Source::ScreenSound) else {
+            self.mixed = None;
+            return microphone;
+        };
+        let Some(microphone) = microphone else {
+            return Some(screen);
+        };
+        if self.mixed.is_none() {
+            match Mixed::new(&[&microphone, &screen]) {
+                Ok(mixed) => self.mixed = Some(mixed),
+                Err(e) => log::error!("call: the screen's sound: {}", describe(&e)),
+            }
+        }
+        let mixed = self.mixed.as_ref().and_then(Mixed::track);
+        Some(mixed.unwrap_or(microphone))
     }
 
     /// The screen while it is shared, or else what the camera sees.
@@ -253,6 +312,7 @@ impl Own {
     pub fn set_screen(&mut self, asked: Option<Asked>) {
         self.shares = asked.is_some();
         let Some(asked) = asked else {
+            self.screen_sound = None;
             if self.screen.take().is_some() {
                 self.show();
             }
@@ -260,10 +320,13 @@ impl Own {
         };
         let news = self.news.clone();
         spawn_local(async move {
-            let screen = |track| Captured::new(Source::Screen, track, news.clone());
+            let captured = |source, track| Captured::new(source, track, news.clone());
             let told = match asked.answered().await {
                 Ok(None) => Told::ChoseNone,
-                Ok(Some(track)) => Told::Got(Source::Screen, Ok(screen(track))),
+                Ok(Some((track, sound))) => Told::GotScreen(
+                    captured(Source::Screen, track),
+                    sound.map(|sound| captured(Source::ScreenSound, sound)),
+                ),
                 Err(why) => Told::Got(Source::Screen, Err(why)),
             };
             let _ = news.send(News(told));
@@ -294,15 +357,20 @@ impl Own {
                 self.pictures = false;
                 Some((Source::Camera, Err(why)))
             }
-            Told::Got(Source::Screen, _) | Told::ChoseNone if !self.shares => None,
-            // Asked for twice.
-            Told::Got(Source::Screen, _) | Told::ChoseNone if self.screen.is_some() => None,
-            Told::Got(Source::Screen, Ok(screen)) => {
+            // The same, for a screen.
+            Told::Got(..) | Told::GotScreen(..) | Told::ChoseNone
+                if !self.shares || self.screen.is_some() =>
+            {
+                None
+            }
+            Told::GotScreen(screen, sound) => {
                 self.screen = Some(screen);
+                self.screen_sound = sound;
                 self.show();
                 Some((Source::Screen, Ok(true)))
             }
-            Told::Got(Source::Screen, Err(why)) => {
+            Told::Got(_, Ok(_)) => None,
+            Told::Got(_, Err(why)) => {
                 self.shares = false;
                 Some((Source::Screen, Err(why)))
             }
@@ -320,6 +388,10 @@ impl Own {
                 self.camera.as_ref().filter(|camera| camera.is_over())?;
                 self.set_pictures(false);
                 Some((Source::Camera, Err("The camera stopped.".into())))
+            }
+            Told::Gone(Source::ScreenSound) => {
+                self.screen_sound.take_if(|sound| sound.is_over())?;
+                Some((Source::ScreenSound, Ok(false)))
             }
             // The user stops it in the browser's own bar, or closed the
             // window.
@@ -464,6 +536,45 @@ impl Meter {
             *there = Rc::downgrade(&meter);
             Ok(meter)
         })
+    }
+}
+
+/// Several sounds in one track, until this is dropped.
+struct Mixed {
+    sources: Vec<MediaStreamAudioSourceNode>,
+    to: MediaStreamAudioDestinationNode,
+    meter: Rc<Meter>,
+}
+
+impl Mixed {
+    fn new(tracks: &[&MediaStreamTrack]) -> Result<Self, JsValue> {
+        let meter = Meter::get()?;
+        let mut mixed = Self {
+            sources: Vec::new(),
+            to: meter.0.create_media_stream_destination()?,
+            meter,
+        };
+        for track in tracks {
+            let stream = MediaStream::new()?;
+            stream.add_track(track);
+            let source = mixed.meter.0.create_media_stream_source(&stream)?;
+            source.connect_with_audio_node(&mixed.to)?;
+            mixed.sources.push(source);
+        }
+        Ok(mixed)
+    }
+
+    fn track(&self) -> Option<MediaStreamTrack> {
+        let track = self.to.stream().get_audio_tracks().iter().next();
+        track.map(|track| track.unchecked_into())
+    }
+}
+
+impl Drop for Mixed {
+    fn drop(&mut self) {
+        for source in &self.sources {
+            let _ = source.disconnect();
+        }
     }
 }
 

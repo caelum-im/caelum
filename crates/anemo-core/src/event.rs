@@ -80,12 +80,18 @@ pub enum CallEvent {
         call: CallId,
         candidates: Vec<IceCandidate>,
     },
-    /// Whether the other side's microphone and camera are on.
+    /// Whether the other side's microphone and camera are on, and whether
+    /// they share a screen beside the camera's pictures. One that takes the
+    /// camera's place counts as pictures.
     Sending {
         call: CallId,
         sound: bool,
         pictures: bool,
+        screen: bool,
     },
+    /// The other side's device can take a screen beside the camera's
+    /// pictures ([`crate::SCREEN_STREAM`]).
+    TakesScreen(CallId),
     /// What says who this side is connected to, where the protocol has keys
     /// that can.
     Vouched {
@@ -125,6 +131,7 @@ impl CallEvent {
         match self {
             Self::Incoming(call) => Some(&call.call),
             Self::Ringing(call)
+            | Self::TakesScreen(call)
             | Self::Connect { call, .. }
             | Self::Described { call, .. }
             | Self::Candidates { call, .. }

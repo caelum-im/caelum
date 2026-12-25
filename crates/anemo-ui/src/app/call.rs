@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use anemo_call::View;
 use anemo_core::{KeyTrust, Voucher, format_duration};
 use gpui::{
     AnyElement, App, Context, Entity, Hsla, InteractiveElement as _, IntoElement, ObjectFit,
@@ -36,8 +37,8 @@ const SPEAKS: f32 = 0.05;
 const SMALL_STAGE: f32 = 220.;
 /// How much another row of people adds to it.
 const SMALL_ROW: f32 = 100.;
-/// The user's own picture in a corner.
-const OWN: (f32, f32) = (168., 112.);
+/// A picture in a corner: the user's own, or the camera beside a screen.
+const SMALL: (f32, f32) = (168., 112.);
 
 /// Where a call shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,7 +83,9 @@ pub(super) struct CallView {
     pub(super) full: Option<bool>,
     narrow: bool,
     insets: crate::Insets,
-    theirs: HashMap<String, Shown>,
+    /// What each of the others shows, and whether that is a screen beside
+    /// their camera.
+    theirs: HashMap<(String, bool), Shown>,
     own: Shown,
     /// Who speaks.
     speaking: Vec<String>,
@@ -167,10 +170,18 @@ impl CallView {
             Some(_) => {}
             None => self.own.release(cx),
         }
-        let gone: Vec<String> = self
+        let shown: HashMap<(String, bool), Option<Arc<View>>> = people
+            .into_iter()
+            .flat_map(|p| {
+                let camera = p.pictures.then_some(((p.id.clone(), false), p.view));
+                let screen = p.screen.map(|screen| ((p.id, true), Some(screen)));
+                camera.into_iter().chain(screen)
+            })
+            .collect();
+        let gone: Vec<(String, bool)> = self
             .theirs
             .keys()
-            .filter(|id| !people.iter().any(|p| p.id == **id && p.pictures))
+            .filter(|id| !shown.contains_key(*id))
             .cloned()
             .collect();
         for id in gone {
@@ -179,14 +190,11 @@ impl CallView {
                 changed = true;
             }
         }
-        for person in people.iter().filter(|p| p.pictures) {
+        for (id, view) in shown {
             pictures = true;
-            let new = person.view.as_ref().filter(|_| draws);
+            let new = view.filter(|_| draws);
             if let Some(picture) = new.and_then(|view| view.take()).and_then(image) {
-                self.theirs
-                    .entry(person.id.clone())
-                    .or_default()
-                    .show(picture, cx);
+                self.theirs.entry(id).or_default().show(picture, cx);
                 changed = true;
             }
         }
@@ -201,7 +209,7 @@ impl CallView {
         let chat = self.chat.read(cx);
         let own = chat.calls.current.as_ref();
         own.is_some_and(|call| call.camera != Shows::Off || call.screen == Shows::On)
-            || chat.in_call().iter().any(|p| p.pictures)
+            || chat.in_call().iter().any(Person::shows)
     }
 }
 
@@ -483,10 +491,15 @@ impl CallView {
     ) -> gpui::Div {
         let chat = self.chat.read(cx);
         let speaks = self.speaking.contains(&person.id);
-        let picture = self
-            .theirs
-            .get(&person.id)
-            .and_then(|shown| shown.picture.clone());
+        let shown = |screen: bool| {
+            let shown = self.theirs.get(&(person.id.clone(), screen));
+            shown.and_then(|shown| shown.picture.clone())
+        };
+        // The screen has more to see.
+        let (picture, camera) = match shown(true) {
+            Some(screen) => (Some(screen), shown(false)),
+            None => (shown(false), None),
+        };
         let name = |ink: Hsla| {
             div()
                 .flex()
@@ -537,6 +550,10 @@ impl CallView {
                         .rounded(px(6.))
                         .bg(gpui::black().opacity(0.55))
                         .child(name(gpui::white())),
+                )
+                .children(
+                    camera
+                        .map(|picture| self.corner(picture, ObjectFit::Cover, palette).top(px(8.))),
                 ),
             None => {
                 let account = chat
@@ -567,6 +584,22 @@ impl CallView {
         }
     }
 
+    /// A small picture at the right, over a larger one.
+    fn corner(&self, picture: Arc<RenderImage>, fits: ObjectFit, palette: &Palette) -> gpui::Div {
+        let (width, height) = if self.narrow { (96., 128.) } else { SMALL };
+        div()
+            .absolute()
+            .right(px(8.))
+            .w(px(width))
+            .h(px(height))
+            .rounded(px(8.))
+            .overflow_hidden()
+            .bg(gpui::black())
+            .border_1()
+            .border_color(palette.border)
+            .child(img(picture).size_full().rounded(px(7.)).object_fit(fits))
+    }
+
     fn render_stage(
         &self,
         palette: &Palette,
@@ -591,7 +624,8 @@ impl CallView {
             (false, false) => 64.,
             (false, true) => 48.,
         };
-        let shows_theirs = alone && self.theirs.contains_key(&people[0].id);
+        let shows = |id: &(String, bool)| alone && id.0 == people[0].id;
+        let shows_theirs = self.theirs.keys().any(shows);
         // It stands under the name already otherwise.
         let told = (shows_theirs || !alone).then(|| stands.clone());
         let vouched = call.vouched.map(|by| vouched(by, palette));
@@ -632,21 +666,11 @@ impl CallView {
             Shows::On => ObjectFit::Contain,
             _ => ObjectFit::Cover,
         };
-        let own = self.own.picture.clone().map(|picture| {
-            let (width, height) = if self.narrow { (96., 128.) } else { OWN };
-            div()
-                .absolute()
-                .right(px(8.))
-                .bottom(px(8.))
-                .w(px(width))
-                .h(px(height))
-                .rounded(px(8.))
-                .overflow_hidden()
-                .bg(gpui::black())
-                .border_1()
-                .border_color(palette.border)
-                .child(img(picture).size_full().rounded(px(7.)).object_fit(fits))
-        });
+        let own = self
+            .own
+            .picture
+            .clone()
+            .map(|picture| self.corner(picture, fits, palette).bottom(px(8.)));
         let resize = control(
             "call-full",
             if full {
@@ -781,7 +805,7 @@ impl CallView {
             picture: render_image(theirs),
             last: None,
         };
-        self.theirs.insert(id.to_owned(), theirs);
+        self.theirs.insert((id.to_owned(), false), theirs);
     }
 }
 

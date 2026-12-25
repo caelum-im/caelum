@@ -180,6 +180,8 @@ struct Session {
     own: Own,
     /// The microphone is to be on.
     sound: bool,
+    /// What the shared screen plays goes out.
+    sounds: bool,
     /// None if nothing is encrypted, or this browser cannot.
     frames: Option<Rc<Frames>>,
     keys: Vec<CallKey>,
@@ -202,6 +204,7 @@ async fn run(
         shared,
         own,
         sound: setup.sound,
+        sounds: false,
         frames: None,
         keys: Vec::new(),
         links: Vec::new(),
@@ -283,6 +286,7 @@ impl Session {
                 if shared {
                     self.publish(Source::Screen, true);
                 }
+                self.share_sound();
                 self.emit(Event::Screen(Ok(false)));
             }
         }
@@ -296,6 +300,7 @@ impl Session {
         self.supply(source);
         match source {
             Source::Microphone => {}
+            Source::ScreenSound => self.share_sound(),
             Source::Camera => {
                 self.publish(source, there.is_err());
                 self.emit(Event::Camera(there));
@@ -306,6 +311,19 @@ impl Session {
                     self.publish(source, !shares);
                 }
                 self.emit(Event::Screen(there));
+                self.share_sound();
+            }
+        }
+    }
+
+    /// Has what the screen plays go out, or no longer.
+    fn share_sound(&mut self) {
+        let sounds = self.own.track(Source::ScreenSound).is_some();
+        self.supply(Source::ScreenSound);
+        if std::mem::replace(&mut self.sounds, sounds) != sounds {
+            self.publish(Source::ScreenSound, !sounds);
+            if sounds {
+                self.emit(Event::ScreenSound);
             }
         }
     }
@@ -378,6 +396,9 @@ impl Session {
             }
             if self.own.is_sharing() {
                 link.room.publish(Source::Screen, false);
+            }
+            if self.sounds {
+                link.room.publish(Source::ScreenSound, false);
             }
         }
         let (to_say, saying) = mpsc::unbounded_channel();
@@ -513,6 +534,7 @@ impl Session {
                             Source::Microphone => &[Source::Microphone],
                             Source::Camera => &[Source::Camera],
                             Source::Screen => &[Source::Screen],
+                            Source::ScreenSound => &[Source::ScreenSound],
                         }));
                     }
                 }

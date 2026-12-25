@@ -5,7 +5,7 @@
 mod device;
 mod jitter;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -30,6 +30,16 @@ const MS: usize = RATE as usize / 1000;
 const PIECE: usize = 10 * MS;
 const PACKET: usize = 20 * MS;
 const BITRATE: i32 = 40_000;
+/// The same for what a shared screen plays, which may be music.
+const SCREEN_BITRATE: i32 = 64_000;
+/// How much of a screen's sound is there before it is mixed into the voice,
+/// as it comes by another clock, and the most that waits.
+const SCREEN_AHEAD: usize = 40 * MS;
+const MOST_SCREEN: usize = 200 * MS;
+/// Without a microphone for this long, the screen's sound goes out alone.
+const NO_MICROPHONE: Duration = Duration::from_millis(200);
+/// Sound that is missing for this long leaves a pause.
+const GAP: Duration = Duration::from_millis(200);
 /// How long after a device broke to look for another.
 const REOPEN: Duration = Duration::from_secs(1);
 
@@ -55,8 +65,35 @@ struct Heard {
     level: f32,
 }
 
+/// What a shared screen plays, on its way into the voice.
+#[derive(Default)]
+struct Beside {
+    samples: VecDeque<f32>,
+    flows: bool,
+}
+
+impl Beside {
+    fn push(&mut self, samples: &[f32]) {
+        self.samples.extend(samples);
+        let extra = self.samples.len().saturating_sub(MOST_SCREEN);
+        self.samples.drain(..extra);
+        self.flows |= self.samples.len() >= SCREEN_AHEAD;
+    }
+
+    /// Adds the next of it to a piece, if there is enough.
+    fn mix(&mut self, piece: &mut [f32; PIECE]) {
+        self.flows &= self.samples.len() >= PIECE;
+        if self.flows {
+            for (out, sample) in piece.iter_mut().zip(self.samples.drain(..PIECE)) {
+                *out = (*out + sample).clamp(-1., 1.);
+            }
+        }
+    }
+}
+
 struct Shared {
     io: Arc<Io>,
+    beside: Mutex<Beside>,
     voices: Mutex<HashMap<Voice, Heard>>,
     muted: AtomicBool,
     /// The user hears nothing.
@@ -86,6 +123,7 @@ impl Sound {
     ) -> Result<Self> {
         let shared = Arc::new(Shared {
             io: Arc::default(),
+            beside: Mutex::default(),
             voices: Mutex::default(),
             muted: muted.into(),
             deaf: false.into(),
@@ -105,6 +143,12 @@ impl Sound {
 
     pub fn set_muted(&self, muted: bool) {
         self.shared.muted.store(muted, Ordering::Relaxed);
+    }
+
+    /// Sends this too, which a shared screen plays, whether or not the user
+    /// is muted.
+    pub fn send_beside(&self, samples: &[f32]) {
+        lock(&self.shared.beside).push(samples);
     }
 
     pub fn set_deaf(&self, deaf: bool) {
@@ -168,6 +212,10 @@ struct Worker<F> {
     /// Encoded so far, in samples.
     time: u64,
     pending: Vec<f32>,
+    /// When the microphone last heard anything.
+    heard: Instant,
+    /// The encoder has what a screen takes.
+    richer: bool,
 }
 
 /// Levels fall slowly, so that a voice's pauses do not flicker.
@@ -195,6 +243,8 @@ impl<F: FnMut(Packet)> Worker<F> {
             cleaner: (!clean_already).then(cleaner),
             time: 0,
             pending: Vec::with_capacity(PACKET),
+            heard: Instant::now(),
+            richer: false,
         })
     }
 
@@ -227,7 +277,11 @@ impl<F: FnMut(Packet)> Worker<F> {
         }
         let mut piece = [0.; PIECE];
         while self.shared.io.take_heard(&mut piece) {
+            self.heard = Instant::now();
             self.hear(&mut piece);
+        }
+        while self.heard.elapsed() > NO_MICROPHONE && lock(&self.shared.beside).flows {
+            self.hear(&mut [0.; PIECE]);
         }
     }
 
@@ -271,6 +325,17 @@ impl<F: FnMut(Packet)> Worker<F> {
         let level = f32::from_bits(self.shared.level.load(Ordering::Relaxed));
         let level = follow(level, &piece[..]);
         self.shared.level.store(level.to_bits(), Ordering::Relaxed);
+        let mut beside = lock(&self.shared.beside);
+        beside.mix(piece);
+        let flows = beside.flows;
+        drop(beside);
+        if flows != self.richer {
+            self.richer = flows;
+            let bitrate = if flows { SCREEN_BITRATE } else { BITRATE };
+            if let Err(e) = self.encoder.set_bitrate(opus::Bitrate::Bits(bitrate)) {
+                log::debug!("call: the Opus encoder: {e}");
+            }
+        }
         self.pending.extend_from_slice(&piece[..]);
         if self.pending.len() < PACKET {
             return;
@@ -285,6 +350,59 @@ impl<F: FnMut(Packet)> Worker<F> {
         }
         self.time += PACKET as u64;
         self.pending.clear();
+    }
+}
+
+/// Encodes what a shared screen plays, where it goes out by itself.
+pub struct ScreenSound {
+    encoder: opus::Encoder,
+    pending: Vec<f32>,
+    /// Encoded so far, or left out, in samples.
+    time: u64,
+    began: Option<Instant>,
+}
+
+impl ScreenSound {
+    pub fn new() -> Result<Self> {
+        let opus = |e| anyhow!("cannot start the Opus encoder: {e}");
+        let mut encoder = opus::Encoder::new(RATE, opus::Channels::Mono, opus::Application::Audio)
+            .map_err(opus)?;
+        encoder
+            .set_bitrate(opus::Bitrate::Bits(SCREEN_BITRATE))
+            .map_err(opus)?;
+        Ok(Self {
+            encoder,
+            pending: Vec::with_capacity(PACKET),
+            time: 0,
+            began: None,
+        })
+    }
+
+    /// Hands the packets that `samples` make whole to `send`.
+    pub fn hear(&mut self, samples: &[f32], now: Instant, mut send: impl FnMut(Packet)) {
+        // Some systems are silent by sending nothing.
+        let began = *self.began.get_or_insert(now);
+        let passed = now.saturating_duration_since(began);
+        let sent = Duration::from_millis((self.time + self.pending.len() as u64) / MS as u64);
+        if passed > sent + GAP {
+            self.pending.clear();
+            let packets = passed.as_millis() as u64 * MS as u64 / PACKET as u64;
+            self.time = packets * PACKET as u64;
+        }
+        self.pending.extend_from_slice(samples);
+        let (whole, rest) = self.pending.as_chunks::<PACKET>();
+        for packet in whole {
+            match self.encoder.encode_vec_float(packet, 1275) {
+                Ok(data) => send(Packet {
+                    time: self.time,
+                    loudness: loudness(packet),
+                    data,
+                }),
+                Err(e) => log::debug!("call: cannot encode sound: {e}"),
+            }
+            self.time += PACKET as u64;
+        }
+        self.pending = rest.to_vec();
     }
 }
 
@@ -345,6 +463,7 @@ mod tests {
     fn the_others_do_not_hear_themselves() {
         let shared = Arc::new(Shared {
             io: Arc::default(),
+            beside: Mutex::default(),
             voices: Mutex::default(),
             muted: false.into(),
             deaf: false.into(),
@@ -376,6 +495,62 @@ mod tests {
         let from = RATE as usize * 4;
         let (echo, left) = (loudness(&echo[from..]), loudness(&left[from..]));
         assert!(left < echo * 0.1, "{left} is left of {echo}");
+    }
+
+    /// The screen's sound is heard while the user is muted, and without a
+    /// microphone.
+    #[test]
+    fn a_screen_sounds_beside_the_voice() {
+        let shared = Arc::new(Shared {
+            io: Arc::default(),
+            beside: Mutex::default(),
+            voices: Mutex::default(),
+            muted: true.into(),
+            deaf: false.into(),
+            stop: false.into(),
+            level: 0.into(),
+            problem: Mutex::default(),
+        });
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let to = sent.clone();
+        let send = move |packet: Packet| lock(&to).push(packet.loudness);
+        let mut worker = Worker::new(shared.clone(), true, send).unwrap();
+        let take = || std::mem::take(&mut *lock(&sent));
+        shared.io.heard([0.5; PACKET]);
+        worker.work();
+        assert_eq!(take(), [-127], "muted");
+        // Less than it takes to begin.
+        lock(&shared.beside).push(&[0.09; SCREEN_AHEAD - 1]);
+        shared.io.heard([0.5; PACKET]);
+        worker.work();
+        assert_eq!(take(), [-127]);
+        lock(&shared.beside).push(&[0.09; 1]);
+        shared.io.heard([0.5; PACKET]);
+        worker.work();
+        assert_eq!(take(), [-20]);
+        assert_eq!(f32::from_bits(shared.level.load(Ordering::Relaxed)), 0.);
+        worker.heard = Instant::now().checked_sub(NO_MICROPHONE * 2).unwrap();
+        worker.work();
+        assert_eq!(take(), [-20], "what was left");
+        lock(&shared.beside).push(&[0.1; MOST_SCREEN * 2]);
+        assert_eq!(lock(&shared.beside).samples.len(), MOST_SCREEN);
+    }
+
+    #[test]
+    fn a_screen_that_was_silent_goes_on_at_the_right_time() {
+        let mut sound = ScreenSound::new().unwrap();
+        let start = Instant::now();
+        let mut times = Vec::new();
+        let mut hear = |count: usize, after: u64| {
+            let now = start + Duration::from_millis(after);
+            sound.hear(&vec![0.1; count], now, |p| times.push(p.time / MS as u64));
+        };
+        hear(30 * MS, 0);
+        hear(30 * MS, 30);
+        hear(20 * MS, 60);
+        hear(20 * MS, 1000);
+        hear(20 * MS, 1020);
+        assert_eq!(times, [0, 20, 40, 60, 1000, 1020]);
     }
 
     /// Two calls' worth of sound without devices: what one hears, the other

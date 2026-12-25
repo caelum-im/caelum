@@ -12,9 +12,9 @@ use anemo_core::{
 };
 use async_channel::Receiver;
 
-use crate::picture::{Camera, I420};
+use crate::picture::{Camera, I420, Listen};
 use crate::sound::{self, Io, Open, Opened};
-use crate::{Call, Devices, Event, Group, GroupSetup, Network, Setup, View};
+use crate::{Call, Devices, Event, Group, GroupSetup, Network, Picture, Setup, View};
 
 /// The loudest that the speakers played.
 pub type Ears = Arc<Mutex<f32>>;
@@ -75,8 +75,9 @@ impl Camera for Red {
     }
 }
 
-/// A screen that is blue, and stays as it is.
-struct Blue(u32);
+/// A screen that is blue, and stays as it is. What it plays is louder than
+/// [`Hum`].
+struct Blue(u32, Option<Humming>);
 
 impl Camera for Blue {
     fn next(&mut self, wait: Duration) -> Result<Option<I420>, String> {
@@ -88,6 +89,23 @@ impl Camera for Blue {
         let bgra = [220, 30, 30, 255].repeat(1920 * 1080);
         Ok(I420::from_bgra(1920, 1080, &bgra).ok())
     }
+
+    fn listen(&mut self, to: Listen) -> bool {
+        let stop = Arc::new(AtomicBool::new(false));
+        self.1 = Some(Humming(stop.clone()));
+        std::thread::spawn(move || {
+            let mut at = 0;
+            while !stop.load(Ordering::Relaxed) {
+                let piece = [0; 480].map(|_| {
+                    at += 1;
+                    (at as f32 * 0.03).sin() * 0.9
+                });
+                to(&piece);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        true
+    }
 }
 
 /// Devices of a call that reaches only this machine.
@@ -95,7 +113,7 @@ pub fn devices(ears: Ears) -> Devices {
     Devices {
         sound: Arc::new(Hum(ears)),
         camera: Some(Arc::new(|| Ok(Box::new(Red)))),
-        screen: Some(Arc::new(|| Ok(Some(Box::new(Blue(1)))))),
+        screen: Some(Arc::new(|| Ok(Some(Box::new(Blue(1, None)))))),
         network: Network::loopback(),
         relayed: false,
     }
@@ -115,6 +133,8 @@ pub struct Phone {
     pub legacy: bool,
     /// This side called.
     calls: bool,
+    camera: bool,
+    screen: bool,
     call: Option<(Talk, Receiver<Event>)>,
     ears: Ears,
 }
@@ -134,6 +154,8 @@ impl Phone {
             id: None,
             legacy: false,
             calls: false,
+            camera: false,
+            screen: false,
             call: None,
             ears: Ears::default(),
         }
@@ -158,19 +180,45 @@ impl Phone {
     }
 
     pub fn set_camera(&mut self, on: bool) {
-        match &self.call.as_ref().expect("a call").0 {
+        match self.talk() {
             Talk::Two(call) => call.set_camera(on),
             Talk::Group(group) => group.set_camera(on),
         }
+        self.camera = on;
+        self.tell_sending();
+    }
+
+    pub fn set_screen(&mut self, on: bool) {
+        match self.talk() {
+            Talk::Two(call) => call.set_screen(on),
+            Talk::Group(group) => group.set_screen(on),
+        }
+        self.screen = on;
+        self.tell_sending();
+    }
+
+    fn talk(&self) -> &Talk {
+        &self.call.as_ref().expect("a call").0
+    }
+
+    fn tell_sending(&self) {
         self.account.send(CallCommand::SetSending {
             call: self.id.clone().expect("a call"),
             sound: true,
-            pictures: on,
+            pictures: self.camera,
+            screen: self.screen,
         });
+    }
+
+    /// Whether a screen can be shared beside the camera.
+    pub fn shares_beside(&self) -> bool {
+        let told = |e: &CallEvent| matches!(e, CallEvent::TakesScreen(_));
+        matches!(self.talk(), Talk::Group(_)) || self.events.iter().any(told)
     }
 
     pub fn hang_up(&mut self) {
         self.call = None;
+        (self.camera, self.screen) = (false, false);
         if let Some(call) = self.id.take() {
             self.account.send(CallCommand::HangUp {
                 call,
@@ -186,17 +234,38 @@ impl Phone {
 
     /// Whether another side's camera was seen since this was last asked.
     pub fn sees(&self) -> bool {
-        let views: Vec<Arc<View>> = match self.call.as_ref().map(|(call, _)| call) {
+        let views = match self.call.as_ref().map(|(call, _)| call) {
             Some(Talk::Two(call)) => vec![call.theirs().clone()],
             Some(Talk::Group(group)) => (group.people().into_iter())
                 .filter_map(|p| p.view)
                 .collect(),
             None => Vec::new(),
         };
-        let pictures = views.iter().filter_map(|view| view.take());
-        pictures
-            .into_iter()
-            .any(|p| p.bgra[2] > 190 && p.bgra[0] < 60)
+        shows(&views, |p| p.bgra[2] > 190 && p.bgra[0] < 60)
+    }
+
+    /// The same of a screen that is not in the camera's place.
+    pub fn sees_screen(&self) -> bool {
+        let views = match self.call.as_ref().map(|(call, _)| call) {
+            Some(Talk::Two(call)) => vec![call.their_screen().clone()],
+            Some(Talk::Group(group)) => (group.people().into_iter())
+                .filter(|p| p.screen)
+                .filter_map(|p| p.view)
+                .collect(),
+            None => Vec::new(),
+        };
+        shows(&views, |p| p.bgra[0] > 190 && p.bgra[2] < 60)
+    }
+
+    /// Whether the other of two said last that camera and screen are on.
+    pub fn knows_of_both(&self) -> bool {
+        let told = self.events.iter().rev().find_map(|event| match event {
+            CallEvent::Sending {
+                pictures, screen, ..
+            } => Some(*pictures && *screen),
+            _ => None,
+        });
+        matches!(self.talk(), Talk::Group(_)) || told == Some(true)
     }
 
     /// Whether another side said that its camera is on.
@@ -298,6 +367,7 @@ impl Phone {
             CallEvent::Candidates { candidates, .. } => {
                 self.two().add_candidates(candidates);
             }
+            CallEvent::TakesScreen(_) => self.two().take_screen(),
             CallEvent::Join { room, .. } => self.group().join(room),
             CallEvent::Key { key, .. } => self.group().set_key(key),
             CallEvent::Ended { .. } => self.call = None,
@@ -352,6 +422,13 @@ impl Phone {
     }
 }
 
+/// Whether one of the views has a new picture that looks like this.
+fn shows(views: &[Arc<View>], like: impl Fn(&Picture) -> bool) -> bool {
+    // All are taken, so that none is left for the next time.
+    let pictures = views.iter().filter_map(|view| view.take());
+    pictures.filter(like).count() > 0
+}
+
 /// Lets everyone go on until `done`.
 pub async fn until(what: &str, phones: &mut [Phone], mut done: impl FnMut(&[Phone]) -> bool) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
@@ -385,6 +462,11 @@ pub async fn call_each_other(phones: &mut [Phone; 3], bob: ConversationId, ann: 
     phones[1].set_camera(true);
     until("a picture", phones, |p| p[0].sees()).await;
     until("word of the camera", phones, |p| p[0].knows_of_a_camera()).await;
+    // And shares a screen beside it.
+    until("word of screens", phones, |p| p[1].shares_beside()).await;
+    phones[1].set_screen(true);
+    until("a screen", phones, |p| p[0].sees_screen()).await;
+    until("word of both", phones, |p| p[0].knows_of_both()).await;
     phones[0].hang_up();
     until("the end", phones, |p| {
         p[1].ended() == Some(&CallEnd::HungUp)

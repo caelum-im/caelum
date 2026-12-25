@@ -1541,6 +1541,7 @@ fn calls_ring_are_answered_and_replace_each_other(cx: &mut TestAppContext) {
             call: call("b"),
             sound: true,
             pictures: true,
+            screen: false,
         };
         chat.apply(id.clone(), BackendEvent::Call(filming), cx);
         chat.answer_call(&call("b"), true, cx);
@@ -1552,7 +1553,8 @@ fn calls_ring_are_answered_and_replace_each_other(cx: &mut TestAppContext) {
                 CallCommand::SetSending {
                     call: call("b"),
                     sound: true,
-                    pictures: false
+                    pictures: false,
+                    screen: false,
                 }
             ],
             "the camera is not on yet"
@@ -1800,6 +1802,7 @@ async fn two_people_talk_and_see_each_other(cx: &mut TestAppContext) {
         });
         sides.push((chat, id, commands));
     }
+    let beside = std::cell::Cell::new(false);
     let deliver = |cx: &mut TestAppContext| {
         for side in 0..2 {
             while let Ok(command) = sides[side].2.try_recv() {
@@ -1823,12 +1826,14 @@ async fn two_people_talk_and_see_each_other(cx: &mut TestAppContext) {
                         call,
                         sound,
                         pictures,
+                        screen,
                     } => (
                         None,
                         Some(CallEvent::Sending {
                             call,
                             sound,
-                            pictures,
+                            pictures: pictures || (screen && !beside.get()),
+                            screen: screen && beside.get(),
                         }),
                     ),
                     CallCommand::HangUp { call, .. } | CallCommand::Decline(call) => (
@@ -1934,6 +1939,26 @@ async fn two_people_talk_and_see_each_other(cx: &mut TestAppContext) {
     bo.0.update(cx, |chat, cx| chat.set_screen(false, cx));
     until("camera again", cx, &|chats| {
         shows(chats[1]) == (Shows::Off, Shows::On) && chats[0].in_call()[0].pictures
+    });
+
+    // Once it is known that Ann's side takes both, both show, and what the
+    // screen plays is heard though Bo is muted.
+    beside.set(true);
+    say(bo, CallEvent::TakesScreen(call.clone()), cx);
+    bo.0.update(cx, |chat, cx| chat.set_screen(true, cx));
+    let screen = std::cell::Cell::new(false);
+    until("screen beside the camera", cx, &|chats| {
+        let bo = &chats[0].in_call()[0];
+        let picture = bo.screen.as_ref().and_then(|view| view.take());
+        let blue = picture.is_some_and(|p| p.bgra[0] > 150 && p.bgra[2] < 100);
+        screen.set(screen.get() || blue);
+        let both = shows(chats[1]) == (Shows::On, Shows::On);
+        screen.get() && bo.pictures && !bo.muted && both && bo.level > 0.05
+    });
+    bo.0.update(cx, |chat, cx| chat.set_screen(false, cx));
+    until("camera alone", cx, &|chats| {
+        let bo = &chats[0].in_call()[0];
+        bo.pictures && bo.screen.is_none() && bo.muted
     });
     ann.0.update(cx, |chat, cx| chat.hang_up(cx));
     until("end", cx, &|chats| {

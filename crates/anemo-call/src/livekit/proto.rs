@@ -9,6 +9,7 @@ pub const VIDEO: i32 = 1;
 pub const CAMERA: i32 = 1;
 pub const MICROPHONE: i32 = 2;
 pub const SCREEN: i32 = 3;
+pub const SCREEN_SOUND: i32 = 4;
 pub const PUBLISHER: i32 = 0;
 pub const SUBSCRIBER: i32 = 1;
 /// `Encryption.Type.GCM`.

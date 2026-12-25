@@ -1,13 +1,15 @@
 //! What the two sides of a call agree on, as WebRTC writes it (SDP) and as
 //! Jingle does: XEP-0167 with the feedback, header extensions and sources of
 //! XEP-0293, 0294 and 0339, the bundle of XEP-0338, and the transport of
-//! XEP-0176 with the fingerprint of XEP-0320.
+//! XEP-0176 with the fingerprint of XEP-0320. XEP-0507 says which pictures
+//! are of a screen.
 //!
 //! What comes from the other side goes into lines of text, so a value with a
 //! line break or a stray space is left out.
 
 use std::fmt::Write as _;
 
+use anemo_core::SCREEN_STREAM;
 use tokio_xmpp::minidom::Element;
 use tokio_xmpp::minidom::rxml::xml_ncname;
 
@@ -19,6 +21,10 @@ pub const NS_SOURCES: &str = "urn:xmpp:jingle:apps:rtp:ssma:0";
 pub const NS_GROUPING: &str = "urn:xmpp:jingle:apps:grouping:0";
 pub const NS_ICE: &str = "urn:xmpp:jingle:transports:ice-udp:1";
 pub const NS_DTLS: &str = "urn:xmpp:jingle:apps:dtls:0";
+pub const NS_CATEGORY: &str = "urn:xmpp:jingle:apps:category:0";
+
+/// The category of a shared screen.
+const SLIDES: &str = "slides";
 
 /// Who started the session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,6 +98,11 @@ fn attr<'a>(element: &'a Element, name: &'a str) -> Option<&'a str> {
 impl Content {
     pub fn is_video(&self) -> bool {
         self.description.attr("media") == Some("video")
+    }
+
+    /// Whether it shows a screen, beside the camera's pictures.
+    pub fn is_screen(&self) -> bool {
+        self.is_video() && is_screen(&self.description)
     }
 
     /// From a `<content/>`, if it is sound or pictures over ICE.
@@ -180,6 +191,11 @@ impl Content {
             .append(transport.append_all(candidates).build())
             .build()
     }
+}
+
+fn is_screen(description: &Element) -> bool {
+    let mut children = description.children();
+    children.any(|c| c.is("category", NS_CATEGORY) && c.attr("name") == Some(SLIDES))
 }
 
 /// Whether a request says that its contents share one connection.
@@ -306,6 +322,11 @@ fn feedback(rest: &str) -> Element {
 fn description(section: &Section<'_>) -> Element {
     let mut description =
         Element::builder("description", NS_RTP).attr(xml_ncname!("media").into(), section.media);
+    let stream = section.get("msid").and_then(|msid| msid.split(' ').next());
+    if section.media == "video" && stream == Some(SCREEN_STREAM) {
+        let category = Element::builder("category", NS_CATEGORY);
+        description = description.append(category.attr(xml_ncname!("name").into(), SLIDES));
+    }
     let about = |attribute: &str, id: &str| -> Vec<String> {
         section
             .all(attribute)
@@ -534,6 +555,10 @@ fn section(sdp: &mut String, content: &Content, author: Role) -> Option<()> {
         },
         "",
     );
+    let screen = media == "video" && is_screen(description);
+    if screen {
+        line("msid", &format!("{SCREEN_STREAM} screen"));
+    }
     // There is no second port for RTCP, bundled or not.
     line("rtcp-mux", "");
     for extension in description
@@ -609,6 +634,8 @@ fn section(sdp: &mut String, content: &Content, author: Role) -> Option<()> {
         };
         for one in source.children().filter(|c| c.name() == "parameter") {
             if let (Some(name), Some(value)) = (attr(one, "name"), one.attr("value").and_then(text))
+                // It says otherwise above.
+                && !(screen && name == "msid")
             {
                 line("ssrc", &format!("{id} {name}:{value}"));
             }
@@ -661,6 +688,19 @@ mod tests {
     #[test]
     fn a_description_comes_back_the_same() {
         assert_eq!(both_ways(SDP), SDP);
+    }
+
+    #[test]
+    fn a_screen_is_told_from_the_camera() {
+        let camera = SDP.replace("a=ssrc:5 cname:me", "a=msid:anemo x\r\na=ssrc:5 cname:me");
+        let screen = camera.replace("a=msid:anemo x", "a=msid:anemo-screen x");
+        for (sdp, shows) in [(camera, false), (screen, true)] {
+            let contents = from_sdp(&sdp, Role::Initiator, |_| Role::Initiator);
+            let screens: Vec<bool> = contents.iter().map(Content::is_screen).collect();
+            assert_eq!(screens, [false, shows]);
+            let named = both_ways(&sdp).contains("a=msid:anemo-screen screen\r\n");
+            assert_eq!(named, shows);
+        }
     }
 
     #[test]
