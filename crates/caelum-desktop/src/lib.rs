@@ -8,8 +8,12 @@ mod audio;
 mod calls;
 mod camera;
 mod instance;
+#[cfg(target_os = "macos")]
+mod notification_center;
 #[cfg(target_os = "linux")]
 mod notifications;
+#[cfg(any(windows, target_os = "macos", test))]
+mod pictures;
 mod running;
 #[cfg(any(windows, test))]
 mod toast_xml;
@@ -129,8 +133,8 @@ fn macos_menu(cx: &mut gpui::App) {
     ])]);
 }
 
-/// Notifications go over D-Bus on Linux and as toasts on Windows. On macOS
-/// the UI uses GPUI's.
+/// Notifications go over D-Bus on Linux and as toasts on Windows, and
+/// through the Notification Center on macOS.
 fn hooks(running: caelum_ui::RunningHooks) -> caelum_ui::PlatformHooks {
     let audio = std::rc::Rc::new(caelum_audio::Audio::new());
     #[allow(unused_mut)]
@@ -151,6 +155,11 @@ fn hooks(running: caelum_ui::RunningHooks) -> caelum_ui::PlatformHooks {
     #[cfg(windows)]
     {
         let (notifier, actions) = toasts::WindowsNotifier::start();
+        hooks.notifier = Some(notifier);
+        hooks.notification_actions = Some(actions);
+    }
+    #[cfg(target_os = "macos")]
+    if let Some((notifier, actions)) = notification_center::MacNotifier::start() {
         hooks.notifier = Some(notifier);
         hooks.notification_actions = Some(actions);
     }

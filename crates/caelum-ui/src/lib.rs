@@ -101,8 +101,8 @@ pub trait Notifier {
     fn dismiss(&self, tag: &str, cx: &mut App);
 }
 
-/// GPUI handles Windows toasts and macOS Notification Center when the
-/// platform hooks supply no notifier.
+/// GPUI's own notifications, which have no pictures, for when the platform
+/// hooks supply no notifier.
 struct GpuiNotifier;
 
 impl Notifier for GpuiNotifier {

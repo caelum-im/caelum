@@ -7,7 +7,9 @@
 //! messages in the middle of an update.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use async_channel::{Receiver, Sender};
 use caelum_core::{Notification, app};
@@ -24,11 +26,34 @@ use windows::UI::Notifications::{
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
 use windows::core::{HSTRING, IInspectable, Interface as _};
 
-use crate::toast_xml::Toast;
+use crate::pictures::{self, Pictures};
+use crate::toast_xml::{Toast, file_url};
 
 enum Command {
-    Show { tag: String, toast: Toast },
+    Show {
+        tag: String,
+        toast: Toast,
+        /// The sender's picture, as PNG.
+        picture: Option<Arc<Vec<u8>>>,
+    },
     Dismiss(String),
+}
+
+/// A toast on the screen or in the notification center.
+struct Shown {
+    toast: ToastNotification,
+    /// The file of its picture, which Windows reads whenever it shows it.
+    picture: Option<PathBuf>,
+}
+
+impl Shown {
+    fn hide(self, notifier: &ToastNotifier) -> windows::core::Result<()> {
+        let hidden = notifier.Hide(&self.toast);
+        if let Some(picture) = &self.picture {
+            pictures::remove(picture);
+        }
+        hidden
+    }
 }
 
 pub struct WindowsNotifier {
@@ -66,7 +91,10 @@ impl Notifier for WindowsNotifier {
                     actionable: notification.actionable,
                     call: notification.call,
                     sound: notification.sound,
+                    // Once it is in a file.
+                    picture: None,
                 },
+                picture: notification.picture.clone(),
             })
             .ok();
     }
@@ -91,23 +119,35 @@ fn serve(
         .inspect_err(|e| log::warn!("naming the notifications: {e}"))
         .ok();
     let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(app().id))?;
-    let mut shown: HashMap<String, ToastNotification> = HashMap::new();
+    let mut shown: HashMap<String, Shown> = HashMap::new();
+    let mut pictures = Pictures::start();
     while let Ok(command) = commands.recv_blocking() {
         match command {
-            Command::Show { tag, toast } => {
+            Command::Show {
+                tag,
+                mut toast,
+                picture,
+            } => {
                 if let Some(before) = shown.remove(&tag) {
-                    notifier.Hide(&before).ok();
+                    before.hide(&notifier).ok();
                 }
+                let picture = picture.and_then(|png| pictures.write(&png));
+                toast.picture = picture.as_deref().and_then(file_url);
                 match show(&notifier, &tag, &toast, actions) {
                     Ok(toast) => {
-                        shown.insert(tag, toast);
+                        shown.insert(tag, Shown { toast, picture });
                     }
-                    Err(e) => log::warn!("showing a notification: {e}"),
+                    Err(e) => {
+                        log::warn!("showing a notification: {e}");
+                        if let Some(picture) = &picture {
+                            pictures::remove(picture);
+                        }
+                    }
                 }
             }
             Command::Dismiss(tag) => {
                 if let Some(toast) = shown.remove(&tag)
-                    && let Err(e) = notifier.Hide(&toast)
+                    && let Err(e) = toast.hide(&notifier)
                 {
                     log::debug!("closing a notification: {e}");
                 }

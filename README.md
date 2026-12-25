@@ -68,7 +68,7 @@ What both apps do is below. Their READMEs say what each does besides:
   and picture under it. Where loading the preview would tell someone about
   you, it waits until you tap **Preview**.
 - Notifications for new messages in chats you are not looking at, with the
-  sender, their picture (not yet on macOS and Windows) and the start of the
+  sender, their picture and the start of the
   message. Clicking one opens the chat, and reading the chat, here or on
   another device, removes it. The bell in a chat's header sets what notifies
   you there: the default, every message, only mentions, or nothing.

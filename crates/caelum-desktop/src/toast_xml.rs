@@ -1,6 +1,8 @@
 //! What a toast says, in the XML that Windows takes. It compiles everywhere,
 //! for its test.
 
+use std::path::Path;
+
 use caelum_ui::{ANSWER_ACTION, DECLINE_ACTION, MARK_READ_ACTION, REPLY_ACTION};
 
 pub struct Toast {
@@ -10,6 +12,8 @@ pub struct Toast {
     /// Someone calls: it stays until it is answered.
     pub call: bool,
     pub sound: bool,
+    /// Where the sender's picture is, as [`file_url`] has it.
+    pub picture: Option<String>,
 }
 
 impl Toast {
@@ -36,12 +40,35 @@ impl Toast {
         } else {
             ""
         };
+        // In front, where the app's icon would be.
+        let picture = match &self.picture {
+            Some(url) => format!(
+                r#"<image placement="appLogoOverride" hint-crop="circle" src="{}"/>"#,
+                escape(url)
+            ),
+            None => String::new(),
+        };
         format!(
-            r#"<toast{scenario}><visual><binding template="ToastGeneric"><text>{}</text><text>{}</text></binding></visual>{actions}{audio}</toast>"#,
+            r#"<toast{scenario}><visual><binding template="ToastGeneric"><text>{}</text><text>{}</text>{picture}</binding></visual>{actions}{audio}</toast>"#,
             escape(&self.title),
             escape(&self.body),
         )
     }
+}
+
+/// The `file:` URL of a path on Windows.
+pub fn file_url(path: &Path) -> Option<String> {
+    let mut url = String::from("file:///");
+    for byte in path.to_str()?.bytes() {
+        match byte {
+            b'\\' => url.push('/'),
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' | b':' => {
+                url.push(char::from(byte));
+            }
+            _ => url.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    Some(url)
 }
 
 /// Escapes text, and leaves out the characters XML cannot have, with which
@@ -73,11 +100,13 @@ mod tests {
             actionable: true,
             call: false,
             sound: true,
+            picture: None,
         };
         let xml = toast.xml();
         assert!(xml.contains("<text>Ana &amp; Bo</text><text>1 &lt;3</text>"));
         assert!(xml.contains(r#"arguments="mark-read""#));
         assert!(xml.contains("Notification.IM") && !xml.contains("silent"));
+        assert!(!xml.contains("<image"));
         toast.sound = false;
         toast.actionable = false;
         let xml = toast.xml();
@@ -86,5 +115,21 @@ mod tests {
         let xml = toast.xml();
         assert!(xml.contains(r#"<toast scenario="incomingCall">"#));
         assert!(xml.contains(r#"arguments="decline""#));
+    }
+
+    #[test]
+    fn a_toast_shows_its_picture() {
+        let path = Path::new(r"C:\Users\Zoë & Bo\1.png");
+        let toast = Toast {
+            title: "Bo".into(),
+            body: "Hi".into(),
+            actionable: false,
+            call: false,
+            sound: false,
+            picture: file_url(path),
+        };
+        assert!(toast.xml().contains(
+            r#"hint-crop="circle" src="file:///C:/Users/Zo%C3%AB%20%26%20Bo/1.png"/></binding>"#
+        ));
     }
 }

@@ -36,6 +36,16 @@ gpui_platform = { workspace = true, features = ["wayland", "x11"] }
 # GPUI renders no text without font-kit. Compile Metal shaders at launch
 # so builds only need Command Line Tools.
 gpui_platform = { workspace = true, features = ["font-kit", "runtime_shaders"] }
+# Notifications with pictures, with the bindings GPUI builds for its own.
+block2 = "0.6"
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-user-notifications = { version = "0.3", default-features = false, features = [
+    "UNNotification", "UNNotificationAction", "UNNotificationAttachment",
+    "UNNotificationCategory", "UNNotificationContent", "UNNotificationRequest",
+    "UNNotificationResponse", "UNNotificationTrigger", "UNUserNotificationCenter",
+    "bitflags", "block2", "std",
+] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Desktop notifications over D-Bus, with the zbus and async-io GPUI's Linux
