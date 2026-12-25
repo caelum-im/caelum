@@ -94,19 +94,31 @@ jobs:
           rustup target add aarch64-linux-android
           cargo install cargo-ndk --locked
           if [[ $PROFILE == release ]]; then
-            # Android installs only signed APKs. This key is made for the run
-            # and lost with it, so the APK cannot update another build.
-            keystore="$RUNNER_TEMP/throwaway.jks"
-            keytool -genkeypair -keystore "$keystore" -storetype PKCS12 \
-              -storepass throwaway -alias anemo -keyalg RSA -keysize 4096 \
-              -validity 10000 -dname "CN=Anemo test build"
-            printf '%s\n' "storeFile=$keystore" storePassword=throwaway \
-              keyAlias=anemo keyPassword=throwaway > android/keystore.properties
             scripts/build-android.sh --release
           else
             scripts/build-android.sh
+            cp android/app/build/outputs/apk/debug/app-debug.apk dist/anemo-arm64.apk
           fi
-          cp "android/app/build/outputs/apk/$PROFILE/app-$PROFILE.apk" dist/anemo-arm64.apk
+
+      # With the release key, so the APK can update other release builds. A step
+      # of its own keeps the key away from the build scripts of dependencies.
+      - name: Sign the Android release
+        if: inputs.platform == 'android' && inputs.profile == 'release'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          keystore="$RUNNER_TEMP/release.jks"
+          trap 'rm -f "$keystore"' EXIT
+          (umask 077; base64 -d <<< "$KEYSTORE_BASE64" > "$keystore")
+          apksigner="$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)"
+          "$apksigner" sign --ks "$keystore" --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEY_PASSWORD \
+            --v4-signing-enabled false --out dist/anemo-arm64.apk \
+            android/app/build/outputs/apk/release/app-release-unsigned.apk
+          "$apksigner" verify --print-certs dist/anemo-arm64.apk
 
       - name: Build for the web
         if: inputs.platform == 'web'
