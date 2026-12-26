@@ -4,7 +4,7 @@
 
 Two chat apps that are siblings, in one repository:
 
-| | | |
+| Icon | Name | Protocol |
 | --- | --- | --- |
 | <img src="apps/anemo/icons/icon.svg" width="64" alt=""> | [**Anemo**](apps/anemo/README.md) | for [Matrix](https://matrix.org) |
 | <img src="apps/vireo/icons/icon.svg" width="64" alt=""> | [**Vireo**](apps/vireo/README.md) | for [XMPP](https://xmpp.org) |
