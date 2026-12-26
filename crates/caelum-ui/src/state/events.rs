@@ -370,7 +370,7 @@ impl ChatState {
                     (Some(_), Ok(())) => self.room_form = None,
                     // Closed meanwhile: only trouble is worth telling.
                     (None, Err(error)) => {
-                        self.set_notice(format!("The room did not take the settings: {error}"), cx)
+                        self.set_notice(format!("The settings were not saved: {error}"), cx)
                     }
                     (None, Ok(())) => {}
                 }

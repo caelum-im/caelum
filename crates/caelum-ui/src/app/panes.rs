@@ -16,7 +16,7 @@ use gpui::{
     StyleRefinement, Styled as _, Subscription, WeakEntity, Window, div,
 };
 
-use super::{CaelumApp, MEMBERS_WIDTH, RAIL_WIDTH, SIDEBAR_WIDTH};
+use super::{CaelumApp, RAIL_WIDTH, SIDE_WIDTH, SIDEBAR_WIDTH};
 use crate::theme::Palette;
 use crate::zoom::px;
 
@@ -57,7 +57,7 @@ impl Render for Pane {
             Kind::Window => Some(app.render_window(window, cx)),
             Kind::Side { narrow } => Some(app.render_side(&palette, narrow, window, cx)),
             Kind::Timeline => app.render_open_timeline(&palette, window, cx),
-            Kind::Members => Some(app.render_members(&palette, window, cx)),
+            Kind::Members => app.render_members(&palette, window, cx),
         });
         // A kept view is laid out from its own root, which must fill it.
         let root = div().flex().size_full();
@@ -118,15 +118,16 @@ impl Panes {
             .into_any_element()
     }
 
-    pub(super) fn members(&self) -> AnyElement {
+    /// Fills a phone's screen, and beside a conversation is as wide as the
+    /// details are.
+    pub(super) fn members(&self, narrow: bool) -> AnyElement {
+        let style = StyleRefinement::default();
         self.members
             .clone()
-            .cached(
-                StyleRefinement::default()
-                    .flex_none()
-                    .w(px(MEMBERS_WIDTH))
-                    .h_full(),
-            )
+            .cached(match narrow {
+                true => style.size_full(),
+                false => style.flex_none().w(px(SIDE_WIDTH)).h_full(),
+            })
             .into_any_element()
     }
 }

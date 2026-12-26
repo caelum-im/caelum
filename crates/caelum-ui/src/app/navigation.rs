@@ -9,24 +9,27 @@ use gpui::{Context, Window};
 use super::CaelumApp;
 
 /// The visible layer that owns the next system Back action.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum BackTarget {
     /// The picture shown over the window.
     Viewer,
     /// The call over the window.
     Call,
+    Menu,
     About,
     Security,
     Settings,
     Report,
     RoomForm,
     Preview,
-    Directory,
+    AddBox,
+    RoomSettings,
+    /// A space's rooms, or a server's.
+    Page,
     SignIn,
     AddAccount,
     Chat,
-    SpaceRooms,
     SignOut,
-    AddBox,
 }
 
 impl CaelumApp {
@@ -106,6 +109,8 @@ impl CaelumApp {
             Some(BackTarget::Viewer)
         } else if self.call_fills(cx) {
             Some(BackTarget::Call)
+        } else if self.open.menu.is_some() {
+            Some(BackTarget::Menu)
         } else if self.about.read(cx).is_open() {
             Some(BackTarget::About)
         } else if signed_in && self.security.read(cx).dialog_account(chat).is_some() {
@@ -118,6 +123,10 @@ impl CaelumApp {
             Some(BackTarget::RoomForm)
         } else if signed_in && chat.previewed.is_some() {
             Some(BackTarget::Preview)
+        } else if signed_in && self.add_box.is_some() {
+            Some(BackTarget::AddBox)
+        } else if signed_in && self.open.show_settings {
+            Some(BackTarget::RoomSettings)
         } else if !signed_in || self.adding_account {
             if self.login.read(cx).pending {
                 Some(BackTarget::SignIn)
@@ -126,14 +135,10 @@ impl CaelumApp {
             }
         } else if chat.active_conversation.is_some() {
             Some(BackTarget::Chat)
-        } else if chat.directory.is_some() {
-            Some(BackTarget::Directory)
-        } else if chat.space_rooms.is_some() {
-            Some(BackTarget::SpaceRooms)
-        } else if self.confirm_sign_out {
-            Some(BackTarget::SignOut)
+        } else if chat.page_open() {
+            Some(BackTarget::Page)
         } else {
-            self.add_box.map(|_| BackTarget::AddBox)
+            self.confirm_sign_out.then_some(BackTarget::SignOut)
         }
     }
 
@@ -145,18 +150,25 @@ impl CaelumApp {
         match target {
             BackTarget::Viewer => self.close_viewer(cx),
             BackTarget::Call => self.call.update(cx, |call, cx| call.set_full(false, cx)),
+            BackTarget::Menu => {
+                self.open.menu = None;
+                self.open.confirm_delete = false;
+            }
             BackTarget::About => self.about.update(cx, |panel, cx| panel.back(cx)),
             BackTarget::Security => self.security.update(cx, |panel, cx| panel.back(cx)),
-            BackTarget::Settings => self.settings.update(cx, |panel, cx| panel.back(cx)),
+            BackTarget::Settings => {
+                let narrow = crate::zoom::viewport_width(window) < super::WIDE_LAYOUT;
+                self.settings.update(cx, |panel, cx| panel.back(narrow, cx))
+            }
             BackTarget::Report => self.rooms.report = None,
             BackTarget::RoomForm => self.chat.update(cx, |chat, cx| chat.close_room_form(cx)),
             BackTarget::Preview => self.chat.update(cx, |chat, cx| chat.close_preview(cx)),
-            BackTarget::Directory => self.chat.update(cx, |chat, cx| chat.close_directory(cx)),
+            BackTarget::Page => self.close_page(cx),
             BackTarget::SignIn => self.login.update(cx, |login, cx| login.cancel_pending(cx)),
             BackTarget::AddAccount => self.adding_account = false,
             BackTarget::SignOut => self.confirm_sign_out = false,
             BackTarget::AddBox => self.add_box = None,
-            BackTarget::SpaceRooms => self.chat.update(cx, |chat, cx| chat.close_space_rooms(cx)),
+            BackTarget::RoomSettings => self.room_settings_back(window, cx),
             BackTarget::Chat => {
                 if self.open.emoji.is_some() && self.picker.editor.is_some() {
                     self.picker.editor = None;
@@ -164,9 +176,6 @@ impl CaelumApp {
                     self.open.emoji = None;
                 } else if self.chat.read(cx).search.is_some() {
                     self.close_search(cx);
-                } else if self.open.menu.is_some() {
-                    self.open.menu = None;
-                    self.open.confirm_delete = false;
                 } else if self.open.jumped.is_some() {
                     self.open.jumped = None;
                 } else if self.open.confirm_leave {
@@ -175,7 +184,7 @@ impl CaelumApp {
                     self.open.panel = None;
                 } else if self.open.show_details {
                     if !self.open.close_in_details() {
-                        self.toggle_details(window, cx);
+                        self.open.show_details = false;
                     }
                 } else if self.media.recording() {
                     self.cancel_recording(cx);
@@ -194,6 +203,48 @@ impl CaelumApp {
                 }
             }
         }
+        cx.notify();
+    }
+
+    /// Closes the page of rooms, back to the conversation it took the place
+    /// of.
+    pub(super) fn close_page(&mut self, cx: &mut Context<Self>) {
+        let before = self.chat.update(cx, |chat, cx| chat.close_page(cx));
+        if let Some(id) = before {
+            self.open_conversation(id, cx);
+        }
+    }
+
+    /// Lists the rooms of a space in the place of the conversation.
+    pub(super) fn open_space_page(
+        &mut self,
+        space: caelum_core::ConversationId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.leave_timeline(window, cx);
+        self.open = Default::default();
+        self.chat
+            .update(cx, |chat, cx| chat.browse_space(space, cx));
+    }
+
+    /// Where a conversation shows beside the list, one that opens ends the
+    /// page of rooms it was opened from; on a phone, Back leads there.
+    pub(super) fn follow_page(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let chat = self.chat.read(cx);
+        let wide = crate::zoom::viewport_width(window) >= super::WIDE_LAYOUT;
+        if wide && chat.active_conversation.is_some() && chat.page_open() {
+            self.chat.update(cx, |chat, cx| {
+                chat.close_page(cx);
+            });
+        }
+    }
+
+    /// Closes the open conversation, whatever of it shows.
+    pub(super) fn close_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_timeline(window, cx);
+        self.open = Default::default();
+        self.chat.update(cx, |chat, cx| chat.close_conversation(cx));
         cx.notify();
     }
 

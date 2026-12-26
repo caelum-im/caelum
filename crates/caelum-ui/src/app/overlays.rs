@@ -6,7 +6,9 @@
 
 use crate::widgets::Button;
 use crate::zoom::px;
-use caelum_core::{AccountId, ConversationId, ConversationKind, Protocol};
+use caelum_core::{
+    AccountCommand, AccountId, ConversationId, ConversationKind, OwnPresence, Protocol,
+};
 use gpui::{
     AnyElement, Context, Entity, Focusable as _, FontWeight, InteractiveElement as _, IntoElement,
     KeyDownEvent, ParentElement as _, StatefulInteractiveElement as _, Styled as _, Subscription,
@@ -16,13 +18,16 @@ use gpui_base::input::{Input, InputEvent, InputState};
 
 use super::navigation::BackTarget;
 use super::setup::new_field;
-use super::{AddBox, CaelumApp, MenuKind, Panel};
+use super::{AddBox, CaelumApp, MenuKind, Panel, SideTab};
 use crate::PlatformHooks;
 use crate::icons::{Icon, icon};
 use crate::ime::Field;
 use crate::motion::HoverFadeExt as _;
+use crate::settings::{presence_chip, presence_choices};
+use crate::state::Account;
 use crate::theme::{Palette, Type as _};
 use crate::widgets::{MenuItem, avatar_or_image, menu};
+use crate::words::words;
 
 /// The most matches the quick switcher lists.
 const SWITCHER_MATCHES: usize = 8;
@@ -101,14 +106,13 @@ impl CaelumApp {
         }
     }
 
-    fn account_menu(&self, narrow: bool, cx: &Context<Self>) -> Vec<MenuItem> {
+    fn account_menu(&self, cx: &Context<Self>) -> Vec<MenuItem> {
         let chat = self.chat.read(cx);
         let palette = Palette::get(cx);
         let mut items = Vec::new();
         let Some(account) = chat.active() else {
             return items;
         };
-        let protocol = account.protocol;
         // The accounts to switch to, here on every screen size: the
         // account panel at the sidebar's foot opens this menu.
         {
@@ -169,123 +173,15 @@ impl CaelumApp {
             ));
             items.push(MenuItem::Separator);
         }
-        items.extend(self.new_chat_menu(protocol, cx));
-        if account.encryption.is_some() {
-            let panel = self.security.clone();
-            let id = account.id.clone();
-            items.push(MenuItem::action(
-                "menu-encryption",
-                Icon::KeyRound,
-                "Encryption and recovery",
-                self.menu_action(cx, move |_, window, cx| {
-                    panel.update(cx, |panel, cx| panel.open(&id, window, cx));
-                }),
-            ));
-        }
-        let panel = self.settings.clone();
-        let id = account.id.clone();
+        items.push(MenuItem::Element(
+            self.render_presence_choices(account, &palette, cx),
+        ));
+        items.push(MenuItem::Separator);
         items.push(MenuItem::action(
             "menu-settings",
             Icon::Settings,
-            "Account settings",
-            self.menu_action(cx, move |_, window, cx| {
-                panel.update(cx, |panel, cx| panel.open(&id, window, cx));
-            }),
-        ));
-        items.push(MenuItem::action(
-            "menu-directory",
-            Icon::BookOpen,
-            "Browse public rooms",
-            self.menu_action(cx, |this, window, cx| this.open_directory(window, cx)),
-        ));
-        items.push(MenuItem::Separator);
-        if !narrow {
-            items.push(MenuItem::action(
-                "menu-density",
-                Icon::LayoutGrid,
-                if chat.compact() {
-                    "Use roomy messages"
-                } else {
-                    "Use compact messages"
-                },
-                self.menu_action(cx, |this, _, cx| {
-                    this.chat.update(cx, |chat, cx| chat.toggle_compact(cx))
-                }),
-            ));
-        }
-        // Each swatch is 28px in a 44px button: its edge is 8px in, where
-        // the menu's icons are.
-        let mut colors = div().flex().items_center().justify_between().pb_1();
-        for (name, fill) in [
-            ("Default", None),
-            ("Teal", Some(0x117480)),
-            ("Blue", Some(0x3963bb)),
-            ("Violet", Some(0x8250b8)),
-            ("Rose", Some(0xb33b66)),
-            ("Orange", Some(0xac501a)),
-        ] {
-            let selected = chat.account_color(&account.id) == fill;
-            let id = account.id.clone();
-            let choose = self.menu_action(cx, move |this, _, cx| {
-                this.chat
-                    .update(cx, |chat, cx| chat.set_account_color(id.clone(), fill, cx));
-            });
-            let bg = fill
-                .map(|rgb| gpui::rgb(rgb).into())
-                .unwrap_or(palette.muted);
-            let label = format!("{name} account avatar");
-            let swatch = Button::new(gpui::ElementId::Name(format!("avatar-{name}").into()))
-                .accessibility_label(label.clone())
-                .selected(selected)
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded_full()
-                .size(px(44.))
-                .cursor_pointer()
-                .on_click(move |_, window, cx| choose(window, cx))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(28.))
-                        .bg(bg)
-                        .rounded_full()
-                        .when(selected || fill.is_none(), |d| {
-                            d.child(icon(
-                                if selected { Icon::Check } else { Icon::X },
-                                16.,
-                                crate::theme::contrasting_ink(bg),
-                            ))
-                        }),
-                );
-            colors = colors.child(crate::widgets::with_tooltip(swatch, label));
-        }
-        items.push(MenuItem::Element(
-            div()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .px_2()
-                        .pt_2()
-                        .t_meta()
-                        .text_color(palette.muted_foreground)
-                        .child("Account avatar on this device"),
-                )
-                .child(colors)
-                .into_any_element(),
-        ));
-        items.push(MenuItem::Separator);
-        let panel = self.about.clone();
-        items.push(MenuItem::action(
-            "menu-about",
-            Icon::Info,
-            format!("About {}", crate::app_name()),
-            self.menu_action(cx, move |_, _, cx| {
-                panel.update(cx, |panel, cx| panel.open(cx))
-            }),
+            "Settings",
+            self.menu_action(cx, |this, window, cx| this.open_settings(window, cx)),
         ));
         items.push(MenuItem::danger(
             "menu-sign-out",
@@ -305,51 +201,94 @@ impl CaelumApp {
         items
     }
 
+    /// Opens the settings, on those of the account in use.
+    pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(account) = self.chat.read(cx).active().map(|a| a.id.clone()) else {
+            return;
+        };
+        self.settings
+            .update(cx, |panel, cx| panel.open(&account, window, cx));
+    }
+
+    /// Whether the user shows as there, to pick in the account menu. Their
+    /// status message stays as it is.
+    fn render_presence_choices(
+        &self,
+        account: &Account,
+        palette: &Palette,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let now = account.presence.as_ref();
+        let chips = presence_choices(account.protocol).map(|(presence, label)| {
+            let command = AccountCommand::SetPresence(OwnPresence {
+                presence,
+                status: now.and_then(|p| p.status.clone()),
+            });
+            let pick = self.menu_action(cx, move |this, _, cx| {
+                this.chat.read(cx).send_active(command.clone())
+            });
+            let on = now.is_some_and(|p| p.presence == presence);
+            presence_chip("menu", presence, label, on, palette)
+                .on_click(move |_, window, cx| pick(window, cx))
+        });
+        // The dots under the menu's icons.
+        crate::layout::chip_row()
+            .px_2()
+            .py_2()
+            .children(chips)
+            .into_any_element()
+    }
+
+    /// Closes the menu and opens the dialog that adds a `kind`.
+    fn add_item(
+        &self,
+        id: &'static str,
+        glyph: Icon,
+        kind: AddBox,
+        protocol: Protocol,
+        cx: &Context<Self>,
+    ) -> MenuItem {
+        let open = self.menu_action(cx, move |this, window, cx| {
+            this.open_add_box(kind, window, cx)
+        });
+        MenuItem::action(id, glyph, kind.title(protocol), open)
+    }
+
+    /// Every way to start a conversation, from the pencil over the list.
     fn new_chat_menu(&self, protocol: Protocol, cx: &Context<Self>) -> Vec<MenuItem> {
-        let mut items = vec![
-            MenuItem::action(
-                "menu-contact",
-                Icon::UserPlus,
-                match protocol {
-                    Protocol::Matrix => "Start a chat",
-                    Protocol::Xmpp => "Add a contact",
-                },
-                self.menu_action(cx, |this, window, cx| {
-                    this.add_box = None;
-                    this.toggle_add_box(AddBox::Contact, window, cx)
-                }),
-            ),
-            MenuItem::action(
-                "menu-join",
-                Icon::Hash,
-                "Join a group chat",
-                self.menu_action(cx, |this, window, cx| {
-                    this.add_box = None;
-                    this.toggle_add_box(AddBox::Room, window, cx)
-                }),
-            ),
-            MenuItem::action(
-                "menu-create",
-                Icon::Users,
-                "New group chat",
-                self.menu_action(cx, |this, window, cx| {
-                    this.add_box = None;
-                    this.toggle_add_box(AddBox::Create, window, cx)
-                }),
-            ),
-        ];
+        let mut items = vec![self.add_item(
+            "menu-contact",
+            Icon::UserPlus,
+            AddBox::Contact,
+            protocol,
+            cx,
+        )];
+        items.extend(self.new_room_menu(protocol, cx));
         if protocol.capabilities().spaces {
-            items.push(MenuItem::action(
+            items.push(self.add_item(
                 "menu-create-space",
                 Icon::Layers,
-                "New space",
-                self.menu_action(cx, |this, window, cx| {
-                    this.add_box = None;
-                    this.toggle_add_box(AddBox::Space, window, cx)
-                }),
+                AddBox::Space,
+                protocol,
+                cx,
             ));
         }
+        items.push(MenuItem::Separator);
+        items.push(MenuItem::action(
+            "menu-directory",
+            Icon::Globe,
+            format!("Browse public {}", words(protocol).rooms),
+            self.menu_action(cx, |this, window, cx| this.open_directory(window, cx)),
+        ));
         items
+    }
+
+    /// The ways into a group chat, from the list's section with them.
+    fn new_room_menu(&self, protocol: Protocol, cx: &Context<Self>) -> Vec<MenuItem> {
+        vec![
+            self.add_item("menu-join", Icon::Hash, AddBox::Room, protocol, cx),
+            self.add_item("menu-create", Icon::Users, AddBox::Create, protocol, cx),
+        ]
     }
 
     pub(super) fn call_menu(&self, cx: &Context<Self>) -> Vec<MenuItem> {
@@ -400,13 +339,22 @@ impl CaelumApp {
         items.push(MenuItem::action(
             "menu-details",
             Icon::Info,
-            if group { "Room info" } else { "Contact info" },
+            match group {
+                true => format!("{} info", words(account.protocol).capital),
+                false => "Contact info".to_owned(),
+            },
             self.menu_action(cx, |this, window, cx| {
-                if !this.open.show_details {
-                    this.toggle_details(window, cx);
-                }
+                this.open_side(SideTab::Info, window, cx)
             }),
         ));
+        if let Some(label) = self.room_settings_label(cx) {
+            items.push(MenuItem::action(
+                "menu-room-settings",
+                Icon::Settings,
+                label,
+                self.menu_action(cx, |this, window, cx| this.open_room_settings(window, cx)),
+            ));
+        }
         if narrow && account.protocol.features().threads && chat.thread.is_none() {
             items.push(MenuItem::action(
                 "menu-threads",
@@ -463,7 +411,7 @@ impl CaelumApp {
                             }
                         })
                     });
-                    this.back(window, cx);
+                    this.close_open(window, cx);
                 }),
             ));
         }
@@ -514,11 +462,17 @@ impl CaelumApp {
         let closing = self.open.menu.is_none();
         let (kind, mut at) = self.open.menu.or(self.menu_last)?;
         let items = match kind {
-            MenuKind::Account => self.account_menu(narrow, cx),
-            MenuKind::NewChat => {
+            MenuKind::Account => self.account_menu(cx),
+            MenuKind::NewChat | MenuKind::NewRoom => {
                 let protocol = self.chat.read(cx).active()?.protocol;
-                self.new_chat_menu(protocol, cx)
+                match kind {
+                    MenuKind::NewChat => self.new_chat_menu(protocol, cx),
+                    _ => self.new_room_menu(protocol, cx),
+                }
             }
+            MenuKind::Row => self.row_menu(cx),
+            MenuKind::RowNotify => self.row_notify_menu(cx),
+            MenuKind::RowLeave => self.row_leave_menu(cx),
             MenuKind::Call => self.call_menu(cx),
             MenuKind::Room => self.room_menu(narrow, cx),
             MenuKind::Message => self.message_menu(cx),
@@ -562,9 +516,12 @@ impl CaelumApp {
         }
         let top = px(bars.top);
         let bottom = viewport.height - px(bars.bottom) - keyboard;
-        // A message's menu opens at the pointer, as context menus do; the
-        // others under the button that opened them.
-        let context = kind == MenuKind::Message;
+        // The menu of a message or a row opens at the pointer, as context
+        // menus do; the others under the button that opened them.
+        let context = matches!(
+            kind,
+            MenuKind::Message | MenuKind::Row | MenuKind::RowNotify | MenuKind::RowLeave
+        );
         let gap = px(4.);
         // Rightward from the pointer or the button's left edge, else
         // leftward from the pointer or its right edge, as the widest menu

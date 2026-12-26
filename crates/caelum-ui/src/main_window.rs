@@ -245,11 +245,11 @@ fn window_closed(cx: &mut App, closed: gpui::WindowId) {
             match (running.state)().icon {
                 true => {
                     "Messages keep arriving. Its icon opens the window again, and quits. The \
-                     account settings change this."
+                     settings change this."
                 }
                 false => {
                     "Messages keep arriving. Start it again to open its window. The account \
-                     menu quits, and the account settings change this."
+                     menu quits, and the settings change this."
                 }
             },
             false,

@@ -198,6 +198,12 @@ fn rust_timeline() -> Vec<Message> {
     vec![link, poll, sticker, reply, tip, place]
 }
 
+/// The conversation in the list's row `ix`, from its top.
+pub fn listed(ix: usize, chat: &ChatState) -> ConversationId {
+    let mut rows = chat.listed();
+    rows.nth(ix).expect("as many conversations").id.clone()
+}
+
 /// What a backend answers when the demo browses [`space`].
 pub fn space_rooms() -> BackendEvent {
     let room = |id: &str, name: &str, topic: Option<&str>, members, joined, space| SpaceChild {
@@ -308,7 +314,6 @@ pub fn room_settings() -> BackendEvent {
         can_restrict: true,
         can_knock_restrict: true,
         can_change_history: true,
-        can_encrypt: true,
         version: "10".into(),
         can_upgrade: true,
         pinned: vec!["$4".into()],

@@ -14,6 +14,7 @@ use super::MenuKind;
 use super::emoji::EmojiTarget;
 use super::location::LocationDraft;
 use super::poll::PollDraft;
+use super::room_settings::RoomPage;
 use super::rooms::Confirm;
 
 /// A panel between the conversation's header and its messages. One shows at
@@ -26,6 +27,16 @@ pub(super) enum Panel {
     Notify,
 }
 
+/// What the panel beside a group chat shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum SideTab {
+    /// What it is, and what the user set about it.
+    #[default]
+    Info,
+    /// Who is in it.
+    Members,
+}
+
 /// State that belongs to the conversation being shown, and is forgotten as a
 /// whole when another one opens. What a field is for does not matter there,
 /// so nothing has to be reset by hand: anything about one conversation
@@ -33,8 +44,13 @@ pub(super) enum Panel {
 #[derive(Default)]
 pub(super) struct OpenConversation {
     pub panel: Option<Panel>,
-    /// The details beside the conversation, or instead of it on a phone.
+    /// The side panel was asked for, beside the conversation or instead of
+    /// it on a phone; and which of its tabs shows then.
     pub show_details: bool,
+    pub tab: SideTab,
+    /// The room's settings are open, and at which page.
+    pub show_settings: bool,
+    pub settings_page: Option<RoomPage>,
     /// The open menu, and the button it belongs to; for a message's, the
     /// point it was asked for at. The attach button's is where it is without
     /// the on-screen keyboard.
@@ -87,8 +103,6 @@ pub(super) struct OpenConversation {
 
     /// The encryption panel lists every device.
     pub show_devices: bool,
-    /// The details panel lists every member, not just the first.
-    pub all_members: bool,
     /// The pinned messages list in full.
     pub all_pinned: bool,
     /// The member whose actions show under their name.

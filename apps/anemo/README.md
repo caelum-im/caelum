@@ -11,7 +11,7 @@ and what does not work yet.
 | --- | --- |
 | ![Desktop, light](../../docs/screenshots/anemo/desktop-light.png) | ![Phone, chat](../../docs/screenshots/anemo/phone-chat.png) |
 | ![Desktop, dark](../../docs/screenshots/anemo/desktop-dark.png) | ![Phone, conversations](../../docs/screenshots/anemo/phone-list.png) |
-| ![Room details](../../docs/screenshots/anemo/room-info.png) | ![Phone, emoji picker](../../docs/screenshots/anemo/phone-emoji-picker.png) |
+| ![Room info](../../docs/screenshots/anemo/room-info.png) | ![Phone, emoji picker](../../docs/screenshots/anemo/phone-emoji-picker.png) |
 | ![Verifying a device](../../docs/screenshots/anemo/verify-device.png) | ![Comparing emojis](../../docs/screenshots/anemo/phone-emojis.png) |
 | ![A verified person's identity changed](../../docs/screenshots/anemo/identity-changed.png) | ![A new recovery key](../../docs/screenshots/anemo/recovery-key.png) |
 | ![A picture opened whole](../../docs/screenshots/anemo/picture-viewer.png) | ![Comparing emojis with another person](../../docs/screenshots/anemo/phone-verify-person.png) |
@@ -39,10 +39,10 @@ spec features and MSCs one by one.
 - Start direct chats by user ID, join rooms by alias or ID, and accept or
   decline invitations. Before you join a room by its address, Anemo shows its
   name, topic, members and who can join. Joining a room that takes requests
-  asks to join; its members let you in from the room's details.
-- Create group rooms, private and encrypted or public, and invite people. A
-  room's details (the ⓘ in its header) show its topic and, where your power
-  level allows, change its name and topic or invite someone.
+  asks to join; its members let you in from the list of them.
+- Create group rooms, private and encrypted or public, and invite people. The
+  panel beside a room says what it is about and who is in it, and invites
+  someone where your power level allows.
 - Markdown sending.
 - Mention people in a group chat by typing @ and picking them from its
   members; their clients notify them (`m.mentions`). `@room` mentions
@@ -55,10 +55,10 @@ spec features and MSCs one by one.
   tap or click a message for its actions.
 - Spaces: the rail at the window's edge holds Home and your spaces. A space's
   rooms show in the sidebar, those of its inner spaces under their own
-  headings, and the grid button beside its name lists all of its rooms, joined
-  or not, to join them. Create spaces, invite people to them, change their
-  name, topic and picture, and choose their rooms, the order of these and
-  which to suggest. A room can let the members of a space join without an
+  headings, and the grid button beside its name opens the space's page, with
+  all of its rooms, joined or not, to join them. Create spaces, and on their
+  page invite people, change the name, topic and picture, and choose the
+  rooms, the order of these and which to suggest. A room can let the members of a space join without an
   invitation.
 - Locations: share a place from the attach button, by its coordinates or a
   link to a map, or, on Android and in the browser, where you are. A place
@@ -103,20 +103,22 @@ spec features and MSCs one by one.
   (`m.read.private`), and typing notifications.
 - Create an account from the sign-in form, and sign in through a server's
   legacy single sign-on page.
-- **Account settings** in the account menu: your name, picture, availability
-  and status message, private read receipts, your sessions (rename or sign
-  out), the people you ignore, the email addresses and phone numbers linked to
-  the account, changing your password, and closing the account.
-- Organize rooms: favourites, low priority and your own groups, with chips
-  over the list to show only some, and **Mark as unread**.
-- Pinned messages, over the timeline and in a room's details.
-- **Browse public rooms** on your server or another one, and find people in
-  the user directory as you type an address.
-- Room management from a room's details, where your power level allows: the
-  picture, addresses, the room directory, who can join and read the history,
-  turning on encryption, upgrading the room, members' roles, removing and
-  banning, and deleting others' messages. **Permissions** shows and sets the
-  level each of these takes, and which servers may take part. Report messages,
+- **Settings** for the account: your name, picture, availability and status
+  message, private read receipts, your sessions (rename or sign out), the
+  people you ignore, the email addresses and phone numbers linked to the
+  account, changing your password, and closing the account.
+- Organize rooms: favourites, which have a section of their own, low priority
+  and your own groups, with chips over the list to show only some, and **Mark
+  as unread**.
+- Pinned messages, over the timeline and in a room's info.
+- **Browse public rooms**, under the pencil over the list, on your server or
+  another one, and find people in the user directory as you type an address.
+- **Room settings**, from a room's menu or its info, where your power level
+  allows: the name, topic and picture, addresses, the room directory, who can
+  join and read the history, turning on encryption and upgrading the room.
+  **Permissions** there shows and sets the level that each thing takes, and
+  which servers may take part. The list of members changes their roles, and
+  removes and bans them; and others' messages can be deleted. Report messages,
   rooms and people to your server.
 - End-to-end encrypted rooms through matrix-sdk, with an encrypted SQLite
   store.
@@ -126,7 +128,7 @@ spec features and MSCs one by one.
   device can read your earlier encrypted messages, with a recovery key and, if
   you like, a passphrase of your own. A lost recovery key can be replaced from
   the key button, or, with no device left to unlock it, the encryption reset
-  with your password or on your server's account page. **Account settings**
+  with your password or on your server's account page. **Settings**
   also saves the keys of your messages to a file under a passphrase, and reads
   such a file from another client.
 - Verify the people you chat with by comparing emojis, from the shield in a
@@ -139,9 +141,9 @@ spec features and MSCs one by one.
   room. Your camera goes out in up to three sizes, so someone with a slow
   connection makes the picture smaller only for themselves.
 - What notifies you follows the account's push rules, which your other clients
-  share. The account's settings change their defaults and the keywords that
+  share. **Settings → Notifications** changes their defaults and the keywords that
   notify you, whether each kind of message makes a sound and is highlighted
-  (servers start with rooms silent), or turn all of them off. macOS leaves the
+  (servers start with rooms silent), or turns all of them off. macOS leaves the
   app no say in the sound.
 - Voice messages (MSC3245), with their waveform.
 - Pushes carry only the event's ID.

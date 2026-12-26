@@ -76,6 +76,8 @@ enum Security {
     Viewer,
     /// Not a prompt: the account's settings.
     Settings,
+    /// Not a prompt: one page of them.
+    SettingsPage(&'static str),
     /// Not a prompt: what each thing in the room takes.
     Permissions,
     /// Not a prompt: the room's threads.
@@ -105,8 +107,18 @@ enum Security {
     Mentions,
     /// Not a prompt: a room the user may not write in.
     ReadOnly,
-    /// Not a prompt: a room's details for its administrator.
+    /// Not a prompt: the room's settings, for its administrator.
     RoomSettings,
+    /// Not a prompt: one page of them.
+    RoomSettingsPage(&'static str),
+    /// Not a prompt: who is in the room.
+    Members,
+    /// Not a prompt: the menu of a conversation in the list.
+    RowMenu,
+    /// Not a prompt: the ways to start a conversation.
+    NewChat,
+    /// Not a prompt: the settings of a space, over its rooms.
+    SpaceSettings,
     /// Not a prompt: the rooms of a space, with what can be changed.
     SpaceEdit,
     /// Not a prompt: a new group chat.
@@ -431,7 +443,7 @@ const SHOTS: &[Shot] = &[
     Shot {
         name: "settings",
         width: 1100.,
-        height: 1000.,
+        height: 700.,
         dark: false,
         demo: true,
         open: true,
@@ -440,7 +452,7 @@ const SHOTS: &[Shot] = &[
     Shot {
         name: "phone-settings",
         width: 390.,
-        height: 1000.,
+        height: 800.,
         dark: true,
         demo: true,
         open: true,
@@ -701,7 +713,7 @@ const SHOTS: &[Shot] = &[
     Shot {
         name: "room-settings",
         width: 1100.,
-        height: 2600.,
+        height: 700.,
         dark: false,
         demo: true,
         open: true,
@@ -764,7 +776,7 @@ const SHOTS: &[Shot] = &[
     Shot {
         name: "touch-settings",
         width: 390.,
-        height: 1600.,
+        height: 800.,
         dark: true,
         demo: true,
         open: true,
@@ -773,7 +785,7 @@ const SHOTS: &[Shot] = &[
     Shot {
         name: "touch-room-settings",
         width: 390.,
-        height: 3000.,
+        height: 800.,
         dark: true,
         demo: true,
         open: true,
@@ -851,6 +863,285 @@ const SHOTS: &[Shot] = &[
         open: true,
         security: Security::License,
     },
+    Shot {
+        name: "settings-profile",
+        width: 1100.,
+        height: 700.,
+        dark: false,
+        demo: true,
+        open: true,
+        security: Security::SettingsPage("Profile"),
+    },
+    Shot {
+        name: "touch-settings-profile",
+        width: 390.,
+        height: 1200.,
+        dark: true,
+        demo: true,
+        open: true,
+        security: Security::SettingsPage("Profile"),
+    },
+    Shot {
+        name: "settings-notifications",
+        width: 1100.,
+        height: 700.,
+        dark: false,
+        demo: true,
+        open: true,
+        security: Security::SettingsPage("Notifications"),
+    },
+    Shot {
+        name: "touch-settings-notifications",
+        width: 390.,
+        height: 1200.,
+        dark: true,
+        demo: true,
+        open: true,
+        security: Security::SettingsPage("Notifications"),
+    },
+    Shot {
+        name: "settings-privacy",
+        width: 1100.,
+        height: 700.,
+        dark: false,
+        demo: true,
+        open: true,
+        security: Security::SettingsPage("Privacy and security"),
+    },
+    Shot {
+        name: "touch-settings-privacy",
+        width: 390.,
+        height: 1200.,
+        dark: true,
+        demo: true,
+        open: true,
+        security: Security::SettingsPage("Privacy and security"),
+    },
+    Shot {
+        name: "settings-sessions",
+        width: 1100.,
+        height: 700.,
+        dark: false,
+        demo: true,
+        open: true,
+        security: Security::SettingsPage("Sessions"),
+    },
+    Shot {
+        name: "touch-settings-sessions",
+        width: 390.,
+        height: 1200.,
+        dark: true,
+        demo: true,
+        open: true,
+        security: Security::SettingsPage("Sessions"),
+    },
+    Shot {
+        name: "settings-account",
+        width: 1100.,
+        height: 700.,
+        dark: false,
+        demo: true,
+        open: true,
+        security: Security::SettingsPage("Account"),
+    },
+    Shot {
+        name: "touch-settings-account",
+        width: 390.,
+        height: 1200.,
+        dark: true,
+        demo: true,
+        open: true,
+        security: Security::SettingsPage("Account"),
+    },
+    Shot {
+        name: "settings-app",
+        width: 1100.,
+        height: 700.,
+        dark: true,
+        demo: true,
+        open: true,
+        security: Security::SettingsPage("This app"),
+    },
+    Shot {
+        name: "touch-settings-app",
+        width: 390.,
+        height: 1200.,
+        dark: true,
+        demo: true,
+        open: true,
+        security: Security::SettingsPage("This app"),
+    },
+    Shot {
+        name: "room-settings-general",
+        width: 1100.,
+        height: 700.,
+        dark: false,
+        demo: true,
+        open: true,
+        security: Security::RoomSettingsPage("General"),
+    },
+    Shot {
+        name: "touch-room-settings-general",
+        width: 390.,
+        height: 1000.,
+        dark: true,
+        demo: true,
+        open: true,
+        security: Security::RoomSettingsPage("General"),
+    },
+    Shot {
+        name: "room-settings-addresses",
+        width: 1100.,
+        height: 700.,
+        dark: false,
+        demo: true,
+        open: true,
+        security: Security::RoomSettingsPage("Addresses"),
+    },
+    Shot {
+        name: "touch-room-settings-addresses",
+        width: 390.,
+        height: 1000.,
+        dark: true,
+        demo: true,
+        open: true,
+        security: Security::RoomSettingsPage("Addresses"),
+    },
+    Shot {
+        name: "room-settings-access",
+        width: 1100.,
+        height: 700.,
+        dark: false,
+        demo: true,
+        open: true,
+        security: Security::RoomSettingsPage("Access"),
+    },
+    Shot {
+        name: "touch-room-settings-access",
+        width: 390.,
+        height: 1000.,
+        dark: true,
+        demo: true,
+        open: true,
+        security: Security::RoomSettingsPage("Access"),
+    },
+    Shot {
+        name: "room-settings-advanced",
+        width: 1100.,
+        height: 700.,
+        dark: false,
+        demo: true,
+        open: true,
+        security: Security::RoomSettingsPage("Advanced"),
+    },
+    Shot {
+        name: "touch-room-settings-advanced",
+        width: 390.,
+        height: 1000.,
+        dark: true,
+        demo: true,
+        open: true,
+        security: Security::RoomSettingsPage("Advanced"),
+    },
+    Shot {
+        name: "members",
+        width: 1100.,
+        height: 700.,
+        dark: false,
+        demo: true,
+        open: true,
+        security: Security::Members,
+    },
+    Shot {
+        name: "touch-members",
+        width: 390.,
+        height: 800.,
+        dark: true,
+        demo: true,
+        open: true,
+        security: Security::Members,
+    },
+    Shot {
+        name: "row-menu",
+        width: 1100.,
+        height: 700.,
+        dark: false,
+        demo: true,
+        open: true,
+        security: Security::RowMenu,
+    },
+    Shot {
+        name: "touch-row-menu",
+        width: 390.,
+        height: 800.,
+        dark: true,
+        demo: true,
+        open: false,
+        security: Security::RowMenu,
+    },
+    Shot {
+        name: "new-chat",
+        width: 1100.,
+        height: 700.,
+        dark: false,
+        demo: true,
+        open: true,
+        security: Security::NewChat,
+    },
+    Shot {
+        name: "touch-new-chat",
+        width: 390.,
+        height: 800.,
+        dark: true,
+        demo: true,
+        open: false,
+        security: Security::NewChat,
+    },
+    Shot {
+        name: "space-rooms",
+        width: 1100.,
+        height: 700.,
+        dark: false,
+        demo: true,
+        open: true,
+        security: Security::SpaceRooms,
+    },
+    Shot {
+        name: "space-settings",
+        width: 1440.,
+        height: 900.,
+        dark: false,
+        demo: true,
+        open: true,
+        security: Security::SpaceSettings,
+    },
+    Shot {
+        name: "touch-space-settings",
+        width: 390.,
+        height: 800.,
+        dark: true,
+        demo: true,
+        open: false,
+        security: Security::SpaceSettings,
+    },
+    Shot {
+        name: "touch-room-info",
+        width: 390.,
+        height: 1200.,
+        dark: true,
+        demo: true,
+        open: true,
+        security: Security::RoomInfo,
+    },
+    Shot {
+        name: "touch-create",
+        width: 390.,
+        height: 800.,
+        dark: true,
+        demo: true,
+        open: false,
+        security: Security::Create,
+    },
 ];
 
 /// Canned events for a shot's encryption prompt.
@@ -891,6 +1182,9 @@ fn security_events(security: Security) -> Vec<BackendEvent> {
         | Security::Mentions
         | Security::ReadOnly
         | Security::SpaceEdit
+        | Security::SpaceSettings
+        | Security::RowMenu
+        | Security::NewChat
         | Security::Create
         | Security::Playing
         | Security::About
@@ -900,10 +1194,13 @@ fn security_events(security: Security) -> Vec<BackendEvent> {
         Security::None
         | Security::RoomInfo
         | Security::RoomSettings
+        | Security::RoomSettingsPage(_)
+        | Security::Members
         | Security::CallMenu
         | Security::RoomMenu
         | Security::Leave
-        | Security::Settings => caelum_ui::demo::design_details(),
+        | Security::Settings
+        | Security::SettingsPage(_) => caelum_ui::demo::design_details(),
         Security::Unlock => vec![
             status(DeviceTrust::Unverified, RecoveryStatus::Incomplete),
             BackendEvent::Encryption(EncryptionEvent::RecoveryFailed(
@@ -983,11 +1280,22 @@ fn open_late(
     };
     match security {
         Security::ReadOnly => event(caelum_ui::demo::read_only(), cx),
-        Security::RoomSettings => {
+        Security::RoomSettings | Security::RoomSettingsPage(_) => {
             event(caelum_ui::demo::room_settings(), cx);
-            event(caelum_ui::demo::pinned(), cx);
-            view.update(cx, |view, cx| view.demo_details(window, cx));
+            let page = match security {
+                Security::RoomSettingsPage(page) => Some(page),
+                _ => None,
+            };
+            view.update(cx, |view, cx| view.demo_room_settings(page, window, cx));
         }
+        Security::SettingsPage(page) => {
+            view.update(cx, |view, cx| view.demo_settings(Some(page), window, cx));
+            if caelum_core::app().protocol == Protocol::Matrix {
+                event(caelum_ui::demo::devices(), cx);
+            }
+        }
+        Security::Members => view.update(cx, |view, cx| view.demo_members(window, cx)),
+        Security::SpaceSettings => view.update(cx, |view, cx| view.demo_space_settings(window, cx)),
         Security::Poll => view.update(cx, |view, cx| view.demo_poll(window, cx)),
         Security::Location => view.update(cx, |view, cx| view.demo_location(window, cx)),
         Security::Mentions => {
@@ -1008,8 +1316,9 @@ fn open_late(
 fn is_of(shot: &Shot, protocol: Protocol) -> bool {
     use Security::*;
     match shot.security {
+        SettingsPage("Notifications" | "Sessions") => protocol == Protocol::Matrix,
         None | AccountMenu | MessageMenu | Switcher | Viewer | Reply | Leave | About | Licenses
-        | License => true,
+        | License | SettingsPage(_) | Members | RowMenu | NewChat | Create => true,
         Omemo | XmppChat | Stickers | PackEditor | ContactRequest => protocol == Protocol::Xmpp,
         _ => protocol == Protocol::Matrix,
     }
@@ -1178,8 +1487,27 @@ fn main() -> anyhow::Result<()> {
             if shot.security == Security::Switcher {
                 view.update(cx, |view, cx| view.demo_switcher(window, cx));
             }
+            if shot.security == Security::RowMenu {
+                // The second conversation of the list.
+                let at = gpui::point(px(120.), px(200.));
+                let id = caelum_ui::demo::listed(1, chat.read(cx));
+                view.update(cx, |view, cx| view.demo_row_menu(id, at, cx));
+            }
+            if shot.security == Security::NewChat {
+                // The pencil over the list.
+                let side = if shot.width < 720. { shot.width } else { 312. };
+                let at =
+                    gpui::Bounds::new(gpui::point(px(side - 40.), px(8.)), size(px(32.), px(32.)));
+                view.update(cx, |view, cx| view.demo_new_chat_menu(at, cx));
+            }
             if shot.security == Security::Settings {
-                view.update(cx, |view, cx| view.demo_settings(window, cx));
+                view.update(cx, |view, cx| view.demo_settings(None, window, cx));
+            }
+            if matches!(
+                shot.security,
+                Security::Settings | Security::SettingsPage(_)
+            ) && app.protocol == Protocol::Matrix
+            {
                 chat.update(cx, |chat, cx| {
                     chat.demo_event(Protocol::Matrix, caelum_ui::demo::devices(), cx);
                     let defaults = caelum_core::NotifyDefaults {
@@ -1281,11 +1609,14 @@ fn main() -> anyhow::Result<()> {
             if shot.security == Security::Viewer {
                 view.update(cx, |view, cx| view.demo_view("4b", window, cx));
             }
-            if matches!(shot.security, Security::SpaceRooms | Security::SpaceEdit) {
+            if matches!(
+                shot.security,
+                Security::SpaceRooms | Security::SpaceEdit | Security::SpaceSettings
+            ) {
+                view.update(cx, |view, cx| {
+                    view.demo_space(caelum_ui::demo::space(), window, cx)
+                });
                 chat.update(cx, |chat, cx| {
-                    let space = caelum_ui::demo::space();
-                    chat.select_space(Some(space.clone()), cx);
-                    chat.browse_space(space, cx);
                     chat.demo_event(Protocol::Matrix, caelum_ui::demo::space_rooms(), cx);
                 });
             }
@@ -1311,9 +1642,11 @@ fn main() -> anyhow::Result<()> {
             cx.run_until_parked();
         }
         // Two frames: the first lays out lists, the second paints them measured.
+        // By the second, what was chosen meanwhile has faded to its color.
         for _ in 0..2 {
             cx.update_window(window.into(), |_, window, _| window.refresh())?;
             cx.run_until_parked();
+            cx.advance_clock(std::time::Duration::from_millis(250));
         }
         let image = cx.capture_screenshot(window.into())?;
         let path = out.join(format!("{}.png", shot.name));

@@ -150,15 +150,6 @@ pub fn header() -> Div {
         .border_b_1()
 }
 
-/// The strip over a list that took the pane's place: a button back, then
-/// what is listed.
-pub fn sub_header(palette: &Palette) -> Div {
-    header()
-        .pl(button_inset())
-        .pr(px(space::GUTTER))
-        .border_color(palette.border)
-}
-
 /// The strip under a header about what goes on elsewhere, such as a call or
 /// a voice message: a mark, what it is and what can be done.
 pub fn slot_bar(palette: &Palette) -> Div {
@@ -172,16 +163,6 @@ pub fn slot_bar(palette: &Palette) -> Div {
         .px_3()
         .border_b_1()
         .border_color(palette.border)
-}
-
-/// A form in the sidebar, whose own edge is that of its rows' fill: the
-/// fields start where the labels of the list do.
-pub fn sidebar_form() -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .px(px(space::GUTTER - space::SIDEBAR_INSET))
 }
 
 /// What a form says beside its control, or a value. All are as high as a

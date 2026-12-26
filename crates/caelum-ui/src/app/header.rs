@@ -11,7 +11,7 @@ use gpui::{
     AnyElement, Context, IntoElement, ParentElement as _, Styled as _, Window, div, relative,
 };
 
-use super::open::Panel;
+use super::open::{Panel, SideTab};
 use super::{CaelumApp, MEMBERS_LAYOUT, MenuKind};
 use crate::icons::{Icon, icon};
 use crate::motion::HoverFadeExt as _;
@@ -54,11 +54,8 @@ impl CaelumApp {
             .peer
             .as_ref()
             .is_some_and(|p| p.trust == IdentityTrust::Changed);
-        let members_toggle = conversation.kind == ConversationKind::Group
-            && !in_thread
-            && !pending
-            && !self.open.show_details
-            && zoom::viewport_width(window) >= MEMBERS_LAYOUT;
+        let members_toggle =
+            conversation.kind == ConversationKind::Group && !in_thread && !pending && !narrow;
         let menu_anchor = crate::widgets::Anchor::default();
         div()
             .flex()
@@ -179,7 +176,7 @@ impl CaelumApp {
                 ))
             })
             .when(members_toggle, |d| {
-                d.child(self.render_members_toggle(palette, cx))
+                d.child(self.render_members_toggle(palette, window, cx))
             })
             .when(!in_thread && !pending, |d| {
                 d.child(icon_button_in(
@@ -276,8 +273,14 @@ impl CaelumApp {
         }
     }
 
-    fn render_members_toggle(&self, palette: &Palette, cx: &Context<Self>) -> impl IntoElement {
-        let on = self.show_members;
+    fn render_members_toggle(
+        &self,
+        palette: &Palette,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let width = zoom::viewport_width(window);
+        let on = self.side_shown(width, cx) == Some(SideTab::Members);
         icon_button_in(
             "members",
             Icon::Users,
@@ -293,10 +296,18 @@ impl CaelumApp {
                 "Show the member list"
             },
             palette,
-            cx.listener(|this, _, _, cx| {
-                this.show_members = !this.show_members;
-                this.load_members(cx);
-                cx.notify();
+            cx.listener(move |this, _, window, cx| {
+                if on {
+                    this.close_side(window, cx);
+                } else if width >= MEMBERS_LAYOUT {
+                    // It stays from one conversation to the next.
+                    this.show_members = true;
+                    this.open.show_details = false;
+                    this.load_members(cx);
+                    cx.notify();
+                } else {
+                    this.open_side(SideTab::Members, window, cx);
+                }
             }),
         )
         .colors(

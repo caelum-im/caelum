@@ -146,6 +146,7 @@ impl CaelumApp {
         // Here, as a notification opens a conversation without a click in
         // the list, and so does joining a room.
         self.load_members(cx);
+        self.fill_details(window, cx);
         cx.notify();
     }
 
@@ -525,7 +526,7 @@ impl CaelumApp {
             .children(choices.into_iter().enumerate().map(|(ix, member)| {
                 // An XMPP occupant's address is just the room and nickname.
                 let address = match member.is_everyone() {
-                    true => Some("Everyone in the room".to_owned()),
+                    true => Some("Everyone here".to_owned()),
                     false => (!member.id.ends_with(&format!("/{}", member.name)))
                         .then(|| member.id.clone()),
                 };

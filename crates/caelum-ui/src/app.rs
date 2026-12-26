@@ -75,12 +75,20 @@ pub fn bind_keys(cx: &mut gpui::App) {
 }
 
 /// Which floating menu is open.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum MenuKind {
-    /// The account's actions, and on phones the other accounts.
+    /// The accounts, and what is done with the one in use.
     Account,
     /// Ways to start a conversation.
     NewChat,
+    /// Ways to get into a group chat.
+    NewRoom,
+    /// A conversation's actions, for [`CaelumApp::menu_row`].
+    Row,
+    /// What of that conversation notifies the user.
+    RowNotify,
+    /// Whether to leave that one.
+    RowLeave,
     /// The kinds of call to the open conversation.
     Call,
     /// The open conversation's actions.
@@ -114,9 +122,11 @@ fn account_avatar(
 pub(crate) const WIDE_LAYOUT: f32 = 720.;
 const RAIL_WIDTH: f32 = 72.;
 const SIDEBAR_WIDTH: f32 = 240.;
-const MEMBERS_WIDTH: f32 = 240.;
-/// Windows narrower than this leave out the member list beside a room.
-const MEMBERS_LAYOUT: f32 = 1040.;
+/// How wide the panel beside a conversation is, whichever tab it shows.
+const SIDE_WIDTH: f32 = 300.;
+/// Windows narrower than this leave out the member list beside a room until
+/// it is asked for.
+const MEMBERS_LAYOUT: f32 = 1100.;
 /// Whether Enter sends in the composer. Phones follow the mobile convention:
 /// Enter starts a new line and the Send button sends.
 const ENTER_SENDS: bool = !cfg!(target_os = "android");
@@ -163,7 +173,6 @@ mod info;
 mod layout_tests;
 mod location;
 mod media;
-mod members;
 mod message;
 mod message_menu;
 mod messages;
@@ -171,11 +180,14 @@ mod navigation;
 mod open;
 mod overlays;
 mod packs;
+mod page;
 mod panes;
 mod poll;
 mod preview;
 mod room_form;
+mod room_settings;
 mod rooms;
+mod row_menu;
 mod search;
 mod setup;
 mod sidebar;
@@ -186,7 +198,7 @@ mod video;
 mod viewer;
 
 use add::AddBox;
-use open::{OpenConversation, Panel};
+use open::{OpenConversation, Panel, SideTab};
 
 /// The main window.
 pub struct CaelumApp {
@@ -215,14 +227,19 @@ pub struct CaelumApp {
     create_private: bool,
     /// The new group chat goes in the space whose rooms the list shows.
     create_in_space: bool,
-    /// The box under the account header that joins a room or adds a contact.
+    /// The dialog that joins a room, adds a contact or creates either.
     add_box: Option<AddBox>,
     confirm_sign_out: bool,
     /// The message whose menu (react, reply, edit, delete) is open, or was
     /// last open: it stays while the menu fades away.
     selected: Option<String>,
-    /// Keeps the details panel's focused field above the keyboard.
+    /// The conversation in the list whose menu is open, or was.
+    menu_row: Option<caelum_core::ConversationId>,
+    /// Keeps the focused field of the side panel's tabs, and of the room's
+    /// settings, above the keyboard.
     info_keep: crate::widgets::KeepInView,
+    members_keep: crate::widgets::KeepInView,
+    settings_keep: crate::widgets::KeepInView,
     /// What the composer held before the edit began, to bring back after.
     editing_draft: Option<String>,
     /// The conversation or thread the composer's text belongs to.
@@ -253,8 +270,9 @@ pub struct CaelumApp {
     menu_last: Option<(MenuKind, Bounds<Pixels>)>,
     /// When the phone list came back from a conversation, to slide it in.
     list_returned: Option<web_time::Instant>,
-    /// Whether the last frame showed a conversation on a phone.
-    showed_chat: bool,
+    /// Whether the last frame showed a conversation or a page over that
+    /// list.
+    list_covered: bool,
     /// Searches a moment after the user stops typing.
     search_debounce: Option<Task<()>>,
     /// Receives key bindings when nothing inside has focus.
@@ -303,69 +321,116 @@ impl CaelumApp {
     /// details are open, at their foot.
     fn ask_to_leave(&mut self) {
         self.open.confirm_leave = true;
-        if self.open.show_details {
+        if self.open.show_details && self.open.tab == SideTab::Info {
             self.info_keep.handle.scroll_to_bottom();
         }
     }
 
-    /// Opens or closes the open conversation's details, filled in with
-    /// what it has now.
+    /// Opens or closes the open conversation's details.
     fn toggle_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open.show_details = !self.open.show_details;
+        match self.open.show_details && self.open.tab == SideTab::Info {
+            true => {
+                self.open.show_details = false;
+                cx.notify();
+            }
+            false => self.open_side(SideTab::Info, window, cx),
+        }
+    }
+
+    /// Shows a tab of the side panel.
+    fn open_side(&mut self, tab: SideTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.open.show_details = true;
+        self.open.tab = tab;
         self.open.confirm_remove = false;
         self.open.confirm_leave = false;
-        self.open.all_members = false;
-        if self.open.show_details {
-            self.open.panel = None;
-            self.open.emoji = None;
-            let (group, peer) = {
-                let chat = self.chat.read(cx);
-                let conversation = chat
-                    .active()
-                    .zip(chat.active_conversation.as_ref())
-                    .and_then(|(account, id)| account.conversations.get(id));
-                (
-                    conversation.is_some_and(|c| c.kind == ConversationKind::Group && !c.pending()),
-                    conversation.and_then(|c| c.peer.as_ref().map(|p| p.user_id.clone())),
-                )
-            };
-            if group {
-                self.chat.update(cx, |chat, _| chat.list_members());
-            } else if let Some(peer) = peer {
-                // A person's details show the rooms shared with them.
-                self.chat.update(cx, |chat, _| chat.list_mutual_rooms(peer));
-            }
+        self.open.confirm = None;
+        self.open.member = None;
+        self.open.panel = None;
+        self.open.emoji = None;
+        let (group, peer) = {
             let chat = self.chat.read(cx);
-            let name = chat
+            let conversation = chat
                 .active()
                 .zip(chat.active_conversation.as_ref())
-                .and_then(|(account, id)| account.conversations.get(id))
-                .map(|c| c.name.clone())
-                .unwrap_or_default();
-            let topic = chat
-                .open_details()
-                .and_then(|d| d.topic.clone())
-                .unwrap_or_default();
-            let nickname = chat
-                .open_details()
-                .and_then(|d| d.nickname.clone())
-                .unwrap_or_default();
-            let hint = self.address_hint(cx);
-            self.fields
-                .rename
-                .update(cx, |s, cx| s.set_value(name, window, cx));
-            self.fields
-                .nick
-                .update(cx, |s, cx| s.set_value(nickname, window, cx));
-            self.fields
-                .topic
-                .update(cx, |s, cx| s.set_value(topic, window, cx));
-            self.fields.invite.update(cx, |s, cx| {
-                s.set_value("", window, cx);
-                s.set_placeholder(hint, window, cx);
-            });
+                .and_then(|(account, id)| account.conversations.get(id));
+            (
+                conversation.is_some_and(|c| c.kind == ConversationKind::Group && !c.pending()),
+                conversation.and_then(|c| c.peer.as_ref().map(|p| p.user_id.clone())),
+            )
+        };
+        if group {
+            self.chat.update(cx, |chat, _| chat.list_members());
+        } else if let Some(peer) = peer {
+            // A person's details show the rooms shared with them.
+            self.chat.update(cx, |chat, _| chat.list_mutual_rooms(peer));
+        }
+        self.fill_details(window, cx);
+        cx.notify();
+    }
+
+    /// Closes the side panel, with the member list that would take its
+    /// place in a window with room for it.
+    fn close_side(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.open.show_details = false;
+        let width = zoom::viewport_width(window);
+        if self.side_shown(width, cx).is_some() {
+            self.show_members = false;
         }
         cx.notify();
+    }
+
+    /// Which tab of the side panel shows, in a window `width` wide: the one
+    /// asked for, else the members of a group chat where there is room.
+    fn side_shown(&self, width: f32, cx: &gpui::App) -> Option<SideTab> {
+        let chat = self.chat.read(cx);
+        let conversation = chat
+            .active()
+            .zip(chat.active_conversation.as_ref())
+            .and_then(|(account, id)| account.conversations.get(id))
+            .filter(|c| !c.pending())?;
+        let group = conversation.kind == ConversationKind::Group;
+        if self.open.show_details {
+            return Some(match group {
+                true => self.open.tab,
+                false => SideTab::Info,
+            });
+        }
+        let room = width >= MEMBERS_LAYOUT && self.show_members;
+        (group && room && chat.thread.is_none()).then_some(SideTab::Members)
+    }
+
+    /// Fills the fields of the details and the settings with what the open
+    /// conversation has now.
+    fn fill_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let chat = self.chat.read(cx);
+        let name = chat
+            .active()
+            .zip(chat.active_conversation.as_ref())
+            .and_then(|(account, id)| account.conversations.get(id))
+            .map(|c| c.name.clone())
+            .unwrap_or_default();
+        let topic = chat
+            .open_details()
+            .and_then(|d| d.topic.clone())
+            .unwrap_or_default();
+        let nickname = chat
+            .open_details()
+            .and_then(|d| d.nickname.clone())
+            .unwrap_or_default();
+        let hint = self.address_hint(cx);
+        self.fields
+            .rename
+            .update(cx, |s, cx| s.set_value(name, window, cx));
+        self.fields
+            .nick
+            .update(cx, |s, cx| s.set_value(nickname, window, cx));
+        self.fields
+            .topic
+            .update(cx, |s, cx| s.set_value(topic, window, cx));
+        self.fields.invite.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.set_placeholder(hint, window, cx);
+        });
     }
 
     /// Sends one change from the details panel.
@@ -515,12 +580,9 @@ impl CaelumApp {
                 width
                     - RAIL_WIDTH
                     - SIDEBAR_WIDTH
-                    - if self.open.show_details {
-                        info::INFO_WIDTH
-                    } else if self.members_shown(width, cx) {
-                        MEMBERS_WIDTH
-                    } else {
-                        0.
+                    - match self.side_shown(zoom::viewport_width(window), cx) {
+                        Some(_) => SIDE_WIDTH,
+                        None => 0.,
                     }
             };
             self.fit_emoji(pane, cx);
@@ -533,18 +595,19 @@ impl CaelumApp {
         }
         let chat = self.chat.read(cx);
         let has_accounts = chat.signed_in().next().is_some();
-        let conversation_open = chat.active_conversation.is_some();
-        let showing_chat = narrow && conversation_open;
-        if narrow && !conversation_open && self.showed_chat {
+        // A conversation, or a page of rooms in its place.
+        let pane_open = chat.active_conversation.is_some() || chat.page_open();
+        let covered = narrow && pane_open;
+        if narrow && !pane_open && self.list_covered {
             self.list_returned = Some(cx.background_executor().now());
         }
-        self.showed_chat = showing_chat;
+        self.list_covered = covered;
 
         let call = self.place_call(narrow, cx);
         let signing_in = !has_accounts || self.adding_account;
         // On a phone the conversation list runs under the status and
         // navigation bars; there they continue the rail, its darkest part.
-        let window_bg = if narrow && !signing_in && !conversation_open {
+        let window_bg = if narrow && !signing_in && !pane_open {
             palette.rail
         } else {
             palette.background
@@ -558,7 +621,7 @@ impl CaelumApp {
                 .child(self.login.clone())
                 .into_any_element()
         } else if narrow {
-            if conversation_open {
+            if pane_open {
                 self.render_chat(&palette, true, window, cx)
                     .into_any_element()
             } else {
@@ -635,6 +698,15 @@ impl CaelumApp {
         );
         let switcher =
             switcher_shown.and_then(|shown| self.render_switcher(&palette, shown, window, cx));
+        let settings_shown = crate::motion::presence(
+            "room-settings",
+            self.open.show_settings,
+            Duration::from_millis(180),
+            window,
+            cx,
+        );
+        let room_settings =
+            settings_shown.and_then(|shown| self.render_room_settings(shown, &palette, window, cx));
         let viewer = self.render_viewer(&palette, narrow, window, cx);
         let ui_font = gpui_base::Theme::global(cx).tokens.typography.sans.clone();
         div()
@@ -685,11 +757,13 @@ impl CaelumApp {
             .pr(px(insets.right))
             .child(div().flex_1().min_h_0().child(content))
             .when(has_accounts, |d| {
-                d.child(self.security.clone())
-                    .child(self.settings.clone())
+                d.child(self.settings.clone())
+                    .child(self.security.clone())
+                    .children(room_settings)
                     .children(self.render_report_dialog(&palette, window, cx))
                     .children(self.render_room_form(&palette, window, cx))
                     .children(self.render_room_preview(&palette, cx))
+                    .children(self.render_add_box(&palette, window, cx))
             })
             .child(self.about.clone())
             .children(viewer)

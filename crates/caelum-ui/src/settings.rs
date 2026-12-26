@@ -1,33 +1,34 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
 
-//! An account's settings. On Matrix: the name others see, the user's
-//! availability, whether read receipts are private, the account's
-//! sessions, and the people it ignores. On XMPP: the people it blocks.
-//! On both: the account's picture, its password, and closing it.
+//! The settings: an account's, in pages by what they are about, and those of
+//! the app on this device.
 
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Duration;
 
-use crate::layout::{Edge as _, chip_row, row_gap};
+use crate::app::choice_chip;
+use crate::layout::{Edge as _, chip_row, form_row, row_gap};
 use crate::theme::space;
 use crate::zoom::px;
 use caelum_core::{
-    AccountCommand, AccountId, Alert, BackendCommand, Device, LinkedAddress, NotifyAbout,
-    NotifyDefaults, NotifyLevel, OwnPresence, Presence, Protocol, ResetAuth,
+    AccountCommand, AccountId, Alert, BackendCommand, Device, DeviceTrust, LinkedAddress,
+    NotifyAbout, NotifyDefaults, NotifyLevel, OwnPresence, Presence, Protocol, ResetAuth,
 };
 use gpui::{
-    AnyElement, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
-    div, prelude::FluentBuilder as _,
+    AnyElement, AppContext as _, Context, Entity, EventEmitter, FontWeight, IntoElement,
+    ParentElement as _, Render, SharedString, Styled as _, Window, div,
+    prelude::FluentBuilder as _,
 };
 use gpui_base::input::{InputEvent, InputState};
 
 use crate::icons::{Icon, icon};
 use crate::motion::HoverFadeExt as _;
+use crate::pages::{Entry, Group, Pages, section};
 use crate::state::{Account, ChatState, KeyFile, Linking};
-use crate::theme::{Palette, Type as _};
-use crate::widgets::{ButtonKind, button, icon_button, selectable, tag, text_field};
+use crate::theme::{Palette, ThemeChoice, Type as _};
+use crate::widgets::{ButtonKind, KeepInView, button, icon_button, selectable, tag, text_field};
 use crate::{PlatformHooks, app_name};
 
 /// What the user is about to do with a file of message keys.
@@ -37,6 +38,39 @@ enum KeyTransfer {
     /// Read the file at this path.
     Import(PathBuf),
 }
+
+/// What the settings are about, each on a page of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Page {
+    Profile,
+    Notifications,
+    Privacy,
+    Sessions,
+    Account,
+    /// The app on this device, whichever the account.
+    App,
+}
+
+/// What the settings lead to outside them.
+pub enum SettingsEvent {
+    /// The dialog about an account's encryption.
+    Security(AccountId),
+    /// What the app is.
+    About,
+}
+
+/// The colors to tell accounts apart by, but for the first, which shows the
+/// account's picture.
+const ACCOUNT_COLORS: [(&str, Option<u32>); 6] = [
+    ("Default", None),
+    ("Teal", Some(0x117480)),
+    ("Blue", Some(0x3963bb)),
+    ("Violet", Some(0x8250b8)),
+    ("Rose", Some(0xb33b66)),
+    ("Orange", Some(0xac501a)),
+];
+/// How large one of those is to see.
+const SWATCH: f32 = 28.;
 
 /// The choices of [`SettingsPanel::render_running`].
 const RUN_ON: &str = "run-on";
@@ -52,6 +86,10 @@ pub struct SettingsPanel {
     hooks: PlatformHooks,
     /// The account whose settings show.
     open: Option<AccountId>,
+    /// The page the user went to.
+    page: Option<Page>,
+    /// Keeps the field being typed in above the on-screen keyboard.
+    keep: KeepInView,
     name: Entity<InputState>,
     status: Entity<InputState>,
     /// The new name of the session being renamed.
@@ -96,6 +134,8 @@ pub struct SettingsPanel {
     removing_address: Option<LinkedAddress>,
     _subscriptions: Vec<gpui::Subscription>,
 }
+
+impl EventEmitter<SettingsEvent> for SettingsPanel {}
 
 impl SettingsPanel {
     pub fn new(
@@ -246,6 +286,8 @@ impl SettingsPanel {
             chat,
             hooks,
             open: None,
+            page: None,
+            keep: Default::default(),
             name,
             status,
             device_name,
@@ -296,6 +338,7 @@ impl SettingsPanel {
             )
         };
         self.open = Some(account.clone());
+        self.show(None, cx);
         self.renaming = None;
         self.signing_out = None;
         self.presence = None;
@@ -335,9 +378,21 @@ impl SettingsPanel {
         cx.notify();
     }
 
-    /// One step back: out of a rename, sign-out or closing the account,
-    /// else closed.
-    pub fn back(&mut self, cx: &mut Context<Self>) {
+    /// Shows the page called `label` at once.
+    #[cfg(any(test, feature = "demo"))]
+    pub fn demo_page(&mut self, label: &str, cx: &mut Context<Self>) {
+        let chat = self.chat.read(cx);
+        let account = self.open.as_ref().and_then(|id| chat.account(id));
+        let groups = account.map(|account| self.pages(account, chat));
+        let mut entries = groups.into_iter().flatten().flat_map(|g| g.entries);
+        let page = entries.find(|entry| entry.label == label);
+        let page = page.unwrap_or_else(|| panic!("no page {label}")).page;
+        self.show(Some(page), cx);
+    }
+
+    /// One step back: out of a rename, sign-out or closing the account, on a
+    /// phone from a page to the list of them, else closed.
+    pub fn back(&mut self, narrow: bool, cx: &mut Context<Self>) {
         if std::mem::take(&mut self.deleting)
             || self.keys.take().is_some()
             || self.removing_address.take().is_some()
@@ -348,6 +403,8 @@ impl SettingsPanel {
                 self.chat
                     .update(cx, |chat, cx| chat.cancel_sign_out(&id, cx));
             }
+        } else if narrow && self.page.is_some() {
+            self.show(None, cx);
         } else {
             self.open = None;
         }
@@ -1038,7 +1095,7 @@ impl SettingsPanel {
                         "Cancel",
                         ButtonKind::Outline,
                         palette,
-                        cx.listener(|this, _, _, cx| this.back(cx)),
+                        cx.listener(|this, _, _, cx| this.back(false, cx)),
                     )
                     .into_any_element(),
                     button(
@@ -1188,58 +1245,18 @@ impl SettingsPanel {
     ) -> gpui::Div {
         let current = account.presence.as_ref().map(|p| p.presence);
         let chosen = self.presence.or(current);
-        let mut presences = div().flex().flex_wrap().gap_2();
         let can = account.protocol.capabilities();
-        // XMPP has busy but no invisibility: unavailable presence would stop
-        // the server delivering messages. Matrix has it the other way round.
-        let choices = [
-            Some((Presence::Online, "Online")),
-            Some((Presence::Away, "Away")),
-            can.invisible.then_some((Presence::Offline, "Invisible")),
-            can.busy.then_some((Presence::Busy, "Busy")),
-        ];
-        for (presence, label) in choices.into_iter().flatten() {
-            let on = chosen == Some(presence);
-            presences = presences.child(
-                crate::widgets::Button::new(gpui::ElementId::Name(
-                    format!("presence-{label}").into(),
-                ))
-                .accessibility_label(label)
-                .role(gpui::Role::RadioButton)
-                .selected(on)
-                .flex()
-                .items_center()
-                .gap_2()
-                .px_3()
-                .h(crate::widgets::target_size(34.))
-                .rounded_full()
-                .border_1()
-                .border_color(if on { palette.brand } else { palette.border })
-                .t_small()
-                .text_color(palette.foreground)
-                .cursor_pointer()
-                .hover_fade(
-                    if on {
-                        palette.brand_wash
-                    } else {
-                        palette.background
+        let presences =
+            chip_row().children(presence_choices(account.protocol).map(|(presence, label)| {
+                let on = chosen == Some(presence);
+                presence_chip("settings", presence, label, on, palette).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.presence = Some(presence);
+                        this.save_presence(cx);
+                        cx.notify();
                     },
-                    palette.accent,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.presence = Some(presence);
-                    this.save_presence(cx);
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .size(px(8.))
-                        .rounded_full()
-                        .bg(palette.presence(presence)),
-                )
-                .child(label),
-            );
-        }
+                ))
+            }));
         div()
             .flex()
             .flex_col()
@@ -2143,7 +2160,7 @@ impl SettingsPanel {
                                 "Cancel",
                                 ButtonKind::Outline,
                                 palette,
-                                cx.listener(|this, _, _, cx| this.back(cx)),
+                                cx.listener(|this, _, _, cx| this.back(false, cx)),
                             )
                             .into_any_element(),
                             button(
@@ -2198,7 +2215,7 @@ impl SettingsPanel {
                                 "Cancel",
                                 ButtonKind::Outline,
                                 palette,
-                                cx.listener(|this, _, _, cx| this.back(cx)),
+                                cx.listener(|this, _, _, cx| this.back(false, cx)),
                             )
                             .into_any_element(),
                             button(
@@ -2279,10 +2296,10 @@ impl SettingsPanel {
         if account.ignored.is_empty() {
             return list.child(div().t_small().text_color(palette.muted_foreground).child(
                 if blocks {
-                    "Nobody. Block someone from a chat's details or a room's member list; \
+                    "Nobody. Block someone from a chat's details or a group chat's members; \
                          your server then drops what they send."
                 } else {
-                    "Nobody. Ignore someone from a room's member list."
+                    "Nobody. Ignore someone from a room's members."
                 },
             ));
         }
@@ -2325,6 +2342,348 @@ impl SettingsPanel {
         }
         list
     }
+
+    /// Goes to a page, or on a phone back to the list of them.
+    fn show(&mut self, page: Option<Page>, cx: &mut Context<Self>) {
+        self.page = page;
+        self.keep = Default::default();
+        cx.notify();
+    }
+
+    /// The pages there is something on: the account's, then those that are
+    /// about the app on this device.
+    fn pages(&self, account: &Account, chat: &ChatState) -> Vec<Group<Page>> {
+        let entry = |page, label, glyph| Entry { page, label, glyph };
+        let matrix = account.protocol == Protocol::Matrix;
+        let notifies = account.notify_defaults.is_some()
+            || chat.background.is_some()
+            || self.hooks.running.is_some();
+        let mut entries = vec![entry(Page::Profile, "Profile", Icon::UserRound)];
+        if notifies {
+            entries.push(entry(Page::Notifications, "Notifications", Icon::Bell));
+        }
+        entries.push(entry(
+            Page::Privacy,
+            "Privacy and security",
+            Icon::ShieldCheck,
+        ));
+        if matrix {
+            entries.push(entry(Page::Sessions, "Sessions", Icon::MonitorSmartphone));
+        }
+        entries.push(entry(Page::Account, "Account", Icon::KeyRound));
+        vec![
+            Group {
+                label: Some(account.user_id.clone().into()),
+                entries,
+            },
+            Group {
+                label: Some("This device".into()),
+                entries: vec![entry(Page::App, "This app", Icon::SlidersHorizontal)],
+            },
+        ]
+    }
+
+    /// What is on a page, part by part.
+    fn sections(
+        &self,
+        page: Page,
+        account: &Account,
+        narrow: bool,
+        palette: &Palette,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Vec<(&'static str, gpui::Div)> {
+        let chat = self.chat.read(cx);
+        let matrix = account.protocol == Protocol::Matrix;
+        let mut sections = Vec::new();
+        match page {
+            Page::Profile => sections.push((
+                "How others see you",
+                self.render_profile(account, palette, window, cx),
+            )),
+            Page::Notifications => {
+                if let Some(defaults) = &account.notify_defaults {
+                    let content = self.render_notifications(defaults, palette, window, cx);
+                    sections.push(("What notifies you", content));
+                }
+                let closed = "While the app is closed";
+                if let Some(running) = &self.hooks.running {
+                    let state = (running.state)();
+                    sections.push((closed, self.render_running(state, palette, cx)));
+                }
+                if let Some(state) = chat.background.clone() {
+                    sections.push((closed, self.render_background(state, palette, cx)));
+                }
+            }
+            Page::Privacy => {
+                if account.encryption.is_some() {
+                    sections.push((
+                        "Encryption and recovery",
+                        self.render_encryption(account, palette, cx),
+                    ));
+                    if account.protocol.capabilities().key_files {
+                        let keys = self.render_keys(account, palette, window, cx);
+                        sections.push(("Message keys", keys));
+                    }
+                }
+                if matrix {
+                    sections.push(("Read receipts", self.render_privacy(account, palette, cx)));
+                }
+                sections.push((
+                    if matrix {
+                        "Ignored people"
+                    } else {
+                        "Blocked people"
+                    },
+                    self.render_ignored(account, palette, cx),
+                ));
+            }
+            Page::Sessions => sections.push((
+                "Where you are signed in",
+                self.render_sessions(account, palette, window, cx),
+            )),
+            Page::Account => {
+                if matrix {
+                    let content = self.render_addresses(account, palette, window, cx);
+                    sections.push(("Email and phone", content));
+                }
+                sections.push((
+                    "Password",
+                    self.render_password(account, palette, window, cx),
+                ));
+                sections.push((
+                    "Delete account",
+                    self.render_close_account(account, palette, window, cx),
+                ));
+            }
+            Page::App => {
+                sections.push(("Theme", self.render_theme(palette, cx)));
+                sections.push(("Size", self.render_size(palette, cx)));
+                // Phones have no room for the roomy ones.
+                if !narrow {
+                    sections.push(("Messages", self.render_density(palette, cx)));
+                }
+                sections.push((
+                    "Account avatar on this device",
+                    self.render_color(account, palette, cx),
+                ));
+                if matrix {
+                    let content = self.render_search_depth(account, palette, cx);
+                    sections.push(("Message search", content));
+                }
+                if self.hooks.passphrase_changed.is_some() {
+                    sections.push(("Passphrase", self.render_lock(palette, window, cx)));
+                }
+                sections.push(("About", self.render_about(palette, cx)));
+            }
+        }
+        sections
+    }
+
+    /// A choice of one among a few that need no explanation.
+    fn render_choice<T: Copy + PartialEq + 'static>(
+        &self,
+        id: &'static str,
+        choices: &[(T, &'static str)],
+        chosen: T,
+        palette: &Palette,
+        cx: &Context<Self>,
+        choose: impl Fn(&mut Self, T, &mut Context<Self>) + Copy + 'static,
+    ) -> gpui::Div {
+        chip_row().children(choices.iter().map(|&(value, label)| {
+            let on = value == chosen;
+            let mark = on.then(|| icon(Icon::Check, 14., palette.primary_foreground));
+            choice_chip(format!("{id}-{label}"), label, mark, on, palette).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    choose(this, value, cx);
+                    cx.notify();
+                },
+            ))
+        }))
+    }
+
+    fn render_theme(&self, palette: &Palette, cx: &Context<Self>) -> gpui::Div {
+        self.render_choice(
+            "settings-theme",
+            &[
+                (ThemeChoice::System, "Like the system"),
+                (ThemeChoice::Light, "Light"),
+                (ThemeChoice::Dark, "Dark"),
+            ],
+            self.chat.read(cx).theme(),
+            palette,
+            cx,
+            |this, choice, cx| this.chat.update(cx, |chat, cx| chat.set_theme(choice, cx)),
+        )
+    }
+
+    fn render_density(&self, palette: &Palette, cx: &Context<Self>) -> gpui::Div {
+        self.render_choice(
+            "settings-density",
+            &[(false, "Roomy"), (true, "Compact")],
+            self.chat.read(cx).compact(),
+            palette,
+            cx,
+            |this, compact, cx| {
+                this.chat.update(cx, |chat, cx| {
+                    if chat.compact() != compact {
+                        chat.toggle_compact(cx);
+                    }
+                })
+            },
+        )
+    }
+
+    /// How large everything is, with the steps the zoom shortcuts take.
+    fn render_size(&self, palette: &Palette, cx: &Context<Self>) -> gpui::Div {
+        let step = |id: &'static str, glyph: Icon, label: &'static str, step: i32| {
+            icon_button(
+                id,
+                glyph,
+                label,
+                palette,
+                cx.listener(move |this, _, _, cx| crate::zoom::change(step, &this.chat, cx)),
+            )
+            .colors(palette.muted, palette.fill_selected)
+        };
+        let factor = crate::zoom::factor();
+        chip_row()
+            .items_center()
+            .child(step("settings-smaller", Icon::Minus, "Smaller", -1))
+            .child(
+                div()
+                    .w(px(48.))
+                    .text_center()
+                    .t_small()
+                    .text_color(palette.foreground)
+                    .child(format!("{:.0}%", factor * 100.)),
+            )
+            .child(step("settings-larger", Icon::Plus, "Larger", 1))
+            .when(factor != 1., |d| {
+                d.child(button(
+                    "settings-size-reset",
+                    "Reset",
+                    ButtonKind::Ghost,
+                    palette,
+                    cx.listener(|this, _, _, cx| crate::zoom::change(0, &this.chat, cx)),
+                ))
+            })
+    }
+
+    /// The color that tells the account from the user's others here, in
+    /// place of its picture.
+    fn render_color(&self, account: &Account, palette: &Palette, cx: &Context<Self>) -> gpui::Div {
+        let chosen = self.chat.read(cx).account_color(&account.id);
+        let swatches = ACCOUNT_COLORS.map(|(name, fill)| {
+            let selected = chosen == fill;
+            let id = account.id.clone();
+            let bg = fill
+                .map(|rgb| gpui::rgb(rgb).into())
+                .unwrap_or(palette.muted);
+            let label = match fill {
+                Some(_) => name.to_owned(),
+                None => "Your picture".to_owned(),
+            };
+            let swatch =
+                crate::widgets::Button::new(gpui::ElementId::Name(format!("avatar-{name}").into()))
+                    .accessibility_label(format!("{label} as the account's avatar"))
+                    .selected(selected)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .size(px(space::TOUCH))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.chat
+                            .update(cx, |chat, cx| chat.set_account_color(id.clone(), fill, cx));
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(SWATCH))
+                            .bg(bg)
+                            .rounded_full()
+                            .when(selected || fill.is_none(), |d| {
+                                d.child(icon(
+                                    if selected { Icon::Check } else { Icon::X },
+                                    16.,
+                                    crate::theme::contrasting_ink(bg),
+                                ))
+                            }),
+                    );
+            crate::widgets::with_tooltip(swatch, label)
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .t_small()
+                    .text_color(palette.muted_foreground)
+                    .child("Tells your accounts apart. Only you see it."),
+            )
+            .child(
+                // Each swatch is smaller than what a finger reaches.
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .icon_flush(px(space::TOUCH), SWATCH)
+                    .children(swatches),
+            )
+    }
+
+    /// What the dialog about encryption does, and the way there.
+    fn render_encryption(
+        &self,
+        account: &Account,
+        palette: &Palette,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let verified = account
+            .encryption
+            .is_some_and(|e| e.device == DeviceTrust::Verified);
+        let (glyph, color, text) = if verified {
+            (Icon::ShieldCheck, palette.brand, "This device is verified.")
+        } else {
+            (
+                Icon::Shield,
+                palette.muted_foreground,
+                "This device is not verified yet.",
+            )
+        };
+        let id = account.id.clone();
+        form_row()
+            .child(icon(glyph, 18., color))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .t_small()
+                    .text_color(palette.foreground)
+                    .child(text),
+            )
+            .child(button(
+                "settings-encryption",
+                if verified { "Manage" } else { "Verify" },
+                ButtonKind::Outline,
+                palette,
+                cx.listener(move |_, _, _, cx| cx.emit(SettingsEvent::Security(id.clone()))),
+            ))
+    }
+
+    fn render_about(&self, palette: &Palette, cx: &Context<Self>) -> gpui::Div {
+        div().flex().child(button(
+            "settings-about",
+            format!("About {}", app_name()),
+            ButtonKind::Outline,
+            palette,
+            cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::About)),
+        ))
+    }
 }
 
 impl Render for SettingsPanel {
@@ -2352,180 +2711,88 @@ impl Render for SettingsPanel {
             }
             return div().into_any_element();
         };
-        let mut sections = match account.protocol {
-            Protocol::Matrix => vec![
-                (
-                    "Profile",
-                    self.render_profile(account, &palette, window, cx),
-                ),
-                ("Read receipts", self.render_privacy(account, &palette, cx)),
-                (
-                    "Message search",
-                    self.render_search_depth(account, &palette, cx),
-                ),
-                (
-                    "Sessions",
-                    self.render_sessions(account, &palette, window, cx),
-                ),
-                ("Ignored people", self.render_ignored(account, &palette, cx)),
-                (
-                    "Email and phone",
-                    self.render_addresses(account, &palette, window, cx),
-                ),
-                (
-                    "Password",
-                    self.render_password(account, &palette, window, cx),
-                ),
-                (
-                    "Delete account",
-                    self.render_close_account(account, &palette, window, cx),
-                ),
-            ],
-            Protocol::Xmpp => vec![
-                (
-                    "Profile",
-                    self.render_profile(account, &palette, window, cx),
-                ),
-                ("Blocked people", self.render_ignored(account, &palette, cx)),
-                (
-                    "Password",
-                    self.render_password(account, &palette, window, cx),
-                ),
-                (
-                    "Delete account",
-                    self.render_close_account(account, &palette, window, cx),
-                ),
-            ],
-        };
-        if account.protocol.capabilities().key_files && account.encryption.is_some() {
-            let place = sections
-                .iter()
-                .position(|(title, _)| *title == "Ignored people")
-                .unwrap_or(sections.len());
-            let keys = self.render_keys(account, &palette, window, cx);
-            sections.insert(place, ("Message keys", keys));
-        }
-        if let Some(defaults) = &account.notify_defaults {
-            let notifications = self.render_notifications(defaults, &palette, window, cx);
-            sections.insert(1, ("Notifications", notifications));
-        }
-        if let Some(state) = chat.background.clone() {
-            sections.insert(
-                1,
-                (
-                    "While the app is closed",
-                    self.render_background(state, &palette, cx),
-                ),
-            );
-        }
-        if let Some(running) = &self.hooks.running {
-            sections.insert(
-                1,
-                (
-                    "While the app is closed",
-                    self.render_running((running.state)(), &palette, cx),
-                ),
-            );
-        }
-        if self.hooks.passphrase_changed.is_some() {
-            let lock = self.render_lock(&palette, window, cx);
-            sections.insert(1, ("Passphrase", lock));
-        }
-        let body = sections.into_iter().map(|(title, content)| {
-            div()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .px_5()
-                .py_4()
-                .border_t_1()
-                .border_color(palette.border)
-                .child(subtitle(title, &palette))
-                .child(content)
-        });
-        let overlay = div()
-            .id("settings-overlay")
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_center()
-            .justify_center();
-        self.hooks
-            .pad_dialog(overlay, 16.)
-            .bg(gpui::black().opacity(0.5 * shown))
-            .occlude()
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
+        let narrow = crate::zoom::viewport_width(window) < crate::app::WIDE_LAYOUT;
+        let this = cx.entity();
+        let pick = this.clone();
+        let pages = Pages {
+            id: "settings",
+            title: "Settings".into(),
+            groups: self.pages(account, chat),
+            chosen: self.page,
+            narrow,
+            pick: Rc::new(move |page, _, cx| {
+                pick.update(cx, |this, cx| this.show(page, cx));
+            }),
+            close: Rc::new(move |_, cx| {
+                this.update(cx, |this, cx| {
                     this.open = None;
                     cx.notify();
-                }),
-            )
-            .child(
-                div()
-                    .id("settings-card")
-                    .relative()
-                    .top(px(8. * (1. - shown)))
-                    .opacity(shown)
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .max_w(px(520.))
-                    .max_h_full()
-                    .rounded(px(12.))
-                    .bg(palette.surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .shadow_lg()
-                    // Clicks inside the card stay in it.
-                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .px_5()
-                            .py_3()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .t_title()
-                                    .text_color(palette.foreground)
-                                    .child("Account settings"),
-                            )
-                            .child(
-                                icon_button(
-                                    "settings-close",
-                                    Icon::X,
-                                    "Close",
-                                    &palette,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.open = None;
-                                        cx.notify();
-                                    }),
-                                )
-                                .icon_at_end(),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("settings-scroll")
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .children(body),
-                    ),
-            )
-            .into_any_element()
+                })
+            }),
+        };
+        pages.render(&self.hooks, &self.keep, shown, &palette, |page| {
+            self.sections(page, account, narrow, &palette, window, cx)
+                .into_iter()
+                .map(|(title, content)| section(title, &palette).child(content))
+                .collect()
+        })
     }
 }
 
-fn subtitle(text: impl Into<SharedString>, palette: &Palette) -> gpui::Div {
-    div()
-        .t_small()
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(palette.foreground)
-        .child(text.into())
+/// Whether the user shows as there: what can be picked, and its name.
+///
+/// XMPP has busy but no invisibility: unavailable presence would stop the
+/// server delivering messages. Matrix has it the other way round.
+pub fn presence_choices(protocol: Protocol) -> impl Iterator<Item = (Presence, &'static str)> {
+    let can = protocol.capabilities();
+    [
+        Some((Presence::Online, "Online")),
+        Some((Presence::Away, "Away")),
+        can.invisible.then_some((Presence::Offline, "Invisible")),
+        can.busy.then_some((Presence::Busy, "Busy")),
+    ]
+    .into_iter()
+    .flatten()
+}
+
+/// A chip to pick a presence with, its color before its name. `place` tells
+/// those of one row from those of another.
+pub fn presence_chip(
+    place: &'static str,
+    presence: Presence,
+    label: &'static str,
+    on: bool,
+    palette: &Palette,
+) -> crate::motion::HoverFade<gpui_base::Button> {
+    let rest = match on {
+        true => palette.brand_wash,
+        false => gpui::transparent_black(),
+    };
+    crate::widgets::Button::new(gpui::ElementId::Name(
+        format!("{place}-presence-{label}").into(),
+    ))
+    .accessibility_label(label)
+    .role(gpui::Role::RadioButton)
+    .selected(on)
+    .hover_fade(rest, if on { rest } else { palette.fill_hover })
+    .flex()
+    .items_center()
+    .gap_2()
+    .px(px(space::CHIP_PADDING))
+    .tap_height(space::CHIP)
+    .rounded(px(6.))
+    .border_1()
+    .border_color(if on { palette.brand } else { palette.border })
+    .t_small()
+    .text_color(palette.foreground)
+    .cursor_pointer()
+    .child(
+        div()
+            .size(px(8.))
+            .rounded_full()
+            .bg(palette.presence(presence)),
+    )
+    .child(label)
 }
 
 /// The answers under a question, sharing its width.

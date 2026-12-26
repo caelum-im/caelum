@@ -20,7 +20,7 @@ use crate::about::AboutPanel;
 use crate::ime::Field;
 use crate::login::LoginView;
 use crate::security::SecurityPanel;
-use crate::settings::SettingsPanel;
+use crate::settings::{SettingsEvent, SettingsPanel};
 use crate::state::{ChatEvent, ChatState};
 use crate::zoom::{self, px};
 use crate::{NotificationAction, PlatformHooks};
@@ -190,6 +190,16 @@ impl CaelumApp {
         subscriptions.extend([
             cx.observe(&security, |_, _, cx| cx.notify()),
             cx.observe(&settings, |_, _, cx| cx.notify()),
+            cx.subscribe_in(
+                &settings,
+                window,
+                |this, _, event, window, cx| match event {
+                    SettingsEvent::Security(account) => this
+                        .security
+                        .update(cx, |panel, cx| panel.open(account, window, cx)),
+                    SettingsEvent::About => this.about.update(cx, |panel, cx| panel.open(cx)),
+                },
+            ),
             cx.observe(&about, |_, _, cx| cx.notify()),
             cx.observe(&login, |this, login, cx| {
                 if login.read(cx).cancelled {
@@ -243,7 +253,10 @@ impl CaelumApp {
             add_box: None,
             confirm_sign_out: false,
             selected: None,
+            menu_row: None,
             info_keep: Default::default(),
+            members_keep: Default::default(),
+            settings_keep: Default::default(),
             editing_draft: None,
             composer_target: None,
             downloads: HashMap::new(),
@@ -258,7 +271,7 @@ impl CaelumApp {
             zoom: zoom::factor(),
             menu_last: None,
             list_returned: None,
-            showed_chat: false,
+            list_covered: false,
             search_debounce: None,
             focus: cx.focus_handle(),
             reorder: Default::default(),
@@ -479,6 +492,7 @@ impl CaelumApp {
                 this.quiet_for_call(cx);
                 this.follow_composer(window, cx);
                 this.follow_room_form(window, cx);
+                this.follow_page(window, cx);
             }),
             cx.subscribe(chat, |this, _, event: &ChatEvent, cx| {
                 this.chat_event(event, cx)

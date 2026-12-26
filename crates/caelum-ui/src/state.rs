@@ -328,10 +328,9 @@ pub enum SpaceEdit {
     Rooms,
     /// The order of its rooms, and which it suggests.
     Order,
-    Name,
-    Topic,
-    Picture,
     Invite,
+    /// Its name, topic and picture.
+    Settings,
     /// Leaving it, once confirmed.
     Leave,
 }
@@ -371,7 +370,6 @@ pub struct Directory {
 pub enum ListFilter {
     #[default]
     All,
-    Favourites,
     /// Those with unread messages, or marked unread.
     Unread,
     /// One of the user's own groups.
@@ -554,6 +552,8 @@ pub struct ChatState {
     pub space: Option<ConversationId>,
     /// The rooms of a space the user browses, to join them.
     pub space_rooms: Option<SpaceRooms>,
+    /// The conversation such a page took the place of.
+    before_page: Option<ConversationId>,
     /// The room the user looks at before joining it.
     pub previewed: Option<PreviewedRoom>,
     /// The settings of a room the user changes (XMPP).
@@ -589,6 +589,7 @@ struct DisplayPrefs {
     account_colors: HashMap<AccountId, u32>,
     /// How much larger than normal the interface is drawn, if zoomed.
     zoom: Option<f32>,
+    theme: crate::theme::ThemeChoice,
 }
 
 impl EventEmitter<ChatEvent> for ChatState {}
@@ -640,6 +641,9 @@ impl ChatState {
         if let Some(factor) = display.zoom {
             crate::zoom::set_factor(factor);
         }
+        if display.theme != Default::default() {
+            crate::theme::choose(display.theme, cx);
+        }
         let mut state = Self {
             display,
             runtime,
@@ -666,6 +670,7 @@ impl ChatState {
             drafts,
             space: None,
             space_rooms: None,
+            before_page: None,
             previewed: None,
             room_form: None,
             search: None,
@@ -1093,6 +1098,7 @@ impl ChatState {
             self.previewed = None;
             self.room_form = None;
             self.directory = None;
+            self.before_page = None;
             self.list_filter = ListFilter::All;
             cx.notify();
         }
@@ -1111,7 +1117,6 @@ impl ChatState {
             space.is_none_or(|s| s.rooms.contains(&c.id))
                 && match &filter {
                     ListFilter::All => true,
-                    ListFilter::Favourites => c.favourite,
                     ListFilter::Unread => c.looks_unread() || c.invite.is_some(),
                     ListFilter::Tag(tag) => c.tags.contains(tag),
                     ListFilter::LowPriority => c.low_priority,
@@ -1166,8 +1171,45 @@ impl ChatState {
         cx.notify();
     }
 
+    /// Whether rooms to join show, a space's or a server's, in the place of
+    /// a conversation.
+    pub fn page_open(&self) -> bool {
+        self.space_rooms.is_some() || self.directory.is_some()
+    }
+
+    /// Closes the open conversation for a page to take its place, until the
+    /// page closes.
+    fn make_room_for_page(&mut self, cx: &mut Context<Self>) {
+        if let Some(open) = self.active_conversation.clone() {
+            self.close_conversation(cx);
+            self.before_page = Some(open);
+        }
+    }
+
+    /// Closes the page of rooms, and says which conversation it took the
+    /// place of.
+    pub fn close_page(&mut self, cx: &mut Context<Self>) -> Option<ConversationId> {
+        self.space_rooms = None;
+        self.directory = None;
+        cx.notify();
+        let account = self.active()?;
+        let before = self.before_page.as_ref()?;
+        let still_there = account.conversations.get(before).is_some();
+        self.before_page.take().filter(|_| still_there)
+    }
+
+    /// Loads more of the rooms on the page.
+    pub fn more_of_page(&mut self, cx: &mut Context<Self>) {
+        match self.space_rooms.is_some() {
+            true => self.more_space_rooms(cx),
+            false => self.more_directory(cx),
+        }
+    }
+
     /// Lists the rooms of `space`, joined or not.
     pub fn browse_space(&mut self, space: ConversationId, cx: &mut Context<Self>) {
+        self.make_room_for_page(cx);
+        self.directory = None;
         if let Some(account) = self.active() {
             account.send(RoomCommand::ListSpaceRooms {
                 space: space.clone(),
@@ -1186,7 +1228,7 @@ impl ChatState {
     }
 
     /// Loads more of the rooms of the space being browsed.
-    pub fn more_space_rooms(&mut self, cx: &mut Context<Self>) {
+    fn more_space_rooms(&mut self, cx: &mut Context<Self>) {
         let Some(listing) = self.space_rooms.as_mut() else {
             return;
         };
@@ -1277,11 +1319,6 @@ impl ChatState {
         outside.sort_by_key(|(id, name)| (name.to_lowercase(), id.clone()));
         outside.dedup_by(|a, b| a.0 == b.0);
         outside
-    }
-
-    pub fn close_space_rooms(&mut self, cx: &mut Context<Self>) {
-        self.space_rooms = None;
-        cx.notify();
     }
 
     /// Shows the search of the open conversation.
@@ -1499,6 +1536,24 @@ impl ChatState {
         self.dismiss_notification(&account, &conversation, thread, cx);
     }
 
+    /// Marks a conversation of the active account read without opening it.
+    pub fn mark_conversation_read(&mut self, id: &ConversationId, cx: &mut Context<Self>) {
+        let Some(account) = self.active() else {
+            return;
+        };
+        let marked = account
+            .conversations
+            .get(id)
+            .is_some_and(|c| c.marked_unread);
+        if marked {
+            account.send(ConversationCommand::SetMarkedUnread {
+                conversation: id.clone(),
+                unread: false,
+            });
+        }
+        self.notification_mark_read(account.id.clone(), id.clone(), None, cx);
+    }
+
     /// The user answered a notification from the notification itself.
     pub fn notification_reply(
         &mut self,
@@ -1593,6 +1648,7 @@ impl ChatState {
         {
             account.send(ConversationCommand::CloseConversation(conversation));
         }
+        self.before_page = None;
         self.marked_read = None;
         self.previews.clear();
         self.downloads.clear();
@@ -1655,6 +1711,17 @@ impl ChatState {
     pub(crate) fn toggle_compact(&mut self, cx: &mut Context<Self>) {
         self.display.compact = !self.display.compact;
         self.save_display();
+        cx.notify();
+    }
+
+    pub(crate) fn theme(&self) -> crate::theme::ThemeChoice {
+        self.display.theme
+    }
+
+    pub(crate) fn set_theme(&mut self, choice: crate::theme::ThemeChoice, cx: &mut Context<Self>) {
+        self.display.theme = choice;
+        self.save_display();
+        crate::theme::choose(choice, cx);
         cx.notify();
     }
 
@@ -2359,6 +2426,8 @@ impl ChatState {
         query: String,
         cx: &mut Context<Self>,
     ) {
+        self.make_room_for_page(cx);
+        self.space_rooms = None;
         let server = server
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
@@ -2390,11 +2459,6 @@ impl ChatState {
             more: true,
         });
         self.send_active(command);
-        cx.notify();
-    }
-
-    pub fn close_directory(&mut self, cx: &mut Context<Self>) {
-        self.directory = None;
         cx.notify();
     }
 
@@ -3038,6 +3102,9 @@ impl ChatState {
             let next = self.signed_in().next().map(|a| a.id.clone());
             self.active_account = next;
             self.active_conversation = None;
+            self.space_rooms = None;
+            self.directory = None;
+            self.before_page = None;
         }
     }
 }

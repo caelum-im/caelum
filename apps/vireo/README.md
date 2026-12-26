@@ -28,8 +28,8 @@ and XEPs one by one, as [`vireo.doap`](vireo.doap) does for machines (XEP-0453).
   `https://` URL as Server. With Server blank, Vireo tries the services the
   domain announces (XEP-0156) when no TCP connection succeeds.
 - Roster, with each contact's availability and status message. Add contacts
-  with the person icon, and accept or decline requests from others in their
-  chat. Rename or remove a contact from the details in their chat's header, or
+  with the pencil over the list, and accept or decline requests from others in
+  their chat. Rename or remove a contact from their chat's info, or
   put them in groups, which the list can then show one at a time. As you type
   a name to add, people in your server's directory show, if it has one
   (XEP-0055). Give yourself a name for your contacts in the settings
@@ -38,18 +38,20 @@ and XEPs one by one, as [`vireo.doap`](vireo.doap) does for machines (XEP-0453).
   (XEP-0184) and read markers (XEP-0333), which private group chats have too.
   What you read on one device shows as read on your others (XEP-0490).
 - Group chats (MUC): join by address, accept or decline invitations, and leave
-  from the room's header. Create rooms on your server's group chat service,
-  private (members only, encrypted) or public, and invite people; owners
-  rename them and moderators set their topic. From a room's details,
-  moderators remove people and delete their messages (XEP-0425), and admins
-  ban and unban them and make them admins, moderators or members. Owners
-  change any setting the server offers for the room under **More settings**,
-  and can close the room for everyone. Where only some may write, ask the
-  moderators to let you, or answer such requests in the member list, where
-  moderators also let someone write or only read. Change your nickname in a
-  room's details, and message an occupant privately from the members list.
-  **Browse public rooms** on your server's group chat service or another
-  server's, and search them by name or description. Rooms are kept as
+  from the chat's menu. Create them on your server's group chat service,
+  private (members only, encrypted) or public, and invite people. In **Group
+  chat settings**, from the menu or the info, owners rename one and moderators
+  set its topic; owners change any setting the server offers for it under
+  **More settings**, and can close it for everyone. Moderators delete
+  others' messages (XEP-0425) and, from the list of members, remove people;
+  admins ban and unban them there and make them admins, moderators or members. Where only
+  some may write, ask the moderators to let you, or answer such requests in
+  that list, where moderators also let someone write or only read, and where
+  you can message an occupant privately. Change your nickname in the chat's
+  info.
+  **Browse public group chats**, under the pencil over the list, on your
+  server's group chat service or another server's, and search them by name or
+  description. Group chats are kept as
   bookmarks on the server (XEP-0402), so your other clients join and leave
   them too. Rooms that older clients bookmarked (XEP-0048) are joined the
   first time you sign in, and theirs get the rooms you join, where the server
@@ -101,12 +103,12 @@ and XEPs one by one, as [`vireo.doap`](vireo.doap) does for machines (XEP-0453).
   device.
 - Pictures of contacts and of yourself (XEP-0084, or the vCard picture of
   XEP-0153) and of rooms (XEP-0486), each checked against its hash. Set your
-  own picture in **Account settings**, and, as a room's owner, the room's in
-  its details.
-- **Account settings** in the account menu: your picture, your availability
+  own picture in **Settings**, and, as a group chat's owner, its picture in
+  the group chat's settings.
+- **Settings** for the account: your picture, your availability
   (online, away or busy) and status message, the people you block (XEP-0191),
   changing your password and closing the account (XEP-0077). Report and block
-  someone from their chat's details or one of their messages (XEP-0377).
+  someone from their chat's info or one of their messages (XEP-0377).
 - Link previews are loaded by Vireo itself, and only once you tap them, as the
   site learns your IP address.
 - Stream Management, and quick reconnects where the server offers them: one

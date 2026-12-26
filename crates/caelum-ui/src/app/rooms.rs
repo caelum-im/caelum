@@ -7,27 +7,25 @@
 //! and read it, encryption and upgrades. Also the banners a replaced room
 //! and pinned messages put over the timeline, and the report dialog.
 
-use super::choice_chip;
 use crate::layout::{Edge as _, chip_row, reach, word_chip_row};
 use crate::zoom::px;
 use caelum_core::{
-    Conversation, ConversationId, ConversationKind, ConversationTag, HistoryVisibility, JoinRule,
-    Member, Membership, Message, OWNER_POWER, ReportTarget, RoomSettings,
+    Conversation, ConversationId, ConversationTag, Member, Membership, Message, OWNER_POWER,
+    ReportTarget, RoomSettings,
 };
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
-    Task, Window, div, prelude::FluentBuilder as _,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
+    div, prelude::FluentBuilder as _,
 };
 use gpui_base::input::{InputEvent, InputState};
 
+use super::spaces::SpaceChange;
 use super::{CaelumApp, action_chip};
 use crate::icons::{Icon, icon};
 use crate::motion::HoverFadeExt as _;
 use crate::theme::{Palette, Type as _};
-use crate::widgets::{
-    ButtonKind, Tone, button, notice, radio_list, radio_row, selectable, text_field,
-};
+use crate::widgets::{ButtonKind, Tone, button, notice, text_field};
 
 /// How long the user may pause typing an address before the user
 /// directory is asked.
@@ -170,10 +168,14 @@ impl RoomUi {
                 },
             ),
         ];
-        for input in [&self.space_name, &self.space_topic, &self.space_invite] {
-            subscriptions.push(cx.subscribe(input, |this, _, event: &InputEvent, cx| {
+        for (input, change) in [
+            (&self.space_name, SpaceChange::Name),
+            (&self.space_topic, SpaceChange::Topic),
+            (&self.space_invite, SpaceChange::Invite),
+        ] {
+            subscriptions.push(cx.subscribe(input, move |this, _, event: &InputEvent, cx| {
                 if let InputEvent::PressEnter { .. } = event {
-                    this.submit_space_edit(cx);
+                    this.submit_space_change(change, cx);
                 }
             }));
         }
@@ -323,23 +325,6 @@ impl CaelumApp {
         cx.notify();
     }
 
-    fn add_alias(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let alias = self.rooms.alias.read(cx).value().trim().to_owned();
-        if alias.is_empty() {
-            return;
-        }
-        self.chat.update(cx, |chat, _| {
-            chat.send_open(|conversation| caelum_core::RoomCommand::AddAlias {
-                conversation,
-                alias,
-            })
-        });
-        self.rooms
-            .alias
-            .update(cx, |input, cx| input.set_value("", window, cx));
-        cx.notify();
-    }
-
     /// Opens the dialog to report `target`, which `what` names.
     pub(super) fn start_report(
         &mut self,
@@ -380,7 +365,7 @@ impl CaelumApp {
     }
 
     /// Sends a command about the open conversation.
-    fn command<C: Into<caelum_core::BackendCommand>>(
+    pub(super) fn command<C: Into<caelum_core::BackendCommand>>(
         &self,
         cx: &mut Context<Self>,
         command: impl FnOnce(caelum_core::ConversationId) -> C,
@@ -657,7 +642,7 @@ impl CaelumApp {
     /// Back to the timeline at a pinned message, if it is loaded.
     fn show_pinned(&mut self, message: &Message, window: &mut Window, cx: &mut Context<Self>) {
         if self.open.show_details && window.viewport_size().width < px(super::WIDE_LAYOUT) {
-            self.toggle_details(window, cx);
+            self.open.show_details = false;
         }
         self.go_to(message, cx);
     }
@@ -816,7 +801,7 @@ impl CaelumApp {
                     true,
                 ),
                 Confirm::Kick { name, .. } => (
-                    format!("Remove {name} from the room? They can join again."),
+                    format!("Remove {name}? They can join again."),
                     "Remove",
                     false,
                 ),
@@ -1202,509 +1187,6 @@ impl CaelumApp {
         actions
     }
 
-    /// The room's addresses, who may join and read it, its encryption and
-    /// its version, each as the user may change them.
-    pub(super) fn render_room_settings(
-        &self,
-        conversation: &Conversation,
-        settings: &RoomSettings,
-        own_server: &str,
-        palette: &Palette,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> Vec<gpui::Div> {
-        let muted = palette.muted_foreground;
-        let group = conversation.kind == ConversationKind::Group;
-        let mut sections = Vec::new();
-
-        // Addresses, and the server's directory.
-        if group {
-            let mut addresses = section("Addresses", palette);
-            let all: Vec<(String, bool)> = settings
-                .main_alias
-                .iter()
-                .map(|a| (a.clone(), true))
-                .chain(settings.alt_aliases.iter().map(|a| (a.clone(), false)))
-                .collect();
-            if all.is_empty() {
-                addresses = addresses.child(
-                    div()
-                        .t_small()
-                        .text_color(muted)
-                        .child("It has no address: people join it by invitation or by its ID."),
-                );
-            }
-            for (alias, main) in all {
-                let can = settings.can_change_aliases;
-                let (make_main, remove) = (alias.clone(), alias.clone());
-                addresses = addresses.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            selectable(
-                                gpui::ElementId::Name(format!("alias-{alias}").into()),
-                                alias.clone(),
-                            )
-                            .flex_1()
-                            .min_w_0()
-                            .t_small()
-                            .text_color(palette.foreground)
-                            .when(main, |d| d.font_weight(FontWeight::MEDIUM)),
-                        )
-                        .when(main, |d| {
-                            d.child(div().t_meta().text_color(muted).child("Main address"))
-                        })
-                        .when(can && !main, |d| {
-                            d.child(
-                                action_chip(
-                                    format!("alias-main-{alias}"),
-                                    "Make main",
-                                    None,
-                                    palette,
-                                )
-                                // Its words end where "Main address" does.
-                                .chip_words_at_end()
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        let alias = make_main.clone();
-                                        this.command(cx, |conversation| {
-                                            caelum_core::RoomCommand::SetMainAlias {
-                                                conversation,
-                                                alias,
-                                            }
-                                        })
-                                    },
-                                )),
-                            )
-                        })
-                        .when(can, |d| {
-                            d.child(
-                                crate::widgets::icon_button_in(
-                                    gpui::ElementId::Name(format!("alias-remove-{alias}").into()),
-                                    Icon::X,
-                                    14.,
-                                    muted,
-                                    "Remove the address",
-                                    palette,
-                                    cx.listener(move |this, _, _, cx| {
-                                        let alias = remove.clone();
-                                        this.command(cx, |conversation| {
-                                            caelum_core::RoomCommand::RemoveAlias {
-                                                conversation,
-                                                alias,
-                                            }
-                                        })
-                                    }),
-                                )
-                                .icon_at_end(),
-                            )
-                        }),
-                );
-            }
-            if settings.can_change_aliases {
-                addresses = addresses.child(field_row(
-                    "info-alias",
-                    "New address",
-                    &self.rooms.alias,
-                    "Add",
-                    palette,
-                    window,
-                    cx,
-                    |this, window, cx| this.add_alias(window, cx),
-                ));
-            }
-            if let Some(published) = settings.published {
-                let text = if published {
-                    format!("Listed in the room directory of {own_server}.")
-                } else {
-                    format!("Not listed in the room directory of {own_server}.")
-                };
-                addresses = addresses.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .child(icon(Icon::BookOpen, 18., muted))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .t_small()
-                                .text_color(palette.foreground)
-                                .child(text),
-                        )
-                        .when(settings.can_publish, |d| {
-                            d.child(button(
-                                "info-publish",
-                                if published { "Unlist" } else { "List" },
-                                ButtonKind::Outline,
-                                palette,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.command(cx, |conversation| {
-                                        caelum_core::RoomCommand::SetPublished {
-                                            conversation,
-                                            published: !published,
-                                        }
-                                    })
-                                }),
-                            ))
-                        }),
-                );
-            }
-            sections.push(addresses);
-
-            // Who may join.
-            let mut join = section("Who can join", palette);
-            let rule = self.open.restricting.unwrap_or(settings.join_rule);
-            if settings.can_change_join_rule {
-                let mut rules = vec![JoinRule::Invite, JoinRule::Knock, JoinRule::Public];
-                let spaces = self
-                    .chat
-                    .read(cx)
-                    .active()
-                    .map(|account| choosable_spaces(&account.spaces, settings))
-                    .unwrap_or_default();
-                if !spaces.is_empty() {
-                    if settings.can_knock_restrict {
-                        rules.insert(1, JoinRule::KnockRestricted);
-                    }
-                    if settings.can_restrict {
-                        rules.insert(1, JoinRule::Restricted);
-                    }
-                }
-                if !rules.contains(&rule) {
-                    rules.insert(0, rule);
-                }
-                join = join.child(choices(
-                    "join-rule",
-                    rules
-                        .into_iter()
-                        .map(|r| (r, r.label(), join_rule_meaning(r)))
-                        .collect(),
-                    rule,
-                    palette,
-                    cx,
-                    |this, rule, cx| this.pick_join_rule(rule, cx),
-                ));
-                if rule.by_space() {
-                    join = join.child(self.render_join_spaces(spaces, rule, settings, palette, cx));
-                }
-            } else {
-                let names: Vec<&str> = settings
-                    .join_spaces
-                    .iter()
-                    .filter_map(|space| space.name.as_deref())
-                    .collect();
-                join = join.child(div().t_small().text_color(palette.foreground).child(
-                    match rule.by_space() && !names.is_empty() {
-                        true => format!("{}: {}", rule.label(), names.join(", ")),
-                        false => rule.label().to_owned(),
-                    },
-                ));
-            }
-            sections.push(join);
-        }
-
-        // Who may read the history.
-        let mut history = section("Who can read the history", palette);
-        if settings.can_change_history {
-            history = history.child(choices(
-                "history",
-                [
-                    HistoryVisibility::Shared,
-                    HistoryVisibility::Invited,
-                    HistoryVisibility::Joined,
-                    HistoryVisibility::WorldReadable,
-                ]
-                .into_iter()
-                .map(|h| (h, h.label(), history_meaning(h)))
-                .collect(),
-                settings.history,
-                palette,
-                cx,
-                |this, visibility, cx| {
-                    this.command(cx, |conversation| {
-                        caelum_core::RoomCommand::SetHistoryVisibility {
-                            conversation,
-                            visibility,
-                        }
-                    })
-                },
-            ));
-        } else {
-            history = history.child(
-                div()
-                    .t_small()
-                    .text_color(palette.foreground)
-                    .child(settings.history.label()),
-            );
-        }
-        // How long messages stay, where the room limits it.
-        if let Some(lifetime) = settings.message_lifetime {
-            let span = lifetime_text(lifetime.max_ms);
-            history = history.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(icon(Icon::Clock, 18., muted))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .t_small()
-                            .text_color(palette.foreground)
-                            .child(if lifetime.enforced {
-                                format!("Messages are deleted after {span}.")
-                            } else {
-                                format!("The room asks servers to delete messages after {span}.")
-                            }),
-                    ),
-            );
-        }
-        sections.push(history);
-
-        // Turning on encryption, which is for good.
-        if settings.can_encrypt {
-            let confirming = self.open.confirm == Some(Confirm::Encrypt);
-            let mut encryption = section("Encryption", palette).child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(icon(Icon::LockOpen, 18., palette.destructive))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .t_small()
-                            .text_color(palette.foreground)
-                            .child("Messages here are not end-to-end encrypted."),
-                    )
-                    .when(!confirming, |d| {
-                        d.child(button(
-                            "info-encrypt",
-                            "Turn on",
-                            ButtonKind::Outline,
-                            palette,
-                            cx.listener(|this, _, _, cx| {
-                                this.open.confirm = Some(Confirm::Encrypt);
-                                cx.notify();
-                            }),
-                        ))
-                    }),
-            );
-            if confirming {
-                encryption = encryption.child(confirm_box(
-                    "Turn on end-to-end encryption? It cannot be turned off again. People \
-                     reading the room on the web without joining it, and bots that do not \
-                     support encryption, will no longer read new messages.",
-                    "Turn on",
-                    false,
-                    palette,
-                    cx,
-                    |this, cx| {
-                        this.open.confirm = None;
-                        this.command(cx, |conversation| {
-                            caelum_core::EncryptionCommand::SetEncryption {
-                                conversation,
-                                enabled: true,
-                            }
-                        })
-                    },
-                ));
-            }
-            sections.push(encryption);
-        }
-
-        // The room's version, and moving it to a new one.
-        if group {
-            let mut version = section("Room version", palette).child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .t_small()
-                            .text_color(palette.foreground)
-                            .child(if settings.version.is_empty() {
-                                "Unknown".to_owned()
-                            } else {
-                                format!("Version {}", settings.version)
-                            }),
-                    )
-                    .when(
-                        settings.can_upgrade
-                            && settings.successor.is_none()
-                            && self.open.confirm != Some(Confirm::Upgrade),
-                        |d| {
-                            d.child(button(
-                                "info-upgrade",
-                                "Upgrade",
-                                ButtonKind::Outline,
-                                palette,
-                                cx.listener(|this, _, _, cx| {
-                                    this.open.confirm = Some(Confirm::Upgrade);
-                                    cx.notify();
-                                }),
-                            ))
-                        },
-                    ),
-            );
-            if self.open.confirm == Some(Confirm::Upgrade) {
-                version = version.child(confirm_box(
-                    "Upgrade the room to your server's preferred version? This makes a new room \
-                     with the same name and settings, and this one tells its members to move \
-                     there. Its history stays here.",
-                    "Upgrade",
-                    false,
-                    palette,
-                    cx,
-                    |this, cx| {
-                        this.open.confirm = None;
-                        this.command(cx, caelum_core::RoomCommand::UpgradeRoom)
-                    },
-                ));
-            }
-            if let Some(predecessor) = settings.predecessor.clone() {
-                let known = self
-                    .chat
-                    .read(cx)
-                    .active()
-                    .is_some_and(|a| a.conversations.get(&predecessor).is_some());
-                version =
-                    version.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(icon(Icon::Clock, 18., muted))
-                            .child(div().flex_1().min_w_0().t_small().text_color(muted).child(
-                                "It replaced an older room, which keeps the earlier messages.",
-                            ))
-                            .when(known, |d| {
-                                d.child(button(
-                                    "info-predecessor",
-                                    "Open",
-                                    ButtonKind::Outline,
-                                    palette,
-                                    cx.listener(move |this, _, window, cx| {
-                                        this.open.show_details = false;
-                                        this.leave_timeline(window, cx);
-                                        this.open_conversation(predecessor.clone(), cx);
-                                    }),
-                                ))
-                            }),
-                    );
-            }
-            sections.push(version);
-        }
-        sections
-    }
-
-    /// Changes who may join the open room. A rule that goes by a space
-    /// takes those it went by, else those the room is in; without any, the
-    /// user chooses one first.
-    pub(super) fn pick_join_rule(&mut self, rule: JoinRule, cx: &mut Context<Self>) {
-        self.open.restricting = None;
-        if rule == JoinRule::Other {
-            return;
-        }
-        let spaces = if rule.by_space() {
-            self.default_join_spaces(cx)
-        } else {
-            Vec::new()
-        };
-        if rule.by_space() && spaces.is_empty() {
-            self.open.restricting = Some(rule);
-            return;
-        }
-        self.command(cx, |conversation| caelum_core::RoomCommand::SetJoinRule {
-            conversation,
-            rule,
-            spaces,
-        });
-    }
-
-    fn default_join_spaces(&self, cx: &gpui::App) -> Vec<ConversationId> {
-        let chat = self.chat.read(cx);
-        let (Some(account), Some(open)) = (chat.active(), &chat.active_conversation) else {
-            return Vec::new();
-        };
-        let now: Vec<ConversationId> = account
-            .details
-            .get(open)
-            .and_then(|details| details.room.as_ref())
-            .map(|room| room.join_spaces.iter().map(|s| s.id.clone()).collect())
-            .unwrap_or_default();
-        if !now.is_empty() {
-            return now;
-        }
-        let mut holding: Vec<ConversationId> = account
-            .spaces
-            .iter()
-            .filter(|space| space.rooms.contains(open))
-            .map(|space| space.id.clone())
-            .collect();
-        holding.sort();
-        holding.dedup();
-        holding
-    }
-
-    /// The spaces whose members may join the room, to add or take out.
-    fn render_join_spaces(
-        &self,
-        spaces: Vec<(ConversationId, String)>,
-        rule: JoinRule,
-        settings: &RoomSettings,
-        palette: &Palette,
-        cx: &Context<Self>,
-    ) -> gpui::Div {
-        let chosen: Vec<ConversationId> =
-            settings.join_spaces.iter().map(|s| s.id.clone()).collect();
-        let chips = spaces.into_iter().map(|(id, name)| {
-            let on = chosen.contains(&id);
-            let mark = on.then(|| icon(Icon::Check, 14., palette.primary_foreground));
-            let mut spaces = chosen.clone();
-            match on {
-                true => spaces.retain(|space| *space != id),
-                false => spaces.push(id.clone()),
-            }
-            choice_chip(format!("join-space-{id}"), name, mark, on, palette).on_click(cx.listener(
-                move |this, _, _, cx| {
-                    // One has to stay: without any, nobody could join so.
-                    if !spaces.is_empty() {
-                        this.open.restricting = None;
-                        let spaces = spaces.clone();
-                        this.command(cx, |conversation| caelum_core::RoomCommand::SetJoinRule {
-                            conversation,
-                            rule,
-                            spaces,
-                        });
-                    }
-                    cx.notify();
-                },
-            ))
-        });
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(div().t_meta().text_color(palette.muted_foreground).child(
-                match chosen.is_empty() {
-                    true => "Choose the space whose members may join",
-                    false => "Members of these spaces may join",
-                },
-            ))
-            .child(chip_row().children(chips))
-    }
-
     /// Over the timeline: that the room was replaced, and its latest pinned
     /// message.
     pub(super) fn render_room_banners(
@@ -1909,25 +1391,6 @@ impl CaelumApp {
     }
 }
 
-/// A titled section of the details panel.
-pub(super) fn section(title: impl Into<SharedString>, palette: &Palette) -> gpui::Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap_3()
-        .px_4()
-        .py_4()
-        .border_t_1()
-        .border_color(palette.border)
-        .child(
-            div()
-                .t_small()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(palette.foreground)
-                .child(title.into()),
-        )
-}
-
 /// A text field with a button that submits it.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn field_row(
@@ -2025,88 +1488,14 @@ pub(super) fn confirm_box(
         )
 }
 
-/// A list to pick one of, each choice saying what it means, with a dot by
-/// the one chosen.
-fn choices<T: Copy + PartialEq + 'static>(
-    id: &'static str,
-    options: Vec<(T, &'static str, &'static str)>,
-    chosen: T,
-    palette: &Palette,
-    cx: &Context<CaelumApp>,
-    pick: impl Fn(&mut CaelumApp, T, &mut Context<CaelumApp>) + Clone + 'static,
-) -> gpui::Div {
-    let mut list = radio_list();
-    for (ix, (value, label, meaning)) in options.into_iter().enumerate() {
-        let on = value == chosen;
-        let pick = pick.clone();
-        list = list.child(
-            radio_row(
-                gpui::ElementId::Name(format!("{id}-{ix}").into()),
-                label,
-                meaning,
-                on,
-                palette,
-            )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if !on {
-                    pick(this, value, cx);
-                }
-                cx.notify();
-            })),
-        );
-    }
-    list
-}
-
-/// The spaces that can decide who may join a room: those the user is in, and
-/// those that do now.
-fn choosable_spaces(
-    joined: &[caelum_core::Space],
-    settings: &RoomSettings,
-) -> Vec<(ConversationId, String)> {
-    let mut spaces: Vec<(ConversationId, String)> = joined
-        .iter()
-        .map(|space| (space.id.clone(), space.name.clone()))
-        .collect();
-    for space in &settings.join_spaces {
-        let name = space.name.clone();
-        spaces.push((
-            space.id.clone(),
-            name.unwrap_or_else(|| "A space you are not in".to_owned()),
-        ));
-    }
-    let mut seen = std::collections::HashSet::new();
-    spaces.retain(|(id, _)| seen.insert(id.clone()));
-    spaces
-}
-
-fn join_rule_meaning(rule: JoinRule) -> &'static str {
-    match rule {
-        JoinRule::Invite => "Members invite the people who join",
-        JoinRule::Knock => "Others ask, and members with the right let them in",
-        JoinRule::Public => "Whoever finds it can join",
-        JoinRule::Restricted => "They join without an invitation",
-        JoinRule::KnockRestricted => "Members with the right let the others in",
-        JoinRule::Other => "Set in another client",
-    }
-}
-
-fn history_meaning(history: HistoryVisibility) -> &'static str {
-    match history {
-        HistoryVisibility::Shared => "New members read everything sent before they joined",
-        HistoryVisibility::Invited => "New members read from their invitation on",
-        HistoryVisibility::Joined => "New members read only what is sent once they joined",
-        HistoryVisibility::WorldReadable => "Even people who never joined can read it",
-    }
-}
-
 /// How high a chip that filters the list is.
 const FILTER: f32 = 26.;
 
 impl CaelumApp {
-    /// Chips over an account's list that show only some of it: unread,
-    /// favourites, one of the user's groups, low priority. Without
-    /// favourites (XMPP), only once there are groups.
+    /// Chips over an account's list that show only some of it: unread, one
+    /// of the user's groups, low priority. Where conversations cannot be
+    /// marked unread (XMPP), only once there are groups. Favourites have a
+    /// section of the list instead.
     pub(super) fn render_list_filter(
         &self,
         account: &crate::state::Account,
@@ -2127,9 +1516,6 @@ impl CaelumApp {
             (ListFilter::All, "All".to_owned()),
             (ListFilter::Unread, "Unread".to_owned()),
         ];
-        if organize {
-            filters.push((ListFilter::Favourites, "Favourites".to_owned()));
-        }
         filters.extend(
             tags.into_iter()
                 .map(|tag| (ListFilter::Tag(tag.clone()), tag)),
@@ -2234,44 +1620,8 @@ pub(super) fn ignore_label(blocks: bool, ignored: bool) -> &'static str {
     }
 }
 
-/// A message lifetime in words, in the largest unit it is a whole number
-/// of, such as "30 days" or "90 minutes". From a day on it is hours, and
-/// from a week on days, rounded down.
-fn lifetime_text(ms: u64) -> String {
-    const MINUTE: u64 = 60_000;
-    const HOUR: u64 = 60 * MINUTE;
-    const DAY: u64 = 24 * HOUR;
-    let (n, unit) = if ms >= DAY && ms.is_multiple_of(DAY) || ms >= 7 * DAY {
-        (ms / DAY, "day")
-    } else if ms >= HOUR && ms.is_multiple_of(HOUR) || ms >= DAY {
-        (ms / HOUR, "hour")
-    } else {
-        ((ms / MINUTE).max(1), "minute")
-    };
-    if n == 1 {
-        format!("1 {unit}")
-    } else {
-        format!("{n} {unit}s")
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::lifetime_text;
-
-    #[test]
-    fn lifetimes_read_in_their_largest_unit() {
-        assert_eq!(lifetime_text(30 * 24 * 3_600_000), "30 days");
-        assert_eq!(lifetime_text(24 * 3_600_000), "1 day");
-        assert_eq!(lifetime_text(36 * 3_600_000), "36 hours");
-        assert_eq!(lifetime_text(3_600_000), "1 hour");
-        assert_eq!(lifetime_text(90 * 60_000), "90 minutes");
-        assert_eq!(lifetime_text(15 * 60_000), "15 minutes");
-        assert_eq!(lifetime_text(1_000), "1 minute");
-        // Long ones go by days, rounded down.
-        assert_eq!(lifetime_text(400 * 24 * 3_600_000 + 5), "400 days");
-    }
-
     use super::with_last_replaced;
 
     #[test]

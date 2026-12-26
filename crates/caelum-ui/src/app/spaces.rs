@@ -8,38 +8,49 @@ use caelum_core::{
     BackendCommand, ConversationCommand, ConversationId, RoomCommand, Space, SpaceChild,
 };
 use gpui::{
-    AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _,
+    AnyElement, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div,
+    prelude::FluentBuilder as _,
 };
+use gpui_base::input::InputState;
 
+use super::page::{RoomsPage, member_count};
 use super::rooms::field_row;
-use super::{CaelumApp, action_chip};
+use super::{CaelumApp, choice_chip};
 use crate::icons::{Icon, icon};
-use crate::layout::{Edge as _, row_gap, sub_header, word_chip_row};
+use crate::layout::{Edge as _, chip_row, row_gap};
 use crate::motion::HoverFadeExt as _;
 use crate::state::{Account, SpaceEdit, SpaceRooms};
 use crate::theme::space;
 use crate::theme::{Palette, Type as _};
 use crate::widgets::{
-    ButtonKind, avatar_or_image, button, button_inset, icon_button, icon_button_in, target_size,
+    ButtonKind, avatar_or_image, button, icon_button, icon_button_in, selectable, target_size,
 };
 use crate::zoom::px;
 
+/// A change to the space being browsed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SpaceChange {
+    Name,
+    Topic,
+    Invite,
+    Leave,
+}
+
 impl CaelumApp {
-    /// The rooms of a space, joined or not, in place of the conversation
-    /// list.
-    pub(super) fn render_space_rooms(
+    /// The rooms of a space, joined or not, and what the user may do with
+    /// it.
+    pub(super) fn space_page(
         &self,
         account: &Account,
         listing: &SpaceRooms,
         palette: &Palette,
         window: &Window,
         cx: &Context<Self>,
-    ) -> AnyElement {
+    ) -> RoomsPage {
         let space = account.spaces.iter().find(|s| s.id == listing.space);
         let name = space.map_or_else(|| listing.space.0.clone(), |s| s.name.clone());
         let can_edit = space.is_some_and(|s| s.can_edit);
-        let topic = space.and_then(|s| s.topic.clone());
         let ordering = can_edit && listing.edit == Some(SpaceEdit::Order);
         let last = listing.rooms.len().saturating_sub(1);
         let hover = palette.accent;
@@ -50,10 +61,7 @@ impl CaelumApp {
             .map(|(ix, room)| {
                 let id = room.id.clone();
                 let joined = room.joined;
-                let members = match room.members {
-                    1 => "1 member".to_owned(),
-                    n => format!("{n} members"),
-                };
+                let members = member_count(room.members).to_string();
                 let members = match room.suggested {
                     true => format!("Suggested · {members}"),
                     false => members,
@@ -73,8 +81,8 @@ impl CaelumApp {
                     .cursor_pointer()
                     .on_click(cx.listener({
                         let id = id.clone();
-                        move |this, _, _, cx| match joined {
-                            true => this.open_known(id.clone(), cx),
+                        move |this, _, window, cx| match joined {
+                            true => this.open_known(id.clone(), window, cx),
                             false => this
                                 .chat
                                 .update(cx, |chat, cx| chat.look_at(id.0.clone(), cx)),
@@ -164,99 +172,35 @@ impl CaelumApp {
                             .icon_at_end(),
                         )
                     })
+                    .into_any_element()
             })
             .collect::<Vec<_>>();
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .child(
-                sub_header(palette)
-                    .child(icon_button(
-                        "close-space-rooms",
-                        Icon::ArrowLeft,
-                        "Back to the conversations",
-                        palette,
-                        cx.listener(|this, _, _, cx| {
-                            this.chat.update(cx, |chat, cx| chat.close_space_rooms(cx));
-                        }),
-                    ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            // Over the rooms' names, past their pictures.
-                            .pl(px(64.) - button_inset() - target_size(32.))
-                            .child(
-                                div()
-                                    .truncate()
-                                    .t_name()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(format!("Rooms in {name}")),
-                            )
-                            .children(topic.map(|topic| {
-                                div()
-                                    .truncate()
-                                    .t_small()
-                                    .text_color(palette.muted_foreground)
-                                    .child(topic)
-                            })),
-                    ),
-            )
-            .children(
-                space.map(|space| self.render_space_edit(space, listing, palette, window, cx)),
-            )
-            .child(
-                div()
-                    .id("space-rooms")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .children(rows)
-                    .when(listing.loading, |d| {
-                        d.child(
-                            div()
-                                .p_4()
-                                .t_small()
-                                .text_color(palette.muted_foreground)
-                                .child("Loading rooms…"),
-                        )
-                    })
-                    .when_some(listing.error.clone(), |d, error| {
-                        d.child(
-                            div()
-                                .p_4()
-                                .t_small()
-                                .text_color(palette.destructive)
-                                .child(format!("Couldn’t load the rooms: {error}")),
-                        )
-                    })
-                    .when(
-                        listing.rooms.is_empty() && !listing.loading && listing.error.is_none(),
-                        |d| {
-                            d.child(
-                                div()
-                                    .p_4()
-                                    .t_small()
-                                    .text_color(palette.muted_foreground)
-                                    .child("This space lists no rooms."),
-                            )
-                        },
-                    )
-                    .when(listing.more && !listing.loading, |d| {
-                        d.child(div().px_4().py_3().child(button(
-                            "more-space-rooms",
-                            "Load more rooms",
-                            ButtonKind::Secondary,
-                            palette,
-                            cx.listener(|this, _, _, cx| {
-                                this.chat.update(cx, |chat, cx| chat.more_space_rooms(cx));
-                            }),
-                        )))
-                    }),
-            )
-            .into_any_element()
+        let editing = listing.edit == Some(SpaceEdit::Settings);
+        let settings = icon_button(
+            "space-settings",
+            Icon::Settings,
+            "Space settings",
+            palette,
+            cx.listener(|this, _, window, cx| {
+                this.start_space_edit(SpaceEdit::Settings, window, cx)
+            }),
+        )
+        .selected(editing)
+        .when(editing, |button| {
+            button.colors(palette.fill_selected, palette.fill_selected)
+        });
+        RoomsPage {
+            title: name,
+            actions: space.map(|_| settings).into_iter().collect(),
+            top: div().children(
+                space.map(|space| self.render_space_top(space, listing, palette, window, cx)),
+            ),
+            rows,
+            loading: listing.loading,
+            error: listing.error.clone(),
+            nothing: "This space lists no rooms.".into(),
+            more: listing.more,
+        }
     }
 
     /// The buttons that move a room in its space's list, and suggest it.
@@ -330,9 +274,9 @@ impl CaelumApp {
         });
     }
 
-    /// What the user can change about the space, and the form for the
-    /// change being made.
-    fn render_space_edit(
+    /// What the space is about and what the user can do with it, with the
+    /// form for what they are doing.
+    fn render_space_top(
         &self,
         space: &Space,
         listing: &SpaceRooms,
@@ -341,83 +285,53 @@ impl CaelumApp {
         cx: &Context<Self>,
     ) -> gpui::Div {
         let edits = [
-            (SpaceEdit::Rooms, "Add rooms", Icon::Plus, space.can_edit),
             (
                 SpaceEdit::Invite,
                 "Invite",
                 Icon::UserPlus,
                 space.can_invite,
             ),
+            (SpaceEdit::Rooms, "Add rooms", Icon::Plus, space.can_edit),
             (
                 SpaceEdit::Order,
                 "Arrange",
                 Icon::ListOrdered,
                 space.can_edit && !listing.rooms.is_empty(),
             ),
-            (SpaceEdit::Name, "Rename", Icon::Pencil, space.can_rename),
-            (
-                SpaceEdit::Topic,
-                "Topic",
-                Icon::TextAlignStart,
-                space.can_set_topic,
-            ),
-            (
-                SpaceEdit::Picture,
-                "Picture",
-                Icon::Image,
-                space.can_set_avatar,
-            ),
-            (SpaceEdit::Leave, "Leave", Icon::DoorOpen, true),
         ];
-        let chips =
-            edits
-                .into_iter()
-                .filter(|(_, _, _, can)| *can)
-                .map(|(edit, label, glyph, _)| {
-                    let on = listing.edit == Some(edit);
-                    action_chip(
-                        format!("space-{label}"),
-                        label,
-                        Some(icon(glyph, 14., palette.foreground)),
-                        palette,
-                    )
-                    .when(on, |chip| {
-                        chip.colors(palette.fill_selected, palette.fill_selected)
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.start_space_edit(edit, window, cx)
-                    }))
-                });
-        let form = listing.edit.map(|edit| match edit {
-            SpaceEdit::Rooms => self.render_outside_rooms(palette, cx),
-            SpaceEdit::Name => field_row(
-                "space-name",
-                "New name",
-                &self.rooms.space_name,
-                "Rename",
-                palette,
-                window,
-                cx,
-                |this, _, cx| this.submit_space_edit(cx),
-            )
-            .into_any_element(),
-            SpaceEdit::Order => div()
+        let chips: Vec<_> = edits
+            .into_iter()
+            .filter(|(_, _, _, can)| *can)
+            .map(|(edit, label, glyph, _)| {
+                let on = listing.edit == Some(edit);
+                let ink = match on {
+                    true => palette.primary_foreground,
+                    false => palette.foreground,
+                };
+                choice_chip(
+                    format!("space-{label}"),
+                    label,
+                    Some(icon(glyph, 14., ink)),
+                    on,
+                    palette,
+                )
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.start_space_edit(edit, window, cx)),
+                )
+            })
+            .collect();
+        let hint = |text: &'static str| {
+            div()
                 .t_small()
                 .text_color(palette.muted_foreground)
-                .child("Everyone in the space sees this order. The star suggests a room to them.")
-                .into_any_element(),
-            SpaceEdit::Topic => field_row(
-                "space-topic",
-                "Topic",
-                &self.rooms.space_topic,
-                "Save",
-                palette,
-                window,
-                cx,
-                |this, _, cx| this.submit_space_edit(cx),
-            )
-            .into_any_element(),
-            SpaceEdit::Picture => self.render_space_picture(space, palette, cx),
+                .child(text)
+                .into_any_element()
+        };
+        let form = listing.edit.map(|edit| match edit {
+            SpaceEdit::Rooms => self.render_outside_rooms(palette, cx),
+            SpaceEdit::Order => {
+                hint("Everyone in the space sees this order. The star suggests a room to them.")
+            }
             SpaceEdit::Invite => field_row(
                 "space-invite",
                 "User ID",
@@ -426,39 +340,122 @@ impl CaelumApp {
                 palette,
                 window,
                 cx,
-                |this, _, cx| this.submit_space_edit(cx),
+                |this, _, cx| this.submit_space_change(SpaceChange::Invite, cx),
             )
             .into_any_element(),
-            SpaceEdit::Leave => div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    div()
-                        .t_small()
-                        .text_color(palette.foreground)
-                        .child(format!("Leave {}? You stay in its rooms.", space.name)),
-                )
-                .child(div().flex().child(button(
-                    "space-leave-confirm",
-                    "Leave",
-                    ButtonKind::Danger,
-                    palette,
-                    cx.listener(|this, _, _, cx| this.submit_space_edit(cx)),
-                )))
+            SpaceEdit::Settings => self
+                .render_space_settings(space, palette, window, cx)
+                .into_any_element(),
+            SpaceEdit::Leave => self
+                .render_leave_space(space, palette, cx)
                 .into_any_element(),
         });
+        let nothing = space.topic.is_none() && chips.is_empty() && form.is_none();
         div()
             .flex()
             .flex_col()
-            .flex_none()
-            .gap_2()
-            .px_4()
-            .py_2()
-            .border_b_1()
-            .border_color(palette.border)
-            .child(word_chip_row().children(chips))
+            .gap_4()
+            .when(!nothing, |d| {
+                d.px_4().py_4().border_b_1().border_color(palette.border)
+            })
+            .children(space.topic.clone().map(|topic| {
+                selectable("space-topic-text", topic)
+                    .t_body()
+                    .text_color(palette.foreground)
+            }))
+            .when(!chips.is_empty(), |d| d.child(chip_row().children(chips)))
             .children(form)
+    }
+
+    /// What the user may change about the space itself, and the way out of
+    /// it.
+    fn render_space_settings(
+        &self,
+        space: &Space,
+        palette: &Palette,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let field = |id, label, input, action, change| {
+            field_row(
+                id,
+                label,
+                input,
+                action,
+                palette,
+                window,
+                cx,
+                move |this, _, cx| this.submit_space_change(change, cx),
+            )
+        };
+        let picture = space
+            .can_set_avatar
+            .then(|| self.render_space_picture(space, palette, cx));
+        let name = space.can_rename.then(|| {
+            let input = &self.rooms.space_name;
+            field("space-name", "Name", input, "Rename", SpaceChange::Name)
+        });
+        let topic = space.can_set_topic.then(|| {
+            let input = &self.rooms.space_topic;
+            field("space-topic", "Topic", input, "Set", SpaceChange::Topic)
+        });
+        let leave = button(
+            "space-leave",
+            "Leave this space…",
+            ButtonKind::Danger,
+            palette,
+            cx.listener(|this, _, window, cx| this.start_space_edit(SpaceEdit::Leave, window, cx)),
+        );
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .children(picture)
+            .children(name)
+            .children(topic)
+            .child(div().flex().child(leave))
+    }
+
+    /// Asks before leaving the space.
+    fn render_leave_space(
+        &self,
+        space: &Space,
+        palette: &Palette,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .t_small()
+                    .text_color(palette.foreground)
+                    .child(format!("Leave {}? You stay in its rooms.", space.name)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(button(
+                        "space-leave-cancel",
+                        "Cancel",
+                        ButtonKind::Outline,
+                        palette,
+                        cx.listener(|this, _, window, cx| {
+                            this.start_space_edit(SpaceEdit::Settings, window, cx)
+                        }),
+                    ))
+                    .child(button(
+                        "space-leave-confirm",
+                        "Leave",
+                        ButtonKind::Danger,
+                        palette,
+                        cx.listener(|this, _, _, cx| {
+                            this.submit_space_change(SpaceChange::Leave, cx)
+                        }),
+                    )),
+            )
     }
 
     /// The space's picture, with buttons to change or remove it.
@@ -585,58 +582,78 @@ impl CaelumApp {
                 })
                 .unwrap_or_default()
         };
-        let field = match edit {
-            SpaceEdit::Name => Some((self.rooms.space_name.clone(), name)),
-            SpaceEdit::Topic => Some((self.rooms.space_topic.clone(), topic)),
-            SpaceEdit::Invite => Some((self.rooms.space_invite.clone(), String::new())),
-            SpaceEdit::Rooms | SpaceEdit::Order | SpaceEdit::Picture | SpaceEdit::Leave => None,
-        };
-        if let Some((field, text)) = field {
+        let mut fill = |field: &Entity<InputState>, text, focus: bool| {
             field.update(cx, |input, cx| {
                 input.set_value(text, window, cx);
-                input.focus(window, cx);
-            });
+                if focus {
+                    input.focus(window, cx);
+                }
+            })
+        };
+        match edit {
+            SpaceEdit::Settings => {
+                fill(&self.rooms.space_name, name, false);
+                fill(&self.rooms.space_topic, topic, false);
+            }
+            SpaceEdit::Invite => fill(&self.rooms.space_invite, String::new(), true),
+            SpaceEdit::Rooms | SpaceEdit::Order | SpaceEdit::Leave => {}
         }
         self.chat
             .update(cx, |chat, cx| chat.toggle_space_edit(edit, cx));
     }
 
-    /// Makes the change to the space the open form is for.
-    pub(super) fn submit_space_edit(&mut self, cx: &mut Context<Self>) {
-        let name = self.rooms.space_name.read(cx).value().trim().to_owned();
-        let topic = self.rooms.space_topic.read(cx).value().trim().to_owned();
-        let address = self.rooms.space_invite.read(cx).value().trim().to_owned();
-        self.chat.update(cx, |chat, cx| {
-            let Some(listing) = chat.space_rooms.as_mut() else {
-                return;
-            };
-            let conversation = listing.space.clone();
-            let command: BackendCommand = match listing.edit {
-                Some(SpaceEdit::Name) if !name.is_empty() => {
-                    RoomCommand::Rename { conversation, name }.into()
+    /// Makes a change to the space being browsed, with what its field holds.
+    pub(super) fn submit_space_change(&mut self, change: SpaceChange, cx: &mut Context<Self>) {
+        let Some(conversation) = self
+            .chat
+            .read(cx)
+            .space_rooms
+            .as_ref()
+            .map(|l| l.space.clone())
+        else {
+            return;
+        };
+        let typed = |input: &Entity<InputState>| input.read(cx).value().trim().to_owned();
+        let command: BackendCommand = match change {
+            SpaceChange::Name => {
+                let name = typed(&self.rooms.space_name);
+                if name.is_empty() {
+                    return;
                 }
-                Some(SpaceEdit::Topic) => RoomCommand::SetTopic {
+                RoomCommand::Rename { conversation, name }.into()
+            }
+            SpaceChange::Topic => {
+                let topic = typed(&self.rooms.space_topic);
+                RoomCommand::SetTopic {
                     conversation,
                     topic,
                 }
-                .into(),
-                Some(SpaceEdit::Invite) if !address.is_empty() => RoomCommand::Invite {
+                .into()
+            }
+            SpaceChange::Invite => {
+                let address = typed(&self.rooms.space_invite);
+                if address.is_empty() {
+                    return;
+                }
+                RoomCommand::Invite {
                     conversation,
                     address,
                 }
-                .into(),
-                Some(SpaceEdit::Leave) => {
-                    ConversationCommand::LeaveConversation(conversation).into()
-                }
-                _ => return,
-            };
-            let leaving = listing.edit == Some(SpaceEdit::Leave);
-            listing.edit = None;
+                .into()
+            }
+            SpaceChange::Leave => ConversationCommand::LeaveConversation(conversation).into(),
+        };
+        // The settings stay, for what else is typed there.
+        let done = matches!(change, SpaceChange::Invite | SpaceChange::Leave);
+        self.chat.update(cx, |chat, cx| {
             chat.send_active(command);
-            if leaving {
-                chat.close_space_rooms(cx);
+            if let Some(listing) = chat.space_rooms.as_mut().filter(|_| done) {
+                listing.edit = None;
             }
             cx.notify();
         });
+        if change == SpaceChange::Leave {
+            self.close_page(cx);
+        }
     }
 }

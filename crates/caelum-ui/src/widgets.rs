@@ -272,6 +272,13 @@ pub enum MenuItem {
         danger: bool,
         on_click: MenuAction,
     },
+    /// One of several to pick from, with a check mark on the one picked.
+    Choice {
+        id: SharedString,
+        label: SharedString,
+        on: bool,
+        on_click: MenuAction,
+    },
     /// A thin line between groups of choices.
     Separator,
     /// Anything else, such as an account to switch to.
@@ -317,11 +324,41 @@ impl MenuItem {
             other => other,
         }
     }
+
+    pub fn choice(
+        id: impl Into<SharedString>,
+        label: impl Into<SharedString>,
+        on: bool,
+        on_click: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        Self::Choice {
+            id: id.into(),
+            label: label.into(),
+            on,
+            on_click: Rc::new(on_click),
+        }
+    }
 }
 
 /// A floating list of choices. The caller places it and closes it.
 pub fn menu(items: Vec<MenuItem>, palette: &Palette) -> gpui::Stateful<gpui::Div> {
     let hover = palette.accent;
+    let row = |id: SharedString, label: &SharedString, on_click: MenuAction| {
+        Button::new(ElementId::Name(id))
+            .accessibility_label(label.clone())
+            .flex()
+            .justify_start()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .h(target_size(32.))
+            .flex_none()
+            .rounded(px(6.))
+            .cursor_pointer()
+            .hover_fade(gpui::transparent_black(), hover)
+            .t_name()
+            .on_click(move |_, window, cx| on_click(window, cx))
+    };
     let mut list = div()
         .id("menu")
         .flex()
@@ -350,21 +387,8 @@ pub fn menu(items: Vec<MenuItem>, palette: &Palette) -> gpui::Stateful<gpui::Div
                     palette.foreground
                 };
                 list.child(
-                    Button::new(ElementId::Name(id))
-                        .accessibility_label(label.clone())
-                        .flex()
-                        .justify_start()
-                        .items_center()
-                        .gap_2()
-                        .px_2()
-                        .h(target_size(32.))
-                        .flex_none()
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .hover_fade(gpui::transparent_black(), hover)
+                    row(id, &label, on_click)
                         .text_color(color)
-                        .t_name()
-                        .on_click(move |_, window, cx| on_click(window, cx))
                         .child(icons::icon(
                             icon,
                             16.,
@@ -377,6 +401,24 @@ pub fn menu(items: Vec<MenuItem>, palette: &Palette) -> gpui::Stateful<gpui::Div
                         .child(div().min_w_0().truncate().child(label)),
                 )
             }
+            MenuItem::Choice {
+                id,
+                label,
+                on,
+                on_click,
+            } => list.child(
+                row(id, &label, on_click)
+                    .selected(on)
+                    .text_color(palette.foreground)
+                    // As wide as the icons of the choices around it.
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(16.))
+                            .children(on.then(|| icons::icon(Icon::Check, 16., palette.brand))),
+                    )
+                    .child(div().min_w_0().truncate().child(label)),
+            ),
             MenuItem::Separator => {
                 list.child(div().flex_none().mx_1().my_1().h(px(1.)).bg(palette.border))
             }

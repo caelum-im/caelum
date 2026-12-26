@@ -3,7 +3,7 @@
 
 //! Opens parts of the app as if the user had, for the demo and screenshots.
 
-use super::open::Panel;
+use super::open::{Panel, SideTab};
 use caelum_core::Protocol;
 use gpui::{Bounds, Context, Pixels, Window};
 
@@ -186,6 +186,11 @@ impl CaelumApp {
         self.toggle_details(window, cx);
     }
 
+    /// Shows who is in the open conversation.
+    pub fn demo_members(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_side(SideTab::Members, window, cx);
+    }
+
     /// Opens the menu of the call button, drawn at `at`.
     pub fn demo_call_menu(&mut self, at: Bounds<Pixels>, cx: &mut Context<Self>) {
         self.chat.update(cx, |chat, _| chat.demo_call_device());
@@ -217,12 +222,56 @@ impl CaelumApp {
         self.open_switcher(window, cx);
     }
 
-    /// Opens the active account's settings.
-    pub fn demo_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Opens the active account's settings, at the page called `page` or as
+    /// they open.
+    pub fn demo_settings(
+        &mut self,
+        page: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(id) = self.chat.read(cx).active_account.clone() {
-            self.settings
-                .update(cx, |panel, cx| panel.open(&id, window, cx));
+            self.settings.update(cx, |panel, cx| {
+                panel.open(&id, window, cx);
+                if let Some(page) = page {
+                    panel.demo_page(page, cx);
+                }
+            });
         }
+    }
+
+    /// Opens the settings of the open room, at the page called `page` or as
+    /// they open.
+    pub fn demo_room_settings(
+        &mut self,
+        page: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_room_settings(window, cx);
+        if let Some(page) = page {
+            let pages = self.room_pages(cx);
+            let entry = pages.iter().find(|entry| entry.label == page);
+            let page = entry.unwrap_or_else(|| panic!("no page {page}")).page;
+            self.show_room_page(Some(page), cx);
+        }
+    }
+
+    /// Opens the menu with the ways to start a conversation, as if its
+    /// button, drawn at `at`, were clicked.
+    pub fn demo_new_chat_menu(&mut self, at: Bounds<Pixels>, cx: &mut Context<Self>) {
+        self.toggle_menu(MenuKind::NewChat, at, cx);
+    }
+
+    /// Opens the menu of the conversation `id` in the list, as if its row
+    /// were right clicked at `at`.
+    pub fn demo_row_menu(
+        &mut self,
+        id: caelum_core::ConversationId,
+        at: gpui::Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_row_menu(id, at, cx);
     }
 
     /// Shows what the app is.
@@ -263,14 +312,31 @@ impl CaelumApp {
         });
     }
 
+    /// Lists the rooms of a space, as if its name were clicked.
+    pub fn demo_space(
+        &mut self,
+        space: caelum_core::ConversationId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.chat
+            .update(cx, |chat, cx| chat.select_space(Some(space.clone()), cx));
+        self.open_space_page(space, window, cx);
+    }
+
+    /// Shows what can be changed about the browsed space.
+    pub fn demo_space_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_space_edit(crate::state::SpaceEdit::Settings, window, cx);
+    }
+
     /// Puts the rooms of the browsed space in order.
     pub fn demo_arrange(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.start_space_edit(crate::state::SpaceEdit::Order, window, cx);
     }
 
-    /// Opens the box to create a group chat.
+    /// Opens the dialog to create a group chat.
     pub fn demo_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.toggle_add_box(super::add::AddBox::Create, window, cx);
+        self.open_add_box(super::add::AddBox::Create, window, cx);
     }
 
     /// Plays a voice message of a conversation that is not the open one.
@@ -278,7 +344,7 @@ impl CaelumApp {
         self.play_elsewhere(cx);
     }
 
-    /// Asks whether to leave the open room.
+    /// Asks whether to leave the open room, in its details.
     pub fn demo_leave(&mut self, cx: &mut Context<Self>) {
         self.ask_to_leave();
         cx.notify();

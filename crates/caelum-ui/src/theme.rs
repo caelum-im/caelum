@@ -172,12 +172,48 @@ fn color(token: Rgba) -> Hsla {
     c.alpha(token.1)
 }
 
-/// Follows the system appearance.
+/// Which theme the user wants.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeChoice {
+    /// Whichever the system uses.
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+/// What decides on the theme.
+#[derive(Default)]
+struct Wanted {
+    choice: ThemeChoice,
+    system_dark: bool,
+}
+
+impl gpui::Global for Wanted {}
+
+/// Follows the system appearance, unless the user chose a theme.
 pub fn apply(appearance: WindowAppearance, cx: &mut App) {
-    let dark = matches!(
+    cx.default_global::<Wanted>().system_dark = matches!(
         appearance,
         WindowAppearance::Dark | WindowAppearance::VibrantDark
     );
+    apply_wanted(cx);
+}
+
+/// Uses the theme the user chose from now on.
+pub fn choose(choice: ThemeChoice, cx: &mut App) {
+    cx.default_global::<Wanted>().choice = choice;
+    apply_wanted(cx);
+}
+
+fn apply_wanted(cx: &mut App) {
+    let wanted = cx.default_global::<Wanted>();
+    let dark = match wanted.choice {
+        ThemeChoice::System => wanted.system_dark,
+        ThemeChoice::Light => false,
+        ThemeChoice::Dark => true,
+    };
     let theme = Theme::global_mut(cx);
     theme.appearance = if dark {
         ThemeAppearance::Dark
@@ -237,9 +273,6 @@ pub fn font_fallbacks() -> gpui::FontFallbacks {
 pub mod space {
     /// From a pane's edge to its text.
     pub const GUTTER: f32 = 16.;
-    /// From the sidebar's edge to the fill of its rows; their text is on
-    /// the gutter.
-    pub const SIDEBAR_INSET: f32 = 8.;
     /// How high a pane's header is, and what stands beside or in place of it.
     pub const HEADER: f32 = 48.;
     /// The least a finger needs.

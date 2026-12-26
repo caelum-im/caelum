@@ -29,11 +29,19 @@ What both apps do is below. Their READMEs say what each does besides:
 
 - A Discord-style layout: a rail of spaces, a sidebar of conversations in
   sections (requests, favourites, direct messages, rooms), the timeline, and
-  on wide windows the members of the open group chat beside it.
+  on wide windows the members of the open group chat beside it. **Info** and
+  **Members** are the two tabs of that panel.
+- The pencil over the list has every way to start a conversation. A right
+  click on a conversation in the list, or a long press, opens its menu: what
+  of it notifies you, leaving it and, on Matrix, marking it unread and filing
+  it, without opening it.
 - Several accounts at once, with one conversation list per account. The
   account panel at the foot of the sidebar opens the account menu: switch or
-  add accounts, choose a local avatar color, or switch between roomy and
-  compact messages on desktop.
+  add accounts, and say whether you are there.
+- **Settings**, behind the gear beside it, in pages: for the account, your
+  profile, notifications, privacy and security, and the account itself; for
+  the app on this device, light or dark, the size of everything, roomy or
+  compact messages on desktop, and a color to tell your accounts apart by.
 - Pictures of people, rooms and your own account where they have one, and
   initials where they do not. Each run of messages from one sender starts with
   their picture and name; the time of the others shows on hover.
@@ -75,22 +83,22 @@ What both apps do is below. Their READMEs say what each does besides:
 - On the desktop, closing the window leaves the app running, so that messages
   keep arriving. An icon in the tray (on macOS, the Dock's) opens the window
   again, as does starting the app again. To quit, use the icon or **Quit** in
-  the account menu. **Account settings → While the app is closed** makes
+  the account menu. **Settings → Notifications → While the app is closed** makes
   closing the window quit instead, and starts the app, without its window,
   when you sign in to the computer.
 - On Android, the app stays connected in the background while an account is
   signed in, through a foreground service with a silent "Connected"
   notification. It can stay connected after it is closed too, and after the
   phone restarts, so that messages notify without a push distributor: the app
-  asks once when the phone has none, and **Account settings → While the app is
-  closed** changes it.
+  asks once when the phone has none, and **Settings → Notifications → While
+  the app is closed** changes it.
 - Push notifications on Android through
   [UnifiedPush](https://unifiedpush.org), with a distributor app such as ntfy.
   Once the app is closed, the server still tells the phone of each message
   that notifies, and the app starts in the background to fetch and decrypt it
   and show the notification. No message content passes through the push
-  servers. **Account settings → While the app is closed** names the
-  distributor in use.
+  servers. **Settings → Notifications → While the app is closed** names
+  the distributor in use.
 - Push notifications in the browser, for messages that come while no tab of
   the app is open, through the browser's own push service (Web Push). A
   service worker starts the account to fetch and decrypt the message, as the
@@ -103,7 +111,7 @@ What both apps do is below. Their READMEs say what each does besides:
   Secret Service on Linux, Keychain on macOS and Credential Manager on
   Windows. On Android they are encrypted with a key held in the Android
   Keystore. In the browser they are kept in the site's storage, as other web
-  clients keep theirs. Set a passphrase in **Account settings** to encrypt
+  clients keep theirs. Set a passphrase in **Settings → This app** to encrypt
   them there: the app then asks for it each time it opens (see Known
   limitations).
 - Animated GIF, WebP, PNG (APNG) and AVIF pictures play inline while the
@@ -681,7 +689,7 @@ distributing the apps through app stores. Contributions come under the same
 terms: see [CONTRIBUTING.md](CONTRIBUTING.md). The exception does not change the
 licences of the third-party material below.
 
-"About" in each app, in the account menu and on the sign-in page, shows these
+"About" in each app, in the settings and on the sign-in page, shows these
 and the licences of everything the app is built from. They are collected in
 `apps/<app>/licenses.json`: run `scripts/licenses.py` after changing
 dependencies. Android libraries, bundled fonts and other things Cargo does not

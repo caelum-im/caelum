@@ -136,11 +136,33 @@ fn on_all(cx: &mut TestAppContext, each: impl Fn(Screen)) {
 #[gpui::test]
 fn the_settings_close_over_the_end_of_their_fields(cx: &mut TestAppContext) {
     on_all(cx, |mut screen| {
-        screen.show(|app, window, cx| app.demo_settings(window, cx));
-        let edge = screen.at("settings-name-submit").right();
+        screen.show(|app, window, cx| app.demo_settings(Some("Profile"), window, cx));
+        let field = screen.at("settings-name-submit");
+        if screen.size == PHONE {
+            // There, they fill the screen and are left on the other side.
+            let gutter = px(screen.size.0) - field.right();
+            assert_near(gutter / px(1.), space::GUTTER, "the field's end");
+            let back = screen.at("settings-back").center().x;
+            assert_near(back / px(1.), space::ICON_COLUMN, "settings-back");
+            return;
+        }
         let icon = screen.at("settings-close").center().x + px(space::ICON_COLUMN - space::GUTTER);
-        assert_near(icon / px(1.), edge / px(1.), "settings-close");
+        assert_near(icon / px(1.), field.right() / px(1.), "settings-close");
     });
+}
+
+/// Whichever page shows, the dialog and what closes it stay where they are.
+#[gpui::test]
+fn the_settings_stay_as_large_from_page_to_page(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(cx, DESKTOP, false);
+    let places = ["Profile", "Sessions", "This app"].map(|page| {
+        screen.show(|app, window, cx| app.demo_settings(Some(page), window, cx));
+        (
+            screen.at("settings-close"),
+            screen.at("settings-page-Profile"),
+        )
+    });
+    assert!(places.iter().all(|place| *place == places[0]), "{places:?}");
 }
 
 #[gpui::test]
@@ -153,28 +175,29 @@ fn icons_that_end_a_row_share_a_column(cx: &mut TestAppContext) {
         screen.event(demo::pinned());
         screen.cx.simulate_resize(gpui::size(right, px(4000.)));
         screen.show(|app, window, cx| app.demo_details(window, cx));
-        for id in ["unpin-$4", "alias-remove-#design-review:example.org"] {
-            let column = screen.column(id, right);
-            assert_near(column, space::ICON_COLUMN, id);
-        }
+        let column = screen.column("unpin-$4", right);
+        assert_near(column, space::ICON_COLUMN, "unpin");
         if screen.size == DESKTOP {
             let column = screen.column("info-close", right);
             assert_near(column, space::ICON_COLUMN, "info-close");
         }
+        screen.show(|app, window, cx| app.demo_room_settings(Some("Addresses"), window, cx));
+        let remove = "alias-remove-#design-review:example.org";
+        let right = match screen.size == DESKTOP {
+            // The dialog's own edge.
+            true => screen.at("room-settings-close").center().x + px(space::ICON_COLUMN),
+            false => right,
+        };
+        let column = screen.column(remove, right);
+        assert_near(column, space::ICON_COLUMN, remove);
     });
 }
 
 #[gpui::test]
-fn a_spaces_buttons_end_where_the_sidebars_do(cx: &mut TestAppContext) {
+fn a_spaces_buttons_end_in_one_column(cx: &mut TestAppContext) {
     on_all(cx, |mut screen| {
         let chat = screen.chat.clone();
-        screen.show(|app, _, cx| {
-            app.chat.update(cx, |chat, cx| {
-                chat.close_conversation(cx);
-                chat.select_space(Some(demo::space()), cx);
-                chat.browse_space(demo::space(), cx);
-            })
-        });
+        screen.show(|app, window, cx| app.demo_space(demo::space(), window, cx));
         screen.event(demo::space_rooms());
         let rooms = chat.read_with(&screen.cx, |chat, _| {
             let listing = chat.space_rooms.as_ref().unwrap();
@@ -185,11 +208,20 @@ fn a_spaces_buttons_end_where_the_sidebars_do(cx: &mut TestAppContext) {
                 .collect::<Vec<_>>()
         });
         assert!(!rooms.is_empty());
-        let compose = screen.at("new-chat").center().x;
+        // Beside a list as wide as the page, on a desktop.
+        if screen.size == DESKTOP {
+            screen.cx.simulate_resize(gpui::size(px(1000.), px(900.)));
+            screen.show(|_, _, _| {});
+        }
+        let last = match screen.size == DESKTOP {
+            true => "page-close",
+            false => "space-settings",
+        };
+        let settings = screen.at(last).center().x;
         for room in rooms {
             let id = format!("unlist-{room}");
             let x = screen.at(&id).center().x;
-            assert_near(x / px(1.), compose / px(1.), &id);
+            assert_near(x / px(1.), settings / px(1.), &id);
         }
     });
 }
@@ -349,27 +381,14 @@ fn a_picture_is_level_with_the_name_and_first_line(cx: &mut TestAppContext) {
 /// around them.
 #[gpui::test]
 fn a_finger_reaches_each_chip(cx: &mut TestAppContext) {
-    let mut screen = Screen::new(cx, PHONE, true);
-    screen.show(|app, _, cx| {
-        app.chat.update(cx, |chat, cx| {
-            chat.close_conversation(cx);
-            chat.select_space(Some(demo::space()), cx);
-            chat.browse_space(demo::space(), cx);
-        })
-    });
+    // Narrow enough for them to wrap.
+    let mut screen = Screen::new(cx, (300., 800.), true);
+    screen.show(|app, window, cx| app.demo_space(demo::space(), window, cx));
     screen.event(demo::space_rooms());
-    let chips: Vec<_> = [
-        "Add rooms",
-        "Invite",
-        "Arrange",
-        "Rename",
-        "Topic",
-        "Picture",
-        "Leave",
-    ]
-    .into_iter()
-    .map(|label| (label, screen.at(&format!("space-{label}"))))
-    .collect();
+    let chips: Vec<_> = ["Invite", "Add rooms", "Arrange"]
+        .into_iter()
+        .map(|label| (label, screen.at(&format!("space-{label}"))))
+        .collect();
     let rows = chips.last().unwrap().1.top() - chips[0].1.top();
     assert!(rows > px(0.), "they wrap");
     for (ix, (label, chip)) in chips.iter().enumerate() {

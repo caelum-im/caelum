@@ -22,6 +22,7 @@ pub mod magnifier;
 mod main_window;
 mod mention;
 mod motion;
+mod pages;
 mod rich;
 mod security;
 pub mod select_handles;
@@ -29,6 +30,7 @@ mod settings;
 mod state;
 mod theme;
 mod widgets;
+mod words;
 pub mod zoom;
 
 use std::rc::Rc;
@@ -652,7 +654,8 @@ impl PlatformHooks {
     }
 }
 
-/// Switches between the light and dark theme.
+/// Tells whether the system is light or dark, which the theme follows unless
+/// the user chose one.
 pub fn set_appearance(appearance: gpui::WindowAppearance, cx: &mut App) {
     theme::apply(appearance, cx);
 }

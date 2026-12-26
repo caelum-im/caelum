@@ -73,18 +73,25 @@ pub fn step(factor: f32, step: i32) -> f32 {
     }
 }
 
+/// Makes everything one level larger or smaller, as [`step`] says, and
+/// keeps the level in `chat`'s display settings.
+pub(crate) fn change(step: i32, chat: &gpui::Entity<ChatState>, cx: &mut App) {
+    let factor = self::step(factor(), step);
+    if set_factor(factor) {
+        chat.update(cx, |chat, _| chat.save_zoom(factor));
+        cx.refresh_windows();
+    }
+}
+
 /// Handles the zoom shortcuts in every window, focused or not, keeping the
 /// level in `chat`'s display settings.
 pub(crate) fn handle_actions(chat: WeakEntity<ChatState>, cx: &mut App) {
     let zoom = move |step: i32| {
         let chat = chat.clone();
         move |cx: &mut App| {
-            let factor = self::step(factor(), step);
-            if !set_factor(factor) {
-                return;
+            if let Some(chat) = chat.upgrade() {
+                change(step, &chat, cx);
             }
-            chat.update(cx, |chat, _| chat.save_zoom(factor)).ok();
-            cx.refresh_windows();
         }
     };
     let zoom_in = zoom(1);

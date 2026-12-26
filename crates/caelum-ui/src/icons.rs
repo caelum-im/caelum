@@ -30,9 +30,7 @@ mod tests {
         for icon in [
             Icon::ArrowDown,
             Icon::ArrowLeft,
-            Icon::AtSign,
             Icon::Ban,
-            Icon::BookOpen,
             Icon::ChevronsDown,
             Icon::CircleArrowUp,
             Icon::CircleDot,
@@ -53,7 +51,6 @@ mod tests {
             Icon::ChevronRight,
             Icon::ChevronUp,
             Icon::ListOrdered,
-            Icon::TextAlignStart,
             Icon::Circle,
             Icon::CircleCheck,
             Icon::Clock,
@@ -124,6 +121,18 @@ mod tests {
             Icon::Volume2,
             Icon::VolumeX,
             Icon::X,
+            Icon::ChevronLeft,
+            Icon::ChevronsUp,
+            Icon::CirclePlus,
+            Icon::CornerUpRight,
+            Icon::ExternalLink,
+            Icon::Minus,
+            Icon::SendHorizontal,
+            Icon::Settings2,
+            Icon::SlidersHorizontal,
+            Icon::UserRound,
+            Icon::ZoomIn,
+            Icon::ZoomOut,
         ] {
             let svg = Assets.load(icon.asset_path()).unwrap().unwrap();
             assert!(svg.starts_with(b"<svg"), "{icon}");

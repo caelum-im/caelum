@@ -1249,8 +1249,6 @@ fn the_list_puts_favourites_first_and_low_priority_last_and_filters(cx: &mut Tes
         assert_eq!(all.len(), 4);
         chat.set_list_filter(ListFilter::Unread, cx);
         assert_eq!(ids(chat), ["!unread:x"]);
-        chat.set_list_filter(ListFilter::Favourites, cx);
-        assert_eq!(ids(chat), ["!fav:x"]);
         chat.set_list_filter(ListFilter::Tag("Work".into()), cx);
         assert_eq!(ids(chat), ["!fav:x"]);
         chat.set_list_filter(ListFilter::LowPriority, cx);
@@ -1311,11 +1309,15 @@ fn pins_directory_and_people_found_land_where_the_ui_reads_them(cx: &mut TestApp
 
         while commands.try_recv().is_ok() {}
         chat.browse_directory(Some(" ".into()), "garden ".into(), cx);
-        assert!(matches!(
-            commands.try_recv(),
-            Ok(BackendCommand::Room(RoomCommand::ListPublicRooms { server: None, query, more: false }))
-                if query == "garden"
-        ));
+        assert!(
+            std::iter::from_fn(|| commands.try_recv().ok()).any(|command| matches!(
+                command,
+                BackendCommand::Room(RoomCommand::ListPublicRooms { server: None, query, more: false })
+                    if query == "garden"
+            ))
+        );
+        // It takes the place of the conversation, and gives it back.
+        assert!(chat.page_open() && chat.active_conversation.is_none());
         let found = SpaceChild {
             id: ConversationId("!g:x".into()),
             name: "Garden".into(),
@@ -1971,4 +1973,37 @@ async fn two_people_talk_and_see_each_other(cx: &mut TestAppContext) {
     until("end", cx, &|chats| {
         chats.iter().all(|chat| chat.calls.current.is_none())
     });
+}
+
+#[gpui::test]
+fn the_chosen_theme_outlasts_the_systems_and_a_restart(cx: &mut TestAppContext) {
+    use crate::theme::ThemeChoice;
+    use gpui::WindowAppearance;
+    cx.update(gpui_base::init);
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::new(dir.path(), false).unwrap();
+    let dark =
+        |cx: &mut TestAppContext| cx.update(|cx| crate::theme::Palette::get(cx).background.l < 0.5);
+    let system = |cx: &mut TestAppContext, appearance| {
+        cx.update(|cx| crate::set_appearance(appearance, cx));
+    };
+    let chat = cx.new(|cx| ChatState::new(storage.clone(), cx));
+    system(cx, WindowAppearance::Dark);
+    assert!(dark(cx));
+    chat.update(cx, |chat, cx| chat.set_theme(ThemeChoice::Light, cx));
+    assert!(!dark(cx));
+    system(cx, WindowAppearance::Dark);
+    assert!(!dark(cx), "the system no longer decides");
+
+    // As in a new process, which knows only what was saved.
+    cx.update(|cx| crate::theme::choose(ThemeChoice::System, cx));
+    assert!(dark(cx));
+    let chat = cx.new(|cx| ChatState::new(storage, cx));
+    assert_eq!(
+        chat.read_with(cx, |chat, _| chat.theme()),
+        ThemeChoice::Light
+    );
+    assert!(!dark(cx));
+    chat.update(cx, |chat, cx| chat.set_theme(ThemeChoice::System, cx));
+    assert!(dark(cx));
 }

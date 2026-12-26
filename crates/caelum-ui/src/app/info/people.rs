@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
 
-//! The people in a group chat, in its details: who they are, what may be
-//! done to them, and inviting more.
+//! The people in a group chat, in a tab of the side panel: who they are,
+//! what may be done to them, and inviting more.
 
 use std::ops::Range;
 
@@ -13,97 +13,109 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _, Window, div,
 };
 
-use super::{CaelumApp, Detail, Info, action_chip};
-use crate::icons::{Icon, icon};
-use crate::layout::{Edge as _, word_chip_row};
+use super::{CaelumApp, Detail, Info, SideTab};
+use crate::app::WIDE_LAYOUT;
+use crate::layout::Edge as _;
 use crate::theme::{Palette, Type as _};
 use crate::widgets::{RowsInSight, avatar_or_image, rows_in_sight, tag};
 use crate::zoom::px;
 
-/// Members listed before "Show all".
-const MEMBERS_SHOWN: usize = 30;
 /// The height of a member's row: their picture, or their name and the line
 /// under it, with room around.
 const MEMBER_ROW: f32 = 40.;
 
 impl CaelumApp {
-    /// Who is in it.
-    pub(super) fn render_people(
+    /// The open group chat's members, for their pane: beside it, or on a
+    /// phone in its place.
+    pub(in crate::app) fn render_members(
         &self,
-        info: &Info,
+        palette: &Palette,
         window: &Window,
         cx: &Context<Self>,
-    ) -> gpui::Div {
+    ) -> Option<AnyElement> {
+        let chat = self.chat.read(cx);
+        let account = chat.active()?;
+        let conversation = account
+            .conversations
+            .get(chat.active_conversation.as_ref()?)?;
+        let info = Info {
+            conversation,
+            details: chat.open_details(),
+            protocol: account.protocol,
+            palette,
+        };
+        let narrow = crate::zoom::viewport_width(window) < WIDE_LAYOUT;
+        let keyboard = self.hooks.keyboard_height();
+        let invite = info
+            .details
+            .is_some_and(|d| d.can_invite)
+            .then(|| self.render_invite(&info, window, cx));
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .pb(px(keyboard))
+                .when(!narrow, |d| d.border_l_1().border_color(palette.border))
+                .bg(palette.sidebar)
+                .child(self.render_side_header(SideTab::Members, true, narrow, palette, cx))
+                .child(
+                    div()
+                        .id("members-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.members_keep.handle)
+                        .child(self.members_keep.start())
+                        .children(invite.map(|invite| div().px_4().pt_4().children(invite)))
+                        .child(self.render_people(&info, window, cx))
+                        .child(div().h(px(24.)))
+                        .child(self.members_keep.apply(keyboard)),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Who is in it, under what they may do.
+    fn render_people(&self, info: &Info, window: &Window, cx: &Context<Self>) -> gpui::Div {
         let palette = info.palette;
         let muted = palette.muted_foreground;
-        let members = self.chat.read(cx).open_members();
-        let ignored = self
-            .chat
-            .read(cx)
-            .active()
-            .map(|a| a.ignored.clone())
-            .unwrap_or_default();
-        let mut list = div().flex().flex_col().gap_1();
-        match members {
-            None => {
-                list = list.child(div().t_small().text_color(muted).child("Loading…"));
-            }
-            Some(all) => {
-                let shown = if self.open.all_members {
-                    all.len()
-                } else {
-                    MEMBERS_SHOWN
-                };
-                let actions = info.protocol.capabilities().members_before_joining
-                    // XMPP rooms have actions once joined.
-                    || info.room().is_some();
-                let chosen = self.open.member.as_ref();
-                for run in runs(all, shown, chosen) {
-                    list = list
-                        .children(run.heading.map(|(heading, first)| {
-                            div()
-                                .when(!first, |d| d.pt_2())
-                                .t_meta()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(muted)
-                                .child(heading)
-                        }))
-                        .child(self.render_info_members(run.members, actions, cx))
-                        .children(run.chosen.map(|member| {
-                            div().pl(px(40.)).pb_2().child(self.render_member_actions(
-                                member,
-                                &self.own_id(cx),
-                                info.room(),
-                                ignored.contains(&member.id),
-                                palette,
-                                window,
-                                cx,
-                            ))
-                        }));
-                }
-                if all.len() > MEMBERS_SHOWN && !self.open.all_members {
-                    list = list.child(
-                        word_chip_row().pt_1().child(
-                            action_chip(
-                                "info-all-members".into(),
-                                "Show everyone",
-                                Some(icon(Icon::ChevronDown, 14., palette.foreground)),
-                                palette,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open.all_members = true;
-                                cx.notify();
-                            })),
-                        ),
-                    );
-                }
-            }
-        }
-        info.section(people_title(members).into())
-            .child(list)
-            .when(info.details.is_some_and(|d| d.can_invite), |d| {
-                d.children(self.render_invite(info, window, cx))
-            })
+        let chat = self.chat.read(cx);
+        let list = div().flex().flex_col().gap_1().px_4().pt_4();
+        let Some(all) = chat.open_members() else {
+            return list.child(div().t_small().text_color(muted).child("Loading members…"));
+        };
+        let ignored = chat.active().map(|a| a.ignored.clone()).unwrap_or_default();
+        let actions = info.protocol.capabilities().members_before_joining
+            // XMPP rooms have actions once joined.
+            || info.room().is_some();
+        let own_id = self.own_id(cx);
+        list.children(runs(all, self.open.member.as_ref()).into_iter().map(|run| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .children(run.heading.map(|heading| {
+                    div()
+                        .when(!heading.first, |d| d.pt_3())
+                        .t_meta()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(muted)
+                        .child(format!("{} · {}", heading.label, heading.count))
+                }))
+                .child(self.render_info_members(run.members, actions, cx))
+                .children(run.chosen.map(|member| {
+                    div().pl(px(40.)).pb_2().child(self.render_member_actions(
+                        member,
+                        &own_id,
+                        info.room(),
+                        ignored.contains(&member.id),
+                        palette,
+                        window,
+                        cx,
+                    ))
+                }))
+        }))
     }
 
     /// Members one under the other, by their places among all.
@@ -143,7 +155,14 @@ impl CaelumApp {
         let account = chat.active();
         let member = chat.open_members()?.get(ix)?;
         let detail = member_detail(member);
-        let role = member.role();
+        // What the heading over them does not say.
+        let role = member
+            .role()
+            .filter(|role| !matches!(*role, "Admin" | "Moderator"));
+        let name = match account.is_some_and(|a| a.user_id == member.id) {
+            true => format!("{} (you)", member.name),
+            false => member.name.clone(),
+        };
         let id = member.id.clone();
         let row =
             div()
@@ -188,7 +207,7 @@ impl CaelumApp {
                                 .truncate()
                                 .t_name()
                                 .text_color(palette.foreground)
-                                .child(member.name.clone()),
+                                .child(name),
                         )
                         .children(detail.map(|detail| {
                             div().truncate().t_meta().text_color(muted).child(detail)
@@ -206,15 +225,15 @@ impl CaelumApp {
             Protocol::Matrix => "Invite by user ID",
             Protocol::Xmpp => "Invite by address",
         };
-        let field = self.render_detail_field(
-            info,
+        let field = crate::app::rooms::field_row(
             "invite",
             label,
             &self.fields.invite,
             "Invite",
-            Detail::Invite,
+            palette,
             window,
             cx,
+            |this, window, cx| this.submit_detail(Detail::Invite, window, cx),
         );
         let matches = can.user_directory.then(|| {
             self.render_user_matches(
@@ -234,70 +253,94 @@ impl CaelumApp {
     }
 }
 
+/// What a group of members is listed under.
+#[derive(Debug, PartialEq)]
+struct Heading {
+    label: &'static str,
+    /// How many are in the group.
+    count: usize,
+    /// The list starts with it.
+    first: bool,
+}
+
 /// Members listed one right under the other.
 #[derive(Debug, Default, PartialEq)]
 struct Run<'a> {
-    /// The heading over them, and whether it is the list's first.
-    heading: Option<(&'static str, bool)>,
+    heading: Option<Heading>,
     /// Their places among all.
     members: Vec<usize>,
     /// The last of them, where what may be done to them shows below.
     chosen: Option<&'a Member>,
 }
 
-/// The first `shown` of `all`, and the `chosen` one wherever they are.
-/// Requests to join or write come first, then the members, then those
-/// banned, each under its own heading but the members when nothing comes
-/// before them.
-fn runs<'a>(all: &'a [Member], shown: usize, chosen: Option<&String>) -> Vec<Run<'a>> {
-    let mut runs: Vec<Run> = Vec::new();
-    let mut group = None;
+/// The groups members are listed in, in their order: first those who wait
+/// for an answer.
+const GROUPS: [&str; 7] = [
+    "Requests to join",
+    "Requests to write",
+    "Admins",
+    "Moderators",
+    "Members",
+    "Invited",
+    "Banned",
+];
+
+/// Which of [`GROUPS`] a member is in.
+fn group_of(member: &Member) -> usize {
+    match member.membership {
+        Membership::Knocking => 0,
+        Membership::AsksToWrite => 1,
+        Membership::Joined if member.power >= 100 => 2,
+        Membership::Joined if member.power >= 50 => 3,
+        Membership::Joined => 4,
+        Membership::Invited => 5,
+        Membership::Banned => 6,
+    }
+}
+
+/// `all` by group, each group in the order they came, and split after the
+/// `chosen` one. Members alone need no heading.
+fn runs<'a>(all: &'a [Member], chosen: Option<&String>) -> Vec<Run<'a>> {
+    let mut groups: [Vec<usize>; GROUPS.len()] = Default::default();
     for (ix, member) in all.iter().enumerate() {
-        let is_chosen = chosen == Some(&member.id);
-        if ix >= shown && !is_chosen {
+        groups[group_of(member)].push(ix);
+    }
+    let alone = groups.iter().filter(|g| !g.is_empty()).count() == 1 && !groups[4].is_empty();
+    let mut runs: Vec<Run> = Vec::new();
+    for (label, members) in GROUPS.into_iter().zip(groups) {
+        if members.is_empty() {
             continue;
         }
-        let heading = heading_of(member.membership);
-        if group != Some(heading) {
-            let first = group.is_none();
-            runs.push(Run {
-                heading: (!first || heading != "Members").then_some((heading, first)),
-                ..Run::default()
-            });
-            group = Some(heading);
-        } else if runs.last().is_some_and(|run| run.chosen.is_some()) {
-            runs.push(Run::default());
-        }
-        if let Some(run) = runs.last_mut() {
+        let heading = Heading {
+            label,
+            count: members.len(),
+            first: runs.is_empty(),
+        };
+        let mut run = Run {
+            heading: (!alone).then_some(heading),
+            ..Run::default()
+        };
+        for ix in members {
             run.members.push(ix);
-            run.chosen = is_chosen.then_some(member);
+            if chosen == Some(&all[ix].id) {
+                run.chosen = Some(&all[ix]);
+                runs.push(std::mem::take(&mut run));
+            }
+        }
+        if !run.members.is_empty() {
+            runs.push(run);
         }
     }
     runs
 }
 
-/// How many are in it. Those asking to join are not members yet.
-fn people_title(members: Option<&[Member]>) -> String {
-    let count = members.map(|list| {
-        list.iter()
-            .filter(|m| m.membership != Membership::Knocking)
-            .count()
-    });
-    match count {
-        Some(1) => "1 member".to_owned(),
-        Some(n) => format!("{n} members"),
-        None => "Members".to_owned(),
-    }
-}
-
-/// The heading a member is listed under.
-fn heading_of(membership: Membership) -> &'static str {
-    match membership {
-        Membership::Knocking => "Requests to join",
-        Membership::AsksToWrite => "Requests to write",
-        Membership::Banned => "Banned",
-        _ => "Members",
-    }
+/// How many are in it: those asking to join are not yet, nor those only
+/// invited.
+pub(super) fn joined(members: &[Member]) -> usize {
+    members
+        .iter()
+        .filter(|m| matches!(m.membership, Membership::Joined | Membership::AsksToWrite))
+        .count()
 }
 
 /// The line under a member's name, if there is something to say.
@@ -328,43 +371,56 @@ mod tests {
     }
 
     #[test]
-    fn those_asking_to_join_are_not_counted() {
+    fn only_those_in_it_are_counted() {
         let ana = member("@ana:example.org", "Ana", Membership::Joined);
         let bo = member("@bo:example.org", "Bo", Membership::Knocking);
-        assert_eq!(people_title(None), "Members");
-        assert_eq!(people_title(Some(&[ana.clone(), bo])), "1 member");
-        assert_eq!(people_title(Some(&[ana.clone(), ana])), "2 members");
+        let cy = member("@cy:example.org", "Cy", Membership::Invited);
+        assert_eq!(joined(&[ana.clone(), bo, cy]), 1);
+        assert_eq!(joined(&[ana.clone(), ana]), 2);
     }
 
     #[test]
     fn members_are_split_by_headings_and_the_chosen_one() {
-        let all: Vec<Member> = [
-            ("k", Membership::Knocking),
+        let mut all: Vec<Member> = [
             ("a", Membership::Joined),
             ("b", Membership::Joined),
             ("c", Membership::Joined),
             ("x", Membership::Banned),
+            ("k", Membership::Knocking),
         ]
         .map(|(id, membership)| member(id, id, membership))
         .to_vec();
+        let heading = |label, count, first| {
+            Some(Heading {
+                label,
+                count,
+                first,
+            })
+        };
         let run = |heading, members: &[usize], chosen| Run {
             heading,
             members: members.to_vec(),
             chosen,
         };
+        let chosen = all[1].clone();
         assert_eq!(
-            runs(&all, 5, Some(&"b".to_owned())),
+            runs(&all, Some(&"b".to_owned())),
             [
-                run(Some(("Requests to join", true)), &[0], None),
-                run(Some(("Members", false)), &[1, 2], Some(&all[2])),
-                run(None, &[3], None),
-                run(Some(("Banned", false)), &[4], None),
+                run(heading("Requests to join", 1, true), &[4], None),
+                run(heading("Members", 3, false), &[0, 1], Some(&chosen)),
+                run(None, &[2], None),
+                run(heading("Banned", 1, false), &[3], None),
             ]
         );
-        // Members alone need no heading; one further down is added.
+        // Members alone need no heading, until one of them is more.
+        assert_eq!(runs(&all[..3], None), [run(None, &[0, 1, 2], None)]);
+        all[2].power = 100;
         assert_eq!(
-            runs(&all[1..], 1, Some(&"c".to_owned())),
-            [run(None, &[0, 2], Some(&all[3]))]
+            runs(&all[..3], None),
+            [
+                run(heading("Admins", 1, true), &[2], None),
+                run(heading("Members", 2, false), &[0, 1], None),
+            ]
         );
     }
 

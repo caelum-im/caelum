@@ -1,30 +1,31 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
 
-//! A server's public rooms in the sidebar: a Matrix homeserver's room
+//! A server's public rooms, on a page: a Matrix homeserver's room
 //! directory or an XMPP group chat service's rooms, to find by name or
 //! topic, on the account's server or another, and join.
 
-use crate::layout::sub_header;
-use crate::zoom::px;
 use gpui::{
-    AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
+    Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _,
 };
 
 use super::CaelumApp;
+use super::page::{RoomsPage, member_count};
 use crate::icons::{Icon, icon};
 use crate::motion::HoverFadeExt as _;
 use crate::state::{Account, Directory};
 use crate::theme::{Palette, Type as _};
-use crate::widgets::{
-    ButtonKind, avatar_or_image, button, button_inset, icon_button, target_size, text_field,
-};
+use crate::widgets::{ButtonKind, avatar_or_image, button, target_size, text_field};
+use crate::words::words;
+use crate::zoom::px;
 
 impl CaelumApp {
     /// Opens the directory of the account's own server.
     pub(super) fn open_directory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.add_box = None;
+        self.leave_timeline(window, cx);
+        self.open = Default::default();
         let server = self
             .chat
             .read(cx)
@@ -45,14 +46,15 @@ impl CaelumApp {
         });
     }
 
-    pub(super) fn render_directory(
+    pub(super) fn directory_page(
         &self,
         account: &Account,
         directory: &Directory,
         palette: &Palette,
         window: &Window,
         cx: &Context<Self>,
-    ) -> AnyElement {
+    ) -> RoomsPage {
+        let word = words(account.protocol);
         let hover = palette.accent;
         let previews = account.protocol.capabilities().room_previews;
         let rows = directory
@@ -70,15 +72,15 @@ impl CaelumApp {
                         .conversations
                         .get(&room.id)
                         .is_some_and(|c| c.invite.is_none());
-                let members = match room.members {
-                    1 => "1 member".to_owned(),
-                    n => format!("{n} members"),
-                };
-                let detail = [room.alias.clone(), Some(members), room.topic.clone()]
-                    .into_iter()
-                    .flatten()
-                    .collect::<Vec<_>>()
-                    .join(" · ");
+                let detail = [
+                    room.alias.clone(),
+                    Some(member_count(room.members).to_string()),
+                    room.topic.clone(),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" · ");
                 div()
                     .id(("directory-room", ix))
                     .flex()
@@ -172,133 +174,61 @@ impl CaelumApp {
                         .flex_none()
                         .into_any_element()
                     })
+                    .into_any_element()
             })
             .collect::<Vec<_>>();
         let whose = directory
             .server
             .clone()
             .unwrap_or_else(|| account.server().to_owned());
-        div()
+        let field = |id: &'static str, label: &'static str, input| {
+            div()
+                .flex_1()
+                .min_w(px(200.))
+                .child(text_field(id, label, input, palette, window, cx))
+        };
+        // Side by side where there is room for it.
+        let top = div()
             .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
+            .flex_wrap()
+            .items_end()
+            .gap_2()
+            .px_4()
+            .py_4()
+            .border_b_1()
+            .border_color(palette.border)
+            .child(field(
+                "directory-query",
+                "Name or topic",
+                &self.rooms.directory_query,
+            ))
+            .child(field(
+                "directory-server",
+                "Server",
+                &self.rooms.directory_server,
+            ))
             .child(
-                sub_header(palette)
-                    .child(icon_button(
-                        "close-directory",
-                        Icon::ArrowLeft,
-                        "Back to the conversations",
-                        palette,
-                        cx.listener(|this, _, _, cx| {
-                            this.chat.update(cx, |chat, cx| chat.close_directory(cx));
-                        }),
-                    ))
-                    .child(
-                        div()
-                            .flex_1()
-                            // Over the rooms' names, past their pictures.
-                            .pl(px(64.) - button_inset() - target_size(32.))
-                            .truncate()
-                            .t_name()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(format!("Public rooms on {whose}")),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .px_4()
-                    .py_3()
-                    .border_b_1()
-                    .border_color(palette.border)
-                    .child(text_field(
-                        "directory-query",
-                        "Name or topic",
-                        &self.rooms.directory_query,
-                        palette,
-                        window,
-                        cx,
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .items_end()
-                            .gap_2()
-                            .child(div().flex_1().min_w_0().child(text_field(
-                                "directory-server",
-                                "Server",
-                                &self.rooms.directory_server,
-                                palette,
-                                window,
-                                cx,
-                            )))
-                            .child(button(
-                                "directory-search",
-                                "Search",
-                                ButtonKind::Primary,
-                                palette,
-                                cx.listener(|this, _, _, cx| this.search_directory(cx)),
-                            )),
-                    ),
-            )
-            .child(
-                div()
-                    .id("directory-rooms")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .children(rows)
-                    .when(directory.loading, |d| {
-                        d.child(
-                            div()
-                                .p_4()
-                                .t_small()
-                                .text_color(palette.muted_foreground)
-                                .child("Loading rooms…"),
-                        )
-                    })
-                    .when_some(directory.error.clone(), |d, error| {
-                        d.child(
-                            div()
-                                .p_4()
-                                .t_small()
-                                .text_color(palette.destructive)
-                                .child(format!("Couldn’t load the rooms: {error}")),
-                        )
-                    })
-                    .when(
-                        directory.rooms.is_empty()
-                            && !directory.loading
-                            && directory.error.is_none(),
-                        |d| {
-                            d.child(
-                                div()
-                                    .p_4()
-                                    .t_small()
-                                    .text_color(palette.muted_foreground)
-                                    .child(if directory.query.is_empty() {
-                                        "This server lists no public rooms."
-                                    } else {
-                                        "No public room matches."
-                                    }),
-                            )
-                        },
-                    )
-                    .when(directory.more && !directory.loading, |d| {
-                        d.child(div().px_4().py_3().child(button(
-                            "more-directory",
-                            "Load more rooms",
-                            ButtonKind::Secondary,
-                            palette,
-                            cx.listener(|this, _, _, cx| {
-                                this.chat.update(cx, |chat, cx| chat.more_directory(cx));
-                            }),
-                        )))
-                    }),
-            )
-            .into_any_element()
+                button(
+                    "directory-search",
+                    "Search",
+                    ButtonKind::Primary,
+                    palette,
+                    cx.listener(|this, _, _, cx| this.search_directory(cx)),
+                )
+                .flex_none(),
+            );
+        RoomsPage {
+            title: format!("Public {} on {whose}", word.rooms),
+            actions: Vec::new(),
+            top,
+            rows,
+            loading: directory.loading,
+            error: directory.error.clone(),
+            nothing: match directory.query.is_empty() {
+                true => format!("This server lists no public {}.", word.rooms),
+                false => format!("No public {} matches.", word.room),
+            },
+            more: directory.more,
+        }
     }
 }

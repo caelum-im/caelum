@@ -6,7 +6,7 @@
 use caelum_core::JoinRule;
 use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _,
+    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _,
 };
 
 use super::CaelumApp;
@@ -212,10 +212,10 @@ impl CaelumApp {
                                     action,
                                     ButtonKind::Primary,
                                     palette,
-                                    cx.listener(move |this, _, _, cx| {
+                                    cx.listener(move |this, _, window, cx| {
                                         this.chat.update(cx, |chat, cx| chat.close_preview(cx));
                                         match joined.clone() {
-                                            Some(id) => this.open_known(id, cx),
+                                            Some(id) => this.open_known(id, window, cx),
                                             None => {
                                                 let target = target.clone();
                                                 this.chat.update(cx, |chat, _| chat.join(target));
@@ -230,14 +230,19 @@ impl CaelumApp {
     }
 
     /// Opens a conversation the user is in, or a space's rooms.
-    pub(super) fn open_known(&mut self, id: caelum_core::ConversationId, cx: &mut Context<Self>) {
+    pub(super) fn open_known(
+        &mut self,
+        id: caelum_core::ConversationId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let space = self
             .chat
             .read(cx)
             .active()
             .is_some_and(|a| a.spaces.iter().any(|s| s.id == id));
         match space {
-            true => self.chat.update(cx, |chat, cx| chat.browse_space(id, cx)),
+            true => self.open_space_page(id, window, cx),
             false => self.open_conversation(id, cx),
         }
     }

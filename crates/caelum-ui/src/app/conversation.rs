@@ -7,7 +7,7 @@
 use std::time::Duration;
 
 use super::info::Info;
-use super::open::Panel;
+use super::open::{Panel, SideTab};
 use caelum_core::{
     ContactStatus, Conversation, ConversationDetails, ConversationKind, DeviceTrust, IdentityTrust,
     Protocol, Voice,
@@ -34,6 +34,21 @@ use crate::widgets::{
 use crate::zoom;
 use crate::zoom::px;
 
+/// Brings a screen in over the one before it, on a phone.
+fn slide_in(id: String, screen: AnyElement) -> AnyElement {
+    use gpui::AnimationExt as _;
+    div()
+        .relative()
+        .size_full()
+        .child(screen)
+        .with_animation(
+            gpui::ElementId::Name(id.into()),
+            gpui::Animation::new(Duration::from_millis(220)).with_easing(crate::motion::ease_out),
+            |d, t| d.opacity(0.4 + 0.6 * t).left(px(48. * (1. - t))),
+        )
+        .into_any_element()
+}
+
 impl CaelumApp {
     /// Under a conversation's header: an invitation to answer, the user's
     /// own request to join, the contact's request to add the user, or an
@@ -47,20 +62,13 @@ impl CaelumApp {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         // The details, where they are open, ask themselves.
-        let asked_in_details = self.open.show_details && !conversation.pending();
+        let asked_in_details =
+            self.open.show_details && self.open.tab == SideTab::Info && !conversation.pending();
         let (tone, mark, text, actions) = if self.open.confirm_leave && !asked_in_details {
-            let elsewhere = if self.chat.read(cx).capabilities().leaves_everywhere {
-                " Your other devices leave it too."
-            } else {
-                ""
-            };
             (
                 Tone::Warning,
                 Icon::DoorOpen,
-                format!(
-                    "Leave {}? You will stop getting its messages.{elsewhere}",
-                    conversation.name
-                ),
+                self.leave_question(&conversation.name, cx),
                 vec![
                     button(
                         "leave-cancel",
@@ -285,15 +293,21 @@ impl CaelumApp {
             .and_then(|id| account.conversations.get(id))
             .cloned()
         else {
-            return self
-                .render_placeholder(palette, true, cx)
-                .into_any_element();
+            let Some(page) = self.render_page(palette, narrow, window, cx) else {
+                return self
+                    .render_placeholder(palette, true, cx)
+                    .into_any_element();
+            };
+            return match narrow {
+                true => slide_in("page-open".into(), page),
+                false => page,
+            };
         };
         let details = account.details.get(&conversation.id).cloned();
         let protocol = account.protocol;
-        let pending = conversation.pending();
-        if self.open.show_details && !pending {
-            let info = self.render_info(
+        let width = zoom::viewport_width(window);
+        let side = self.side_shown(width, cx).map(|tab| match tab {
+            SideTab::Info => self.render_info(
                 &Info {
                     conversation: &conversation,
                     details: details.as_ref(),
@@ -303,35 +317,15 @@ impl CaelumApp {
                 narrow,
                 window,
                 cx,
-            );
-            use gpui::AnimationExt as _;
-            if narrow {
-                // On phones the details slide in over the conversation.
-                return div()
-                    .relative()
-                    .size_full()
-                    .child(info)
-                    .with_animation(
-                        gpui::ElementId::Name(format!("info-open-{}", conversation.id).into()),
-                        gpui::Animation::new(Duration::from_millis(220))
-                            .with_easing(crate::motion::ease_out),
-                        |d, t| d.opacity(0.4 + 0.6 * t).left(px(48. * (1. - t))),
-                    )
-                    .into_any_element();
+            ),
+            SideTab::Members => self.panes.members(narrow),
+        });
+        if narrow {
+            // On phones the conversation slides in over the list, and what is
+            // about it over the conversation.
+            if let Some(side) = side {
+                return slide_in(format!("info-open-{}", conversation.id), side);
             }
-            // Beside the conversation, the details panel eases in from the
-            // right edge.
-            let info = div()
-                .relative()
-                .flex_none()
-                .h_full()
-                .child(info)
-                .with_animation(
-                    gpui::ElementId::Name(format!("info-open-{}", conversation.id).into()),
-                    gpui::Animation::new(Duration::from_millis(200))
-                        .with_easing(crate::motion::ease_out),
-                    |d, t| d.opacity(t).left(px(24. * (1. - t))),
-                );
             let pane = self.render_chat_column(
                 &conversation,
                 details.as_ref(),
@@ -340,37 +334,31 @@ impl CaelumApp {
                 window,
                 cx,
             );
-            return switch_fade(
-                &conversation.id,
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .child(pane)
-                    .child(info),
-            );
+            return slide_in(format!("chat-open-{}", conversation.id), pane);
         }
+        // Where the member list has its place, the panel is there already;
+        // elsewhere it eases in from the right edge.
+        let there = width >= MEMBERS_LAYOUT && self.show_members;
+        let side = side.map(|side| {
+            if there {
+                return side;
+            }
+            use gpui::AnimationExt as _;
+            div()
+                .relative()
+                .flex_none()
+                .h_full()
+                .child(side)
+                .with_animation(
+                    gpui::ElementId::Name(format!("info-open-{}", conversation.id).into()),
+                    gpui::Animation::new(Duration::from_millis(200))
+                        .with_easing(crate::motion::ease_out),
+                    |d, t| d.opacity(t).left(px(24. * (1. - t))),
+                )
+                .into_any_element()
+        });
         let pane =
             self.render_chat_column(&conversation, details.as_ref(), palette, narrow, window, cx);
-        if narrow {
-            // On phones the conversation slides in over the list.
-            use gpui::AnimationExt as _;
-            return div()
-                .relative()
-                .size_full()
-                .child(pane)
-                .with_animation(
-                    gpui::ElementId::Name(format!("chat-open-{}", conversation.id).into()),
-                    gpui::Animation::new(Duration::from_millis(220))
-                        .with_easing(crate::motion::ease_out),
-                    |d, t| d.opacity(0.4 + 0.6 * t).left(px(48. * (1. - t))),
-                )
-                .into_any_element();
-        }
-        let members = self
-            .members_shown(zoom::viewport_width(window), cx)
-            .then(|| self.panes.members());
         switch_fade(
             &conversation.id,
             div()
@@ -379,23 +367,8 @@ impl CaelumApp {
                 .min_w_0()
                 .h_full()
                 .child(pane)
-                .children(members),
+                .children(side),
         )
-    }
-
-    /// Whether the member list shows beside the open conversation, in a
-    /// window `width` wide.
-    pub(super) fn members_shown(&self, width: f32, cx: &gpui::App) -> bool {
-        if width < MEMBERS_LAYOUT || !self.show_members || self.open.show_details {
-            return false;
-        }
-        let chat = self.chat.read(cx);
-        chat.thread.is_none()
-            && chat
-                .active()
-                .zip(chat.active_conversation.as_ref())
-                .and_then(|(account, id)| account.conversations.get(id))
-                .is_some_and(|c| c.kind == ConversationKind::Group && !c.pending())
     }
 
     /// The conversation: header, banners, messages and composer; or the list
@@ -475,7 +448,7 @@ impl CaelumApp {
         let text = if asked {
             "You asked to write here. A moderator decides."
         } else {
-            "You can only read in this room."
+            "You can only read here."
         };
         let ask = (!asked).then(|| {
             button(
@@ -1049,7 +1022,7 @@ fn nothing_yet(conversation: &Conversation, at_start: bool) -> (Icon, String, St
             Icon::MessageCircle,
             format!("This is the start of {name}"),
             if conversation.kind == ConversationKind::Group {
-                "Say hello, or share something with the room.".to_owned()
+                "Say hello, or share something with everyone.".to_owned()
             } else {
                 format!("Messages you send to {name} show here.")
             },

@@ -1,22 +1,27 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
 
-//! The box under the account header: joining a room, adding a contact and
-//! starting a group chat or a space.
+//! The dialogs that join a room, add a contact and start a group chat or a
+//! space.
 
 use caelum_core::{Protocol, Space};
-use gpui::{Context, Entity, IntoElement, ParentElement as _, Styled as _, Window, div};
+use gpui::{
+    AnyElement, Context, Entity, InteractiveElement as _, IntoElement as _, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, Window, div,
+};
 use gpui_base::input::InputState;
 
 use super::choice_chip;
 use super::{CaelumApp, rooms};
 use crate::icons::{Icon, icon};
-use crate::layout::{chip_row, sidebar_form};
+use crate::layout::chip_row;
 use crate::theme::{Palette, Type as _};
 use crate::widgets::{ButtonKind, button, text_field};
+use crate::words::words;
+use crate::zoom::px;
 
-/// What the box under the account header adds.
-#[derive(Clone, Copy, PartialEq)]
+/// What the dialog adds.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum AddBox {
     Room,
     Contact,
@@ -24,6 +29,20 @@ pub(super) enum AddBox {
     Create,
     /// A new space.
     Space,
+}
+
+impl AddBox {
+    /// What it is called in menus, and at its top.
+    pub fn title(self, protocol: Protocol) -> String {
+        let room = words(protocol).room;
+        match (self, protocol) {
+            (Self::Contact, Protocol::Matrix) => "Start a chat".into(),
+            (Self::Contact, Protocol::Xmpp) => "Add a contact".into(),
+            (Self::Room, _) => format!("Join a {room}"),
+            (Self::Create, _) => format!("New {room}"),
+            (Self::Space, _) => "New space".into(),
+        }
+    }
 }
 
 impl CaelumApp {
@@ -43,40 +62,41 @@ impl CaelumApp {
         }
     }
 
-    pub(super) fn toggle_add_box(
+    pub(super) fn open_add_box(
         &mut self,
         kind: AddBox,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.add_box = (self.add_box != Some(kind)).then_some(kind);
-        if self.add_box.is_some() {
-            let hint = self.address_hint(cx);
-            match kind {
-                AddBox::Contact => self
-                    .fields
-                    .contact
-                    .update(cx, |s, cx| s.set_placeholder(hint, window, cx)),
-                AddBox::Create | AddBox::Space => {
-                    self.create_in_space = true;
-                    self.fields
-                        .create_invite
-                        .update(cx, |s, cx| s.set_placeholder(hint, window, cx))
-                }
-                AddBox::Room => {}
+        self.add_box = Some(kind);
+        self.open.menu = None;
+        let hint = self.address_hint(cx);
+        let join = match self.chat.read(cx).active().map(|a| a.protocol) {
+            Some(Protocol::Matrix) => "#room:example.org",
+            _ => "room@conference.example.org",
+        };
+        let (field, hint) = match kind {
+            AddBox::Contact => (&self.fields.contact, hint),
+            AddBox::Room => (&self.fields.join, join),
+            AddBox::Create | AddBox::Space => {
+                self.create_in_space = true;
+                (&self.fields.create_invite, hint)
             }
-            self.add_box_input(kind)
-                .update(cx, |s, cx| s.focus(window, cx));
-        }
+        };
+        field.update(cx, |s, cx| s.set_placeholder(hint, window, cx));
+        self.add_box_input(kind)
+            .update(cx, |s, cx| s.focus(window, cx));
         cx.notify();
     }
 
-    /// Joins the room or adds the contact the box under the account header
-    /// names.
+    /// Joins the room or adds the contact the dialog names.
     pub(super) fn submit_add_box(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(kind) = self.add_box else {
             return;
         };
+        if matches!(kind, AddBox::Create | AddBox::Space) {
+            return self.submit_create(window, cx);
+        }
         let input = self.add_box_input(kind).clone();
         let target = input.read(cx).value().trim().to_string();
         if target.is_empty() {
@@ -101,7 +121,7 @@ impl CaelumApp {
         space.can_edit.then_some(space)
     }
 
-    /// Creates the group chat or space the create box describes.
+    /// Creates the group chat or space the dialog describes.
     pub(super) fn submit_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.fields.create_name.read(cx).value().trim().to_string();
         if name.is_empty() {
@@ -136,16 +156,190 @@ impl CaelumApp {
         cx.notify();
     }
 
-    /// The box for creating a group chat or a space: its name, who may
-    /// join, and whom to invite.
-    pub(super) fn render_create_box(
+    /// The dialog that adds something, if it is open.
+    pub(super) fn render_add_box(
+        &self,
+        palette: &Palette,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let kind = self.add_box?;
+        let protocol = self.chat.read(cx).active()?.protocol;
+        let form = match kind {
+            AddBox::Room => self.render_join_form(protocol, palette, window, cx),
+            AddBox::Contact => self.render_contact_form(protocol, palette, window, cx),
+            AddBox::Create | AddBox::Space => {
+                self.render_create_form(kind, protocol, palette, window, cx)
+            }
+        };
+        let action = match (kind, protocol) {
+            (AddBox::Room, Protocol::Matrix) => "Look up",
+            (AddBox::Room, Protocol::Xmpp) => "Join",
+            (AddBox::Contact, Protocol::Matrix) => "Chat",
+            (AddBox::Contact, Protocol::Xmpp) => "Add",
+            (AddBox::Create | AddBox::Space, _) => "Create",
+        };
+        let close = cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
+            this.add_box = None;
+            cx.notify();
+        });
+        let buttons = div()
+            .flex()
+            .flex_none()
+            .justify_end()
+            .gap_2()
+            .child(button(
+                "add-box-close",
+                "Cancel",
+                ButtonKind::Ghost,
+                palette,
+                close,
+            ))
+            .child(button(
+                "add-box-submit",
+                action,
+                ButtonKind::Primary,
+                palette,
+                cx.listener(|this, _, window, cx| this.submit_add_box(window, cx)),
+            ));
+        let overlay = div()
+            .id("add-box-overlay")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center();
+        let card = div()
+            .id("add-box")
+            .flex()
+            .flex_col()
+            .gap_4()
+            .w_full()
+            .max_w(px(440.))
+            .max_h_full()
+            .p_5()
+            .rounded(px(12.))
+            .bg(palette.surface)
+            .border_1()
+            .border_color(palette.border)
+            .shadow_lg()
+            // Clicks inside the card stay in it.
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex_none()
+                    .t_title()
+                    .text_color(palette.foreground)
+                    .child(kind.title(protocol)),
+            )
+            .child(
+                form.id("add-box-form")
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll(),
+            )
+            .child(buttons);
+        Some(
+            self.hooks
+                .pad_dialog(overlay, 16.)
+                .bg(gpui::black().opacity(0.5))
+                .occlude()
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.add_box = None;
+                        cx.notify();
+                    }),
+                )
+                .child(card)
+                .into_any_element(),
+        )
+    }
+
+    /// The address of a room to join, or the way to those the server lists.
+    fn render_join_form(
+        &self,
+        protocol: Protocol,
+        palette: &Palette,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let label = match protocol {
+            Protocol::Matrix => "Room ID or alias",
+            Protocol::Xmpp => "Address",
+        };
+        let browse = super::action_chip(
+            "add-box-browse".into(),
+            format!("Browse public {}", words(protocol).rooms),
+            Some(icon(Icon::Globe, 14., palette.foreground)),
+            palette,
+        )
+        .colors(palette.muted, palette.fill_selected)
+        .on_click(cx.listener(|this, _, window, cx| this.open_directory(window, cx)));
+        div()
+            .child(text_field(
+                "add-box-field",
+                label,
+                &self.fields.join,
+                palette,
+                window,
+                cx,
+            ))
+            .child(div().flex().child(browse))
+    }
+
+    /// The address of a person, with those the server knows by what is
+    /// typed.
+    fn render_contact_form(
+        &self,
+        protocol: Protocol,
+        palette: &Palette,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let label = match protocol {
+            Protocol::Matrix => "User ID, or a name to look for",
+            Protocol::Xmpp => "Contact's address",
+        };
+        let matches = protocol.capabilities().user_directory.then(|| {
+            self.render_user_matches(
+                &self.fields.contact,
+                "contact-match",
+                palette,
+                cx,
+                |this, member, window, cx| {
+                    this.fields.contact.update(cx, |input, cx| {
+                        input.set_value(member.id.clone(), window, cx)
+                    });
+                    this.submit_add_box(window, cx);
+                },
+            )
+        });
+        div()
+            .child(text_field(
+                "add-box-field",
+                label,
+                &self.fields.contact,
+                palette,
+                window,
+                cx,
+            ))
+            .children(matches.flatten())
+    }
+
+    /// What a new group chat or space is: its name, who may join, and whom to
+    /// invite.
+    fn render_create_form(
         &self,
         kind: AddBox,
         protocol: Protocol,
         palette: &Palette,
         window: &Window,
         cx: &Context<Self>,
-    ) -> impl IntoElement {
+    ) -> gpui::Div {
         let mut choices = chip_row();
         for (private, label) in [(true, "Private"), (false, "Public")] {
             let on = self.create_private == private;
@@ -175,15 +369,12 @@ impl CaelumApp {
                                        address, so messages can be encrypted with OMEMO."
             }
             (false, Protocol::Matrix) => "Anyone with the room's address can join.",
-            (false, Protocol::Xmpp) => "Anyone can find the room on your server and join it.",
+            (false, Protocol::Xmpp) => "Anyone can find it on your server and join.",
         };
-        sidebar_form()
+        div()
             .child(text_field(
                 "create-name",
-                match kind {
-                    AddBox::Space => "Space name",
-                    _ => "Group chat name",
-                },
+                "Name",
                 &self.fields.create_name,
                 palette,
                 window,
@@ -233,34 +424,6 @@ impl CaelumApp {
                         )
                     })
                     .flatten(),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(
-                        button(
-                            "create-cancel",
-                            "Cancel",
-                            ButtonKind::Secondary,
-                            palette,
-                            cx.listener(|this, _, _, cx| {
-                                this.add_box = None;
-                                cx.notify();
-                            }),
-                        )
-                        .flex_1(),
-                    )
-                    .child(
-                        button(
-                            "create-submit",
-                            "Create",
-                            ButtonKind::Primary,
-                            palette,
-                            cx.listener(|this, _, window, cx| this.submit_create(window, cx)),
-                        )
-                        .flex_1(),
-                    ),
             )
     }
 }

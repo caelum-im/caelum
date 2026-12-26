@@ -6,6 +6,10 @@
 use std::rc::Rc;
 
 use super::conversation::typing_line;
+use super::navigation::BackTarget;
+use super::open::SideTab;
+use super::room_settings::RoomPage;
+use super::spaces::SpaceChange;
 use super::*;
 use caelum_core::MessageState;
 use caelum_core::{
@@ -1929,7 +1933,7 @@ fn a_room_is_shown_before_it_is_joined(cx: &mut TestAppContext) {
     let (mut cx, app, chat, rx, _dir, id) = chat_fixture(cx);
     let target = "#cats:example.org".to_owned();
     app.update_in(&mut cx, |app, window, cx| {
-        app.toggle_add_box(AddBox::Room, window, cx);
+        app.open_add_box(AddBox::Room, window, cx);
         app.fields
             .join
             .update(cx, |s, cx| s.set_value(target.clone(), window, cx));
@@ -2039,36 +2043,34 @@ fn a_space_takes_new_rooms_and_changes(cx: &mut TestAppContext) {
     });
     room_commands(&rx);
     app.update_in(&mut cx, |app, window, cx| {
-        app.start_space_edit(crate::state::SpaceEdit::Name, window, cx);
+        app.start_space_edit(crate::state::SpaceEdit::Settings, window, cx);
         assert_eq!(app.rooms.space_name.read(cx).value().as_ref(), "Space");
         app.rooms
             .space_name
             .update(cx, |s, cx| s.set_value("Garden", window, cx));
-    });
-    draw(&mut cx);
-    app.update(&mut cx, |app, cx| app.submit_space_edit(cx));
-    assert!(matches!(
-        &room_commands(&rx)[..],
-        [RoomCommand::Rename { conversation, name }]
-            if *conversation == space.id && name == "Garden"
-    ));
-    app.update_in(&mut cx, |app, window, cx| {
-        app.start_space_edit(crate::state::SpaceEdit::Topic, window, cx);
         app.rooms
             .space_topic
             .update(cx, |s, cx| s.set_value("What grows", window, cx));
     });
     draw(&mut cx);
-    app.update(&mut cx, |app, cx| app.submit_space_edit(cx));
+    app.update(&mut cx, |app, cx| {
+        app.submit_space_change(SpaceChange::Name, cx)
+    });
+    assert!(matches!(
+        &room_commands(&rx)[..],
+        [RoomCommand::Rename { conversation, name }]
+            if *conversation == space.id && name == "Garden"
+    ));
+    // The rest that was typed is still there to save.
+    draw(&mut cx);
+    app.update(&mut cx, |app, cx| {
+        app.submit_space_change(SpaceChange::Topic, cx)
+    });
     assert!(matches!(
         &room_commands(&rx)[..],
         [RoomCommand::SetTopic { conversation, topic }]
             if *conversation == space.id && topic == "What grows"
     ));
-    app.update_in(&mut cx, |app, window, cx| {
-        app.start_space_edit(crate::state::SpaceEdit::Picture, window, cx);
-    });
-    draw(&mut cx);
     // Its rooms move past each other, and not past the ends.
     let [a, b] = ["!a:example.org", "!b:example.org"].map(|id| ConversationId(id.into()));
     app.update_in(&mut cx, |app, window, cx| {
@@ -2101,7 +2103,7 @@ fn a_space_takes_new_rooms_and_changes(cx: &mut TestAppContext) {
     // A group chat created while the space shows goes in it, unless unticked.
     for (ticked, expected) in [(true, Some(space.id.clone())), (false, None)] {
         app.update_in(&mut cx, |app, window, cx| {
-            app.toggle_add_box(AddBox::Create, window, cx);
+            app.open_add_box(AddBox::Create, window, cx);
             app.create_in_space = ticked;
             app.fields
                 .create_name
@@ -2977,36 +2979,23 @@ fn only_members_in_sight_are_built_and_pictured(cx: &mut TestAppContext) {
     draw(&mut cx);
     assert_eq!(asked(&rx), Vec::<String>::new());
 
-    // Someone past the first few shows in the details when chosen, without
-    // the thousands in between.
-    app.update_in(&mut cx, |app, window, cx| {
-        app.show_member("@m4000:example.org".into(), window, cx)
+    // Nor are they while one's actions show between them.
+    app.update(&mut cx, |app, cx| {
+        app.open.member = Some("@m4000:example.org".into());
+        cx.notify();
     });
     draw(&mut cx);
-    let handle = app.read_with(&cx, |app, _| app.info_keep.handle.clone());
+    assert!(asked(&rx).len() < 60);
+    let handle = app.read_with(&cx, |app, _| app.members_keep.handle.clone());
+    assert!(
+        handle.max_offset().y > gpui::px(4900. * 44.),
+        "room for all"
+    );
     let scroll_to = |row: f32, cx: &mut VisualTestContext| {
         handle.set_offset(gpui::point(gpui::px(0.), gpui::px(-row * 44.)));
         app.update(cx, |_, cx| cx.notify());
         draw(cx);
     };
-    scroll_to(30., &mut cx);
-    let more = asked(&rx);
-    assert!(more.contains(&"mxc://example.org/4000".to_owned()));
-    assert!(more.len() < 60, "{}", more.len());
-
-    // Nor does showing everyone there build them all.
-    app.update_in(&mut cx, |app, _, cx| {
-        app.open.member = None;
-        app.open.all_members = true;
-        cx.notify();
-    });
-    draw(&mut cx);
-    assert!(asked(&rx).len() < 60);
-    let handle = app.read_with(&cx, |app, _| app.info_keep.handle.clone());
-    assert!(
-        handle.max_offset().y > gpui::px(4900. * 44.),
-        "room for all"
-    );
     scroll_to(3000., &mut cx);
     let there = asked(&rx);
     assert!((10..60).contains(&there.len()), "{}", there.len());
@@ -3189,4 +3178,321 @@ fn the_app_goes_on_without_its_window(cx: &mut TestAppContext) {
         .unwrap();
     cx.run_until_parked();
     assert!(notifier.0.borrow().is_empty());
+}
+
+/// Draws the window and clicks the button `id`.
+#[track_caller]
+fn press(cx: &mut VisualTestContext, id: &str) {
+    draw(cx);
+    let at = shown(cx, id).unwrap_or_else(|| panic!("{id} is not on the screen"));
+    cx.simulate_click(at.center(), gpui::Modifiers::default());
+    draw(cx);
+}
+
+/// Where the button `id` was drawn, if it was.
+fn shown(cx: &mut VisualTestContext, id: &str) -> Option<Bounds<Pixels>> {
+    // GPUI takes names that live as long as the program.
+    cx.debug_bounds(id.to_owned().leak())
+}
+
+fn conversation_commands(rx: &async_channel::Receiver<BackendCommand>) -> Vec<ConversationCommand> {
+    std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|command| match command {
+            BackendCommand::Conversation(command) => Some(command),
+            _ => None,
+        })
+        .collect()
+}
+
+#[gpui::test]
+fn a_rows_menu_acts_on_it_without_opening_it(cx: &mut TestAppContext) {
+    let (mut cx, app, chat, rx, _dir, _id) = chat_fixture(cx);
+    let [a, b] = ["!a:example.org", "!b:example.org"].map(|id| ConversationId(id.into()));
+    let open = |cx: &mut VisualTestContext, id: &ConversationId| {
+        let at = gpui::point(gpui::px(120.), gpui::px(200.));
+        app.update(cx, |app, cx| app.open_row_menu(id.clone(), at, cx));
+    };
+    let menu =
+        |cx: &VisualTestContext| app.read_with(cx, |app, _| app.open.menu.map(|(kind, _)| kind));
+    open(&mut cx, &b);
+    press(&mut cx, "row-unread");
+    assert!(matches!(
+        &conversation_commands(&rx)[..],
+        [ConversationCommand::SetMarkedUnread { conversation, unread: true }]
+            if *conversation == b
+    ));
+    assert_eq!(menu(&cx), None);
+    open(&mut cx, &b);
+    press(&mut cx, "row-favourite");
+    assert!(matches!(
+        &conversation_commands(&rx)[..],
+        [ConversationCommand::SetTag { conversation, tag: caelum_core::ConversationTag::Favourite, on: true }]
+            if *conversation == b
+    ));
+
+    // Two of its lines lead further in the same menu, and back.
+    open(&mut cx, &b);
+    press(&mut cx, "row-notify");
+    assert_eq!(menu(&cx), Some(MenuKind::RowNotify));
+    press(&mut cx, "row-notify-back");
+    assert_eq!(menu(&cx), Some(MenuKind::Row));
+    press(&mut cx, "row-notify");
+    press(&mut cx, "row-notify-Off");
+    assert!(matches!(
+        &conversation_commands(&rx)[..],
+        [ConversationCommand::SetNotify { conversation, level: caelum_core::NotifyLevel::Off }]
+            if *conversation == b
+    ));
+    open(&mut cx, &b);
+    press(&mut cx, "row-leave");
+    assert!(conversation_commands(&rx).is_empty(), "it asks first");
+    press(&mut cx, "row-leave-confirm");
+    assert!(matches!(
+        &conversation_commands(&rx)[..],
+        [ConversationCommand::LeaveConversation(left)] if *left == b
+    ));
+    assert_eq!(
+        chat.read_with(&cx, |chat, _| chat.active_conversation.clone()),
+        Some(a.clone())
+    );
+
+    // The open one would be read again at once, so it closes.
+    open(&mut cx, &a);
+    press(&mut cx, "row-unread");
+    assert_eq!(
+        chat.read_with(&cx, |chat, _| chat.active_conversation.clone()),
+        None
+    );
+}
+
+#[gpui::test]
+fn a_right_click_or_a_held_touch_opens_a_rows_menu(cx: &mut TestAppContext) {
+    let (mut cx, app, chat, _rx, _dir, _id) = chat_fixture(cx);
+    cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(800.)));
+    draw(&mut cx);
+    let open = chat.read_with(&cx, |chat, _| chat.active_conversation.clone());
+    let menus = |cx: &mut VisualTestContext,
+                 ask: &dyn Fn(&mut VisualTestContext, gpui::Point<Pixels>)| {
+        let mut rows = Vec::new();
+        // Down the conversation list.
+        for y in (60..400).step_by(10) {
+            ask(cx, gpui::point(gpui::px(200.), gpui::px(y as f32)));
+            draw(cx);
+            app.update(cx, |app, cx| {
+                if let Some((MenuKind::Row, _)) = app.open.menu.take() {
+                    rows.extend(app.menu_row.clone().map(|id| id.0));
+                }
+                cx.notify();
+            });
+            draw(cx);
+        }
+        rows.dedup();
+        rows
+    };
+    let both = ["!a:example.org", "!b:example.org"];
+    let clicked = menus(&mut cx, &|cx, position| {
+        let button = gpui::MouseButton::Right;
+        cx.simulate_mouse_down(position, button, gpui::Modifiers::default());
+        cx.simulate_mouse_up(position, button, gpui::Modifiers::default());
+    });
+    assert_eq!(clicked, both);
+    let held = menus(&mut cx, &|cx, position| {
+        cx.simulate_mouse_move(position, None, gpui::Modifiers::default());
+        cx.simulate_event(gpui::LongPressEvent {
+            phase: gpui::TouchPhase::Started,
+            start_position: position,
+            position,
+        });
+    });
+    assert_eq!(held, both);
+    // Neither opened a conversation.
+    chat.read_with(&cx, |chat, _| assert_eq!(chat.active_conversation, open));
+}
+
+#[gpui::test]
+fn a_page_of_rooms_gives_the_conversation_back(cx: &mut TestAppContext) {
+    let (mut cx, app, chat, _rx, _dir, _id) = chat_fixture(cx);
+    let [a, b] = ["!a:example.org", "!b:example.org"].map(|id| ConversationId(id.into()));
+    let state = |cx: &VisualTestContext| {
+        chat.read_with(cx, |chat, _| {
+            (chat.active_conversation.clone(), chat.page_open())
+        })
+    };
+    let browse = |cx: &mut VisualTestContext| {
+        app.update_in(cx, |app, window, cx| app.open_directory(window, cx));
+        draw(cx);
+    };
+    cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(800.)));
+    browse(&mut cx);
+    assert_eq!(state(&cx), (None, true));
+    press(&mut cx, "page-close");
+    assert_eq!(state(&cx), (Some(a.clone()), false));
+
+    // Beside the list, choosing another conversation ends the page.
+    browse(&mut cx);
+    app.update(&mut cx, |app, cx| app.open_conversation(b.clone(), cx));
+    draw(&mut cx);
+    assert_eq!(state(&cx), (Some(b.clone()), false));
+
+    // On a phone, one opened from the page leads back to it, and the page
+    // to the list.
+    cx.simulate_resize(gpui::size(gpui::px(390.), gpui::px(800.)));
+    app.update_in(&mut cx, |app, window, cx| app.back(window, cx));
+    browse(&mut cx);
+    app.update(&mut cx, |app, cx| app.open_conversation(b.clone(), cx));
+    draw(&mut cx);
+    assert_eq!(state(&cx), (Some(b), true));
+    for left in [(None, true), (None, false)] {
+        app.update_in(&mut cx, |app, window, cx| app.system_back(window, cx));
+        draw(&mut cx);
+        assert_eq!(state(&cx), left);
+    }
+}
+
+#[gpui::test]
+fn details_and_members_are_tabs_of_one_panel(cx: &mut TestAppContext) {
+    let (mut cx, app, chat, _rx, _dir, id) = chat_fixture(cx);
+    crowded_room(3, &chat, &id, &mut cx);
+    let side = |cx: &mut VisualTestContext| {
+        app.update_in(cx, |app, window, cx| {
+            app.side_shown(crate::zoom::viewport_width(window), cx)
+        })
+    };
+    // Where there is room, the members show without being asked for.
+    assert_eq!(side(&mut cx), Some(SideTab::Members));
+    press(&mut cx, "side-info");
+    assert_eq!(side(&mut cx), Some(SideTab::Info));
+    press(&mut cx, "side-members");
+    assert_eq!(side(&mut cx), Some(SideTab::Members));
+    press(&mut cx, "info-close");
+    assert_eq!(side(&mut cx), None);
+
+    // On a phone, the panel is a screen of its own, only when asked for.
+    cx.simulate_resize(gpui::size(gpui::px(390.), gpui::px(800.)));
+    draw(&mut cx);
+    app.update_in(&mut cx, |app, window, cx| {
+        app.show_members = true;
+        assert_eq!(
+            app.side_shown(crate::zoom::viewport_width(window), cx),
+            None
+        );
+        app.toggle_details(window, cx);
+    });
+    press(&mut cx, "side-members");
+    assert_eq!(side(&mut cx), Some(SideTab::Members));
+    press(&mut cx, "info-back");
+    assert_eq!(side(&mut cx), None);
+    assert!(chat.read_with(&cx, |chat, _| chat.active_conversation.is_some()));
+}
+
+/// The details of the open room, for someone who may change all of it.
+fn changeable_room() -> caelum_core::ConversationDetails {
+    caelum_core::ConversationDetails {
+        conversation: ConversationId("!a:example.org".into()),
+        can_rename: true,
+        can_set_topic: true,
+        room: Some(caelum_core::RoomSettings {
+            can_change_aliases: true,
+            can_change_join_rule: true,
+            can_upgrade: true,
+            version: "10".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+#[gpui::test]
+fn room_settings_are_left_page_by_page_on_a_phone(cx: &mut TestAppContext) {
+    let (mut cx, app, chat, rx, _dir, id) = chat_fixture(cx);
+    let event = BackendEvent::Room(RoomEvent::Details(changeable_room()));
+    chat.update(&mut cx, |chat, cx| chat.apply_test_event(id, event, cx));
+    let state = |cx: &VisualTestContext| {
+        app.read_with(cx, |app, _| {
+            (app.open.show_settings, app.open.settings_page)
+        })
+    };
+    for (width, steps) in [(1200., 1), (390., 2)] {
+        cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(800.)));
+        app.update_in(&mut cx, |app, window, cx| {
+            app.open_room_settings(window, cx)
+        });
+        press(&mut cx, "room-settings-page-Advanced");
+        assert_eq!(state(&cx), (true, Some(RoomPage::Advanced)));
+        for step in 1..=steps {
+            app.update_in(&mut cx, |app, window, cx| app.system_back(window, cx));
+            draw(&mut cx);
+            assert_eq!(state(&cx).0, step < steps, "step {step} at {width}");
+        }
+    }
+
+    // The name is there to change, and saved from its page.
+    app.update_in(&mut cx, |app, window, cx| {
+        app.open_room_settings(window, cx);
+        app.show_room_page(Some(RoomPage::General), cx);
+        assert_eq!(app.fields.rename.read(cx).value().as_ref(), "A");
+        app.fields
+            .rename
+            .update(cx, |s, cx| s.set_value("Garden", window, cx));
+    });
+    room_commands(&rx);
+    press(&mut cx, "rename-submit");
+    assert!(matches!(
+        &room_commands(&rx)[..],
+        [RoomCommand::Rename { name, .. }] if name == "Garden"
+    ));
+}
+
+#[gpui::test]
+fn settings_open_from_the_gear_and_lead_on(cx: &mut TestAppContext) {
+    let (mut cx, app, _chat, _rx, _dir, _id) = chat_fixture(cx);
+    cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(800.)));
+    let target = |cx: &VisualTestContext| app.read_with(cx, |app, cx| app.back_target(cx));
+    press(&mut cx, "open-settings");
+    assert_eq!(target(&cx), Some(BackTarget::Settings));
+    for page in ["Privacy and security", "Sessions", "Account", "Profile"] {
+        press(&mut cx, &format!("settings-page-{page}"));
+    }
+    press(&mut cx, "settings-close");
+    assert_ne!(target(&cx), Some(BackTarget::Settings));
+
+    // On a phone they open with the list of pages, which Back returns to.
+    cx.simulate_resize(gpui::size(gpui::px(390.), gpui::px(800.)));
+    app.update_in(&mut cx, |app, window, cx| app.back(window, cx));
+    press(&mut cx, "open-settings");
+    press(&mut cx, "settings-page-Sessions");
+    assert!(shown(&mut cx, "settings-page-Profile").is_none());
+    press(&mut cx, "settings-back");
+    assert!(shown(&mut cx, "settings-page-Profile").is_some());
+    press(&mut cx, "settings-back");
+    assert_ne!(target(&cx), Some(BackTarget::Settings));
+}
+
+#[gpui::test]
+fn every_new_conversation_starts_at_the_pencil(cx: &mut TestAppContext) {
+    let (mut cx, app, chat, _rx, _dir, _id) = chat_fixture(cx);
+    let target = |cx: &VisualTestContext| app.read_with(cx, |app, cx| app.back_target(cx));
+    for item in [
+        "menu-contact",
+        "menu-join",
+        "menu-create",
+        "menu-create-space",
+    ] {
+        press(&mut cx, "new-chat");
+        press(&mut cx, item);
+        assert_eq!(target(&cx), Some(BackTarget::AddBox), "{item}");
+        app.update_in(&mut cx, |app, window, cx| app.system_back(window, cx));
+        draw(&mut cx);
+        assert_ne!(target(&cx), Some(BackTarget::AddBox), "{item}");
+    }
+    press(&mut cx, "new-chat");
+    press(&mut cx, "menu-directory");
+    assert!(chat.read_with(&cx, |chat, _| chat.directory.is_some()));
+    // Whoever has no address to join is shown there, too.
+    press(&mut cx, "page-close");
+    press(&mut cx, "new-chat");
+    press(&mut cx, "menu-join");
+    press(&mut cx, "add-box-browse");
+    assert!(chat.read_with(&cx, |chat, _| chat.directory.is_some()));
+    assert_ne!(target(&cx), Some(BackTarget::AddBox));
 }

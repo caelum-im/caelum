@@ -306,7 +306,7 @@ impl CaelumApp {
                         )
                         .children(state.error.clone().map(|error| {
                             line(
-                                format!("The room did not take the changes: {error}"),
+                                format!("The changes were not saved: {error}"),
                                 palette.destructive,
                             )
                             .flex_none()
