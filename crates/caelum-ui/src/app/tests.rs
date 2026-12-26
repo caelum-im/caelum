@@ -12,7 +12,7 @@ use caelum_core::{
     SettingsField, SettingsForm, SettingsInput, SettingsOption, Space, SpaceChild, Storage,
     ThreadCommand, TimelineEvent,
 };
-use gpui::{AppContext as _, TestAppContext, VisualTestContext};
+use gpui::{AppContext as _, Focusable as _, TestAppContext, VisualTestContext};
 
 #[gpui::test]
 fn system_back_unwinds_one_layer_at_a_time(cx: &mut TestAppContext) {
@@ -1480,6 +1480,49 @@ fn an_attached_file_goes_with_the_text_as_its_caption(cx: &mut TestAppContext) {
     assert_eq!(captions, [(one, String::new()), (two, "both".into())]);
     app.read_with(&cx, |app, cx| {
         assert!(app.open.attached.is_empty() && app.written(cx).is_empty());
+    });
+}
+
+#[gpui::test]
+fn the_send_button_leaves_the_composer_as_it_was(cx: &mut TestAppContext) {
+    let (mut cx, app, _chat, rx, _dir, _id) = chat_fixture(cx);
+    for typing in [true, false] {
+        app.update_in(&mut cx, |app, window, cx| {
+            app.set_composer("hello".into(), window, cx);
+            if typing {
+                app.composer.update(cx, |s, cx| s.focus(window, cx));
+            } else {
+                window.blur(cx);
+            }
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let button = cx.debug_bounds("send").expect("there is something to send");
+        cx.simulate_click(button.center(), gpui::Modifiers::default());
+        assert_eq!(sent(&rx).len(), 1);
+        app.update_in(&mut cx, |app, window, cx| {
+            let focus = app.composer.read(cx).focus_handle(cx);
+            assert_eq!(focus.is_focused(window), typing);
+        });
+    }
+}
+
+#[gpui::test]
+fn a_press_beside_the_composers_text_focuses_it(cx: &mut TestAppContext) {
+    let (mut cx, app, _chat, _rx, _dir, _id) = chat_fixture(cx);
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.blur(cx);
+        let _ = window.draw(cx);
+    });
+    // The row's padding, just above the buttons.
+    let button = cx.debug_bounds("composer-emoji").unwrap();
+    let beside = gpui::point(button.center().x, button.top() - gpui::px(2.));
+    cx.simulate_click(beside, gpui::Modifiers::default());
+    app.update_in(&mut cx, |app, window, cx| {
+        assert!(app.composer.read(cx).focus_handle(cx).is_focused(window));
     });
 }
 

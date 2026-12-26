@@ -62,6 +62,13 @@ impl CaelumApp {
         self.messages.jump_to_end();
     }
 
+    /// Whether the composer has focus and, where there is an on-screen
+    /// keyboard, that is open too. Focus alone would open it again.
+    fn typing_in_composer(&self, window: &Window, cx: &gpui::App) -> bool {
+        let keyboard = self.hooks.keyboard_height.is_none() || self.hooks.keyboard_height() > 0.;
+        keyboard && self.composer.read(cx).focus_handle(cx).is_focused(window)
+    }
+
     /// Puts `text` in the composer, with the cursor after it.
     pub(super) fn set_composer(
         &mut self,
@@ -362,6 +369,17 @@ impl CaelumApp {
             .gap_1()
             .px_1()
             .py(px(4.))
+            // A press beside the text is meant for it. The field and the
+            // buttons take their own.
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    if !window.default_prevented() {
+                        this.composer.update(cx, |s, cx| s.focus(window, cx));
+                        window.prevent_default();
+                    }
+                }),
+            )
             .child(div().relative().child(anchor.mark()).child(icon_button_in(
                 "attach",
                 Icon::CirclePlus,
@@ -418,7 +436,15 @@ impl CaelumApp {
                     this.toggle_emoji(emoji::EmojiTarget::Composer, window, cx)
                 }),
             ))
-            .child(self.render_send(palette, cx))
+            // The press gives the button focus, which would close the
+            // on-screen keyboard.
+            .child(
+                div()
+                    .capture_any_mouse_down(cx.listener(|this, _, window, cx| {
+                        this.open.sending_from_field = this.typing_in_composer(window, cx);
+                    }))
+                    .child(self.render_send(palette, cx)),
+            )
             .into_any_element()
     }
 
@@ -446,7 +472,12 @@ impl CaelumApp {
                 palette.primary_foreground,
                 "Send",
                 palette,
-                cx.listener(|this, _, window, cx| this.send(window, cx)),
+                cx.listener(|this, _, window, cx| {
+                    this.send(window, cx);
+                    if std::mem::take(&mut this.open.sending_from_field) {
+                        this.composer.update(cx, |s, cx| s.focus(window, cx));
+                    }
+                }),
             )
             .colors(palette.primary, palette.primary_hover)
             .press(palette.primary_pressed)

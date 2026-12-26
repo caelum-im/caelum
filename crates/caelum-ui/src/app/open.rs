@@ -53,6 +53,9 @@ pub(super) struct OpenConversation {
     pub mention_at: Option<(Range<usize>, String)>,
     /// Members picked to mention in the message being written.
     pub mentions: Vec<Member>,
+    /// The Send button was pressed while the composer was typed in, which
+    /// goes on after.
+    pub sending_from_field: bool,
     /// Ends "typing" after a pause in keystrokes.
     pub typing_idle: Option<Task<()>>,
 
