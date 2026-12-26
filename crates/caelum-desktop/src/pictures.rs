@@ -15,6 +15,10 @@ pub struct Pictures {
 
 impl Pictures {
     /// Starts without the pictures an earlier run left.
+    #[cfg_attr(
+        not(any(windows, target_os = "macos")),
+        expect(dead_code, reason = "only tests are built here, with a folder of their own")
+    )]
     pub fn start() -> Self {
         Self::within(&std::env::temp_dir().join(format!("{}.notifications", app().id)))
     }
