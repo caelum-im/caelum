@@ -2277,7 +2277,7 @@ fn staying_connected_is_asked_once(cx: &mut TestAppContext) {
     let (read, write) = (state.clone(), state.clone());
     let hooks = PlatformHooks {
         background: Some(crate::BackgroundHooks {
-            state: std::sync::Arc::new(move || *read.lock().unwrap()),
+            state: std::sync::Arc::new(move || read.lock().unwrap().clone()),
             set: std::sync::Arc::new(move |on| {
                 let mut state = write.lock().unwrap();
                 state.stay_connected = on;
@@ -2300,7 +2300,8 @@ fn staying_connected_is_asked_once(cx: &mut TestAppContext) {
     let asks = |cx: &VisualTestContext| {
         chat.read_with(cx, |chat, _| {
             chat.background
-                .is_some_and(|b| crate::app::sidebar::asks_to_stay_connected(&b))
+                .as_ref()
+                .is_some_and(crate::app::sidebar::asks_to_stay_connected)
         })
     };
     assert!(asks(&cx));

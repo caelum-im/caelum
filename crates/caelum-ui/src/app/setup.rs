@@ -287,6 +287,8 @@ impl CaelumApp {
                 while let Ok((account, endpoint)) = endpoints.recv().await {
                     let alive = this.update(cx, |this, cx| {
                         this.chat.read(cx).set_push(&AccountId(account), endpoint);
+                        // The app that gives them may be another now.
+                        this.hooks.update_background(&this.chat, cx);
                     });
                     if alive.is_err() {
                         break;

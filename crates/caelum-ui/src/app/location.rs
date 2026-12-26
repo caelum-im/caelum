@@ -167,7 +167,7 @@ impl CaelumApp {
     ) -> Option<AnyElement> {
         let share = self.chat.read(cx).open_live_share()?;
         let background = self.hooks.background.as_ref();
-        let state = self.chat.read(cx).background.zip(background);
+        let state = self.chat.read(cx).background.as_ref().zip(background);
         let ask = state.filter(|(state, _)| ends_with_the_app(share, state));
         let text = match share.until_ms {
             Some(until) => format!(

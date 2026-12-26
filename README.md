@@ -89,7 +89,8 @@ What both apps do is below. Their READMEs say what each does besides:
   Once the app is closed, the server still tells the phone of each message
   that notifies, and the app starts in the background to fetch and decrypt it
   and show the notification. No message content passes through the push
-  servers.
+  servers. **Account settings → While the app is closed** names the
+  distributor in use.
 - Push notifications in the browser, for messages that come while no tab of
   the app is open, through the browser's own push service (Web Push). A
   service worker starts the account to fetch and decrypt the message, as the

@@ -4,6 +4,7 @@ package im.caelum.app;
 import android.app.Activity;
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
@@ -100,6 +101,25 @@ public final class Push {
             keys.edit().putString(account, key).apply();
         }
         if (registered.contains(account)) register(account);
+    }
+
+    /**
+     * The name of the distributor that took the app's registrations, as the
+     * launcher shows it, or null while there is none. Called from Rust.
+     */
+    public static String distributorName() {
+        Context context = MainActivity.appContext();
+        if (context == null) return null;
+        String distributor = UnifiedPush.getAckDistributor(context);
+        if (distributor == null) return null;
+        PackageManager packages = context.getPackageManager();
+        try {
+            return packages.getApplicationLabel(
+                    packages.getApplicationInfo(distributor, 0)).toString();
+        } catch (PackageManager.NameNotFoundException e) {
+            // Uninstalled just now.
+            return null;
+        }
     }
 
     private static SharedPreferences keys(Context context) {

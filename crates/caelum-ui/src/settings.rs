@@ -1919,15 +1919,7 @@ impl SettingsPanel {
                 "Stay connected",
                 format!("Messages arrive while {app} is closed; uses more battery"),
             ),
-            (
-                false,
-                "Do not stay connected",
-                if state.push {
-                    format!("Your push service wakes {app} for new messages")
-                } else {
-                    format!("Messages arrive only while {app} is open or in your recent apps")
-                },
-            ),
+            (false, "Do not stay connected", closed_meaning(&state, app)),
         ] {
             let on = state.stay_connected == value;
             list = list.child(
@@ -2414,7 +2406,7 @@ impl Render for SettingsPanel {
             let notifications = self.render_notifications(defaults, &palette, window, cx);
             sections.insert(1, ("Notifications", notifications));
         }
-        if let Some(state) = chat.background {
+        if let Some(state) = chat.background.clone() {
             sections.insert(
                 1,
                 (
@@ -2601,5 +2593,32 @@ fn last_seen(ms: i64) -> String {
         2..=6 => format!("on {}", t.format("%A")),
         _ if t.year() == now.year() => format!("on {}", t.format("%b %-d")),
         _ => format!("on {}", t.format("%b %-d, %Y")),
+    }
+}
+
+/// How messages arrive while the app is closed, unless it stays connected.
+fn closed_meaning(state: &crate::BackgroundState, app: &str) -> String {
+    match &state.push_app {
+        Some(name) if state.push => format!("{name} wakes {app} for new messages"),
+        _ if state.push => format!("Your push service wakes {app} for new messages"),
+        _ => format!("Messages arrive only while {app} is open or in your recent apps"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::closed_meaning;
+
+    #[test]
+    fn the_push_app_is_named() {
+        let mut state = crate::BackgroundState::default();
+        assert!(closed_meaning(&state, "Vireo").starts_with("Messages arrive only"));
+        state.push = true;
+        assert!(closed_meaning(&state, "Vireo").starts_with("Your push service wakes"));
+        state.push_app = Some("Cheogram".into());
+        assert_eq!(
+            closed_meaning(&state, "Vireo"),
+            "Cheogram wakes Vireo for new messages"
+        );
     }
 }

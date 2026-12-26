@@ -522,13 +522,44 @@ mod android {
             log::warn!("asking whether to stay connected: {e}");
             0
         });
+        let push = state & 4 != 0;
         BackgroundState {
             stay_connected: state & 1 != 0,
             decided: state & 2 != 0,
-            push: state & 4 != 0,
+            push,
+            push_app: push.then(push_app).flatten(),
             unrestricted: state & 8 != 0,
             follows: state & 16 != 0,
             shares: state & 16 != 0 && crate::wake::shares(),
+        }
+    }
+
+    /// The name of the UnifiedPush distributor that pushes for the accounts.
+    fn push_app() -> Option<String> {
+        let name = jni::with_env(|env| {
+            let class = jni::find_app_class(env, "im.caelum.app.Push")?;
+            let name = env
+                .call_static_method(
+                    &class,
+                    ::jni::jni_str!("distributorName"),
+                    ::jni::jni_sig!("()Ljava/lang/String;"),
+                    &[],
+                )
+                .and_then(|name| name.l())
+                .map_err(|e| {
+                    env.exception_describe();
+                    env.exception_clear();
+                    e.to_string()
+                })?;
+            Ok(jni::get_string(env, &name))
+        });
+        match name {
+            // Null, for none, comes as an empty string.
+            Ok(name) => Some(name).filter(|name| !name.is_empty()),
+            Err(e) => {
+                log::warn!("asking which app pushes: {e}");
+                None
+            }
         }
     }
 

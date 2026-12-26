@@ -486,7 +486,7 @@ pub struct BackgroundHooks {
 }
 
 /// How messages can arrive while the app is closed.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BackgroundState {
     /// The accounts stay connected.
     pub stay_connected: bool,
@@ -495,6 +495,8 @@ pub struct BackgroundState {
     /// Something on the device can wake the app instead (a UnifiedPush
     /// distributor).
     pub push: bool,
+    /// The name of the app that does, once it took the accounts.
+    pub push_app: Option<String>,
     /// The system does not limit what the app does in the background.
     pub unrestricted: bool,
     /// The system tells the app where the device is then, too.

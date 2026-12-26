@@ -776,7 +776,8 @@ impl CaelumApp {
         self.chat
             .read(cx)
             .background
-            .filter(asks_to_stay_connected)?;
+            .as_ref()
+            .filter(|state| asks_to_stay_connected(state))?;
         let answer = |id: &'static str, label: &'static str, kind, on: bool| {
             crate::widgets::button(
                 id,
