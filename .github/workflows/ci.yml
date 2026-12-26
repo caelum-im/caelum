@@ -28,7 +28,7 @@ jobs:
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
           df -h /
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: System packages
         run: |
           sudo apt-get update
@@ -55,7 +55,7 @@ jobs:
     name: Web (clippy)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - run: rustup toolchain install && rustup target add wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       # Clippy lints only the packages named, so each of our crates in the
@@ -70,7 +70,7 @@ jobs:
     name: macOS (app bundles)
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - run: scripts/build-macos.sh anemo --debug
@@ -86,7 +86,7 @@ jobs:
           - { name: Windows, os: windows-latest }
           - { name: Windows arm64, os: windows-11-arm }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - run: cargo build -p anemo-desktop -p vireo-desktop --locked
@@ -95,7 +95,7 @@ jobs:
     name: Android (clippy, APKs)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
