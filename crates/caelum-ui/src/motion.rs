@@ -223,7 +223,9 @@ impl<E: InteractiveElement + Styled + IntoElement + 'static> Element for HoverFa
             (self.rest, HOVER_OUT)
         } else if pressed.get() {
             (self.press, PRESS)
-        } else if hovered.get() {
+        } else if hovered.get() && !window.last_input_was_touch() {
+            // GPUI takes the pointer to stay where a finger last was, over
+            // whatever is there by now.
             (self.hover, HOVER_IN)
         } else {
             (self.rest, HOVER_OUT)
@@ -601,5 +603,50 @@ mod tests {
         list.update(&["a", "b"], &h(2), 2, now);
         assert!(list.running(now));
         assert!(!list.running(now + REORDER));
+    }
+
+    struct Fading;
+
+    impl gpui::Render for Fading {
+        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            gpui::div()
+                .id("button")
+                // Clear of the corner, where the pointer starts.
+                .m(px(50.))
+                .size(px(40.))
+                .hover_fade(gpui::black(), gpui::white())
+        }
+    }
+
+    #[gpui::test]
+    fn only_a_pointer_leaves_a_control_hovered(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_base::init);
+        let window = cx.add_window(|_, _| Fading);
+        let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let shown = |cx: &mut gpui::VisualTestContext| {
+            for _ in 0..3 {
+                cx.executor().advance_clock(Duration::from_secs(1));
+                cx.run_until_parked();
+                cx.update(|window, cx| {
+                    window.refresh();
+                    let _ = window.draw(cx);
+                });
+            }
+            cx.update(|window, _| window.painted_quads()[0].background)
+        };
+        let at = gpui::point(px(70.), px(70.));
+        let rest = shown(&mut cx);
+        cx.simulate_mouse_move(at, None, gpui::Modifiers::default());
+        assert_ne!(shown(&mut cx), rest);
+        for phase in [gpui::TouchPhase::Started, gpui::TouchPhase::Ended] {
+            cx.simulate_event(gpui::TouchEvent {
+                id: gpui::TouchId(1),
+                phase,
+                position: at,
+                predicted_position: None,
+                force: None,
+            });
+        }
+        assert_eq!(shown(&mut cx), rest);
     }
 }
