@@ -2896,10 +2896,10 @@ impl AppServer {
                     format!(
                         "<query xmlns='http://jabber.org/protocol/disco#info'>\
                            <identity category='pubsub' type='push'/>\
-                           <feature var='https://anemo.im/protocol/push'/>\
+                           <feature var='https://caelum.im/protocol/push'/>\
                            <x xmlns='jabber:x:data' type='result'>\
                              <field var='FORM_TYPE' type='hidden'>\
-                               <value>https://anemo.im/protocol/push</value></field>\
+                               <value>https://caelum.im/protocol/push</value></field>\
                              <field var='vapid'><value>{VAPID_KEY}</value></field></x></query>"
                     )
                 } else if kind == "set" && iq.contains("<register") {
@@ -2909,7 +2909,7 @@ impl AppServer {
                     nodes += 1;
                     let node = format!("node-{}-{nodes}", endpoint.rsplit('/').next().unwrap());
                     registered_tx.send(endpoint).ok();
-                    format!("<registered xmlns='https://anemo.im/protocol/push' node='{node}'/>")
+                    format!("<registered xmlns='https://caelum.im/protocol/push' node='{node}'/>")
                 } else if kind == "set" && iq.contains("<publish") {
                     published_tx.send(attribute(&iq, "node").unwrap()).ok();
                     String::new()
