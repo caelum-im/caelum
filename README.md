@@ -672,11 +672,20 @@ Those of both apps; their READMEs have their own.
 
 ## License
 
-Anemo and Vireo are licensed under the [GNU Affero General Public License v3.0 or later](LICENSE).
-The vendored `GpuiInputActivity.java` and `GpuiPathPicker.java` come from
-gpui-mobile, which offers AGPL-3.0-or-later among its licences. We use
-them under that licence; the changes to `GpuiInputActivity.java` are listed in
-the header of that file, and `GpuiPathPicker.java` is unchanged.
+Anemo, Vireo and the components they share in this repository are licensed under
+the [GNU Affero General Public License v3.0 or later](LICENSE), with an
+additional permission under its section 7, the
+[App Store Distribution Exception](LICENSE-EXCEPTION.md), which allows
+distributing the apps through app stores. Contributions come under the same
+terms: see [CONTRIBUTING.md](CONTRIBUTING.md). The exception does not change the
+licences of the third-party material below.
+
+gpui-mobile offers Apache-2.0 among its licences, and we use it under
+[that one](android/app/src/main/java/dev/gpui/mobile/LICENSE-APACHE):
+the crate in `patches/gpui-mobile`, whose changes its `README.caelum.md` lists,
+and the vendored `GpuiInputActivity.java`, `GpuiPathPicker.java` and
+`GpuiClipboard.java`. The changes to `GpuiInputActivity.java` are described in
+the header of that file; the other two are unchanged.
 Icons are from [Lucide](https://lucide.dev) (ISC licence), embedded through
 [gpui-icons](https://github.com/karyalabs/gpui-icons) (MIT).
 All builds bundle [Inter 4.1](https://github.com/rsms/inter/releases/tag/v4.1)

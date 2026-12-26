@@ -13,6 +13,7 @@
     <name>Vireo</name>
     <shortdesc xml:lang="en">An XMPP chat client for Linux, macOS, Windows, Android and the web</shortdesc>
     <description xml:lang="en">Vireo is a chat client for XMPP, built in Rust with GPUI, gpui-base and gpui-mobile. It shares its code with Anemo, a chat client for Matrix.</description>
+    <!-- With an additional permission for app stores: LICENSE-EXCEPTION.md in the repository. -->
     <license rdf:resource="https://www.gnu.org/licenses/agpl-3.0.html"/>
     <programming-language>Rust</programming-language>
     <category rdf:resource="https://linkmauve.fr/ns/xmpp-doap#category-client"/>

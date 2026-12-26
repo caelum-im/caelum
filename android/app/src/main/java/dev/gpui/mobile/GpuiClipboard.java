@@ -2,7 +2,7 @@
 // src/packages/clipboard/java/dev/gpui/mobile/GpuiClipboard.java
 // at commit fc9bd578b6e8966955b5888e8544bb3822b90701.
 // gpui-mobile is licensed GPL-3.0-or-later OR AGPL-3.0-or-later OR Apache-2.0;
-// Caelum uses it under AGPL-3.0-or-later.
+// Caelum uses it under Apache-2.0: see LICENSE-APACHE next to this file.
 //
 // gpui-mobile's Rust side (its `clipboard` feature) calls
 // dev.gpui.mobile.GpuiClipboard for GPUI's clipboard, so the package and class

@@ -2,7 +2,7 @@
 
 Upstream: <https://github.com/itsbalamurali/gpui-mobile> at commit
 fc9bd578b6e8966955b5888e8544bb3822b90701 (GPL-3.0-or-later OR
-AGPL-3.0-or-later OR Apache-2.0; Caelum uses it under AGPL-3.0-or-later).
+AGPL-3.0-or-later OR Apache-2.0; Caelum uses it under Apache-2.0).
 Only what Caelum builds is copied: `Cargo.toml`, the licenses and `src/`, less
 `src/ios`, `src/components` (the widgets, whose `mod` line is taken out of
 `src/lib.rs`) and the packages under `src/packages` other than `clipboard`.

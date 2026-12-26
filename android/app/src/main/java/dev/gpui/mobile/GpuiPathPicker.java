@@ -2,7 +2,7 @@
 // src/android/java/dev/gpui/mobile/GpuiPathPicker.java
 // at commit fc9bd578b6e8966955b5888e8544bb3822b90701.
 // gpui-mobile is licensed GPL-3.0-or-later OR AGPL-3.0-or-later OR Apache-2.0;
-// Caelum uses it under AGPL-3.0-or-later.
+// Caelum uses it under Apache-2.0: see LICENSE-APACHE next to this file.
 //
 // gpui-mobile's Rust side calls dev.gpui.mobile.GpuiPathPicker.openFiles for
 // GPUI's prompt_for_paths, so the package and class name must stay as they are.

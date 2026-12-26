@@ -7,6 +7,7 @@ default-members = ["crates/caelum-core", "crates/caelum-matrix", "crates/caelum-
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+# With an additional permission under section 7: see LICENSE-EXCEPTION.md.
 license = "AGPL-3.0-or-later"
 rust-version = "1.101.0"
 

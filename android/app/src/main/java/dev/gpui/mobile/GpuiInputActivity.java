@@ -1,8 +1,8 @@
-// Vendored from gpui-mobile (https://github.com/itsbalamurali/gpui-mobile),
+// Vendored, and changed by Caelum, from gpui-mobile (https://github.com/itsbalamurali/gpui-mobile),
 // src/android/java/dev/gpui/mobile/GpuiInputActivity.java
 // at commit fc9bd578b6e8966955b5888e8544bb3822b90701.
 // gpui-mobile is licensed GPL-3.0-or-later OR AGPL-3.0-or-later OR Apache-2.0;
-// Caelum uses it under AGPL-3.0-or-later.
+// Caelum uses it under Apache-2.0: see LICENSE-APACHE next to this file.
 //
 // Caelum mirrors the whole focused field in the proxy. Android handles
 // composing spans, suggestions and surrounding-text queries in its EditText.
