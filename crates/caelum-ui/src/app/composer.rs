@@ -397,7 +397,11 @@ impl CaelumApp {
                 "Attach",
                 palette,
                 cx.listener(move |this, _, _, cx| {
-                    this.toggle_menu(MenuKind::Attach, anchor.bounds(), cx)
+                    // Where the button is once the keyboard is gone, which
+                    // this press closes: the menu follows it there.
+                    let mut at = anchor.bounds();
+                    at.origin.y += px(this.hooks.keyboard_height());
+                    this.toggle_menu(MenuKind::Attach, at, cx)
                 }),
             )))
             .child(

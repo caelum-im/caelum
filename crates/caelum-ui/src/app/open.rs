@@ -33,7 +33,8 @@ pub(super) struct OpenConversation {
     /// The details beside the conversation, or instead of it on a phone.
     pub show_details: bool,
     /// The open menu, and the button it belongs to; for a message's, the
-    /// point it was asked for at.
+    /// point it was asked for at. The attach button's is where it is without
+    /// the on-screen keyboard.
     pub menu: Option<(MenuKind, Bounds<Pixels>)>,
     /// What the emoji picker, if showing, picks for.
     pub emoji: Option<EmojiTarget>,

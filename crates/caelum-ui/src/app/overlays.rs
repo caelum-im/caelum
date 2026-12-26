@@ -499,7 +499,7 @@ impl CaelumApp {
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
         let closing = self.open.menu.is_none();
-        let (kind, at) = self.open.menu.or(self.menu_last)?;
+        let (kind, mut at) = self.open.menu.or(self.menu_last)?;
         let items = match kind {
             MenuKind::Account => self.account_menu(narrow, cx),
             MenuKind::NewChat => {
@@ -540,6 +540,15 @@ impl CaelumApp {
         }
         let viewport = window.viewport_size();
         let max_width = (viewport.width - px(16.)).min(px(320.));
+        // It keeps clear of the system's bars and of the on-screen keyboard,
+        // which is above the lower one.
+        let bars = self.hooks.safe_area();
+        let keyboard = px(self.hooks.keyboard_height());
+        if kind == MenuKind::Attach {
+            at.origin.y -= keyboard;
+        }
+        let top = px(bars.top);
+        let bottom = viewport.height - px(bars.bottom) - keyboard;
         // A message's menu opens at the pointer, as context menus do; the
         // others under the button that opened them.
         let context = kind == MenuKind::Message;
@@ -552,8 +561,9 @@ impl CaelumApp {
         let aside = if context { px(2.) } else { px(0.) };
         let rightward = at.left() + aside + max_width <= viewport.width - edge
             || at.right() - aside - max_width < edge && at.center().x < viewport.width / 2.;
-        // Near the bottom, as from the account panel, it opens upward.
-        let upward = at.center().y > viewport.height * 0.6;
+        // Near the bottom, as from the account panel, it opens upward. The
+        // keyboard leaves little room: then it opens to where there is more.
+        let upward = at.center().y > bottom * if keyboard > px(0.) { 0.5 } else { 0.6 };
         // It grows out of where it was opened from.
         let drift = px(6. * (1. - shown)) * if upward { 1. } else { -1. };
         let corner = gpui::point(
@@ -585,9 +595,9 @@ impl CaelumApp {
                         menu(items, palette)
                             .max_w(max_width)
                             .max_h(if upward {
-                                at.top() - gap - edge
+                                at.top() - gap - edge - top
                             } else {
-                                viewport.height - at.bottom() - gap - edge
+                                bottom - at.bottom() - gap - edge
                             })
                             .overflow_y_scroll(),
                     )

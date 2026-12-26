@@ -248,6 +248,57 @@ fn menus_open_at_their_button(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn menus_stay_clear_of_the_keyboard_and_bars(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(cx, PHONE, true);
+    let keyboard = 300.;
+    let (top, nav) = (24., 48.);
+    let bottom = screen.size.1 - nav - keyboard;
+    screen.show(|app, _, _| {
+        app.hooks.keyboard_height = Some(std::sync::Arc::new(move || keyboard));
+        app.hooks.safe_area = Some(std::sync::Arc::new(move || crate::Insets {
+            top,
+            bottom: nav,
+            ..Default::default()
+        }));
+    });
+    for y in [100., bottom * 0.45, bottom * 0.55, bottom - 40.] {
+        let at = point(px(60.), px(y));
+        screen.show(|app, _, cx| {
+            app.open.menu = None;
+            app.demo_message_menu("4b", at, cx)
+        });
+        let menu = screen.at("open-menu");
+        assert!(
+            menu.top() >= px(top) && menu.bottom() <= px(bottom),
+            "{menu:?}"
+        );
+        let room = menu.size.height / px(1.);
+        assert!(room > bottom * 0.4, "{room} high at {y}");
+    }
+}
+
+#[gpui::test]
+fn the_attach_menu_follows_its_button_as_the_keyboard_closes(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(cx, PHONE, true);
+    let keyboard = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(300));
+    let height = keyboard.clone();
+    screen.show(|app, _, _| {
+        app.hooks.keyboard_height = Some(std::sync::Arc::new(move || {
+            height.load(std::sync::atomic::Ordering::Relaxed) as f32
+        }));
+    });
+    let button = screen.at("attach").center();
+    screen.cx.simulate_click(button, gpui::Modifiers::default());
+    for open in [300, 0] {
+        keyboard.store(open, std::sync::atomic::Ordering::Relaxed);
+        screen.show(|_, _, _| {});
+        let (button, menu) = (screen.at("attach"), screen.at("open-menu"));
+        let gap = (button.top() - menu.bottom()) / px(1.);
+        assert!((0. ..=8.).contains(&gap), "{gap} over the button");
+    }
+}
+
+#[gpui::test]
 fn rows_that_repeat_are_as_high(cx: &mut TestAppContext) {
     on_all(cx, |mut screen| {
         screen.show(|app, window, cx| app.demo_mention(window, cx));
