@@ -407,6 +407,9 @@ pub enum RoomCommand {
         name: String,
         private: bool,
         invite: Vec<String>,
+        /// The space to list it in, whose members may join a private one
+        /// without an invitation.
+        space: Option<ConversationId>,
     },
     /// List a room the user joined in a space, or take a room out of it
     /// (Matrix).

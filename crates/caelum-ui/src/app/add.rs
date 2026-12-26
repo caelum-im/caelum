@@ -29,6 +29,8 @@ pub(super) enum AddBox {
     Create,
     /// A new space.
     Space,
+    /// A new space inside the one being browsed.
+    Subspace,
 }
 
 impl AddBox {
@@ -41,6 +43,7 @@ impl AddBox {
             (Self::Room, _) => format!("Join a {room}"),
             (Self::Create, _) => format!("New {room}"),
             (Self::Space, _) => "New space".into(),
+            (Self::Subspace, _) => "New subspace".into(),
         }
     }
 }
@@ -50,7 +53,7 @@ impl CaelumApp {
         match kind {
             AddBox::Room => &self.fields.join,
             AddBox::Contact => &self.fields.contact,
-            AddBox::Create | AddBox::Space => &self.fields.create_name,
+            AddBox::Create | AddBox::Space | AddBox::Subspace => &self.fields.create_name,
         }
     }
 
@@ -78,7 +81,7 @@ impl CaelumApp {
         let (field, hint) = match kind {
             AddBox::Contact => (&self.fields.contact, hint),
             AddBox::Room => (&self.fields.join, join),
-            AddBox::Create | AddBox::Space => {
+            AddBox::Create | AddBox::Space | AddBox::Subspace => {
                 self.create_in_space = true;
                 (&self.fields.create_invite, hint)
             }
@@ -94,7 +97,7 @@ impl CaelumApp {
         let Some(kind) = self.add_box else {
             return;
         };
-        if matches!(kind, AddBox::Create | AddBox::Space) {
+        if matches!(kind, AddBox::Create | AddBox::Space | AddBox::Subspace) {
             return self.submit_create(window, cx);
         }
         let input = self.add_box_input(kind).clone();
@@ -105,24 +108,32 @@ impl CaelumApp {
         self.chat.update(cx, |chat, cx| match kind {
             AddBox::Room => chat.look_at(target, cx),
             AddBox::Contact => chat.add_contact(target),
-            AddBox::Create | AddBox::Space => {}
+            AddBox::Create | AddBox::Space | AddBox::Subspace => {}
         });
         input.update(cx, |s, cx| s.set_value("", window, cx));
         self.add_box = None;
         cx.notify();
     }
 
-    /// The space a new group chat can go in: the one whose rooms the list
-    /// shows, if the user may change it.
-    fn creating_in<'a>(&self, cx: &'a gpui::App) -> Option<&'a Space> {
+    /// The space that what the dialog creates can go in, if the user may
+    /// change it: for a group chat the one whose rooms the list shows, for
+    /// a subspace the one being browsed.
+    fn creating_in<'a>(&self, kind: AddBox, cx: &'a gpui::App) -> Option<&'a Space> {
         let chat = self.chat.read(cx);
-        let chosen = chat.space.as_ref()?;
+        let chosen = match kind {
+            AddBox::Create => chat.space.as_ref()?,
+            AddBox::Subspace => &chat.space_rooms.as_ref()?.space,
+            AddBox::Room | AddBox::Contact | AddBox::Space => return None,
+        };
         let space = chat.active()?.spaces.iter().find(|s| &s.id == chosen)?;
         space.can_edit.then_some(space)
     }
 
     /// Creates the group chat or space the dialog describes.
     pub(super) fn submit_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(kind) = self.add_box else {
+            return;
+        };
         let name = self.fields.create_name.read(cx).value().trim().to_string();
         if name.is_empty() {
             self.fields
@@ -141,13 +152,19 @@ impl CaelumApp {
             .collect();
         let private = self.create_private;
         let space = self
-            .creating_in(cx)
-            .filter(|_| self.create_in_space)
+            .creating_in(kind, cx)
+            .filter(|_| self.create_in_space || kind == AddBox::Subspace)
             .map(|space| space.id.clone());
-        let new_space = self.add_box == Some(AddBox::Space);
-        self.chat.update(cx, |chat, _| match new_space {
-            true => chat.create_space(name, private, invite),
-            false => chat.create_room(name, private, invite, space),
+        if kind == AddBox::Subspace && space.is_none() {
+            // The space it was for is gone, or no longer the user's to
+            // change: do not create one at the top instead.
+            self.add_box = None;
+            cx.notify();
+            return;
+        }
+        self.chat.update(cx, |chat, _| match kind {
+            AddBox::Space | AddBox::Subspace => chat.create_space(name, private, invite, space),
+            _ => chat.create_room(name, private, invite, space),
         });
         for input in [&self.fields.create_name, &self.fields.create_invite] {
             input.update(cx, |s, cx| s.set_value("", window, cx));
@@ -168,7 +185,7 @@ impl CaelumApp {
         let form = match kind {
             AddBox::Room => self.render_join_form(protocol, palette, window, cx),
             AddBox::Contact => self.render_contact_form(protocol, palette, window, cx),
-            AddBox::Create | AddBox::Space => {
+            AddBox::Create | AddBox::Space | AddBox::Subspace => {
                 self.render_create_form(kind, protocol, palette, window, cx)
             }
         };
@@ -177,7 +194,7 @@ impl CaelumApp {
             (AddBox::Room, Protocol::Xmpp) => "Join",
             (AddBox::Contact, Protocol::Matrix) => "Chat",
             (AddBox::Contact, Protocol::Xmpp) => "Add",
-            (AddBox::Create | AddBox::Space, _) => "Create",
+            (AddBox::Create | AddBox::Space | AddBox::Subspace, _) => "Create",
         };
         let close = cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
             this.add_box = None;
@@ -349,9 +366,15 @@ impl CaelumApp {
                 cx.notify();
             })));
         }
-        let space = self.creating_in(cx).filter(|_| kind == AddBox::Create);
+        let parent = self.creating_in(kind, cx);
+        // A subspace has to be in its space: nothing to choose.
+        let space = parent.filter(|_| kind == AddBox::Create);
         let in_space = space.filter(|_| self.create_in_space);
         let explanation = match (self.create_private, protocol) {
+            _ if kind == AddBox::Subspace => match self.create_private {
+                true => "Members of the space it is in and people you invite can join.",
+                false => "Anyone with its address can join.",
+            },
             _ if kind == AddBox::Space => match self.create_private {
                 true => "A space groups rooms. Only people you invite can join this one.",
                 false => "A space groups rooms. Anyone with this one's address can join it.",
@@ -381,6 +404,12 @@ impl CaelumApp {
                 cx,
             ))
             .child(choices)
+            .children(parent.filter(|_| kind == AddBox::Subspace).map(|parent| {
+                div()
+                    .t_small()
+                    .text_color(palette.foreground)
+                    .child(format!("In {}", parent.name))
+            }))
             .children(space.map(|space| {
                 let label = format!("In {}", space.name);
                 let on = self.create_in_space;

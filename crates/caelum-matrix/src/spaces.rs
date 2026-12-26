@@ -80,7 +80,7 @@ pub async fn spaces(client: &Client, filters: impl Iterator<Item = &SpaceFilter>
 }
 
 impl Session {
-    /// Creates a space and invites people to it. Members only see what it
+    /// Creates a space, inside another or not, and invites people to it. Members only see what it
     /// lists: posting to the space itself is for its owner, as other
     /// clients set it up.
     pub(crate) async fn create_space(
@@ -88,8 +88,10 @@ impl Session {
         name: &str,
         private: bool,
         invite: &[String],
+        space: Option<ConversationId>,
     ) -> Result<()> {
         let mut request = self.new_room(name, invite)?;
+        let space = space.map(|space| self.room(&space)).transpose()?;
         let mut kind = create_room::v3::CreationContent::new();
         kind.room_type = Some(RoomType::Space);
         request.creation_content = Some(Raw::new(&kind)?);
@@ -109,18 +111,7 @@ impl Session {
             ))
             .to_raw_any(),
         ];
-        let space = self
-            .client
-            .create_room(request)
-            .await
-            .into_anyhow()
-            .with_context(|| format!("creating {}", name.trim()))?;
-        self.ctx
-            .events
-            .send(RoomEvent::ConversationReady(ConversationId(
-                space.room_id().to_string(),
-            )));
-        Ok(())
+        self.create_in(request, name, private, space).await
     }
 
     /// Lists a room in a space or takes it out, and lists the space's rooms

@@ -846,7 +846,7 @@ pub struct Space {
     pub name: String,
     /// Its picture, as for [`Conversation::avatar`].
     pub avatar: Option<String>,
-    /// 0 for a space at the top, 1 for one inside it.
+    /// 0 for a space at the top, 1 for one inside it, and so on.
     pub level: u8,
     /// The joined rooms it holds: its own children for a space at the top,
     /// everything below it for one inside.

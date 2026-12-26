@@ -54,10 +54,10 @@ spec features and MSCs one by one.
 - Reactions (MSC2677), replies, and editing and deleting your own messages:
   tap or click a message for its actions.
 - Spaces: the rail at the window's edge holds Home and your spaces. A space's
-  rooms show in the sidebar, those of its inner spaces under their own
-  headings, and the grid button beside its name opens the space's page, with
+  rooms show in the sidebar, those of the spaces inside it, however deep, under
+  headings that open these spaces' pages, and the grid button beside its name opens the space's page, with
   all of its rooms, joined or not, to join them. Create spaces, and on their
-  page invite people, change the name, topic and picture, and choose the
+  page create spaces inside them, invite people, change the name, topic and picture, and choose the
   rooms, the order of these and which to suggest. A room can let the members of a space join without an
   invitation.
 - Locations: share a place from the attach button, by its coordinates or a

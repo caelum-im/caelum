@@ -3697,6 +3697,7 @@ async fn a_space_is_arranged_and_described() {
         name: "Garden".into(),
         private: true,
         invite: Vec::new(),
+        space: None,
     });
     let space = anemo.ready("the space").await;
     expect_space(&anemo, "her rights in it", &space, |s| {
@@ -3767,6 +3768,40 @@ async fn a_space_is_arranged_and_described() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs CAELUM_TEST_HOMESERVER"]
+async fn spaces_are_created_inside_spaces() {
+    let hs = homeserver();
+    let alice = unique("alice");
+    register(&hs, &alice).await;
+    let anemo = Anemo::sign_in(&hs, &alice);
+    let mut spaces: Vec<ConversationId> = Vec::new();
+    for (level, name) in ["Garden", "Beds", "Herbs"].into_iter().enumerate() {
+        let parent = spaces.last().cloned();
+        anemo.handle.send(RoomCommand::CreateSpace {
+            name: name.into(),
+            private: true,
+            invite: Vec::new(),
+            space: parent.clone(),
+        });
+        let space = anemo.ready("the space").await;
+        // Each knows its level, the third as well, and may be changed.
+        expect_space(&anemo, "the space at its level", &space, |s| {
+            usize::from(s.level) == level && s.name == name && s.can_edit
+        })
+        .await;
+        if let Some(parent) = parent {
+            anemo.handle.send(RoomCommand::ListSpaceRooms {
+                space: parent.clone(),
+                more: false,
+            });
+            expect_space_rooms(&anemo, "it listed in its parent", &parent, &[name]).await;
+        }
+        spaces.push(space);
+    }
+    anemo.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs CAELUM_TEST_HOMESERVER"]
 async fn members_of_a_space_join_its_rooms() {
     use caelum_core::JoinRule;
 
@@ -3784,6 +3819,7 @@ async fn members_of_a_space_join_its_rooms() {
         name: "Garden".into(),
         private: true,
         invite: vec![bob_id],
+        space: None,
     });
     let space = alice_anemo.ready("the new space").await;
     expect_space(&alice_anemo, "her space", &space, |s| {

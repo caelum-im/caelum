@@ -49,13 +49,22 @@ pub(super) enum SidebarRow {
         label: String,
         add: Option<SectionAdd>,
     },
+    /// The label over the rooms of a space inside the open one, which opens
+    /// that space's page.
+    Space {
+        key: ConversationId,
+        id: ConversationId,
+        name: String,
+        /// The spaces between the open one and this one, outermost first.
+        within: Vec<String>,
+    },
     Conversation(ConversationId),
 }
 
 impl SidebarRow {
     fn key(&self) -> &ConversationId {
         match self {
-            Self::Section { key, .. } | Self::Conversation(key) => key,
+            Self::Section { key, .. } | Self::Space { key, .. } | Self::Conversation(key) => key,
         }
     }
 }
@@ -98,10 +107,70 @@ fn top_space<'a>(account: &'a Account, chosen: &ConversationId) -> Option<&'a Sp
     let tops = || account.spaces.iter().filter(|s| s.level == 0);
     tops()
         .find(|s| &s.id == chosen)
-        .or_else(|| tops().find(|s| s.rooms.contains(chosen)))
+        .or_else(|| tops().find(|s| space_rooms(account, s).contains(chosen)))
 }
 
-/// The spaces inside `top`, once each.
+/// A space somewhere inside the open one.
+struct Nested<'a> {
+    space: &'a Space,
+    /// The spaces between the open one and it, outermost first.
+    within: Vec<&'a Space>,
+    /// The joined rooms in it that no space inside it holds.
+    rooms: HashSet<&'a ConversationId>,
+}
+
+/// Every joined space inside `top`, at any depth and once each: each is
+/// followed by those inside it.
+fn nested_spaces<'a>(account: &'a Account, top: &'a Space) -> Vec<Nested<'a>> {
+    let below = space_rooms(account, top);
+    let mut seen = HashSet::new();
+    // With all that is below each.
+    let spaces: Vec<(&Space, HashSet<&ConversationId>)> = account
+        .spaces
+        .iter()
+        .filter(|s| s.level > 0 && below.contains(&s.id) && seen.insert(&s.id))
+        .map(|s| (s, s.rooms.iter().filter(|id| **id != s.id).collect()))
+        .collect();
+    let mut found = Vec::new();
+    let all = (0..spaces.len()).collect();
+    nest(&spaces, all, &[], &mut HashSet::new(), &mut found);
+    found
+}
+
+/// Adds the spaces `inside` one, by their place in `spaces`, to `found`.
+fn nest<'a>(
+    spaces: &[(&'a Space, HashSet<&'a ConversationId>)],
+    inside: Vec<usize>,
+    within: &[&'a Space],
+    placed: &mut HashSet<usize>,
+    found: &mut Vec<Nested<'a>>,
+) {
+    let holds = |outer: usize, inner: usize| spaces[outer].1.contains(&spaces[inner].0.id);
+    for &ix in &inside {
+        // One that another of them holds comes under that one.
+        if inside.iter().any(|&other| holds(other, ix)) || !placed.insert(ix) {
+            continue;
+        }
+        let (space, below) = &spaces[ix];
+        let deeper: Vec<usize> = (0..spaces.len())
+            .filter(|&inner| holds(ix, inner))
+            .collect();
+        let rooms = below
+            .iter()
+            .filter(|room| !deeper.iter().any(|&inner| spaces[inner].1.contains(*room)))
+            .copied()
+            .collect();
+        found.push(Nested {
+            space,
+            within: within.to_vec(),
+            rooms,
+        });
+        let within: Vec<&Space> = within.iter().copied().chain([*space]).collect();
+        nest(spaces, deeper, &within, placed, found);
+    }
+}
+
+/// The spaces directly inside `top`, once each.
 fn inner_spaces<'a>(account: &'a Account, top: &Space) -> Vec<&'a Space> {
     let rooms: HashSet<&ConversationId> = top.rooms.iter().collect();
     let mut seen = HashSet::new();
@@ -165,9 +234,6 @@ impl CaelumApp {
                 }
         };
         let top = chat.space.as_ref().and_then(|id| top_space(account, id));
-        let inner = top
-            .map(|top| inner_spaces(account, top))
-            .unwrap_or_default();
         let in_view: Option<HashSet<&ConversationId>> = top.map(|top| space_rooms(account, top));
         // The conversation list keeps its order: most recent first.
         let items: Vec<&Conversation> = account
@@ -229,8 +295,11 @@ impl CaelumApp {
             }
             Some(top) => {
                 let direct: HashSet<&ConversationId> = top.rooms.iter().collect();
-                let elsewhere: HashSet<&ConversationId> =
-                    inner.iter().flat_map(|s| s.rooms.iter()).collect();
+                let nested = nested_spaces(account, top);
+                let elsewhere: HashSet<&ConversationId> = nested
+                    .iter()
+                    .flat_map(|n| n.rooms.iter().copied())
+                    .collect();
                 push(
                     &mut rows,
                     "Rooms",
@@ -240,16 +309,29 @@ impl CaelumApp {
                         .collect(),
                 );
                 let mut listed: HashSet<&ConversationId> = HashSet::new();
-                for space in &inner {
-                    let rooms: HashSet<&ConversationId> = space.rooms.iter().collect();
-                    push(
-                        &mut rows,
-                        &space.name,
-                        None,
+                for Nested {
+                    space,
+                    within,
+                    rooms,
+                } in nested
+                {
+                    let before = rows.len();
+                    rows.push(SidebarRow::Space {
+                        key: ConversationId(format!("\u{1}space:{}", space.id)),
+                        id: space.id.clone(),
+                        name: space.name.clone(),
+                        within: within.iter().map(|s| s.name.clone()).collect(),
+                    });
+                    rows.extend(
                         ordinary()
                             .filter(|c| rooms.contains(&c.id) && listed.insert(&c.id))
-                            .collect(),
+                            .map(|c| SidebarRow::Conversation(c.id.clone())),
                     );
+                    // One without rooms to show still opens its page, but
+                    // is no match for what narrows the list.
+                    if !unfiltered && rows.len() == before + 1 {
+                        rows.pop();
+                    }
                 }
             }
         }
@@ -270,7 +352,7 @@ impl CaelumApp {
             .into_iter()
             .filter_map(|row| match row {
                 SidebarRow::Conversation(id) => Some(id),
-                SidebarRow::Section { .. } => None,
+                SidebarRow::Section { .. } | SidebarRow::Space { .. } => None,
             })
             .collect()
     }
@@ -414,7 +496,7 @@ impl CaelumApp {
             rows.iter()
                 .map(|row| {
                     let height = match row {
-                        SidebarRow::Section { .. } => SECTION_ROW,
+                        SidebarRow::Section { .. } | SidebarRow::Space { .. } => SECTION_ROW,
                         SidebarRow::Conversation(id) => {
                             match account.conversations.get(id).map(|c| c.kind) {
                                 Some(ConversationKind::Direct) => PERSON_ROW,
@@ -605,7 +687,7 @@ impl CaelumApp {
                 ListFilter::All => (Icon::MessageCircle, String::new(), String::new()),
             };
             sidebar_empty(glyph, title, text, Vec::new(), palette)
-        } else if total == 0 && top.is_some() {
+        } else if rows.is_empty() && top.is_some() {
             sidebar_empty(
                 Icon::LayoutGrid,
                 "None of this space's rooms yet".into(),
@@ -613,7 +695,7 @@ impl CaelumApp {
                 Vec::new(),
                 palette,
             )
-        } else if total == 0 {
+        } else if total == 0 && top.is_none() {
             let loading = !matches!(account.connection, Connection::Online);
             let actions = if loading {
                 Vec::new()
@@ -684,6 +766,10 @@ impl CaelumApp {
                                 SidebarRow::Section { label, add, .. } => {
                                     this.render_section(&label, add, motion, &palette, cx)
                                 }
+                                SidebarRow::Space {
+                                    id, name, within, ..
+                                } => this
+                                    .render_space_section(id, name, within, motion, &palette, cx),
                                 SidebarRow::Conversation(id) => {
                                     this.render_conversation_row(&id, motion, &palette, cx)
                                 }
@@ -1110,6 +1196,83 @@ impl CaelumApp {
                     }),
                 )
             })
+            .into_any_element()
+    }
+
+    /// The label over the rooms of a space inside the open one: opens that
+    /// space's page.
+    fn render_space_section(
+        &self,
+        id: ConversationId,
+        name: String,
+        within: Vec<String>,
+        motion: Option<crate::motion::RowMotion>,
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let touch = cfg!(target_os = "android");
+        let chat = self.chat.read(cx);
+        let open = chat.space_rooms.as_ref().is_some_and(|l| l.space == id);
+        let ink = match open {
+            true => palette.foreground,
+            false => palette.muted_foreground,
+        };
+        let path = (!within.is_empty()).then(|| format!("{} ›", within.join(" › ")));
+        let spoken = match within.last() {
+            Some(outer) => format!("{name}, a space in {outer}"),
+            None => format!("{name}, a space"),
+        };
+        let label =
+            Button::new(gpui::ElementId::Name(format!("section-{id}").into()))
+                .hover_fade(gpui::transparent_black(), palette.fill_hover)
+                .accessibility_label(spoken)
+                .selected(open)
+                .flex()
+                .gap_1()
+                .min_w_0()
+                .px_1()
+                .rounded(px(4.))
+                .cursor_pointer()
+                .t_meta()
+                .line_height(px(20.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(ink)
+                // On touch screens the whole row's height, as a section's plus.
+                .map(|d| match touch {
+                    true => d.h(px(SECTION_ROW - 1.)).items_end(),
+                    false => d.h(px(20.)).items_center(),
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .h(px(20.))
+                        .child(icon(Icon::Layers, 12., palette.faint)),
+                )
+                // Where both do not fit, the space's own name stays.
+                .children(path.map(|path| {
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(palette.faint)
+                        .child(path)
+                }))
+                .child(div().flex_none().max_w_full().truncate().child(name))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_space_page(id.clone(), window, cx)
+                }));
+        div()
+            .flex()
+            .items_end()
+            .w_full()
+            .h(px(SECTION_ROW))
+            .px_3()
+            .pb(px(1.))
+            .when_some(motion, |d, motion| {
+                d.relative().top(motion.offset).opacity(motion.opacity)
+            })
+            .child(label)
             .into_any_element()
     }
 

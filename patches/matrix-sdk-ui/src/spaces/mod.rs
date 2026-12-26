@@ -29,7 +29,7 @@
 
 use std::{
     cmp::Ordering,
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     iter,
     pin::pin,
     sync::Arc,
@@ -40,7 +40,7 @@ use futures_util::future::join_all;
 use imbl::Vector;
 use itertools::Itertools;
 use matrix_sdk::{
-    Client, Error as SDKError, Room, deserialized_responses::SyncOrStrippedState,
+    Client, Error as SDKError, Room, RoomState, deserialized_responses::SyncOrStrippedState,
     task_monitor::BackgroundTaskHandle,
 };
 use ruma::{
@@ -755,6 +755,47 @@ impl SpaceService {
             );
         }
 
+        // Caelum patch: the joined spaces further down follow, once each, so
+        // that they can be opened too.
+        let mut listed =
+            filters.iter().map(|f| f.space_room.room_id.clone()).collect::<HashSet<_>>();
+        let mut queue = filters
+            .iter()
+            .filter(|f| f.level == 1)
+            .map(|f| (f.space_room.room_id.clone(), 1u8))
+            .collect::<VecDeque<_>>();
+        while let Some((parent, level)) = queue.pop_front() {
+            let level = level.saturating_add(1);
+            let children = graph
+                .children_of(&parent)
+                .into_iter()
+                .filter_map(|child| client.get_room(child))
+                .filter(|room| room.is_space() && room.state() == RoomState::Joined)
+                .sorted_by(|a, b| {
+                    SpaceRoom::compare_rooms(
+                        (&a.room_id().to_owned(), space_child_states.get(a.room_id())),
+                        (&b.room_id().to_owned(), space_child_states.get(b.room_id())),
+                    )
+                })
+                .collect::<Vec<_>>();
+            for room in children {
+                let child = room.room_id();
+                if !listed.insert(child.to_owned()) {
+                    continue;
+                }
+                queue.push_back((child.to_owned(), level));
+                filters.push(SpaceFilter {
+                    space_room: SpaceRoom::new_from_known(
+                        &room,
+                        graph.children_of(child).len() as u64,
+                    )
+                    .await,
+                    level,
+                    descendants: graph.flattened_bottom_up_subtree(child),
+                });
+            }
+        }
+
         filters
     }
 }
@@ -780,8 +821,9 @@ pub struct SpaceFilter {
     /// The underlying [`SpaceRoom`]
     pub space_room: SpaceRoom,
 
-    /// The level of the space filter in the tree/hierarchy. At this point in
-    /// time the filters are limited to the first 2 levels.
+    /// The level of the space filter in the tree/hierarchy.
+    ///
+    /// Caelum patch: not limited to the first 2 levels.
     pub level: u8,
 
     /// The room identifiers of the descendants of this space. For top level
@@ -1137,7 +1179,13 @@ mod tests {
         let space_service = SpaceService::new(client.clone()).await;
 
         let filters = space_service.space_filters().await;
-        assert_eq!(filters.len(), 2);
+        // Caelum patch: the levels below the first two are listed too.
+        assert_eq!(filters.len(), 4);
+        assert_eq!(filters[2].space_room.room_id, "!1.2.3:a.b");
+        assert_eq!(filters[2].level, 2);
+        assert_eq!(filters[2].descendants.len(), 2);
+        assert_eq!(filters[3].space_room.room_id, "!1.2.3.4:a.b");
+        assert_eq!(filters[3].level, 3);
         assert_eq!(filters[0].space_room.room_id, "!1:a.b");
         assert_eq!(filters[0].level, 0);
         assert_eq!(filters[0].descendants.len(), 1); //

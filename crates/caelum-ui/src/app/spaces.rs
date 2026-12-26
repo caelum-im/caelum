@@ -14,6 +14,7 @@ use gpui::{
 };
 use gpui_base::input::InputState;
 
+use super::add::AddBox;
 use super::page::{RoomsPage, member_count};
 use super::rooms::field_row;
 use super::{CaelumApp, choice_chip};
@@ -319,6 +320,18 @@ impl CaelumApp {
                     cx.listener(move |this, _, window, cx| this.start_space_edit(edit, window, cx)),
                 )
             })
+            .chain(space.can_edit.then(|| {
+                choice_chip(
+                    "space-new-subspace".into(),
+                    "New subspace",
+                    Some(icon(Icon::Layers, 14., palette.foreground)),
+                    false,
+                    palette,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_add_box(AddBox::Subspace, window, cx)
+                }))
+            }))
             .collect();
         let hint = |text: &'static str| {
             div()

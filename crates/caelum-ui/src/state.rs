@@ -2134,11 +2134,18 @@ impl ChatState {
         });
     }
 
-    pub fn create_space(&mut self, name: String, private: bool, invite: Vec<String>) {
+    pub fn create_space(
+        &mut self,
+        name: String,
+        private: bool,
+        invite: Vec<String>,
+        space: Option<ConversationId>,
+    ) {
         self.send_active(RoomCommand::CreateSpace {
             name,
             private,
             invite,
+            space,
         });
     }
 

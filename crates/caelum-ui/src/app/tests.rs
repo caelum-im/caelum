@@ -2115,6 +2115,144 @@ fn a_space_takes_new_rooms_and_changes(cx: &mut TestAppContext) {
             [RoomCommand::CreateRoom { space, .. }] if *space == expected
         ));
     }
+    // A subspace always goes in the space being browsed, a space in none.
+    for (kind, expected) in [
+        (AddBox::Subspace, Some(space.id.clone())),
+        (AddBox::Space, None),
+    ] {
+        app.update_in(&mut cx, |app, window, cx| {
+            app.open_add_box(kind, window, cx);
+            app.create_in_space = false;
+        });
+        draw(&mut cx);
+        app.update_in(&mut cx, |app, window, cx| {
+            app.fields
+                .create_name
+                .update(cx, |s, cx| s.set_value("Beds", window, cx));
+            app.submit_create(window, cx);
+        });
+        assert!(matches!(
+            &room_commands(&rx)[..],
+            [RoomCommand::CreateSpace { name, space, .. }]
+                if name == "Beds" && *space == expected
+        ));
+    }
+}
+
+#[gpui::test]
+fn each_space_inside_the_open_one_has_a_heading_that_opens_it(cx: &mut TestAppContext) {
+    use super::sidebar::SidebarRow;
+
+    let (mut cx, app, chat, rx, _dir, id) = chat_fixture(cx);
+    let nested = |name: &str, level, rooms: &[&str]| Space {
+        id: ConversationId(format!("!{name}:example.org")),
+        name: name.into(),
+        level,
+        ..own_space(rooms)
+    };
+    let deep = nested("deep", 2, &["!deep:example.org", "!a:example.org"]);
+    let spaces = vec![
+        nested("top", 0, &["!inner:example.org", "!other:example.org"]),
+        nested(
+            "inner",
+            1,
+            &[
+                "!inner:example.org",
+                "!b:example.org",
+                "!deep:example.org",
+                "!a:example.org",
+            ],
+        ),
+        nested("other", 1, &["!other:example.org"]),
+        deep.clone(),
+        // Inside none of them.
+        nested("bare", 2, &["!bare:example.org"]),
+    ];
+    chat.update(&mut cx, |chat, cx| {
+        let top = spaces[0].id.clone();
+        let event = RoomEvent::Spaces(spaces);
+        chat.apply_test_event(id.clone(), BackendEvent::Room(event), cx);
+        chat.select_space(Some(top), cx);
+    });
+    let rows = |cx: &mut VisualTestContext| {
+        app.update(cx, |app, cx| {
+            app.sidebar_rows(cx)
+                .into_iter()
+                .map(|row| match row {
+                    SidebarRow::Space { name, within, .. } => within
+                        .into_iter()
+                        .chain([name])
+                        .collect::<Vec<_>>()
+                        .join("/"),
+                    SidebarRow::Section { label, .. } => label,
+                    SidebarRow::Conversation(id) => id.0,
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    // Each room is under the innermost space that holds it, and one without
+    // rooms has its heading too. A space of
+    // another tree has no heading here.
+    assert_eq!(
+        rows(&mut cx),
+        [
+            "inner",
+            "!b:example.org",
+            "inner/deep",
+            "!a:example.org",
+            "other"
+        ]
+    );
+    draw(&mut cx);
+    room_commands(&rx);
+    let heading = shown(&mut cx, "section-!deep:example.org").expect("a heading");
+    cx.simulate_click(heading.center(), gpui::Modifiers::none());
+    assert!(matches!(
+        &room_commands(&rx)[..],
+        [RoomCommand::ListSpaceRooms { space, .. }] if *space == deep.id
+    ));
+    // Only the headings over what matches stay while something is typed.
+    app.update_in(&mut cx, |app, window, cx| {
+        let filter = app.fields.list_filter.clone();
+        filter.update(cx, |s, cx| s.set_value("!a:", window, cx));
+    });
+    assert_eq!(rows(&mut cx), ["inner/deep", "!a:example.org"]);
+}
+
+#[gpui::test]
+fn a_space_three_levels_down_opens_as_a_space(cx: &mut TestAppContext) {
+    let (mut cx, app, chat, rx, _dir, id) = chat_fixture(cx);
+    let nested = |name: &str, level, rooms: &[&str]| Space {
+        id: ConversationId(format!("!{name}:example.org")),
+        name: name.into(),
+        level,
+        ..own_space(rooms)
+    };
+    let top = nested("top", 0, &["!inner:example.org"]);
+    let below = ["!inner:example.org", "!deep:example.org", "!a:example.org"];
+    let inner = nested("inner", 1, &below);
+    let deep = nested("deep", 2, &["!deep:example.org", "!a:example.org"]);
+    chat.update(&mut cx, |chat, cx| {
+        let event = RoomEvent::Spaces(vec![top, inner, deep.clone()]);
+        chat.apply_test_event(id.clone(), BackendEvent::Room(event), cx);
+        chat.select_space(Some(deep.id.clone()), cx);
+    });
+    room_commands(&rx);
+    app.update_in(&mut cx, |app, window, cx| {
+        // The sidebar shows the space at the top that it is in: its room is
+        // there, once, and the room outside it is not.
+        let shown = app.shown_conversations(cx);
+        assert_eq!(shown, [ConversationId("!a:example.org".into())]);
+        app.open_known(deep.id.clone(), window, cx);
+        let chat = app.chat.read(cx);
+        assert_eq!(chat.space_rooms.as_ref().unwrap().space, deep.id);
+        assert_eq!(chat.active_conversation, None);
+    });
+    assert!(matches!(
+        &room_commands(&rx)[..],
+        [RoomCommand::ListSpaceRooms { space, .. }] if *space == deep.id
+    ));
+    draw(&mut cx);
 }
 
 #[gpui::test]

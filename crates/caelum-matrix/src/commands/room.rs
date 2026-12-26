@@ -21,7 +21,8 @@ impl Session {
                 name,
                 private,
                 invite,
-            } => self.create_space(&name, private, &invite).await?,
+                space,
+            } => self.create_space(&name, private, &invite, space).await?,
             RoomCommand::SetInSpace {
                 space,
                 room,

@@ -103,8 +103,6 @@ impl Session {
         space: Option<ConversationId>,
     ) -> Result<()> {
         let mut request = self.new_room(name, invite)?;
-        let own_server = self.client.user_id().map(|u| u.server_name().to_owned());
-        let via: Vec<OwnedServerName> = own_server.into_iter().collect();
         let space = space.map(|space| self.room(&space)).transpose()?;
         request.preset = Some(match private {
             true => create_room::v3::RoomPreset::PrivateChat,
@@ -120,6 +118,20 @@ impl Session {
                 .to_raw_any(),
             );
         }
+        self.create_in(request, name, private, space).await
+    }
+
+    /// Creates a room or space as `request` describes, listed in `space` if
+    /// there is one, whose members may then join a private one.
+    pub(crate) async fn create_in(
+        &self,
+        mut request: create_room::v3::Request,
+        name: &str,
+        private: bool,
+        space: Option<Room>,
+    ) -> Result<()> {
+        let own_server = self.client.user_id().map(|u| u.server_name().to_owned());
+        let via: Vec<OwnedServerName> = own_server.into_iter().collect();
         if let Some(space) = &space {
             let id = space.room_id().to_owned();
             if private {
@@ -146,7 +158,7 @@ impl Session {
                 .send_state_event_for_key(room.room_id(), SpaceChildEventContent::new(via))
                 .await
                 .into_anyhow()
-                .context("listing the new room in its space")?;
+                .with_context(|| format!("listing {} in its space", name.trim()))?;
         }
         self.ctx
             .events
