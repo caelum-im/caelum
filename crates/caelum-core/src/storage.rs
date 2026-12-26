@@ -377,20 +377,41 @@ fn keyring_entry(id: &AccountId, key: &str) -> keyring::Result<keyring::Entry> {
     keyring::Entry::new(app().id, &secret_name(id, key))
 }
 
+/// Where the secret was before the app's id changed, if it did.
+#[cfg(not(any(target_os = "android", target_family = "wasm")))]
+fn former_keyring_entry(id: &AccountId, key: &str) -> Option<keyring::Entry> {
+    keyring::Entry::new(app().former_id?, &secret_name(id, key)).ok()
+}
+
 #[cfg(not(any(target_os = "android", target_family = "wasm")))]
 fn keyring_set(id: &AccountId, key: &str, value: &str) -> Result<()> {
     keyring_entry(id, key)?.set_password(value)?;
     Ok(())
 }
 
+/// Moves a secret from under the app's former id to the present one.
 #[cfg(not(any(target_os = "android", target_family = "wasm")))]
 fn keyring_get(id: &AccountId, key: &str) -> Option<String> {
-    keyring_entry(id, key).ok()?.get_password().ok()
+    let entry = keyring_entry(id, key).ok()?;
+    match entry.get_password() {
+        Ok(value) => Some(value),
+        Err(keyring::Error::NoEntry) => {
+            let former = former_keyring_entry(id, key)?;
+            let value = former.get_password().ok()?;
+            match entry.set_password(&value) {
+                Ok(()) => drop(former.delete_credential()),
+                Err(e) => log::warn!("moving a secret to the app's new id: {e}"),
+            }
+            Some(value)
+        }
+        Err(_) => None,
+    }
 }
 
 #[cfg(not(any(target_os = "android", target_family = "wasm")))]
 fn keyring_delete(id: &AccountId, key: &str) {
-    if let Ok(entry) = keyring_entry(id, key) {
+    let entries = [keyring_entry(id, key).ok(), former_keyring_entry(id, key)];
+    for entry in entries.into_iter().flatten() {
         let _ = entry.delete_credential();
     }
 }

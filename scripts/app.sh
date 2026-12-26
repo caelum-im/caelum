@@ -4,7 +4,7 @@
 app="${1:-}"
 case "$app" in
     anemo)
-        name=Anemo protocol=Matrix id=im.anemo.Anemo
+        name=Anemo protocol=Matrix id=im.caelum.Anemo
         accent_light='#0b7a69' accent_dark='#17c3a6'
         ;;
     vireo)

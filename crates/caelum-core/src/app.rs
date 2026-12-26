@@ -21,6 +21,8 @@ pub struct AppInfo {
     /// identifier, Windows AppUserModelID, notification source, and the
     /// service its secrets are under in the credential store.
     pub id: &'static str,
+    /// The id it had before, which older installs have their secrets under.
+    pub former_id: Option<&'static str>,
     /// What its accounts speak.
     pub protocol: Protocol,
     /// The accent on the light theme and on the dark one.
@@ -41,7 +43,8 @@ macro_rules! artwork {
 pub static ANEMO: AppInfo = AppInfo {
     name: "Anemo",
     slug: "anemo",
-    id: "im.anemo.Anemo",
+    id: "im.caelum.Anemo",
+    former_id: Some("im.anemo.Anemo"),
     protocol: Protocol::Matrix,
     accent: (0x0B7A69, 0x17C3A6),
     logo: artwork!("anemo", "icon.svg"),
@@ -57,6 +60,7 @@ pub static VIREO: AppInfo = AppInfo {
     name: "Vireo",
     slug: "vireo",
     id: "im.caelum.Vireo",
+    former_id: None,
     protocol: Protocol::Xmpp,
     accent: (0x3F7A16, 0x9CCC3C),
     logo: artwork!("vireo", "icon.svg"),

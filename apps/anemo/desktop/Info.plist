@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleIdentifier</key>
-    <string>im.anemo.Anemo</string>
+    <string>im.caelum.Anemo</string>
     <key>CFBundleName</key>
     <string>Anemo</string>
     <key>CFBundleExecutable</key>

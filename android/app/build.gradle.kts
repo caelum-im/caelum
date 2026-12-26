@@ -34,7 +34,7 @@ android {
     flavorDimensions += "app"
     productFlavors {
         create("anemo") {
-            applicationId = "im.anemo.app"
+            applicationId = "im.caelum.anemo"
             buildConfigField("String", "NAME", "\"Anemo\"")
             manifestPlaceholders["protocol"] = "Matrix"
         }

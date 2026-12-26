@@ -158,7 +158,7 @@ The programs are `target/release/anemo` and `target/release/vireo`. They run
 on Wayland and X11 and need a Vulkan driver.
 
 Wayland compositors find a window's icon through the desktop entry named
-after its app id (`im.anemo.Anemo` or `im.caelum.Vireo`), so without one the
+after its app id (`im.caelum.Anemo` or `im.caelum.Vireo`), so without one the
 window shows a generic icon. `scripts/install-linux.sh anemo` (or `vireo`)
 installs the entry and icons into `~/.local/share`; with `--bin` it also
 installs the program into `~/.local/bin`.
@@ -241,7 +241,7 @@ checks its SHA-256. Its licence (SIL OFL 1.1) is committed next to it in
 `android/app/src/main/assets/fonts/`.
 
 Both apps come from the one Gradle project, as the product flavors `anemo`
-(`im.anemo.app`) and `vireo` (`im.caelum.vireo`), so they install side by
+(`im.caelum.anemo`) and `vireo` (`im.caelum.vireo`), so they install side by
 side. The Java code is the same in both, and finds its app's name and library
 in `BuildConfig`; each has its icons, colors and what else it asks of Android
 in `apps/<app>/android`.

@@ -4940,7 +4940,7 @@ async fn expect_pusher(client: &Client, endpoint: Option<&str>) -> Option<serde_
                 .pushers;
             let ours = pushers
                 .iter()
-                .find(|p| p.ids.app_id == "im.anemo.app")
+                .find(|p| p.ids.app_id == "im.caelum.anemo")
                 .map(|p| serde_json::to_value(p).unwrap());
             match (endpoint, ours) {
                 (Some(endpoint), Some(p)) if p["pushkey"] == endpoint => return Some(p),

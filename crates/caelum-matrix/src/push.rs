@@ -31,7 +31,7 @@ use crate::notify;
 const APP_ID: &str = if cfg!(target_family = "wasm") {
     "im.anemo.web"
 } else {
-    "im.anemo.app"
+    "im.caelum.anemo"
 };
 /// Where a Matrix push gateway listens, on the push server's own host when
 /// it has one.
@@ -294,7 +294,7 @@ mod tests {
     #[test]
     fn pushes_name_their_event() {
         let push = br#"{"notification":{"event_id":"$a:example.org","room_id":"!r:example.org",
-            "counts":{"unread":1},"devices":[{"app_id":"im.anemo.app","pushkey":"https://p/1"}]}}"#;
+            "counts":{"unread":1},"devices":[{"app_id":"im.caelum.anemo","pushkey":"https://p/1"}]}}"#;
         let (room, event) = pushed_event(push).unwrap();
         assert_eq!(room.as_str(), "!r:example.org");
         assert_eq!(event.as_str(), "$a:example.org");
