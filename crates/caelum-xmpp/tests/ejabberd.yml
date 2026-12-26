@@ -41,7 +41,7 @@ listen:
       /upload: mod_http_upload
       /ws: ejabberd_http_ws
   # A push app server (XEP-0357) connects here as a component: the tests'
-  # stand-in, or anemo-push itself.
+  # stand-in, or caelum-push itself.
   -
     port: 5347
     ip: "127.0.0.1"

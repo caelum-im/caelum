@@ -776,7 +776,7 @@ mod android {
     /// an earlier background run to stop.
     fn background(job: impl FnOnce() + Send + 'static) {
         let started = std::thread::Builder::new()
-            .name("anemo-push".into())
+            .name("caelum-push".into())
             .spawn(job);
         if let Err(e) = started {
             log::error!("handling a push: {e}");

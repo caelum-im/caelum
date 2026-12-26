@@ -4,7 +4,7 @@
 //! the event it names and notifies it. Pushes carry only the event's ID
 //! (`event_id_only`), so no message content passes through the gateway.
 //!
-//! In the browser the gateway is anemo-push, which encrypts and signs each
+//! In the browser the gateway is caelum-push, which encrypts and signs each
 //! push as browsers want them (Web Push).
 
 use crate::error::SdkResult as _;

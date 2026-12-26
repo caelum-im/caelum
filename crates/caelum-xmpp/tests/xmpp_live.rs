@@ -2838,7 +2838,7 @@ async fn managing_rooms_and_contacts() {
 const VAPID_KEY: &str =
     "BA1Hxzyi1RUM1b5wjxsn7nGxAszw2u61m164i3MrAIxHF6YK5h4SDYic-dRuU_RCPCfA5aq9ojSwk5Y2EmClBPs";
 
-/// A stand-in for anemo-push, connected to the test server as the
+/// A stand-in for caelum-push, connected to the test server as the
 /// component `push.localhost` in raw XML (XEP-0114): it registers any
 /// endpoint under a node named after it, and reports what is published.
 struct AppServer {
@@ -2905,7 +2905,7 @@ impl AppServer {
                 } else if kind == "set" && iq.contains("<register") {
                     let endpoint = attribute(&iq, "endpoint").unwrap();
                     assert!(attribute(&iq, "p256dh").is_some() && attribute(&iq, "auth").is_some());
-                    // A new one each time, as anemo-push gives.
+                    // A new one each time, as caelum-push gives.
                     nodes += 1;
                     let node = format!("node-{}-{nodes}", endpoint.rsplit('/').next().unwrap());
                     registered_tx.send(endpoint).ok();

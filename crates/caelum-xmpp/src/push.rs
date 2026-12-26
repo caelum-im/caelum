@@ -1,4 +1,4 @@
-//! Push (XEP-0357) through an `anemo-push` app server, which turns the
+//! Push (XEP-0357) through a `caelum-push` app server, which turns the
 //! server's pushes into UnifiedPush wake-ups for this device.
 //!
 //! The app server signs its pushes (VAPID): the account tells the app the
@@ -29,7 +29,7 @@ use tokio_xmpp::parsers::stanza_error::StanzaError;
 
 use crate::Session;
 
-/// The namespace of registering with an `anemo-push` app server. Those
+/// The namespace of registering with a `caelum-push` app server. Those
 /// deployed do not know `https://caelum.im/protocol/push` yet.
 pub(crate) const NS_PUSH: &str = "https://anemo.im/protocol/push";
 /// The app server used when the account's server offers none.

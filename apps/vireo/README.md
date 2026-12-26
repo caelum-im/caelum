@@ -122,7 +122,7 @@ and XEPs one by one, as [`vireo.doap`](vireo.doap) does for machines (XEP-0453).
 - A spoiler hides a message as a whole, with what you write before the marks
   as the hint.
 - Voice messages go as an audio file.
-- Pushes (XEP-0357) go through a push app server, `anemo-push` (a separate
+- Pushes (XEP-0357) go through a push app server, `caelum-push` (a separate
   repository), and say only, encrypted, that a message waits. They are signed
   (VAPID), and on Android Vireo gives the distributor the app server's key, so
   that a distributor that supports it takes pushes for the account from that
@@ -137,7 +137,7 @@ and XEPs one by one, as [`vireo.doap`](vireo.doap) does for machines (XEP-0453).
   server's WebSocket or BOSH address in its host-meta (XEP-0156); enter a
   `wss://` or `https://` URL if the server does not publish one.
 - For push, Vireo registers the endpoint that the UnifiedPush distributor or
-  the browser gives it with an `anemo-push` app server, and enables push on
+  the browser gives it with a `caelum-push` app server, and enables push on
   the account's server, which must support XEP-0357 (ejabberd's `mod_push`,
   Prosody's `mod_cloud_notify`). It uses the app server the account's server
   offers among its services if there is one, or else `push.caelum.im`.

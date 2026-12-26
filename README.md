@@ -96,7 +96,7 @@ What both apps do is below. Their READMEs say what each does besides:
   app does on Android, and says who wrote what; clicking the notification
   opens the conversation. With a passphrase set, or where the message cannot
   be fetched in time, it says only that there is a new one. Pushes say no more
-  than those on Android, encrypted. They come through `anemo-push`, a separate
+  than those on Android, encrypted. They come through `caelum-push`, a separate
   repository.
 - Sessions persist. Passwords, tokens and store keys go in the OS keyring:
   Secret Service on Linux, Keychain on macOS and Credential Manager on
@@ -320,8 +320,8 @@ once per build (about 8 MB compressed) and keeps. It runs an account only
 while no tab does: tabs and workers take turns through a web lock.
 
 Anemo pushes through the gateway that `index.html` names in
-`<meta name="push-gateway">`: an `anemo-push` server with
-`ANEMO_PUSH_HTTP` set, reachable over https, by default
+`<meta name="push-gateway">`: a `caelum-push` server with
+`CAELUM_PUSH_HTTP` set, reachable over https, by default
 `https://push.caelum.im`. Without that line, it has no push.
 Vireo uses the same app server as on Android (see
 [its README](apps/vireo/README.md)).

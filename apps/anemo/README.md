@@ -158,8 +158,8 @@ spec features and MSCs one by one.
 - For push on Android, Anemo sets a pusher on the homeserver for the endpoint
   the UnifiedPush distributor gives it, through the Matrix gateway of the push
   server when it has one (ntfy does), or else UnifiedPush's public gateway at
-  `matrix.gateway.unifiedpush.org`. In the browser, pushes come through an
-  `anemo-push` server (see [Web](../../README.md#web)).
+  `matrix.gateway.unifiedpush.org`. In the browser, pushes come through a
+  `caelum-push` server (see [Web](../../README.md#web)).
 
 ## Known limitations
 
