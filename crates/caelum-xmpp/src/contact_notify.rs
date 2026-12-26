@@ -17,8 +17,8 @@ use tokio_xmpp::parsers::stanza_error::{DefinedCondition, StanzaError};
 
 use crate::{Session, notify_sync, pep};
 
-pub const NODE: &str = "https://anemo.im/protocol/chat-notify";
-pub const NOTIFY: &str = "https://anemo.im/protocol/chat-notify+notify";
+pub const NODE: &str = "https://caelum.im/protocol/chat-notify";
+pub const NOTIFY: &str = "https://caelum.im/protocol/chat-notify+notify";
 
 #[derive(Default)]
 pub struct ContactNotifySession {

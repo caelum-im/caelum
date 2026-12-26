@@ -29,8 +29,8 @@ use tokio_xmpp::parsers::stanza_error::StanzaError;
 
 use crate::Session;
 
-/// The namespace of registering with an `anemo-push` app server, which got its
-/// name when Anemo spoke XMPP too.
+/// The namespace of registering with an `anemo-push` app server. Those
+/// deployed do not know `https://caelum.im/protocol/push` yet.
 pub(crate) const NS_PUSH: &str = "https://anemo.im/protocol/push";
 /// The app server used when the account's server offers none.
 pub(crate) const DEFAULT_SERVICE: &str = "push.caelum.im";

@@ -29,7 +29,7 @@ use crate::notify;
 /// The app ID of the pushers Anemo sets: its Android application ID, or
 /// the web app's.
 const APP_ID: &str = if cfg!(target_family = "wasm") {
-    "im.anemo.web"
+    "im.caelum.anemo.web"
 } else {
     "im.caelum.anemo"
 };
@@ -40,7 +40,11 @@ const GATEWAY_PATH: &str = "/_matrix/push/v1/notify";
 const DEFAULT_GATEWAY: &str = "https://matrix.gateway.unifiedpush.org/_matrix/push/v1/notify";
 /// A file in the account's directory naming the pushkey of the pusher set
 /// last, to remove it once that changes.
-const PUSHKEY_FILE: &str = "pushkey";
+const PUSHKEY_FILE: &str = "pusher";
+/// The same for the pusher the web app set under its former app ID, which
+/// would push everything a second time.
+#[cfg(target_family = "wasm")]
+const FORMER: (&str, &str) = ("pushkey", "im.anemo.web");
 /// How often to look again for an event a push named that this device
 /// cannot read yet, as the sync may still be bringing its room or its key.
 const FETCH_ATTEMPTS: u32 = 5;
@@ -97,6 +101,28 @@ pub async fn set_pusher(
             let _ = caelum_core::fs::remove_file(&file);
         }
     }
+    #[cfg(target_family = "wasm")]
+    remove_former_pusher(client, account_dir).await?;
+    Ok(())
+}
+
+/// Removes the pusher set under the former app ID, once.
+#[cfg(target_family = "wasm")]
+async fn remove_former_pusher(client: &Client, account_dir: &Path) -> Result<()> {
+    let (file, app_id) = FORMER;
+    let file = account_dir.join(file);
+    let Ok(pushkey) = caelum_core::fs::read_to_string(&file) else {
+        return Ok(());
+    };
+    if !pushkey.is_empty() {
+        client
+            .pusher()
+            .delete(PusherIds::new(pushkey, app_id.to_owned()))
+            .await
+            .into_anyhow()
+            .context("removing the pusher of the former app ID")?;
+    }
+    let _ = caelum_core::fs::remove_file(&file);
     Ok(())
 }
 

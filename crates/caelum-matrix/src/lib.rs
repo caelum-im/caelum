@@ -121,7 +121,7 @@ const NOTIFIED_PAGE: u16 = 10;
 pub(crate) const DEVICE_NAME: &str = "Anemo";
 /// The homepage Anemo registers with OAuth 2.0 servers, which may show it
 /// on their consent page.
-const CLIENT_URI: &str = "https://anemo.im/";
+const CLIENT_URI: &str = "https://caelum.im/anemo";
 /// The page the browser shows once it hands the sign-in back to Anemo.
 #[cfg(not(target_family = "wasm"))]
 const SIGNED_IN_PAGE: &str = "<!DOCTYPE html><html><head><meta charset=\"utf-8\">\
@@ -2054,7 +2054,7 @@ async fn wake_encryption_sync(client: &Client) {
         )]
         .into(),
     );
-    let request = Request::new_raw("im.anemo.wake".into(), TransactionId::new(), messages);
+    let request = Request::new_raw("im.caelum.wake".into(), TransactionId::new(), messages);
     if let Err(e) = client.send(request).await {
         log::warn!("waking the encryption sync: {e}");
     }
