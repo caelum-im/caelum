@@ -14,13 +14,24 @@
 package dev.gpui.mobile;
 
 import android.app.NativeActivity;
+import android.content.ClipboardManager;
 import android.content.pm.PackageManager;
+import android.content.res.TypedArray;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Rect;
+import android.graphics.drawable.Drawable;
+import android.os.Build;
 import android.os.Bundle;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.Selection;
 import android.text.TextWatcher;
+import android.view.ActionMode;
+import android.view.Choreographer;
 import android.view.KeyEvent;
+import android.view.Menu;
+import android.view.MenuItem;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.accessibility.AccessibilityManager;
@@ -30,6 +41,7 @@ import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputConnectionWrapper;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
+import android.widget.Magnifier;
 
 /** NativeActivity with a UI-thread InputConnection for multistage IMEs. */
 public class GpuiInputActivity extends NativeActivity {
@@ -93,6 +105,7 @@ public class GpuiInputActivity extends NativeActivity {
     }
 
     private void showKeyboard() {
+        input.setFocusableInTouchMode(true);
         input.requestFocus();
         InputMethodManager imm = getSystemService(InputMethodManager.class);
         imm.restartInput(input);
@@ -120,10 +133,15 @@ public class GpuiInputActivity extends NativeActivity {
         runOnUiThread(() -> {
             keyboardSession = session;
             keyboardRequested = false;
+            // The field may be gone, and with it whoever would close its menu.
+            if (editMenu != null) editMenu.finish();
             if (input == null) return;
-            input.reset(0, "", 0, 0, 2, false);
             getSystemService(InputMethodManager.class).hideSoftInputFromWindow(input.getWindowToken(), 0);
-            input.clearFocus();
+            // clearFocus() would give the focus back to the only view that takes it. The
+            // keyboard then stays with the proxy, or opens again as reset() changes what the
+            // proxy is for, and what is typed goes nowhere.
+            input.setFocusable(false);
+            input.reset(0, "", 0, 0, 2, false);
         });
     }
 
@@ -134,6 +152,171 @@ public class GpuiInputActivity extends NativeActivity {
             BaseInputConnection.removeComposingSpans(input.getText());
             getSystemService(InputMethodManager.class).restartInput(input);
         });
+    }
+
+    // What nativeEditMenu reports, as caelum-android's ime.rs reads it.
+    private static final int MENU_CUT = 0;
+    private static final int MENU_COPY = 1;
+    private static final int MENU_PASTE = 2;
+    private static final int MENU_SELECT_ALL = 3;
+    private static final int MENU_CLOSED = 4;
+
+    private ActionMode editMenu;
+    private final Rect editMenuAt = new Rect();
+    private boolean canCopy;
+    private boolean canSelectAll;
+
+    /**
+     * Shows the system's floating text menu beside the selection, which is at the given
+     * place in the window in pixels, or moves the one that shows.
+     */
+    public void caelumShowEditMenu(int left, int top, int right, int bottom,
+                                   boolean copy, boolean selectAll) {
+        runOnUiThread(() -> {
+            editMenuAt.set(left, top, right, bottom);
+            canCopy = copy;
+            canSelectAll = selectAll;
+            if (editMenu != null) {
+                editMenu.invalidate();
+                editMenu.invalidateContentRect();
+            } else if (copy || selectAll || canPaste()) {
+                editMenu = getWindow().getDecorView().startActionMode(
+                        new EditMenu(), ActionMode.TYPE_FLOATING);
+            }
+        });
+    }
+
+    public void caelumHideEditMenu() {
+        runOnUiThread(() -> {
+            ActionMode menu = editMenu;
+            // Rust closed it, and need not hear of it.
+            editMenu = null;
+            if (menu != null) menu.finish();
+        });
+    }
+
+    /**
+     * The theme's handle for the start or the end of selected text, in the given color:
+     * its width, then its pixels row by row. Null if the theme has none.
+     */
+    public int[] caelumSelectHandle(boolean start, int color) {
+        TypedArray style = obtainStyledAttributes(new int[] {
+                start ? android.R.attr.textSelectHandleLeft : android.R.attr.textSelectHandleRight});
+        Drawable handle = style.getDrawable(0);
+        style.recycle();
+        if (handle == null) return null;
+        int width = handle.getIntrinsicWidth();
+        int height = handle.getIntrinsicHeight();
+        if (width <= 0 || height <= 0) return null;
+        handle = handle.mutate();
+        handle.setTint(color);
+        handle.setBounds(0, 0, width, height);
+        Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+        handle.draw(new Canvas(bitmap));
+        int[] drawn = new int[1 + width * height];
+        drawn[0] = width;
+        bitmap.getPixels(drawn, 1, width, 0, 0, width, height);
+        bitmap.recycle();
+        return drawn;
+    }
+
+    // As magnified as in Android's own text fields.
+    private static final float MAGNIFIER_ZOOM = 1.5f;
+
+    private Magnifier magnifier;
+    private int magnifiedLine;
+    private boolean magnifying;
+
+    // It copies what the window shows, which GPUI only draws after it was moved.
+    private final Choreographer.FrameCallback refreshMagnifier = new Choreographer.FrameCallback() {
+        @Override public void doFrame(long time) {
+            if (!magnifying || Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return;
+            magnifier.update();
+            Choreographer.getInstance().postFrameCallback(this);
+        }
+    };
+
+    /**
+     * Shows the system's magnifier, or moves it, for the line of text with the given middle
+     * and height in the window, in pixels. There is none before Android 9.
+     */
+    public void caelumMagnify(float x, float y, int line) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return;
+        runOnUiThread(() -> {
+            if (magnifier == null || magnifiedLine != line) {
+                if (magnifier != null) magnifier.dismiss();
+                magnifier = newMagnifier(line);
+                magnifiedLine = line;
+            }
+            magnifier.show(x, y);
+            if (!magnifying) {
+                magnifying = true;
+                Choreographer.getInstance().postFrameCallback(refreshMagnifier);
+            }
+        });
+    }
+
+    private Magnifier newMagnifier(int line) {
+        View view = getWindow().getDecorView();
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return new Magnifier(view);
+        Magnifier usual = new Magnifier.Builder(view).build();
+        // The line alone: a pixel less on each side keeps out the handles, which touch it.
+        int height = Math.max(1, Math.round((line - 2) * MAGNIFIER_ZOOM));
+        return new Magnifier.Builder(view)
+                .setInitialZoom(MAGNIFIER_ZOOM)
+                .setSize(usual.getWidth(), height)
+                .build();
+    }
+
+    public void caelumHideMagnifier() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return;
+        runOnUiThread(() -> {
+            magnifying = false;
+            if (magnifier != null) magnifier.dismiss();
+        });
+    }
+
+    private boolean canPaste() {
+        ClipboardManager clipboard = getSystemService(ClipboardManager.class);
+        return clipboard != null && clipboard.hasPrimaryClip();
+    }
+
+    private final class EditMenu extends ActionMode.Callback2 {
+        @Override public boolean onCreateActionMode(ActionMode mode, Menu menu) {
+            add(menu, android.R.id.cut, MENU_CUT, android.R.string.cut);
+            add(menu, android.R.id.copy, MENU_COPY, android.R.string.copy);
+            add(menu, android.R.id.paste, MENU_PASTE, android.R.string.paste);
+            add(menu, android.R.id.selectAll, MENU_SELECT_ALL, android.R.string.selectAll);
+            return true;
+        }
+
+        private void add(Menu menu, int id, int order, int title) {
+            menu.add(Menu.NONE, id, order, title).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS);
+        }
+
+        @Override public boolean onPrepareActionMode(ActionMode mode, Menu menu) {
+            menu.findItem(android.R.id.cut).setVisible(canCopy);
+            menu.findItem(android.R.id.copy).setVisible(canCopy);
+            menu.findItem(android.R.id.paste).setVisible(canPaste());
+            menu.findItem(android.R.id.selectAll).setVisible(canSelectAll);
+            return true;
+        }
+
+        // Rust does it to its own field, and closes the menu after.
+        @Override public boolean onActionItemClicked(ActionMode mode, MenuItem item) {
+            nativeEditMenu(item.getOrder());
+            return true;
+        }
+
+        @Override public void onDestroyActionMode(ActionMode mode) {
+            if (editMenu != mode) return;
+            editMenu = null;
+            nativeEditMenu(MENU_CLOSED);
+        }
+
+        @Override public void onGetContentRect(ActionMode mode, View view, Rect out) {
+            out.set(editMenuAt);
+        }
     }
 
     private final class InputProxy extends EditText {
@@ -212,7 +395,12 @@ public class GpuiInputActivity extends NativeActivity {
             return super.onKeyPreIme(code, event);
         }
 
+        @Override public boolean onCheckIsTextEditor() {
+            return editor != 0;
+        }
+
         @Override public InputConnection onCreateInputConnection(EditorInfo info) {
+            if (editor == 0) return null;
             InputConnection connection = super.onCreateInputConnection(info);
             if (connection == null) return null;
             final long connectionEditor = editor;
@@ -284,6 +472,18 @@ public class GpuiInputActivity extends NativeActivity {
                         if (event.getAction() == KeyEvent.ACTION_DOWN) commitText("\n", 1);
                         return true;
                     }
+                    // A NativeActivity gets the keys it is sent before its views do. The
+                    // field would then change behind the proxy, which restarts the keyboard,
+                    // and that ends a Backspace being held after one character.
+                    if (event.getKeyCode() == KeyEvent.KEYCODE_DEL
+                            || event.getKeyCode() == KeyEvent.KEYCODE_FORWARD_DEL) {
+                        depth++;
+                        try {
+                            return event.getAction() == KeyEvent.ACTION_DOWN
+                                    ? onKeyDown(event.getKeyCode(), event)
+                                    : onKeyUp(event.getKeyCode(), event);
+                        } finally { endEdit(); }
+                    }
                     return super.sendKeyEvent(event);
                 }
                 @Override public boolean performEditorAction(int action) {
@@ -298,6 +498,8 @@ public class GpuiInputActivity extends NativeActivity {
                                                    int start, int end, boolean enter);
 
     private static native void nativeIme(long session, int kind, String text, int start, int end);
+
+    private static native void nativeEditMenu(int action);
 
     private static native void nativeA11yClients(boolean connected);
 }

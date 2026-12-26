@@ -1,10 +1,17 @@
 //! Keep Android's EditText in sync with the focused GPUI field. The keyboard
 //! needs the text on both sides of the caret, including already committed words.
 
-use std::{cell::RefCell, ops::Range, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    ops::Range,
+    rc::Rc,
+    time::Duration,
+};
 
-use gpui::{App, Context, Entity, EntityInputHandler, Focusable as _, Task, Window};
-use gpui_base::input::{InputBaseState, InputEvent, InputModeKind, RopeExt};
+use gpui::{
+    App, Bounds, Context, Entity, EntityInputHandler, Focusable as _, Pixels, Task, Window,
+};
+use gpui_base::input::{self, InputBaseState, InputEvent, InputModeKind, RopeExt};
 
 use crate::PlatformHooks;
 
@@ -33,6 +40,177 @@ pub struct Edit {
 /// reach the next field or restore a draft that has already been sent.
 pub type Connect = Rc<dyn Fn(&Buffer, Field, bool) -> async_channel::Receiver<Edit>>;
 
+/// The menu to show beside a selection made by touch.
+#[derive(Clone)]
+pub struct EditMenu {
+    /// Where the selection and its handles are, in the window's physical
+    /// pixels.
+    pub bounds: Bounds<f32>,
+    /// Something is selected that may be cut or copied.
+    pub copy: bool,
+    /// Something is not selected yet.
+    pub select_all: bool,
+    /// Hears what the user picked in the menu.
+    pub picked: async_channel::Sender<EditMenuAction>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditMenuAction {
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+    /// The system closed the menu.
+    Closed,
+}
+
+/// Shows the system's menu for selected text, moves the one that shows, or
+/// closes it.
+pub type ShowEditMenu = Rc<dyn Fn(Option<EditMenu>)>;
+
+/// How often an open menu follows its selection: the field also moves
+/// without changing, as when the keyboard opens.
+const FOLLOW_SELECTION: Duration = Duration::from_millis(100);
+
+/// The selection a menu is open for: where it is, whether it can be copied
+/// and whether there is more to select.
+type Selected = (Bounds<Pixels>, bool, bool);
+
+struct MenuOwner {
+    show: ShowEditMenu,
+    picked: async_channel::Sender<EditMenuAction>,
+    shown: RefCell<Option<Selected>>,
+    following: Cell<bool>,
+}
+
+impl MenuOwner {
+    fn bind<M: InputModeKind>(
+        show: ShowEditMenu,
+        input: &Entity<InputBaseState<M>>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let (picked, picks) = async_channel::unbounded();
+        let owner = Rc::new(Self {
+            show,
+            picked,
+            shown: RefCell::default(),
+            following: Cell::new(false),
+        });
+        window
+            .observe(input, cx, move |input, window, cx| {
+                if owner.update(&input, window, cx) && !owner.following.replace(true) {
+                    owner.clone().follow(&input, window, cx);
+                }
+            })
+            .detach();
+        let input = input.downgrade();
+        window
+            .spawn(cx, async move |cx| {
+                while let Ok(action) = picks.recv().await {
+                    let Some(input) = input.upgrade() else { break };
+                    if cx
+                        .update(|window, cx| pick(&input, action, window, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+    }
+
+    /// Has the menu match the selection, and says whether it is open.
+    fn update<M: InputModeKind>(
+        &self,
+        input: &Entity<InputBaseState<M>>,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        let now = selected(input.read(cx), window, cx);
+        if *self.shown.borrow() != now {
+            *self.shown.borrow_mut() = now;
+            let scale = window.scale_factor();
+            (self.show)(now.map(|(bounds, copy, select_all)| EditMenu {
+                bounds: bounds.map(|p| f32::from(p) * scale),
+                copy,
+                select_all,
+                picked: self.picked.clone(),
+            }));
+        }
+        now.is_some()
+    }
+
+    fn follow<M: InputModeKind>(
+        self: Rc<Self>,
+        input: &Entity<InputBaseState<M>>,
+        window: &Window,
+        cx: &App,
+    ) {
+        let input = input.downgrade();
+        window
+            .spawn(cx, async move |cx| {
+                loop {
+                    cx.background_executor().timer(FOLLOW_SELECTION).await;
+                    let open = input.upgrade().is_some_and(|input| {
+                        cx.update(|window, cx| self.update(&input, window, cx))
+                            .unwrap_or(false)
+                    });
+                    if !open {
+                        break;
+                    }
+                }
+                self.following.set(false);
+                if self.shown.borrow_mut().take().is_some() {
+                    (self.show)(None);
+                }
+            })
+            .detach();
+    }
+}
+
+fn selected<M: InputModeKind>(
+    state: &InputBaseState<M>,
+    window: &Window,
+    cx: &App,
+) -> Option<Selected> {
+    let selection = state
+        .touch_selection()
+        .filter(|s| s.is_menu_open() && state.focus_handle(cx).is_focused(window))?;
+    let mut bounds = selection.bounds()?;
+    if !selection.is_empty() {
+        let (above, below) = crate::select_handles::extent(window, cx);
+        bounds.origin.y -= above;
+        bounds.size.height += above + below;
+    }
+    let all = state.selected_range().len() == state.text().len();
+    Some((bounds, state.is_copyable(), !all))
+}
+
+/// Does what was picked in the menu to the field it was open for.
+fn pick<M: InputModeKind>(
+    input: &Entity<InputBaseState<M>>,
+    action: EditMenuAction,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if action != EditMenuAction::Closed && !input.read(cx).focus_handle(cx).is_focused(window) {
+        return;
+    }
+    // As key bindings do it, so that a picture is attached on Paste.
+    match action {
+        EditMenuAction::Cut => window.dispatch_action(Box::new(input::Cut), cx),
+        EditMenuAction::Copy => window.dispatch_action(Box::new(input::Copy), cx),
+        EditMenuAction::Paste => window.dispatch_action(Box::new(input::Paste), cx),
+        EditMenuAction::SelectAll => {
+            input.update(cx, |state, cx| state.select_all_from_edit_menu(window, cx));
+            return;
+        }
+        EditMenuAction::Closed => {}
+    }
+    input.update(cx, |state, cx| state.close_edit_menu(cx));
+}
+
 impl PlatformHooks {
     pub(crate) fn bind_input<M: InputModeKind>(
         &self,
@@ -41,6 +219,15 @@ impl PlatformHooks {
         window: &mut Window,
         cx: &mut App,
     ) {
+        if let Some(draw) = &self.select_handles {
+            crate::select_handles::use_system(draw, cx);
+        }
+        if let Some(magnify) = &self.magnify {
+            crate::magnifier::use_system(magnify, cx);
+        }
+        if let Some(show) = self.edit_menu.clone() {
+            MenuOwner::bind(show, input, window, cx);
+        }
         let Some(connect) = self.ime.clone() else {
             return;
         };
@@ -74,6 +261,11 @@ impl PlatformHooks {
                     return;
                 };
                 let state = input.read(cx);
+                // Restarting the keyboard at every step of a finger that
+                // selects would make it stutter: once it lifts will do.
+                if state.touch_selection().is_some_and(|s| !s.is_menu_open()) {
+                    return;
+                }
                 if state.focus_handle(cx).is_focused(window)
                     && !previous.buffer.borrow().matches(state)
                 {
@@ -242,14 +434,19 @@ fn changed_text<'a>(old: &str, new: &'a str) -> (Range<usize>, &'a str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{AppContext as _, IntoElement, Render, TestAppContext, VisualTestContext};
+    use gpui::{
+        AppContext as _, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+        TestAppContext, VisualTestContext,
+    };
     use gpui_base::input::{Input, InputState};
 
     struct View(Entity<InputState>);
 
     impl Render for View {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            Input::new(&self.0)
+            gpui::div()
+                .debug_selector(|| "field".into())
+                .child(Input::new(&self.0))
         }
     }
 
@@ -344,5 +541,62 @@ mod tests {
         cx.run_until_parked();
         assert!(sessions.try_recv().unwrap().0.text.is_empty());
         assert!(after_move.is_closed());
+    }
+
+    #[gpui::test]
+    fn selecting_by_touch_opens_the_edit_menu(cx: &mut TestAppContext) {
+        cx.update(gpui_base::init);
+        let menus = Rc::new(RefCell::new(Vec::<Option<EditMenu>>::new()));
+        let seen = menus.clone();
+        let hooks = PlatformHooks {
+            edit_menu: Some(Rc::new(move |menu| seen.borrow_mut().push(menu))),
+            ..Default::default()
+        };
+        let mut field = None;
+        let window = cx.add_window(|window, cx| {
+            let input = cx.new(|cx| InputState::new(window, cx));
+            hooks.bind_input(&input, Field::Prose, window, cx);
+            input.update(cx, |input, cx| input.set_value("hello world", window, cx));
+            field = Some(input.clone());
+            gpui_base::Root::new(cx.new(|_| View(input)), window, cx)
+        });
+        let input = field.unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let draw = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+        };
+        cx.update(|window, _| window.activate_window());
+        draw(&mut cx);
+        let field = cx.debug_bounds("field").unwrap();
+        let at = gpui::point(field.left() + gpui::px(8.), field.center().y);
+        for phase in [gpui::TouchPhase::Started, gpui::TouchPhase::Ended] {
+            assert!(menus.borrow().is_empty(), "not while the finger is down");
+            cx.simulate_event(gpui::LongPressEvent {
+                phase,
+                start_position: at,
+                position: at,
+            });
+            draw(&mut cx);
+        }
+        let menu = menus.borrow_mut().pop().unwrap().expect("it opened");
+        assert!(menu.copy && menu.select_all && menu.bounds.size.width > 0.);
+
+        menu.picked.try_send(EditMenuAction::SelectAll).unwrap();
+        draw(&mut cx);
+        let all = menus.borrow_mut().pop().unwrap().expect("it stays open");
+        assert!(all.copy && !all.select_all);
+        assert!(all.bounds.size.width > menu.bounds.size.width);
+
+        menu.picked.try_send(EditMenuAction::Cut).unwrap();
+        draw(&mut cx);
+        assert!(menus.borrow_mut().pop().unwrap().is_none(), "it closed");
+        assert!(input.read_with(&cx, |input, _| input.value().is_empty()));
+        let cut = cx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()));
+        assert_eq!(cut.as_deref(), Some("hello world"));
     }
 }

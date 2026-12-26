@@ -643,6 +643,9 @@ mod android {
             keyboard_height: Some(Arc::new(gpui_mobile::keyboard_height)),
             back: Some(back_hooks()),
             ime: Some(Rc::new(crate::ime::connect)),
+            edit_menu: Some(Rc::new(crate::ime::show_edit_menu)),
+            select_handles: Some(Rc::new(crate::ime::draw_select_handles)),
+            magnify: Some(Rc::new(crate::ime::magnify)),
             open_url: Some(Arc::new(|url: &str| {
                 if let Err(e) = open_url(url) {
                     log::error!("opening {url}: {e}");

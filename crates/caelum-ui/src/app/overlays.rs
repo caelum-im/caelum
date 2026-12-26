@@ -900,7 +900,8 @@ impl CaelumApp {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(Input::new(&self.switcher.input)),
+                            .child(Input::new(&self.switcher.input))
+                            .child(crate::widgets::touch_handles(&self.switcher.input, palette)),
                     ),
             )
             .child(div().flex().flex_col().children(rows))

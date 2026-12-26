@@ -14,11 +14,13 @@ pub mod ime;
 mod keys;
 mod layout;
 mod login;
+pub mod magnifier;
 mod main_window;
 mod mention;
 mod motion;
 mod rich;
 mod security;
+pub mod select_handles;
 mod settings;
 mod state;
 mod theme;
@@ -150,6 +152,13 @@ pub struct PlatformHooks {
     pub back: Option<BackHooks>,
     /// Connects a focused field to the platform's soft keyboard.
     pub ime: Option<ime::Connect>,
+    /// Shows the system's menu to cut, copy and paste beside text selected
+    /// by touch.
+    pub edit_menu: Option<ime::ShowEditMenu>,
+    /// Draws the system's handles for the ends of text selected by touch.
+    pub select_handles: Option<select_handles::DrawHandles>,
+    /// Shows the system's magnifier over text being selected by touch.
+    pub magnify: Option<magnifier::Magnify>,
     /// Opens a web page in the browser, where GPUI's `open_url` cannot.
     pub open_url: Option<UrlOpener>,
     /// Shows system notifications, where GPUI's do not fit the platform.

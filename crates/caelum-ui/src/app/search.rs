@@ -408,7 +408,11 @@ impl CaelumApp {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(Input::new(&self.fields.search)),
+                                    .child(Input::new(&self.fields.search))
+                                    .child(crate::widgets::touch_handles(
+                                        &self.fields.search,
+                                        palette,
+                                    )),
                             )
                             .when(has_query, |d| {
                                 d.child(

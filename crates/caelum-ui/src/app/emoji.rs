@@ -598,7 +598,8 @@ impl CaelumApp {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .child(Input::new(&self.picker.input)),
+                                .child(Input::new(&self.picker.input))
+                                .child(crate::widgets::touch_handles(&self.picker.input, palette)),
                         ),
                 )
                 .when(can_create, |d| {

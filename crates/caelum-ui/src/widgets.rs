@@ -3,14 +3,15 @@
 use std::ops::Range;
 use std::rc::Rc;
 
+use crate::magnifier::Loupe;
 use crate::zoom::px;
 use gpui::{
     AnyElement, App, ClickEvent, ElementId, Entity, Focusable as _, FontWeight, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, SharedString, Styled as _,
-    Window, div, prelude::FluentBuilder as _,
+    InteractiveElement as _, IntoElement, LongPressEvent, ParentElement as _, Pixels, SharedString,
+    Styled as _, TouchDragEvent, TouchPhase, Window, div, prelude::FluentBuilder as _,
 };
-use gpui_base::InputBase;
-use gpui_base::input::{Input, InputState, Textarea, TextareaState};
+use gpui_base::input::{Input, InputBaseState, InputModeKind, InputState, Textarea, TextareaState};
+use gpui_base::{InputBase, SelectionEdge};
 
 /// The color of the ring around the control that has keyboard focus, as the
 /// theme last set it.
@@ -825,6 +826,186 @@ pub fn radio_row(
         )
 }
 
+/// The handles to drag the ends of a selection made by touch with. Put this
+/// after the field itself, beside which it takes no room.
+pub fn touch_handles<M: InputModeKind>(
+    state: &Entity<InputBaseState<M>>,
+    palette: &Palette,
+) -> impl IntoElement + use<M> {
+    let color = palette.brand;
+    let laid_out = state.clone();
+    let state = state.clone();
+    gpui::canvas(
+        move |_, window, cx| {
+            crate::select_handles::prepare(color, window, cx);
+            handle_targets(&laid_out, window, cx)
+                .into_iter()
+                .map(|(edge, bounds)| {
+                    let hitbox = window.insert_hitbox(bounds, gpui::HitboxBehavior::BlockMouse);
+                    (edge, hitbox)
+                })
+                .collect::<Vec<_>>()
+        },
+        move |_, hitboxes, window, cx| {
+            // The field was painted by now, so its ends are this frame's.
+            for (edge, end) in handle_ends(&state, window, cx) {
+                let selection = state.read(cx).touch_selection();
+                if !selection.is_some_and(|s| crate::magnifier::covered(&s, edge, window, cx)) {
+                    crate::select_handles::paint(edge, end, color, window, cx);
+                }
+            }
+            let loupe = Loupe::of(&state, window, cx);
+            if let Some(loupe) = &loupe {
+                let selection = state.read(cx).touch_selection();
+                let scale = window.scale_factor();
+                loupe.update(cx, |loupe, _| loupe.follow(selection, scale));
+                magnify_long_press(&state, loupe, window);
+            }
+            let loupe = loupe.map(|loupe| loupe.downgrade());
+            for (edge, hitbox) in hitboxes {
+                let state = state.downgrade();
+                let loupe = loupe.clone();
+                window.on_mouse_event(move |event: &TouchDragEvent, phase, window, cx| {
+                    if phase.bubble()
+                        && event.phase == TouchPhase::Started
+                        && !window.default_prevented()
+                        && hitbox.is_hovered(window)
+                    {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        let caret = state
+                            .update(cx, |s, cx| {
+                                s.begin_edge_drag(edge, event.position, cx);
+                                s.touch_selection().map(|s| s.edge(edge).left())
+                            })
+                            .ok()
+                            .flatten();
+                        if let (Some(loupe), Some(caret)) = (&loupe, caret) {
+                            loupe
+                                .update(cx, |loupe, _| loupe.grab(event.position, caret))
+                                .ok();
+                        }
+                    }
+                });
+            }
+            // The finger may go anywhere, and past the other end. Without a
+            // drag of this field's, these do nothing.
+            let state = state.downgrade();
+            window.on_mouse_event(move |event: &TouchDragEvent, phase, _, cx| {
+                if phase.bubble() && event.phase != TouchPhase::Started {
+                    let dragging = state
+                        .update(cx, |s, cx| {
+                            match event.phase {
+                                TouchPhase::Moved => s.update_edge_drag(event.position, cx),
+                                _ => s.end_edge_drag(cx),
+                            }
+                            // The magnifier follows even if the end stays.
+                            let dragging =
+                                s.touch_selection().is_some_and(|s| s.dragging().is_some());
+                            if dragging {
+                                cx.notify();
+                            }
+                            dragging
+                        })
+                        .unwrap_or(false);
+                    if let Some(loupe) = &loupe {
+                        loupe
+                            .update(cx, |loupe, _| match dragging {
+                                true => loupe.drag(event.position),
+                                false => loupe.release(),
+                            })
+                            .ok();
+                    }
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_0()
+}
+
+/// Has `loupe` follow a finger that held the field's text and now selects
+/// more of it. The field itself handles the event.
+fn magnify_long_press<M: InputModeKind>(
+    state: &Entity<InputBaseState<M>>,
+    loupe: &Entity<Loupe>,
+    window: &mut Window,
+) {
+    let (state, loupe) = (state.downgrade(), loupe.downgrade());
+    window.on_mouse_event(move |event: &LongPressEvent, phase, window, cx| {
+        let (true, Some(state)) = (phase.capture(), state.upgrade()) else {
+            return;
+        };
+        if event.phase != TouchPhase::Moved {
+            loupe.update(cx, |loupe, _| loupe.release()).ok();
+        } else if window.has_long_press_capture(&state) {
+            loupe
+                .update(cx, |loupe, _| {
+                    loupe.sweep(event.start_position, event.position)
+                })
+                .ok();
+            state.update(cx, |_, cx| cx.notify());
+        }
+    });
+}
+
+/// The ends of a field's touch selection that get a handle: none while the
+/// finger that made it is still down, when they would be in its way.
+fn handle_ends<M: InputModeKind>(
+    field: &Entity<InputBaseState<M>>,
+    window: &Window,
+    cx: &App,
+) -> Vec<(SelectionEdge, gpui::Bounds<Pixels>)> {
+    if window.has_long_press_capture(field) {
+        return Vec::new();
+    }
+    let state = field.read(cx);
+    state
+        .touch_selection()
+        .filter(|s| !s.is_empty() && state.focus_handle(cx).is_focused(window))
+        .map(|s| {
+            [SelectionEdge::Start, SelectionEdge::End]
+                .into_iter()
+                .filter(|edge| s.is_edge_visible(*edge))
+                .map(|edge| (edge, s.edge(edge)))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Where a finger takes each handle. Those of a short selection share the
+/// room between them.
+fn handle_targets<M: InputModeKind>(
+    field: &Entity<InputBaseState<M>>,
+    window: &Window,
+    cx: &App,
+) -> Vec<(SelectionEdge, gpui::Bounds<Pixels>)> {
+    let ends = handle_ends(field, window, cx);
+    let middle = match ends[..] {
+        [(_, start), (_, end)] if start.top() == end.top() => {
+            Some((start.left() + end.left()) / 2.)
+        }
+        _ => None,
+    };
+    ends.into_iter()
+        .map(|(edge, end)| {
+            let target = crate::select_handles::hit_bounds(edge, end, window, cx);
+            let (mut left, mut right) = (target.left(), target.right());
+            if let Some(middle) = middle {
+                match edge {
+                    SelectionEdge::Start => right = right.min(middle),
+                    SelectionEdge::End => left = left.max(middle),
+                }
+            }
+            let target = gpui::Bounds::from_corners(
+                gpui::point(left, target.top()),
+                gpui::point(right, target.bottom()),
+            );
+            (edge, target)
+        })
+        .collect()
+}
+
 /// A labelled single-line text field.
 pub fn text_field(
     id: impl Into<ElementId>,
@@ -916,7 +1097,13 @@ pub fn bare_text_field(
                 .text_color(palette.foreground)
                 .t_body()
                 .styles(move |s| s.focused(move |f| f.border_color(ring)))
-                .child(div().flex_1().min_w_0().child(Input::new(state)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(state))
+                        .child(touch_handles(state, palette)),
+                )
                 .children(suffix),
         )
 }
@@ -960,7 +1147,13 @@ pub fn text_area(
                 .text_color(palette.foreground)
                 .t_body()
                 .styles(move |s| s.focused(move |f| f.border_color(ring)))
-                .child(div().flex_1().min_w_0().child(Textarea::new(state))),
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Textarea::new(state))
+                        .child(touch_handles(state, palette)),
+                ),
         )
 }
 
@@ -1002,7 +1195,13 @@ pub fn composer_field(
         .py(px(4.))
         .t_body()
         .text_color(palette.foreground)
-        .child(div().flex_1().min_w_0().child(Textarea::new(state)))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(Textarea::new(state))
+                .child(touch_handles(state, palette)),
+        )
 }
 
 /// A round avatar with initials.
@@ -1240,6 +1439,75 @@ mod tests {
                 .w(px(320.))
                 .child(composer_field(&self.0, &Palette::get(cx), window, cx))
         }
+    }
+
+    #[gpui::test]
+    fn handles_drag_the_ends_of_a_touch_selection(cx: &mut TestAppContext) {
+        cx.update(gpui_base::init);
+        let mut field = None;
+        let window = cx.add_window(|window, cx| {
+            let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 6));
+            input.update(cx, |input, cx| {
+                input.set_value("alpha beta gamma", window, cx)
+            });
+            field = Some(input.clone());
+            gpui_base::Root::new(cx.new(|_| Composer(input)), window, cx)
+        });
+        let input = field.unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let draw = |cx: &mut VisualTestContext| {
+            for _ in 0..2 {
+                cx.update(|window, cx| {
+                    window.refresh();
+                    let _ = window.draw(cx);
+                });
+            }
+        };
+        draw(&mut cx);
+        let magnified = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = magnified.clone();
+        let magnify: crate::magnifier::Magnify = Rc::new(move |at| seen.borrow_mut().push(at));
+        cx.update(|_, cx| crate::magnifier::use_system(&magnify, cx));
+        // Holds the first word.
+        let start = point(px(10.), px(14.));
+        for phase in [TouchPhase::Started, TouchPhase::Ended] {
+            cx.simulate_event(gpui::LongPressEvent {
+                phase,
+                start_position: start,
+                position: start,
+            });
+            draw(&mut cx);
+        }
+        let selected = |cx: &mut VisualTestContext| {
+            input.read_with(cx, |input, _| input.selected_text().to_string())
+        };
+        assert_eq!(selected(&mut cx), "alpha");
+        assert!(magnified.borrow().is_empty(), "the finger did not move");
+        let end = input.read_with(&cx, |input, _| input.touch_selection().unwrap().end());
+        // By the knob, below the line, to past the end of the text.
+        let knob = point(end.left() + px(3.), end.bottom() + px(5.));
+        let mut drag = |phase, to| {
+            cx.simulate_event(TouchDragEvent {
+                phase,
+                start_position: knob,
+                position: to,
+            });
+            draw(&mut cx);
+        };
+        let beyond = point(px(300.), knob.y);
+        drag(TouchPhase::Started, knob);
+        let at_start = magnified.borrow().last().copied().flatten().unwrap();
+        drag(TouchPhase::Moved, beyond);
+        let at_end = magnified.borrow().last().copied().flatten().unwrap();
+        assert!(at_end.center.x > at_start.center.x);
+        assert_eq!(at_end.center.y, at_start.center.y, "on the line");
+        drag(TouchPhase::Ended, beyond);
+        assert_eq!(magnified.borrow().last(), Some(&None), "closed");
+        assert_eq!(selected(&mut cx), "alpha beta gamma");
+        input.read_with(&cx, |input, _| {
+            let selection = input.touch_selection().unwrap();
+            assert!(selection.is_menu_open() && selection.dragging().is_none());
+        });
     }
 
     #[gpui::test]

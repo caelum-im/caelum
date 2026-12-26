@@ -337,17 +337,26 @@ impl CaelumApp {
             .children(self.render_mentions(palette, cx))
             .child(
                 div()
+                    .relative()
                     .flex()
                     .flex_col()
-                    .rounded(px(10.))
+                    // The handles of selected text hang out below: nothing
+                    // clips them, and the outline, which GPUI would paint
+                    // over what is inside, is behind them.
                     .border_1()
-                    .border_color(if focused {
-                        palette.border_strong
-                    } else {
-                        palette.border
-                    })
-                    .bg(palette.field)
-                    .overflow_hidden()
+                    .child(
+                        div()
+                            .absolute()
+                            .inset(gpui::px(-1.))
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(if focused {
+                                palette.border_strong
+                            } else {
+                                palette.border
+                            })
+                            .bg(palette.field),
+                    )
                     .children(self.render_reply_strip(palette, cx))
                     .children(self.render_edit_strip(palette, cx))
                     .children(self.render_attached(palette, cx))

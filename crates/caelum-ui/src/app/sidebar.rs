@@ -568,7 +568,11 @@ impl CaelumApp {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(Input::new(&self.fields.list_filter)),
+                        .child(Input::new(&self.fields.list_filter))
+                        .child(crate::widgets::touch_handles(
+                            &self.fields.list_filter,
+                            palette,
+                        )),
                 )
                 .when(filtering, |d| {
                     d.child(
