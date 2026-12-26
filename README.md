@@ -322,7 +322,7 @@ while no tab does: tabs and workers take turns through a web lock.
 Anemo pushes through the gateway that `index.html` names in
 `<meta name="push-gateway">`: an `anemo-push` server with
 `ANEMO_PUSH_HTTP` set, reachable over https, by default
-`https://push.anemo.im`. Without that line, it has no push.
+`https://push.caelum.im`. Without that line, it has no push.
 Vireo uses the same app server as on Android (see
 [its README](apps/vireo/README.md)).
 

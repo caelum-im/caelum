@@ -33,7 +33,7 @@ use crate::Session;
 /// name when Anemo spoke XMPP too.
 pub(crate) const NS_PUSH: &str = "https://anemo.im/protocol/push";
 /// The app server used when the account's server offers none.
-pub(crate) const DEFAULT_SERVICE: &str = "push.anemo.im";
+pub(crate) const DEFAULT_SERVICE: &str = "push.caelum.im";
 
 #[derive(Default)]
 pub(crate) struct PushSession {

@@ -140,7 +140,7 @@ and XEPs one by one, as [`vireo.doap`](vireo.doap) does for machines (XEP-0453).
   the browser gives it with an `anemo-push` app server, and enables push on
   the account's server, which must support XEP-0357 (ejabberd's `mod_push`,
   Prosody's `mod_cloud_notify`). It uses the app server the account's server
-  offers among its services if there is one, or else `push.anemo.im`.
+  offers among its services if there is one, or else `push.caelum.im`.
 - Group chats push only if the server lets streams be resumed (XEP-0198):
   Vireo then leaves its session there when it stops. With Client State
   Indication (XEP-0352) as well, the server holds back presence while Vireo is
