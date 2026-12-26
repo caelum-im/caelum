@@ -9,6 +9,9 @@ matrix-sdk-ui 0.21 (`crates/caelum-matrix`).
 protocol behaviour. A row is ✅ only if Anemo uses the feature, not merely
 because the SDK could.
 
+The list is not complete: it leaves out widgets, what is only for servers and
+bridges, and most proposals that are still open.
+
 | Status | Meaning |
 | --- | --- |
 | ✅ | Supported |
@@ -79,6 +82,17 @@ for the event types and endpoints below.
 | Server ACLs (`m.room.server_acl`) | ✅ | 0.1.0 | **Permissions** in a room's details shows which servers may take part, which are kept out, and whether those that are only an IP address may. Where the power levels allow it they can be changed, except to keep out the user's own server. |
 | Email and phone addresses (`/account/3pid`) | ✅ | 0.1.0 | **Account settings** lists the email addresses and phone numbers linked to the account, and adds and removes them. The server sends a new one a message, whose link the user opens or whose code they enter, and the password confirms it (user-interactive auth). Phone numbers are entered with their country's code. On OAuth servers (MSC3861) the server's account page has these instead. Identity servers are not used. |
 | OpenID tokens (`/user/{userId}/openid/request_token`) | ✅ | 0.1.0 | Only for calls: shows an lk-jwt-service who the user is, where the homeserver itself gives out no token for its media server (MSC4195). |
+| Room changes in the timeline (state events) | 📅 | | Who joined or left, and changes of the name, topic or picture, do not show in the timeline. |
+| Fully read marker (`m.fully_read`) | 📅 | | Neither set nor read. |
+| Server notices (`m.server_notice`) | 📅 | | Shown as an unsupported message with its text. |
+| Soft logout | 📅 | | A token the server no longer takes ends the session. |
+| Looking up a user's sessions as an administrator (`/admin/whois`) | 📅 | | |
+| Password reset by email, and signing in with an email address or phone number | 📅 | | |
+| Signing out everywhere at once (`/logout/all`) | 📅 | | |
+| Invitations by email (`/invite` with a third-party ID) | 📅 | | Identity servers are not used. |
+| Rooms of bridged networks (`/thirdparty`) | 📅 | | |
+| Guest accounts, and reading a room without joining it | 📅 | | |
+| Forgetting rooms (`/forget`) | 📅 | | Only declined invitations are forgotten. |
 
 ## MSCs
 
@@ -131,44 +145,34 @@ for the event types and endpoints below.
 | [MSC3488](https://github.com/matrix-org/matrix-spec-proposals/pull/3488) | Location events | 🟡 | 0.1.0 | See location messages above. |
 | [MSC3489](https://github.com/matrix-org/matrix-spec-proposals/pull/3489) / [MSC3672](https://github.com/matrix-org/matrix-spec-proposals/pull/3672) | Live location | 🟡 | 0.1.0 | See location messages above. |
 | [MSC4308](https://github.com/matrix-org/matrix-spec-proposals/pull/4308) | Thread subscriptions in sliding sync | ✅ | 0.1.0 | See MSC4306. |
+| [MSC4153](https://github.com/matrix-org/matrix-spec-proposals/pull/4153) | Leaving out devices that are not cross-signed | 📅 | | Room keys go to every device of the members, and a message from a device its owner has not verified does not say so. |
+| [MSC4388](https://github.com/matrix-org/matrix-spec-proposals/pull/4388) | New secure channel for signing in with a QR code | 📅 | | Only the older one of MSC4108. |
+| [MSC2312](https://github.com/matrix-org/matrix-spec-proposals/pull/2312) | Links to Matrix (`matrix:`, `matrix.to`) | 📅 | | `matrix:` links are plain text, and `matrix.to` links open in the browser. |
+| [MSC4380](https://github.com/matrix-org/matrix-spec-proposals/pull/4380) | Blocking invitations | 📅 | | |
+| [MSC4155](https://github.com/matrix-org/matrix-spec-proposals/pull/4155) | Filtering invitations | 📅 | | |
+| [MSC4278](https://github.com/matrix-org/matrix-spec-proposals/pull/4278) | Media preview settings | 📅 | | |
+| [MSC4356](https://github.com/matrix-org/matrix-spec-proposals/pull/4356) | Recently used emoji | 📅 | | Kept on the device only. |
+| [MSC4133](https://github.com/matrix-org/matrix-spec-proposals/pull/4133) / [MSC4437](https://github.com/matrix-org/matrix-spec-proposals/pull/4437) | More profile fields | 📅 | | |
+| [MSC4175](https://github.com/matrix-org/matrix-spec-proposals/pull/4175) | Time zone in the profile | 📅 | | |
+| [MSC2313](https://github.com/matrix-org/matrix-spec-proposals/pull/2313) / [MSC3784](https://github.com/matrix-org/matrix-spec-proposals/pull/3784) | Moderation policy lists | 📅 | | |
+| [MSC4284](https://github.com/matrix-org/matrix-spec-proposals/pull/4284) | Policy servers | 📅 | | |
+| [MSC3823](https://github.com/matrix-org/matrix-spec-proposals/pull/3823) | Suspended accounts | 📅 | | Not told apart from other errors. |
+| [MSC3939](https://github.com/matrix-org/matrix-spec-proposals/pull/3939) | Locked accounts | 📅 | | Not told apart from other errors. |
+| [MSC4323](https://github.com/matrix-org/matrix-spec-proposals/pull/4323) | Server administration | 📅 | | |
+| [MSC1929](https://github.com/matrix-org/matrix-spec-proposals/pull/1929) | Support contacts of a server | 📅 | | |
+| [MSC3030](https://github.com/matrix-org/matrix-spec-proposals/pull/3030) | Jump to a date | 📅 | | |
+| [MSC4095](https://github.com/matrix-org/matrix-spec-proposals/pull/4095) | Bundled URL previews | 📅 | | Neither read nor sent. |
+| [MSC3882](https://github.com/matrix-org/matrix-spec-proposals/pull/3882) | Signing in a new device from this one with a token | 📅 | | |
+| [MSC2191](https://github.com/matrix-org/matrix-spec-proposals/pull/2191) | Mathematics | 📅 | | Shown as plain text. |
+| [MSC2184](https://github.com/matrix-org/matrix-spec-proposals/pull/2184) | Collapsed details | 📅 | | Shown as plain text. |
+| [MSC2422](https://github.com/matrix-org/matrix-spec-proposals/pull/2422) | Coloured text | 📅 | | Shown as plain text. |
+| [MSC3765](https://github.com/matrix-org/matrix-spec-proposals/pull/3765) | Formatted topics | 📅 | | Shown as plain text. |
+| [MSC3814](https://github.com/matrix-org/matrix-spec-proposals/pull/3814) | Dehydrated devices | 📅 | | |
+| [MSC4426](https://github.com/matrix-org/matrix-spec-proposals/pull/4426) | Status in the profile | 📅 | | See presence above. |
+| [MSC4559](https://github.com/matrix-org/matrix-spec-proposals/pull/4559) | Presence in sliding sync | 📅 | | See presence above. |
+| [MSC4274](https://github.com/matrix-org/matrix-spec-proposals/pull/4274) | Galleries | 📅 | | |
+| [MSC4193](https://github.com/matrix-org/matrix-spec-proposals/pull/4193) | Spoilers on media | 📅 | | |
+| [MSC2448](https://github.com/matrix-org/matrix-spec-proposals/pull/2448) | BlurHash | 📅 | | |
+| [MSC4568](https://github.com/matrix-org/matrix-spec-proposals/pull/4568) | Keypad tones in calls | 📅 | | |
+| [MSC2747](https://github.com/matrix-org/matrix-spec-proposals/pull/2747) | Transfers in calls | 📅 | | |
 | [MSC1767](https://github.com/matrix-org/matrix-spec-proposals/pull/1767) | Extensible events | ❌ | | Not until servers and other clients adopt it. |
-
-## Not supported, not decided
-
-Parts of Matrix a client could use that Anemo does not support, and that are
-neither planned nor ruled out, so they have no status. The list is not
-complete: it leaves out widgets, what is only for servers and bridges, and
-most proposals that are still open. Move a row to the tables above once it
-is decided or done.
-
-| Feature | Notes |
-| --- | --- |
-| Room changes in the timeline (state events) | Who joined or left, and changes of the name, topic or picture, do not show in the timeline. |
-| Leaving out devices that are not cross-signed ([MSC4153](https://github.com/matrix-org/matrix-spec-proposals/pull/4153)) | Room keys go to every device of the members, and a message from a device its owner has not verified does not say so. |
-| New secure channel for signing in with a QR code ([MSC4388](https://github.com/matrix-org/matrix-spec-proposals/pull/4388)) | Only the older one of MSC4108. |
-| Links to Matrix ([MSC2312](https://github.com/matrix-org/matrix-spec-proposals/pull/2312) `matrix:`, `matrix.to`) | `matrix:` links are plain text, and `matrix.to` links open in the browser. |
-| Fully read marker (`m.fully_read`) | Neither set nor read. |
-| Server notices (`m.server_notice`) | Shown as an unsupported message with its text. |
-| Blocking invitations ([MSC4380](https://github.com/matrix-org/matrix-spec-proposals/pull/4380)) and filtering them ([MSC4155](https://github.com/matrix-org/matrix-spec-proposals/pull/4155)) | |
-| Media preview settings ([MSC4278](https://github.com/matrix-org/matrix-spec-proposals/pull/4278)) | |
-| Recently used emoji ([MSC4356](https://github.com/matrix-org/matrix-spec-proposals/pull/4356)) | Kept on the device only. |
-| More profile fields ([MSC4133](https://github.com/matrix-org/matrix-spec-proposals/pull/4133), [MSC4437](https://github.com/matrix-org/matrix-spec-proposals/pull/4437)) and time zone ([MSC4175](https://github.com/matrix-org/matrix-spec-proposals/pull/4175)) | |
-| Moderation policy lists ([MSC2313](https://github.com/matrix-org/matrix-spec-proposals/pull/2313), [MSC3784](https://github.com/matrix-org/matrix-spec-proposals/pull/3784)) and policy servers ([MSC4284](https://github.com/matrix-org/matrix-spec-proposals/pull/4284)) | |
-| Suspended ([MSC3823](https://github.com/matrix-org/matrix-spec-proposals/pull/3823)) and locked ([MSC3939](https://github.com/matrix-org/matrix-spec-proposals/pull/3939)) accounts | Not told apart from other errors. |
-| Soft logout | A token the server no longer takes ends the session. |
-| Server administration ([MSC4323](https://github.com/matrix-org/matrix-spec-proposals/pull/4323), `/admin/whois`) | |
-| Support contacts of a server ([MSC1929](https://github.com/matrix-org/matrix-spec-proposals/pull/1929)) | |
-| Jump to a date ([MSC3030](https://github.com/matrix-org/matrix-spec-proposals/pull/3030)) | |
-| Bundled URL previews ([MSC4095](https://github.com/matrix-org/matrix-spec-proposals/pull/4095)) | Neither read nor sent. |
-| Signing in a new device from this one with a token ([MSC3882](https://github.com/matrix-org/matrix-spec-proposals/pull/3882)) | |
-| Mathematics ([MSC2191](https://github.com/matrix-org/matrix-spec-proposals/pull/2191)), collapsed details ([MSC2184](https://github.com/matrix-org/matrix-spec-proposals/pull/2184)), coloured text ([MSC2422](https://github.com/matrix-org/matrix-spec-proposals/pull/2422)) and formatted topics ([MSC3765](https://github.com/matrix-org/matrix-spec-proposals/pull/3765)) | Shown as plain text. |
-| Password reset by email, and signing in with an email address or phone number | |
-| Signing out everywhere at once (`/logout/all`) | |
-| Invitations by email (`/invite` with a third-party ID) | Identity servers are not used. |
-| Rooms of bridged networks (`/thirdparty`) | |
-| Guest accounts, and reading a room without joining it | |
-| Forgetting rooms (`/forget`) | Only declined invitations are forgotten. |
-| Dehydrated devices ([MSC3814](https://github.com/matrix-org/matrix-spec-proposals/pull/3814)) | |
-| Status in the profile ([MSC4426](https://github.com/matrix-org/matrix-spec-proposals/pull/4426)) and presence in sliding sync ([MSC4559](https://github.com/matrix-org/matrix-spec-proposals/pull/4559)) | See presence above. |
-| Galleries ([MSC4274](https://github.com/matrix-org/matrix-spec-proposals/pull/4274)), spoilers on media ([MSC4193](https://github.com/matrix-org/matrix-spec-proposals/pull/4193)) and BlurHash ([MSC2448](https://github.com/matrix-org/matrix-spec-proposals/pull/2448)) | |
-| Keypad tones ([MSC4568](https://github.com/matrix-org/matrix-spec-proposals/pull/4568)) and transfers ([MSC2747](https://github.com/matrix-org/matrix-spec-proposals/pull/2747)) in calls | |

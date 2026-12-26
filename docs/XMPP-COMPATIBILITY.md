@@ -28,8 +28,14 @@ WebSocket or BOSH only, with an explicit URL or discovery through XEP-0156.
 | [RFC 7590](https://www.rfc-editor.org/rfc/rfc7590) | Use of TLS in XMPP | ✅ | 0.1.0 | TLS 1.2 or 1.3 on every connection: a server that offers no STARTTLS is refused. The certificate has to be valid for the domain, and is checked against its issuer's revocation lists, those already on the device. In the web app the browser takes care of TLS. |
 | [RFC 7622](https://www.rfc-editor.org/rfc/rfc7622) | XMPP Address Format | 🟡 | 0.1.0 | Addresses are checked and normalised by the `jid` crate, which still follows the older stringprep rules (RFC 6122) rather than PRECIS. |
 | [RFC 5122](https://www.rfc-editor.org/rfc/rfc5122) | `xmpp:` URIs | 🟡 | 0.1.0 | Written only in the references of mentions (XEP-0372). `xmpp:` links do not open in Vireo, and it does not register for them. |
+| [RFC 7711](https://www.rfc-editor.org/rfc/rfc7711) | PKIX over Secure HTTP (POSH) | 📅 | | Certificates have to be valid for the domain itself. |
+| [RFC 8266](https://www.rfc-editor.org/rfc/rfc8266) | Nicknames (PRECIS) | 📅 | | Nicknames are not normalised before they are compared. |
 
 ## XEPs
+
+The list is not complete: it leaves out what is only for servers, most
+specifications that are withdrawn or obsolete, and others that seemed to
+matter less to a chat client.
 
 | XEP | Name | Status | Since | Notes |
 | --- | --- | --- | --- | --- |
@@ -129,104 +135,90 @@ WebSocket or BOSH only, with an explicit URL or discovery through XEP-0156.
 | [XEP-0299](https://xmpp.org/extensions/xep-0299.html) | Codecs for Jingle Video | 🟡 | 0.1.0 | VP8 only. |
 | [XEP-0453](https://xmpp.org/extensions/xep-0453.html) | DOAP usage in XMPP | ✅ | 0.1.0 | [`vireo.doap`](../apps/vireo/vireo.doap). |
 | [XEP-0495](https://xmpp.org/extensions/xep-0495.html) | Happy Eyeballs | 🟡 | 0.1.0 | Tries all addresses of a host at once and keeps the first that connects, without giving IPv6 a head start. In the web app the browser connects. |
+| [XEP-0012](https://xmpp.org/extensions/xep-0012.html) | Last Activity | 📅 | | Not answered: requests get `service-unavailable`. |
+| [XEP-0047](https://xmpp.org/extensions/xep-0047.html) | In-Band Bytestreams | 📅 | | See XEP-0234. |
+| [XEP-0050](https://xmpp.org/extensions/xep-0050.html) | Ad-Hoc Commands | 📅 | | No commands of servers or bots. |
+| [XEP-0065](https://xmpp.org/extensions/xep-0065.html) | SOCKS5 Bytestreams | 📅 | | See XEP-0234. |
+| [XEP-0083](https://xmpp.org/extensions/xep-0083.html) | Nested Roster Groups | 📅 | | Nested groups show by their full name. |
+| [XEP-0092](https://xmpp.org/extensions/xep-0092.html) | Software Version | 📅 | | Not answered: requests get `service-unavailable`. |
+| [XEP-0107](https://xmpp.org/extensions/xep-0107.html) | User Mood | 📅 | | Contacts' moods are not shown, nor the user's sent. |
+| [XEP-0108](https://xmpp.org/extensions/xep-0108.html) | User Activity | 📅 | | Contacts' activities are not shown, nor the user's sent. |
+| [XEP-0118](https://xmpp.org/extensions/xep-0118.html) | User Tune | 📅 | | What contacts listen to is not shown, nor sent. |
+| [XEP-0122](https://xmpp.org/extensions/xep-0122.html) | Data Forms Validation | 📅 | | Not used in the forms of rooms and servers. |
+| [XEP-0144](https://xmpp.org/extensions/xep-0144.html) | Roster Item Exchange | 📅 | | Contacts others suggest are not shown. |
+| [XEP-0145](https://xmpp.org/extensions/xep-0145.html) | Annotations | 📅 | | No private notes about contacts. |
+| [XEP-0147](https://xmpp.org/extensions/xep-0147.html) | XMPP URI Scheme Query Components | 📅 | | Links to join a room, add a contact or write to someone do nothing (RFC 5122). |
+| [XEP-0152](https://xmpp.org/extensions/xep-0152.html) | Reachability Addresses | 📅 | | Other ways to reach a contact are not shown. |
+| [XEP-0157](https://xmpp.org/extensions/xep-0157.html) | Contact Addresses for XMPP Services | 📅 | | The people who run a server are not shown. |
+| [XEP-0158](https://xmpp.org/extensions/xep-0158.html) | CAPTCHA Forms | 📅 | | Servers that want a CAPTCHA solved to register are refused, with advice to use their website. |
+| [XEP-0171](https://xmpp.org/extensions/xep-0171.html) | Language Translation | 📅 | | No translation of messages. |
+| [XEP-0177](https://xmpp.org/extensions/xep-0177.html) | Jingle Raw UDP Transport Method | 📅 | | Calls use ICE only (XEP-0176). |
+| [XEP-0181](https://xmpp.org/extensions/xep-0181.html) | Jingle DTMF | 📅 | | No keypad tones in calls. |
+| [XEP-0186](https://xmpp.org/extensions/xep-0186.html) | Invisible Command | 📅 | | No invisibility. |
+| [XEP-0202](https://xmpp.org/extensions/xep-0202.html) | Entity Time | 📅 | | Not answered: requests get `service-unavailable`. |
+| [XEP-0209](https://xmpp.org/extensions/xep-0209.html) | Metacontacts | 📅 | | Several addresses of one person are separate contacts. |
+| [XEP-0224](https://xmpp.org/extensions/xep-0224.html) | Attention | 📅 | | Requests for attention are not shown, nor sent. |
+| [XEP-0231](https://xmpp.org/extensions/xep-0231.html) | Bits of Binary | 📅 | | Pictures sent this way do not show. |
+| [XEP-0234](https://xmpp.org/extensions/xep-0234.html) | Jingle File Transfer | 📅 | | Files go through the server (XEP-0363). With XEP-0261, one of the two things missing for the "Advanced Client" level of instant messaging in the compliance suite (XEP-0479). |
+| [XEP-0251](https://xmpp.org/extensions/xep-0251.html) | Jingle Session Transfer | 📅 | | Calls cannot be handed to someone else or to another device. |
+| [XEP-0258](https://xmpp.org/extensions/xep-0258.html) | Security Labels in XMPP | 📅 | | Labels on messages are not shown. |
+| [XEP-0260](https://xmpp.org/extensions/xep-0260.html) | Jingle SOCKS5 Bytestreams Transport Method | 📅 | | See XEP-0234. |
+| [XEP-0261](https://xmpp.org/extensions/xep-0261.html) | Jingle In-Band Bytestreams Transport Method | 📅 | | See XEP-0234. |
+| [XEP-0272](https://xmpp.org/extensions/xep-0272.html) | Multiparty Jingle (Muji) | 📅 | | No group calls. |
+| [XEP-0277](https://xmpp.org/extensions/xep-0277.html) | Microblogging over XMPP | 📅 | | Posts are not shown. |
+| [XEP-0283](https://xmpp.org/extensions/xep-0283.html) | Moved | 📅 | | A contact who moved to another address has to be added again. |
+| [XEP-0292](https://xmpp.org/extensions/xep-0292.html) | vCard4 Over XMPP | 📅 | | Only the older vCards (XEP-0054), for pictures. |
+| [XEP-0301](https://xmpp.org/extensions/xep-0301.html) | In-Band Real Time Text | 📅 | | Messages show once they are sent. |
+| [XEP-0317](https://xmpp.org/extensions/xep-0317.html) | Hats | 📅 | | Roles that rooms define themselves are not shown. |
+| [XEP-0369](https://xmpp.org/extensions/xep-0369.html) | Mediated Information eXchange (MIX) | 📅 | | Neither MIX nor its parts (XEP-0403 to XEP-0408). Rooms are MUCs (XEP-0045). |
+| [XEP-0373](https://xmpp.org/extensions/xep-0373.html) | OpenPGP for XMPP | 📅 | | Messages encrypted with it show that they are (XEP-0380), but are not decrypted. |
+| [XEP-0379](https://xmpp.org/extensions/xep-0379.html) | Pre-Authenticated Roster Subscription | 📅 | | Invitation links do nothing. |
+| [XEP-0383](https://xmpp.org/extensions/xep-0383.html) | Burner JIDs | 📅 | | No throwaway addresses. |
+| [XEP-0389](https://xmpp.org/extensions/xep-0389.html) | Extensible In-Band Registration | 📅 | | Registers as in XEP-0077 only. |
+| [XEP-0390](https://xmpp.org/extensions/xep-0390.html) | Entity Capabilities 2.0 | 📅 | | Only XEP-0115. |
+| [XEP-0392](https://xmpp.org/extensions/xep-0392.html) | Consistent Color Generation | 📅 | | People have no colours of their own. |
+| [XEP-0401](https://xmpp.org/extensions/xep-0401.html) | Ad-hoc Account Invitation Generation | 📅 | | Accounts cannot be made from an invitation, nor invitations made. |
+| [XEP-0410](https://xmpp.org/extensions/xep-0410.html) | MUC Self-Ping (Schrödinger's Chat) | 📅 | | Vireo may not notice that a room dropped it until the next new stream. The other thing missing for the "Advanced Client" level of the compliance suite. |
+| [XEP-0430](https://xmpp.org/extensions/xep-0430.html) | Inbox | 📅 | | Which chats have unread messages comes from the archive (XEP-0313) and the read markers (XEP-0490). |
+| [XEP-0435](https://xmpp.org/extensions/xep-0435.html) | Reminders | 📅 | | No reminders. |
+| [XEP-0437](https://xmpp.org/extensions/xep-0437.html) | Room Activity Indicators | 📅 | | See XEP-0502. |
+| [XEP-0439](https://xmpp.org/extensions/xep-0439.html) | Quick Response | 📅 | | Suggested answers do not show as buttons. |
+| [XEP-0441](https://xmpp.org/extensions/xep-0441.html) | Message Archive Management Preferences | 📅 | | What the server keeps in its archive cannot be chosen in Vireo. |
+| [XEP-0445](https://xmpp.org/extensions/xep-0445.html) | Pre-Authenticated In-Band Registration | 📅 | | See XEP-0401. |
+| [XEP-0450](https://xmpp.org/extensions/xep-0450.html) | Automatic Trust Management (ATM) | 📅 | | Each device keeps its own record of which OMEMO devices are trusted, and does not tell the others (XEP-0434). |
+| [XEP-0452](https://xmpp.org/extensions/xep-0452.html) | MUC Mention Notifications | 📅 | | Mentions notify only in rooms the user is in. |
+| [XEP-0455](https://xmpp.org/extensions/xep-0455.html) | Service Outage Status | 📅 | | Announced outages are not shown. |
+| [XEP-0456](https://xmpp.org/extensions/xep-0456.html) | Content Rating Labels | 📅 | | Labels of services and rooms are not shown. |
+| [XEP-0463](https://xmpp.org/extensions/xep-0463.html) | MUC Affiliations Versioning | 📅 | | Lists of members are fetched whole. |
+| [XEP-0466](https://xmpp.org/extensions/xep-0466.html) | Ephemeral Messages | 📅 | | No messages that disappear. |
+| [XEP-0467](https://xmpp.org/extensions/xep-0467.html) | XMPP over QUIC | 📅 | | Connects over TCP, WebSocket or BOSH. |
+| [XEP-0469](https://xmpp.org/extensions/xep-0469.html) | Bookmark Pinning | 📅 | | XMPP chats cannot be favourites. |
+| [XEP-0470](https://xmpp.org/extensions/xep-0470.html) | Pubsub Attachments | 📅 | | No reactions or comments on published items. |
+| [XEP-0471](https://xmpp.org/extensions/xep-0471.html) | Calendar Events | 📅 | | Events are not shown. |
+| [XEP-0472](https://xmpp.org/extensions/xep-0472.html) | Pubsub Social Feed | 📅 | | Posts are not shown. |
+| [XEP-0474](https://xmpp.org/extensions/xep-0474.html) | SASL SCRAM Downgrade Protection | 📅 | | Nothing notices if someone in between takes away the better ways to sign in, apart from the channel binding of SCRAM. |
+| [XEP-0478](https://xmpp.org/extensions/xep-0478.html) | Stream Limits Advertisement | 📅 | | The limits a server announces are not read. |
+| [XEP-0480](https://xmpp.org/extensions/xep-0480.html) | SASL Upgrade Tasks | 📅 | | The server cannot have the password stored in a newer way when signing in. |
+| [XEP-0482](https://xmpp.org/extensions/xep-0482.html) | Call Invites | 📅 | | No group calls. |
+| [XEP-0483](https://xmpp.org/extensions/xep-0483.html) | HTTP Online Meetings | 📅 | | No links to online meetings are asked for. |
+| [XEP-0487](https://xmpp.org/extensions/xep-0487.html) | Host Meta 2 - One Method To Rule Them All | 📅 | | Only host-meta as in XEP-0156. |
+| [XEP-0488](https://xmpp.org/extensions/xep-0488.html) | MUC Token Invite | 📅 | | No invitations by token. |
+| [XEP-0491](https://xmpp.org/extensions/xep-0491.html) | WebXDC | 📅 | | The small apps show as files at most. |
+| [XEP-0493](https://xmpp.org/extensions/xep-0493.html) | OAuth Client Login | 📅 | | Signs in with the password or a token (XEP-0484) only. |
+| [XEP-0494](https://xmpp.org/extensions/xep-0494.html) | Client Access Management | 📅 | | Signed-in devices cannot be listed or signed out. |
+| [XEP-0500](https://xmpp.org/extensions/xep-0500.html) | MUC Slow Mode | 📅 | | The wait between messages that a room asks for is not shown. |
+| [XEP-0501](https://xmpp.org/extensions/xep-0501.html) | Pubsub Stories | 📅 | | Stories are not shown. |
+| [XEP-0502](https://xmpp.org/extensions/xep-0502.html) | MUC Activity Indicator | 📅 | | Public rooms show their number of people, not how busy they are. |
+| [XEP-0503](https://xmpp.org/extensions/xep-0503.html) | Server-side spaces | 📅 | | XMPP rooms are not grouped in spaces. |
+| [XEP-0508](https://xmpp.org/extensions/xep-0508.html) | Forums | 📅 | | Forums are not shown. |
+| [XEP-0509](https://xmpp.org/extensions/xep-0509.html) | Initial Authentication Pipelining | 📅 | | Waits for what the server offers before signing in. |
+| [XEP-0511](https://xmpp.org/extensions/xep-0511.html) | Link Metadata | 📅 | | Messages carry no details of their links. Vireo loads a preview itself, once the user asks for it. |
+| [XEP-0514](https://xmpp.org/extensions/xep-0514.html) | Emoji Markup | 📅 | | Custom emoji show as their text. Stickers are supported (XEP-0449). |
+| [XEP-0515](https://xmpp.org/extensions/xep-0515.html) | TLS Channel-Binding Downgrade Protection | 📅 | | See XEP-0474. |
+| [XEP-0520](https://xmpp.org/extensions/xep-0520.html) | SASL2 Terms of Service Acceptance Task | 📅 | | Terms a server wants accepted while signing in cannot be. |
+| [XEP-0521](https://xmpp.org/extensions/xep-0521.html) | Jingle Audio/Video Conferences | 📅 | | No group calls. |
 | [XEP-0071](https://xmpp.org/extensions/xep-0071.html) | XHTML-IM | ❌ | | Deprecated. |
-
-## Not supported, not decided
-
-Specifications a client could use that Vireo does not support, and that are
-neither planned nor ruled out. They have no status, and are not in
-`vireo.doap`, which can only call them planned or not wanted. The list is not
-complete: it leaves out what is only for servers, most specifications that
-are withdrawn or obsolete, and others that seemed to matter less to a chat
-client. Move a row to the tables above once it is decided or done.
-
-| Spec | Name | Notes |
-| --- | --- | --- |
-| [RFC 7711](https://www.rfc-editor.org/rfc/rfc7711) | PKIX over Secure HTTP (POSH) | Certificates have to be valid for the domain itself. |
-| [RFC 8266](https://www.rfc-editor.org/rfc/rfc8266) | Nicknames (PRECIS) | Nicknames are not normalised before they are compared. |
-| [XEP-0012](https://xmpp.org/extensions/xep-0012.html) | Last Activity | Not answered: requests get `service-unavailable`. |
-| [XEP-0027](https://xmpp.org/extensions/xep-0027.html) | Current Jabber OpenPGP Usage | Obsolete. Messages encrypted with it show that they are (XEP-0380), but are not decrypted. |
-| [XEP-0047](https://xmpp.org/extensions/xep-0047.html) | In-Band Bytestreams | See XEP-0234. |
-| [XEP-0050](https://xmpp.org/extensions/xep-0050.html) | Ad-Hoc Commands | No commands of servers or bots. |
-| [XEP-0065](https://xmpp.org/extensions/xep-0065.html) | SOCKS5 Bytestreams | See XEP-0234. |
-| [XEP-0083](https://xmpp.org/extensions/xep-0083.html) | Nested Roster Groups | Nested groups show by their full name. |
-| [XEP-0092](https://xmpp.org/extensions/xep-0092.html) | Software Version | Not answered: requests get `service-unavailable`. |
-| [XEP-0107](https://xmpp.org/extensions/xep-0107.html) | User Mood | Contacts' moods are not shown, nor the user's sent. |
-| [XEP-0108](https://xmpp.org/extensions/xep-0108.html) | User Activity | Contacts' activities are not shown, nor the user's sent. |
-| [XEP-0118](https://xmpp.org/extensions/xep-0118.html) | User Tune | What contacts listen to is not shown, nor sent. |
-| [XEP-0122](https://xmpp.org/extensions/xep-0122.html) | Data Forms Validation | Not used in the forms of rooms and servers. |
-| [XEP-0144](https://xmpp.org/extensions/xep-0144.html) | Roster Item Exchange | Contacts others suggest are not shown. |
-| [XEP-0145](https://xmpp.org/extensions/xep-0145.html) | Annotations | No private notes about contacts. |
-| [XEP-0147](https://xmpp.org/extensions/xep-0147.html) | XMPP URI Scheme Query Components | Links to join a room, add a contact or write to someone do nothing (RFC 5122). |
-| [XEP-0152](https://xmpp.org/extensions/xep-0152.html) | Reachability Addresses | Other ways to reach a contact are not shown. |
-| [XEP-0157](https://xmpp.org/extensions/xep-0157.html) | Contact Addresses for XMPP Services | The people who run a server are not shown. |
-| [XEP-0158](https://xmpp.org/extensions/xep-0158.html) | CAPTCHA Forms | Servers that want a CAPTCHA solved to register are refused, with advice to use their website. |
-| [XEP-0171](https://xmpp.org/extensions/xep-0171.html) | Language Translation | No translation of messages. |
-| [XEP-0177](https://xmpp.org/extensions/xep-0177.html) | Jingle Raw UDP Transport Method | Calls use ICE only (XEP-0176). |
-| [XEP-0181](https://xmpp.org/extensions/xep-0181.html) | Jingle DTMF | No keypad tones in calls. |
-| [XEP-0186](https://xmpp.org/extensions/xep-0186.html) | Invisible Command | No invisibility. |
-| [XEP-0202](https://xmpp.org/extensions/xep-0202.html) | Entity Time | Not answered: requests get `service-unavailable`. |
-| [XEP-0209](https://xmpp.org/extensions/xep-0209.html) | Metacontacts | Several addresses of one person are separate contacts. |
-| [XEP-0224](https://xmpp.org/extensions/xep-0224.html) | Attention | Requests for attention are not shown, nor sent. |
-| [XEP-0231](https://xmpp.org/extensions/xep-0231.html) | Bits of Binary | Pictures sent this way do not show. |
-| [XEP-0234](https://xmpp.org/extensions/xep-0234.html) | Jingle File Transfer | Files go through the server (XEP-0363). With XEP-0261, one of the two things missing for the "Advanced Client" level of instant messaging in the compliance suite (XEP-0479). |
-| [XEP-0251](https://xmpp.org/extensions/xep-0251.html) | Jingle Session Transfer | Calls cannot be handed to someone else or to another device. |
-| [XEP-0258](https://xmpp.org/extensions/xep-0258.html) | Security Labels in XMPP | Labels on messages are not shown. |
-| [XEP-0260](https://xmpp.org/extensions/xep-0260.html) | Jingle SOCKS5 Bytestreams Transport Method | See XEP-0234. |
-| [XEP-0261](https://xmpp.org/extensions/xep-0261.html) | Jingle In-Band Bytestreams Transport Method | See XEP-0234. |
-| [XEP-0262](https://xmpp.org/extensions/xep-0262.html) | Use of ZRTP in Jingle RTP Sessions | Calls are encrypted with DTLS-SRTP only (XEP-0320). |
-| [XEP-0272](https://xmpp.org/extensions/xep-0272.html) | Multiparty Jingle (Muji) | No group calls. |
-| [XEP-0277](https://xmpp.org/extensions/xep-0277.html) | Microblogging over XMPP | Posts are not shown. |
-| [XEP-0283](https://xmpp.org/extensions/xep-0283.html) | Moved | A contact who moved to another address has to be added again. |
-| [XEP-0292](https://xmpp.org/extensions/xep-0292.html) | vCard4 Over XMPP | Only the older vCards (XEP-0054), for pictures. |
-| [XEP-0301](https://xmpp.org/extensions/xep-0301.html) | In-Band Real Time Text | Messages show once they are sent. |
-| [XEP-0317](https://xmpp.org/extensions/xep-0317.html) | Hats | Roles that rooms define themselves are not shown. |
-| [XEP-0364](https://xmpp.org/extensions/xep-0364.html) | Current Off-the-Record Messaging Usage | Messages encrypted with OTR show that they are, but are not decrypted. |
-| [XEP-0369](https://xmpp.org/extensions/xep-0369.html) | Mediated Information eXchange (MIX) | Neither MIX nor its parts (XEP-0403 to XEP-0408). Rooms are MUCs (XEP-0045). |
-| [XEP-0373](https://xmpp.org/extensions/xep-0373.html) | OpenPGP for XMPP | Messages encrypted with it show that they are (XEP-0380), but are not decrypted. |
-| [XEP-0379](https://xmpp.org/extensions/xep-0379.html) | Pre-Authenticated Roster Subscription | Invitation links do nothing. |
-| [XEP-0383](https://xmpp.org/extensions/xep-0383.html) | Burner JIDs | No throwaway addresses. |
-| [XEP-0385](https://xmpp.org/extensions/xep-0385.html) | Stateless Inline Media Sharing (SIMS) | Files are shared as in XEP-0447 and XEP-0066. Ones sent only this way do not show as files. |
-| [XEP-0389](https://xmpp.org/extensions/xep-0389.html) | Extensible In-Band Registration | Registers as in XEP-0077 only. |
-| [XEP-0390](https://xmpp.org/extensions/xep-0390.html) | Entity Capabilities 2.0 | Only XEP-0115. |
-| [XEP-0392](https://xmpp.org/extensions/xep-0392.html) | Consistent Color Generation | People have no colours of their own. |
-| [XEP-0401](https://xmpp.org/extensions/xep-0401.html) | Ad-hoc Account Invitation Generation | Accounts cannot be made from an invitation, nor invitations made. |
-| [XEP-0410](https://xmpp.org/extensions/xep-0410.html) | MUC Self-Ping (Schrödinger's Chat) | Vireo may not notice that a room dropped it until the next new stream. The other thing missing for the "Advanced Client" level of the compliance suite. |
-| [XEP-0430](https://xmpp.org/extensions/xep-0430.html) | Inbox | Which chats have unread messages comes from the archive (XEP-0313) and the read markers (XEP-0490). |
-| [XEP-0435](https://xmpp.org/extensions/xep-0435.html) | Reminders | No reminders. |
-| [XEP-0437](https://xmpp.org/extensions/xep-0437.html) | Room Activity Indicators | See XEP-0502. |
-| [XEP-0439](https://xmpp.org/extensions/xep-0439.html) | Quick Response | Suggested answers do not show as buttons. |
-| [XEP-0441](https://xmpp.org/extensions/xep-0441.html) | Message Archive Management Preferences | What the server keeps in its archive cannot be chosen in Vireo. |
-| [XEP-0445](https://xmpp.org/extensions/xep-0445.html) | Pre-Authenticated In-Band Registration | See XEP-0401. |
-| [XEP-0450](https://xmpp.org/extensions/xep-0450.html) | Automatic Trust Management (ATM) | Each device keeps its own record of which OMEMO devices are trusted, and does not tell the others (XEP-0434). |
-| [XEP-0452](https://xmpp.org/extensions/xep-0452.html) | MUC Mention Notifications | Mentions notify only in rooms the user is in. |
-| [XEP-0455](https://xmpp.org/extensions/xep-0455.html) | Service Outage Status | Announced outages are not shown. |
-| [XEP-0456](https://xmpp.org/extensions/xep-0456.html) | Content Rating Labels | Labels of services and rooms are not shown. |
-| [XEP-0463](https://xmpp.org/extensions/xep-0463.html) | MUC Affiliations Versioning | Lists of members are fetched whole. |
-| [XEP-0466](https://xmpp.org/extensions/xep-0466.html) | Ephemeral Messages | No messages that disappear. |
-| [XEP-0467](https://xmpp.org/extensions/xep-0467.html) | XMPP over QUIC | Connects over TCP, WebSocket or BOSH. |
-| [XEP-0469](https://xmpp.org/extensions/xep-0469.html) | Bookmark Pinning | XMPP chats cannot be favourites. |
-| [XEP-0470](https://xmpp.org/extensions/xep-0470.html) | Pubsub Attachments | No reactions or comments on published items. |
-| [XEP-0471](https://xmpp.org/extensions/xep-0471.html) | Calendar Events | Events are not shown. |
-| [XEP-0472](https://xmpp.org/extensions/xep-0472.html) | Pubsub Social Feed | Posts are not shown. |
-| [XEP-0474](https://xmpp.org/extensions/xep-0474.html) | SASL SCRAM Downgrade Protection | Nothing notices if someone in between takes away the better ways to sign in, apart from the channel binding of SCRAM. |
-| [XEP-0478](https://xmpp.org/extensions/xep-0478.html) | Stream Limits Advertisement | The limits a server announces are not read. |
-| [XEP-0480](https://xmpp.org/extensions/xep-0480.html) | SASL Upgrade Tasks | The server cannot have the password stored in a newer way when signing in. |
-| [XEP-0482](https://xmpp.org/extensions/xep-0482.html) | Call Invites | No group calls. |
-| [XEP-0483](https://xmpp.org/extensions/xep-0483.html) | HTTP Online Meetings | No links to online meetings are asked for. |
-| [XEP-0487](https://xmpp.org/extensions/xep-0487.html) | Host Meta 2 - One Method To Rule Them All | Only host-meta as in XEP-0156. |
-| [XEP-0488](https://xmpp.org/extensions/xep-0488.html) | MUC Token Invite | No invitations by token. |
-| [XEP-0491](https://xmpp.org/extensions/xep-0491.html) | WebXDC | The small apps show as files at most. |
-| [XEP-0493](https://xmpp.org/extensions/xep-0493.html) | OAuth Client Login | Signs in with the password or a token (XEP-0484) only. |
-| [XEP-0494](https://xmpp.org/extensions/xep-0494.html) | Client Access Management | Signed-in devices cannot be listed or signed out. |
-| [XEP-0500](https://xmpp.org/extensions/xep-0500.html) | MUC Slow Mode | The wait between messages that a room asks for is not shown. |
-| [XEP-0501](https://xmpp.org/extensions/xep-0501.html) | Pubsub Stories | Stories are not shown. |
-| [XEP-0502](https://xmpp.org/extensions/xep-0502.html) | MUC Activity Indicator | Public rooms show their number of people, not how busy they are. |
-| [XEP-0503](https://xmpp.org/extensions/xep-0503.html) | Server-side spaces | XMPP rooms are not grouped in spaces. |
-| [XEP-0508](https://xmpp.org/extensions/xep-0508.html) | Forums | Forums are not shown. |
-| [XEP-0509](https://xmpp.org/extensions/xep-0509.html) | Initial Authentication Pipelining | Waits for what the server offers before signing in. |
-| [XEP-0511](https://xmpp.org/extensions/xep-0511.html) | Link Metadata | Messages carry no details of their links. Vireo loads a preview itself, once the user asks for it. |
-| [XEP-0514](https://xmpp.org/extensions/xep-0514.html) | Emoji Markup | Custom emoji show as their text. Stickers are supported (XEP-0449). |
-| [XEP-0515](https://xmpp.org/extensions/xep-0515.html) | TLS Channel-Binding Downgrade Protection | See XEP-0474. |
-| [XEP-0520](https://xmpp.org/extensions/xep-0520.html) | SASL2 Terms of Service Acceptance Task | Terms a server wants accepted while signing in cannot be. |
-| [XEP-0521](https://xmpp.org/extensions/xep-0521.html) | Jingle Audio/Video Conferences | No group calls. |
+| [XEP-0027](https://xmpp.org/extensions/xep-0027.html) | Current Jabber OpenPGP Usage | ❌ | | Obsolete. Messages encrypted with it show that they are (XEP-0380), but are not decrypted. |
+| [XEP-0262](https://xmpp.org/extensions/xep-0262.html) | Use of ZRTP in Jingle RTP Sessions | ❌ | | Calls are encrypted with DTLS-SRTP only (XEP-0320). |
+| [XEP-0364](https://xmpp.org/extensions/xep-0364.html) | Current Off-the-Record Messaging Usage | ❌ | | Messages encrypted with OTR show that they are, but are not decrypted. |
+| [XEP-0385](https://xmpp.org/extensions/xep-0385.html) | Stateless Inline Media Sharing (SIMS) | ❌ | | Files are shared as in XEP-0447 and XEP-0066. Ones sent only this way do not show as files. |
