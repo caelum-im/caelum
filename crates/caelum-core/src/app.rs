@@ -110,6 +110,19 @@ pub fn app() -> &'static AppInfo {
     STARTED.get().map_or(&ANEMO, |(app, _)| app)
 }
 
+static LICENSES: OnceLock<&'static str> = OnceLock::new();
+
+/// Gives the licenses of what the app is built from, `apps/<app>/licenses.json`,
+/// to those programs that can show them. Only the first call counts.
+pub fn set_licenses(json: &'static str) {
+    let _ = LICENSES.set(json);
+}
+
+/// See [`set_licenses`].
+pub fn licenses() -> Option<&'static str> {
+    LICENSES.get().copied()
+}
+
 fn backend() -> &'static Backend {
     STARTED.get().map_or(&Backend::NONE, |(_, backend)| backend)
 }

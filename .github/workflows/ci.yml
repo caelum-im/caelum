@@ -44,6 +44,8 @@ jobs:
         run: scripts/check-android-java.py
       - name: Neither app has the other's protocol in it
         run: scripts/check-split.sh
+      - name: The licenses screen lists what the apps are built from
+        run: scripts/licenses.py check
       - name: The interface takes its sizes from theme.rs and layout.rs
         run: scripts/check-layout.py --self-test && scripts/check-layout.py
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings

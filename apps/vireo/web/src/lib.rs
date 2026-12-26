@@ -8,4 +8,5 @@
 fn start() {
     caelum_web::start();
     caelum_core::start_app(&caelum_core::VIREO, caelum_xmpp::BACKEND);
+    caelum_core::set_licenses(include_str!("../../licenses.json"));
 }

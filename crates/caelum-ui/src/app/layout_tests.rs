@@ -396,3 +396,31 @@ fn chips_are_as_far_below_the_field_on_touch_screens(cx: &mut TestAppContext) {
     });
     assert_near(below[0], below[1], "the filters");
 }
+
+/// Escape and Back leave one page of the dialog after the other, on a wide
+/// window with a conversation under it, too.
+#[gpui::test]
+fn the_licenses_are_left_step_by_step(cx: &mut TestAppContext) {
+    caelum_core::set_licenses(include_str!("../../../../apps/anemo/licenses.json"));
+    on_all(cx, |mut screen| {
+        screen.show(|app, _, cx| app.demo_licenses(Some("gpui"), cx));
+        assert!(screen.find("about-page").is_some());
+        let narrow = screen.size == PHONE;
+        for shows in ["about-back", "about-components"] {
+            screen.show(|app, window, cx| app.dismiss(narrow, window, cx));
+            assert!(screen.find("about-page").is_none());
+            assert!(screen.find(shows).is_some(), "{shows}");
+        }
+        screen.show(|app, window, cx| app.dismiss(narrow, window, cx));
+        assert!(
+            !screen
+                .app
+                .read_with(&screen.cx, |app, cx| app.about.read(cx).is_open())
+        );
+        assert!(
+            screen
+                .chat
+                .read_with(&screen.cx, |chat, _| chat.active_conversation.is_some())
+        );
+    });
+}

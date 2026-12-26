@@ -8,5 +8,6 @@
 
 fn main() -> anyhow::Result<()> {
     caelum_core::start_app(&caelum_core::VIREO, caelum_xmpp::BACKEND);
+    caelum_core::set_licenses(include_str!("../../licenses.json"));
     caelum_desktop::main()
 }

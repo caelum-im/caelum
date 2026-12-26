@@ -2,3 +2,6 @@
 # What we change in them is in patches/*.patch.
 patches/*/** linguist-vendored
 patches/*.patch -text
+
+# Written by scripts/licenses.py.
+apps/*/licenses.json linguist-generated

@@ -451,6 +451,7 @@ cargo ndk -t arm64-v8a -P 26 clippy -p anemo-android -p vireo-android \
 scripts/check-split.sh          # neither app has the other's protocol in it
 scripts/check-android-java.py   # Java and Rust agree on the native methods
 scripts/check-layout.py         # the interface uses the shared sizes and edges
+scripts/licenses.py check       # the licenses screen lists what the apps are built from
 # The tests against real servers, which it starts in Podman or Docker:
 scripts/test-live.sh            # or some of: matrix oauth xmpp omemo livekit
 # By hand, Matrix tests against a server need one with open registration, such as a
@@ -679,6 +680,12 @@ additional permission under its section 7, the
 distributing the apps through app stores. Contributions come under the same
 terms: see [CONTRIBUTING.md](CONTRIBUTING.md). The exception does not change the
 licences of the third-party material below.
+
+"About" in each app, in the account menu and on the sign-in page, shows these
+and the licences of everything the app is built from. They are collected in
+`apps/<app>/licenses.json`: run `scripts/licenses.py` after changing
+dependencies. Android libraries, bundled fonts and other things Cargo does not
+know of are listed in that script by hand.
 
 gpui-mobile offers Apache-2.0 among its licences, and we use it under
 [that one](android/app/src/main/java/dev/gpui/mobile/LICENSE-APACHE):

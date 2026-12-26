@@ -14,6 +14,7 @@ use gpui::{
 };
 use gpui_base::input::{Input, InputEvent, InputState};
 
+use super::navigation::BackTarget;
 use super::setup::new_field;
 use super::{AddBox, CaelumApp, MenuKind, Panel};
 use crate::PlatformHooks;
@@ -277,6 +278,15 @@ impl CaelumApp {
                 .into_any_element(),
         ));
         items.push(MenuItem::Separator);
+        let panel = self.about.clone();
+        items.push(MenuItem::action(
+            "menu-about",
+            Icon::Info,
+            format!("About {}", crate::app_name()),
+            self.menu_action(cx, move |_, _, cx| {
+                panel.update(cx, |panel, cx| panel.open(cx))
+            }),
+        ));
         items.push(MenuItem::danger(
             "menu-sign-out",
             Icon::LogOut,
@@ -1040,6 +1050,8 @@ impl CaelumApp {
                 && self.open.location.is_none()
                 && self.open.attached.is_empty()
         };
+        // A dialog over it goes first.
+        let bare_chat = bare_chat && matches!(self.back_target(cx), Some(BackTarget::Chat));
         if narrow || !bare_chat {
             self.system_back(window, cx);
         } else {

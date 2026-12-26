@@ -16,6 +16,7 @@ use super::emoji::EmojiPicker;
 use super::messages::MessageList;
 use super::overlays::Switcher;
 use super::{CaelumApp, Detail, ENTER_SENDS, media, rooms};
+use crate::about::AboutPanel;
 use crate::ime::Field;
 use crate::login::LoginView;
 use crate::security::SecurityPanel;
@@ -150,7 +151,9 @@ impl CaelumApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let login = cx.new(|cx| LoginView::new(chat.clone(), hooks.clone(), window, cx));
+        let about = cx.new(|_| AboutPanel::new(hooks.clone()));
+        let login =
+            cx.new(|cx| LoginView::new(chat.clone(), about.clone(), hooks.clone(), window, cx));
         let security = cx.new(|cx| SecurityPanel::new(chat.clone(), hooks.clone(), window, cx));
         let settings = cx.new(|cx| SettingsPanel::new(chat.clone(), hooks.clone(), window, cx));
         let rooms = rooms::RoomUi::new(&hooks, window, cx);
@@ -187,6 +190,7 @@ impl CaelumApp {
         subscriptions.extend([
             cx.observe(&security, |_, _, cx| cx.notify()),
             cx.observe(&settings, |_, _, cx| cx.notify()),
+            cx.observe(&about, |_, _, cx| cx.notify()),
             cx.observe(&login, |this, login, cx| {
                 if login.read(cx).cancelled {
                     this.adding_account = false;
@@ -225,6 +229,7 @@ impl CaelumApp {
             login,
             security,
             settings,
+            about,
             rooms,
             fields,
             picker,

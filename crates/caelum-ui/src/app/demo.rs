@@ -225,6 +225,17 @@ impl CaelumApp {
         }
     }
 
+    /// Shows what the app is.
+    pub fn demo_about(&mut self, cx: &mut Context<Self>) {
+        self.about.update(cx, |panel, cx| panel.open(cx));
+    }
+
+    /// Shows the third-party licenses, or that of the component `name`.
+    pub fn demo_licenses(&mut self, name: Option<&str>, cx: &mut Context<Self>) {
+        self.about
+            .update(cx, |panel, cx| panel.demo_licenses(name, cx));
+    }
+
     /// Replies to the shown message `id`.
     pub fn demo_reply(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(message) = self.messages.find(id).cloned() {

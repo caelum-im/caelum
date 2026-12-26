@@ -113,6 +113,12 @@ enum Security {
     Create,
     /// Not a prompt: a voice message goes on elsewhere.
     Playing,
+    /// Not a prompt: what the app is.
+    About,
+    /// Not a prompt: the licenses of what it is built from.
+    Licenses,
+    /// Not a prompt: one of those.
+    License,
 }
 
 const SHOTS: &[Shot] = &[
@@ -791,6 +797,60 @@ const SHOTS: &[Shot] = &[
         open: true,
         security: Security::MessageMenu,
     },
+    Shot {
+        name: "about",
+        width: 1100.,
+        height: 700.,
+        dark: false,
+        demo: true,
+        open: true,
+        security: Security::About,
+    },
+    Shot {
+        name: "licenses",
+        width: 1100.,
+        height: 700.,
+        dark: false,
+        demo: true,
+        open: true,
+        security: Security::Licenses,
+    },
+    Shot {
+        name: "license",
+        width: 1100.,
+        height: 700.,
+        dark: true,
+        demo: true,
+        open: true,
+        security: Security::License,
+    },
+    Shot {
+        name: "touch-about",
+        width: 390.,
+        height: 800.,
+        dark: false,
+        demo: false,
+        open: false,
+        security: Security::About,
+    },
+    Shot {
+        name: "touch-licenses",
+        width: 390.,
+        height: 800.,
+        dark: true,
+        demo: false,
+        open: false,
+        security: Security::Licenses,
+    },
+    Shot {
+        name: "touch-license",
+        width: 390.,
+        height: 800.,
+        dark: false,
+        demo: true,
+        open: true,
+        security: Security::License,
+    },
 ];
 
 /// Canned events for a shot's encryption prompt.
@@ -832,7 +892,10 @@ fn security_events(security: Security) -> Vec<BackendEvent> {
         | Security::ReadOnly
         | Security::SpaceEdit
         | Security::Create
-        | Security::Playing => vec![],
+        | Security::Playing
+        | Security::About
+        | Security::Licenses
+        | Security::License => vec![],
         // The member list shows beside the room on wide windows.
         Security::None
         | Security::RoomInfo
@@ -933,6 +996,9 @@ fn open_late(
         Security::SpaceEdit => view.update(cx, |view, cx| view.demo_arrange(window, cx)),
         Security::Create => view.update(cx, |view, cx| view.demo_create(window, cx)),
         Security::Playing => view.update(cx, |view, cx| view.demo_playing(cx)),
+        Security::About => view.update(cx, |view, cx| view.demo_about(cx)),
+        Security::Licenses => view.update(cx, |view, cx| view.demo_licenses(None, cx)),
+        Security::License => view.update(cx, |view, cx| view.demo_licenses(Some("gpui-icons"), cx)),
         _ => {}
     }
 }
@@ -942,7 +1008,8 @@ fn open_late(
 fn is_of(shot: &Shot, protocol: Protocol) -> bool {
     use Security::*;
     match shot.security {
-        None | AccountMenu | MessageMenu | Switcher | Viewer | Reply | Leave => true,
+        None | AccountMenu | MessageMenu | Switcher | Viewer | Reply | Leave | About | Licenses
+        | License => true,
         Omemo | XmppChat | Stickers | PackEditor | ContactRequest => protocol == Protocol::Xmpp,
         _ => protocol == Protocol::Matrix,
     }
@@ -950,12 +1017,19 @@ fn is_of(shot: &Shot, protocol: Protocol) -> bool {
 
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
-    let app = match args.next().as_deref() {
-        Some("anemo") => &caelum_core::ANEMO,
-        Some("vireo") => &caelum_core::VIREO,
+    let (app, licenses) = match args.next().as_deref() {
+        Some("anemo") => (
+            &caelum_core::ANEMO,
+            include_str!("../../../apps/anemo/licenses.json"),
+        ),
+        Some("vireo") => (
+            &caelum_core::VIREO,
+            include_str!("../../../apps/vireo/licenses.json"),
+        ),
         _ => anyhow::bail!("usage: screenshots anemo|vireo [DIRECTORY]"),
     };
     caelum_core::start_app(app, caelum_core::Backend::NONE);
+    caelum_core::set_licenses(licenses);
     let out = PathBuf::from(args.next().unwrap_or_else(|| "screenshots".into()));
     std::fs::create_dir_all(&out)?;
     // `SHOTS=phone-chat,desktop-light` takes only those.

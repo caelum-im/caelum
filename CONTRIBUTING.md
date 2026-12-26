@@ -25,6 +25,8 @@ The README says how to [build the apps](README.md#building), how the
   they ask `caelum_core::app()`.
 - Add or update tests for what you change where you can, and the README where
   it describes it.
+- After changing dependencies, `Cargo.lock` included, run `scripts/licenses.py`
+  to update the licenses the apps show.
 - Change vendored crates as described under
   [Vendored crates](README.md#vendored-crates).
 
@@ -58,10 +60,10 @@ Say so in the pull request if it contains code or other material by someone
 else, with its source and license. Changes to vendored third-party code, such
 as the crates in `patches/`, are also licensed under that code's own license.
 
-Start new Java, Python and shell files with this header, in the comment style
+Start new Rust, Java, Python and shell files with this header, in the comment style
 of the language:
 
-```java
+```rust
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
 ```

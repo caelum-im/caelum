@@ -5,12 +5,13 @@
 
 use std::sync::Arc;
 
+use crate::about::AboutPanel;
 use crate::layout::reach;
 use crate::zoom::px;
 use caelum_core::{LoginRequest, Protocol, SignInCode, SignInQr};
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, FontWeight, Image, ImageFormat,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, img,
     prelude::FluentBuilder as _,
 };
@@ -72,6 +73,7 @@ enum Way {
 
 pub struct LoginView {
     chat: Entity<ChatState>,
+    about: Entity<AboutPanel>,
     protocol: Protocol,
     user: Entity<InputState>,
     server: Entity<InputState>,
@@ -107,6 +109,7 @@ pub struct LoginView {
 impl LoginView {
     pub fn new(
         chat: Entity<ChatState>,
+        about: Entity<AboutPanel>,
         hooks: PlatformHooks,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -212,6 +215,7 @@ impl LoginView {
         }
         Self {
             chat,
+            about,
             protocol: caelum_core::app().protocol,
             user,
             server,
@@ -546,10 +550,11 @@ impl Render for LoginView {
             }),
         )
         .into_any_element();
-        let link = |id: &'static str, label: &'static str| {
+        let link = |id: &'static str, label: &str| {
+            let label = SharedString::from(label.to_owned());
             let hover = palette.accent;
             crate::widgets::Button::new(id)
-                .accessibility_label(label)
+                .accessibility_label(label.clone())
                 .self_start()
                 // The words on the labels' edge, and the hover fill past it.
                 // layout: the padding of a link, narrower than a chip's
@@ -590,8 +595,10 @@ impl Render for LoginView {
                     .min_h_full()
                     .w_full()
                     .flex()
+                    .flex_col()
                     .items_center()
                     .justify_center()
+                    .gap_4()
                     .p_4()
                     .child(
                         div()
@@ -874,6 +881,13 @@ impl Render for LoginView {
                                     },
                                 )),
                             ),
+                    )
+                    .child(
+                        link("login-about", &format!("About {}", app_name()))
+                            .self_center()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.about.update(cx, |panel, cx| panel.open(cx))
+                            })),
                     ),
             )
             .into_any_element()

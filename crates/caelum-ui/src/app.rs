@@ -22,6 +22,7 @@ use gpui::{
 use gpui_base::input::TextareaState;
 
 use crate::PlatformHooks;
+use crate::about::AboutPanel;
 use crate::icons::{Icon, icon};
 use crate::login::LoginView;
 use crate::motion::HoverFadeExt as _;
@@ -197,6 +198,7 @@ pub struct CaelumApp {
     security: Entity<SecurityPanel>,
     /// A Matrix account's settings.
     settings: Entity<SettingsPanel>,
+    about: Entity<AboutPanel>,
     /// Managing rooms: their details' fields and dialogs.
     rooms: rooms::RoomUi,
     fields: setup::Fields,
@@ -689,6 +691,7 @@ impl CaelumApp {
                     .children(self.render_room_form(&palette, window, cx))
                     .children(self.render_room_preview(&palette, cx))
             })
+            .child(self.about.clone())
             .children(viewer)
             .children(menu)
             .children(switcher)

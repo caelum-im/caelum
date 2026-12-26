@@ -12,5 +12,6 @@ use caelum_android as _;
 #[unsafe(no_mangle)]
 extern "system" fn JNI_OnLoad(_: *mut core::ffi::c_void, _: *mut core::ffi::c_void) -> i32 {
     caelum_core::start_app(&caelum_core::VIREO, caelum_xmpp::BACKEND);
+    caelum_core::set_licenses(include_str!("../../licenses.json"));
     caelum_android::JNI_VERSION
 }

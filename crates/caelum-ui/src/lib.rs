@@ -8,6 +8,7 @@
 //! (safe-area insets, on-screen keyboard height) come in through
 //! [`PlatformHooks`], so this crate does not depend on gpui-mobile.
 
+mod about;
 mod app;
 mod drafts;
 mod errors;

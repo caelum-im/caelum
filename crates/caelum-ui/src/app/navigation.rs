@@ -14,6 +14,7 @@ pub(super) enum BackTarget {
     Viewer,
     /// The call over the window.
     Call,
+    About,
     Security,
     Settings,
     Report,
@@ -105,6 +106,8 @@ impl CaelumApp {
             Some(BackTarget::Viewer)
         } else if self.call_fills(cx) {
             Some(BackTarget::Call)
+        } else if self.about.read(cx).is_open() {
+            Some(BackTarget::About)
         } else if signed_in && self.security.read(cx).dialog_account(chat).is_some() {
             Some(BackTarget::Security)
         } else if signed_in && self.settings.read(cx).is_open() {
@@ -142,6 +145,7 @@ impl CaelumApp {
         match target {
             BackTarget::Viewer => self.close_viewer(cx),
             BackTarget::Call => self.call.update(cx, |call, cx| call.set_full(false, cx)),
+            BackTarget::About => self.about.update(cx, |panel, cx| panel.back(cx)),
             BackTarget::Security => self.security.update(cx, |panel, cx| panel.back(cx)),
             BackTarget::Settings => self.settings.update(cx, |panel, cx| panel.back(cx)),
             BackTarget::Report => self.rooms.report = None,
