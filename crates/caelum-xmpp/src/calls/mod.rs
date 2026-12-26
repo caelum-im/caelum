@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Voice and video calls: carries what the two sides of a call agree on
 //! between the UI and the other side's device, over Jingle.
 

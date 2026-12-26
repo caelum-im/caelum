@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! The emoji picker: every emoji, by group or by name, to react to a
 //!message with or to write in the composer, and the custom emoji and
 //! stickers of the conversation's image packs (Matrix) or the account's

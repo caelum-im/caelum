@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! The call the user is in, and those that ring. Where its conversation is
 //! open on a wide window, a call has a place above the messages; it can fill
 //! the window, as it does on phones, and is a bar at the top otherwise.

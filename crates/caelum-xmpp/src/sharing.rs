@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Files shared with what there is to know about them (Stateless File
 //! Sharing, XEP-0447), and with their key in encrypted chats (XEP-0448).
 //!

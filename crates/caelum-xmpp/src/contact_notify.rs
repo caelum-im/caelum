@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! The notification levels of one-to-one chats, shared between the user's
 //! Vireo clients. XEP-0492 says how a level is written but names no place
 //! for those of contacts, and among the room bookmarks other clients would

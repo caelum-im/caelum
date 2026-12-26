@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! What the two sides of a call agree on, as WebRTC writes it (SDP) and as
 //! Jingle does: XEP-0167 with the feedback, header extensions and sources of
 //! XEP-0293, 0294 and 0339, the bundle of XEP-0338, and the transport of

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Playing audio attachments in their bubbles, downloading pictures and
 //! videos for the viewer, opening them in another app, and recording voice
 //! messages.

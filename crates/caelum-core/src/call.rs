@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Voice and video calls, as the backends and the UI tell each other about
 //! them. A backend carries only what the two sides agree on; the sound and
 //! the pictures are `caelum-call`'s, which the UI runs.

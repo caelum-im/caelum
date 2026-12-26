@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Zooming the whole interface, as a browser zooms a page.
 //!
 //! The UI sizes everything in its own [`px`], which is GPUI's logical pixel

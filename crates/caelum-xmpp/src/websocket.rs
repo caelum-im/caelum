@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! XMPP over WebSocket (RFC 7395).
 //!
 //! Each WebSocket text message holds one element: `<open/>` and `<close/>`

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Searching a room's messages: in the index the SDK keeps of the messages
 //! this device loaded, or in the browser, which has none, in the messages it
 //! saved; loading the last months of every room for that; and going on

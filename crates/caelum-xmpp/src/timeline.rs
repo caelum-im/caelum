@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! The messages of each conversation, those seen this session and those kept
 //! from before (see `saved` and `crate::messages`), so that later
 //! stanzas can change them: corrections (XEP-0308), retractions (XEP-0424)

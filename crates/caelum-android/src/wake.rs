@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Waking for a push while the app does not run. Android starts the process
 //! for the push, `im.caelum.app.ConnectionService` hands it here, and the
 //! pushed account starts without the UI, notifies what the push was about

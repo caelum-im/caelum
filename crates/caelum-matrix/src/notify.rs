@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Notifications from the account's push rules: the SDK evaluates them on
 //! every synced event (decrypted where it can), so what notifies follows the
 //! user's settings in any client. Each room's level is its push rule mode.

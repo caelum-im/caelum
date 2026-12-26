@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Custom emoji and stickers: the image packs a room can use, stickers
 //! sent from them, and custom emoji written as `:shortcode:` in text.
 //!

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Pictures of contacts, rooms and the user: User Avatar (XEP-0084)
 //! through PEP, vCard-based avatars (XEP-0153) for clients that publish
 //! only those, and the vCard of rooms that announce a picture (XEP-0486).

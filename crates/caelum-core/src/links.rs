@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Links in messages, and what the pages they point at say about
 //! themselves (Open Graph and the like), for link previews.
 

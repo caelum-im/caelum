@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Setting the app up: its fields, and what it listens to.
 
 use std::collections::{HashMap, HashSet};

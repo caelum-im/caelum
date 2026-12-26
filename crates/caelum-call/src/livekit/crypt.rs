@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! The encryption of each frame in a group call, which the server passes on
 //! without being able to read it. It is the one of LiveKit's own clients,
 //! so that they understand each other: AES-128-GCM with a key derived from

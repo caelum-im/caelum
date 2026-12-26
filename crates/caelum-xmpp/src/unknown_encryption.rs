@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Messages encrypted in a way Vireo does not know. Their senders say which
 //! (Explicit Message Encryption, XEP-0380), or the message shows it, so that
 //! Vireo can name it, rather than show what the sender's client wrote for

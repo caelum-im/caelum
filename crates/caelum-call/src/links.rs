@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! The connections of a call between two. Most clients take everything over
 //! one. Some, like Dino, take each track over a connection of its own: they
 //! do not agree to share one (BUNDLE, RFC 8843), and str0m knows nothing

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Messages this device has read, kept for what a server cannot find: the
 //! encrypted ones, to be searched, as it cannot read them, and those in
 //! threads, as an archive cannot be asked for the messages of one.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! The camera's picture while the user aims at a QR code, over everything
 //! else in the window. Only where the platform does not show it itself.
 

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! HTTP for shared files: downloading the links of Out of Band Data
 //! (XEP-0066) messages and uploading to HTTP File Upload (XEP-0363) slots.
 //! Files shared in encrypted chats are encrypted before upload and shared

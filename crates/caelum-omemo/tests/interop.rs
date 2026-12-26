@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Vireo's OMEMO against python-omemo's oldmemo and twomemo backends,
 //! independent implementations of legacy OMEMO and OMEMO 2, through the
 //! same XML they would send.

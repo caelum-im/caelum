@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Who may write in a moderated room (XEP-0045 §7.13, §8.6): a visitor
 //! asks for voice, and the room passes that on to its moderators as a form,
 //! which they return with their answer.

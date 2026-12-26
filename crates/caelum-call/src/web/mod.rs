@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Calls in the browser, whose own WebRTC does the work: it connects,
 //! encodes, plays the sound and takes the echo out. What is left is to agree
 //! with the other side, to draw the pictures, and the encryption of group

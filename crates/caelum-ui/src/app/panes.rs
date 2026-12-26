@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! The window's parts that redraw apart from each other. GPUI redraws a
 //! view, and every view around it, when it is notified, and each frame of
 //! an animation notifies the view it is in. Were the window one view, a

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Looking people up in the server's directory (Jabber Search, XEP-0055),
 //! as one adds a contact. A directory says which fields it can be searched
 //! by, and finds those who match all that are filled in, so each field that

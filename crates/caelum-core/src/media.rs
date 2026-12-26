@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Shared media limits and facts about a local file the user picked to send.
 
 use std::path::{Path, PathBuf};

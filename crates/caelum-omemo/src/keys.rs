@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Curve25519 keys as the Signal protocol uses them: X25519 for key
 //! agreement, XEdDSA for signatures, and the one-byte type prefix of the
 //! wire format. OMEMO 2 publishes identity keys in their Ed25519 form,

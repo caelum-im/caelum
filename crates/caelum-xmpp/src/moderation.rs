@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Moderating a group chat (XEP-0045 §8–§10): removing (kicking) and
 //! banning occupants, letting banned people back, and changing who is an
 //! admin, a moderator or a plain member; and deleting others' messages

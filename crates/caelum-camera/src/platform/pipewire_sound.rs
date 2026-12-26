@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! What the other programs play, through PipeWire. Each one's stream is
 //! linked to one of Caelum's besides the speakers. Taking what the speakers
 //! get would be simpler, but has the voices of the call in it, which the

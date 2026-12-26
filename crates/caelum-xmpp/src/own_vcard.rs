@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! The user's picture for clients that know only pictures in vCards
 //! (vCard-Based Avatars, XEP-0153). Some servers keep the vCard and the
 //! picture Vireo publishes (XEP-0084) the same (XEP-0398); on the others

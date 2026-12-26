@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Who read how far in a group chat (XEP-0333): the markers its members
 //! send, and the user's own.
 //!

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! The pictures of someone in a call: a `<video>` element that is never put
 //! into the page. GPUI draws the page, on one canvas, so the pictures are
 //! drawn to a second one and read back, as the UI takes them.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! How the calls in a room went, by the events about them, so that the
 //! conversation can say so. What rings shows as a message; the others only
 //! say what became of it.

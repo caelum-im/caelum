@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Encryption setup: the sidebar banner that asks to verify this device or
 //! set up recovery, and the dialogs for recovery keys, resetting a lost
 //! one, and verification by emoji or QR code.

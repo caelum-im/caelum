@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Notifications over the freedesktop notification service on D-Bus, one
 //! per conversation: a new message replaces its conversation's notification,
 //! and reading the conversation closes it. Each offers Mark as read and

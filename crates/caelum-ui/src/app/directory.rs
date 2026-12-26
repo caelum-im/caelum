@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! A server's public rooms in the sidebar: a Matrix homeserver's room
 //! directory or an XMPP group chat service's rooms, to find by name or
 //! topic, on the account's server or another, and join.

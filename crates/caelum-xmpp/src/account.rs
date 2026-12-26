@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! The account itself: its password and closing it (In-Band
 //! Registration, XEP-0077), and the pictures the user publishes, their
 //! own (User Avatar, XEP-0084) and a room's (XEP-0486, through the room's

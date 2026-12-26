@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Calls between two over Jingle (XEP-0166, 0167), which ring first with
 //! messages that reach all of a person's devices (XEP-0353): what to tell
 //! the other side and the UI as things happen. It does nothing itself, so it

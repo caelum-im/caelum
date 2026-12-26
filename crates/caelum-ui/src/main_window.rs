@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! The main window. On the desktop it may close and come back while the
 //! accounts go on without it (see [`PlatformHooks::running`]): the chat state
 //! lives here, and each window shows it anew.

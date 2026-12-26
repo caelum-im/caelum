@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! XMPP over BOSH (XEP-0124, XEP-0206): HTTP long polling.
 //!
 //! Every request posts a `<body/>` wrapper holding the elements to send,

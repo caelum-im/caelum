@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Audio playback and voice recording for Caelum on Linux, macOS and Windows:
 //! rodio for the sound devices and the formats it decodes, libopus for Ogg
 //! Opus, which voice messages use. Android plays and records through its

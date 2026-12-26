@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Push (XEP-0357) through a `caelum-push` app server, which turns the
 //! server's pushes into UnifiedPush wake-ups for this device.
 //!

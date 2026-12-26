@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! What each thing in a room takes: its power levels, and the servers that
 //! may take part (`m.room.server_acl`), as a form for the UI to show. What
 //! the user may not change shows as it is.

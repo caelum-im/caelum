@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Hidden text (Spoiler Messages, XEP-0382), which readers ask to see.
 //!
 //! XMPP hides a message as a whole, with a hint of what it is about. The

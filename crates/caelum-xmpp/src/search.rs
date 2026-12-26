@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Searching a conversation: the messages seen this session, the encrypted
 //! ones this device has read (see `index`), and the server's archive where
 //! it searches text: Full Text Search in MAM (XEP-0431), or the `withtext`

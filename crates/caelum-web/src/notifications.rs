@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Message notifications through the browser's Notifications API.
 //!
 //! Browsers let a page ask to notify only while the user does something on

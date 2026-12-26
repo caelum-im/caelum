@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! STUN messages (RFC 8489) as far as finding out this device's public
 //! address and using a TURN server (RFC 8656) take. The connectivity checks
 //! between the two sides of a call are str0m's.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Tries `src/webm.rs`, which needs no browser, on what Chromium recorded
 //! from its test microphone in a second and a half.
 

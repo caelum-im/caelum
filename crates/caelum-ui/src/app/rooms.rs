@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Managing a Matrix room from its details: how the user files it
 //! (favourite, low priority, their own groups, marked unread), its pinned
 //! messages, what moderators do to members, its addresses, who may join

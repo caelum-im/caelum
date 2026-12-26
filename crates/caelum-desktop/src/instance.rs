@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! One running app per data directory. Two would sign in to each account
 //! twice with the same XMPP resource and push each other off the server
 //! every second, and would write the same stores at once.

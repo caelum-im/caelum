@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Resetting a lost recovery key. A device with the user's cross-signing
 //! keys only rotates the key. Without them, the user's whole encryption
 //! identity is reset: the server's key backup and secret storage go, new

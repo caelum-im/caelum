@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Where things go. What stands at a content's edge, what a finger reaches
 //! and the containers that repeat take their distances from here, so that no
 //! caller has to remember them. The distances themselves are in

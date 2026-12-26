@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Displayed Markers synced between the user's own clients (Message
 //! Displayed Synchronization, XEP-0490): reading a conversation here tells
 //! the other clients, through a private PEP node, and reading it there

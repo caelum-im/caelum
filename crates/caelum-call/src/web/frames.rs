@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! The encryption of each frame of a group call, which a worker
 //! (`frames.js`) does between the browser's encoders and its network.
 

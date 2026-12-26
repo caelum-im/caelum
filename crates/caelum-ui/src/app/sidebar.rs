@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! The left side of the window: the rail of spaces, and beside it the
 //! sidebar with the open space's conversations in sections, and the
 //! account panel at its foot.

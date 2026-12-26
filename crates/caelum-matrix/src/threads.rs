@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Room thread directory and unread counts. The SDK maintains receipts
 //! separately for each thread, even when no timeline is open.
 use std::collections::{HashMap, HashSet};

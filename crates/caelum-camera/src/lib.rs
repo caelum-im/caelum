@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Pictures from the computer's camera, for scanning QR codes and for calls:
 //! V4L2 on Linux (or PipeWire, for those that need libcamera), AVFoundation
 //! on macOS and Media Foundation on Windows. And of its screen, for calls.

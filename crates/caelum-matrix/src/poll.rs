@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Starting, changing, answering and ending polls (MSC3381). Anemo starts them by
 //! their unstable name, which the clients in use read, and answers those
 //! others start by the name they gave them.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Going on without a window, and starting when the user signs in to the
 //! computer. The first choice is kept in a file in the data directory, the
 //! second is where the system looks for programs to start.

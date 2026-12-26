@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Calls between accounts of a real homeserver, with sound and pictures.
 //!
 //! They need the servers `scripts/test-live.sh matrix` starts, so they are

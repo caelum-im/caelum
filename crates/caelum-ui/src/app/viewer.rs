@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Looking at a picture or video of the open conversation on its own, over
 //! the whole window: the whole file rather than the timeline's thumbnail,
 //! zoomed with the wheel, a pinch or a double tap, moved by dragging, and

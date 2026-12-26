@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! From a decoded picture to one to draw: no larger than it shows, in BGRA,
 //! and turned upright.
 

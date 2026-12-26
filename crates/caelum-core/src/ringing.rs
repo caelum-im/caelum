@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! The calls that ring now, kept with the account: when another run of Caelum
 //! takes the account over, such as the app after a push woke it, they ring
 //! on there.

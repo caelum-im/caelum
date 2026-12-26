@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Mentioning people in a group chat: Explicit Mentions (XEP-0513), which
 //! name an occupant by the id the room gives them (XEP-0421), and before
 //! it References (XEP-0372), which name an address.

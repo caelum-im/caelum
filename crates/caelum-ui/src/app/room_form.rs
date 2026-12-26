@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! A room's settings that come as a form: what an XMPP room's server
 //! offers its owners, or what each thing in a Matrix room takes.
 

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Evens out when the packets of a voice arrive: they are kept for a moment,
 //! as short as the network allows, so that late ones are still in time.
 

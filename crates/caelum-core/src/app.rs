@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Which app this is. Anemo speaks Matrix and Vireo speaks XMPP; everything
 //! else about them is the same code, which asks [`app`] what to call itself
 //! and leaves the accounts to the [`Backend`] the app came with. That way

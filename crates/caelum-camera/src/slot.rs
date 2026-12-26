@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Where the thread that gets pictures leaves the latest, for the one that
 //! uses them, as pictures or as whatever the system has them in. Earlier
 //! ones that nobody took are out of date.

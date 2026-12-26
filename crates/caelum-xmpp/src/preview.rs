@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Link previews, fetched by this device: XMPP servers do not fetch pages
 //! for their users. Loading a page tells its site the user's address, so
 //! it waits for the user to ask (see `FetchLinkPreview`).

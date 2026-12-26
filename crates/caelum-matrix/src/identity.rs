@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! People in a room whose identity changed and who the user has not yet
 //! acknowledged: those the user verified (a verification violation), and
 //! those whose first-seen identity was only remembered (a pin violation).

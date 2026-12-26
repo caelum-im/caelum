@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Calls between two whose devices connect to each other (`m.call.*`, VoIP
 //! version 1): what to tell the room and the UI as things happen. It does
 //! nothing itself, so it can be tested; [`super`] carries it out.

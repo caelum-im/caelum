@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! The HTML of a formatted Matrix message as [`Rich`] text.
 //!
 //! Only what the Matrix spec suggests clients send is kept: paragraphs,

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Formatted message text: paragraphs, quotes and code blocks, with bold,
 //! italic, struck-through, code and link ranges inside them.
 //!

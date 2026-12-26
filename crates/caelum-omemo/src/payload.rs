@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Symmetric encryption of what the ratchet protects: message bodies
 //! (AES-128-GCM, legacy OMEMO), OMEMO 2 payloads (AES-256-CBC with
 //! HMAC-SHA-256) and shared files (XEP-0454, XEP-0448).

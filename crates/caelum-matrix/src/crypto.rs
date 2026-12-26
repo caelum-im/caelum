@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Device verification and recovery: maps matrix-sdk's encryption state to
 //! the core model and drives interactive verification flows, by emoji or by
 //! a QR code one side scans.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Recovery, device verification, history, reactions, replies, threads,
 //! typing, read receipts, invitations, requests to join, direct chats, room
 //! list previews, files and their thumbnails, forwarding and notifications

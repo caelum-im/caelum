@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Web Push: messages that come while no Caelum tab is open.
 //!
 //! Each account gets a service worker registration of its own (`sw.js`),

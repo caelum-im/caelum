@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Motion shared across the UI: hover and press fades on controls, rows
 //! that slide when the list reorders, and overlays that ease out as they
 //! close. All of it settles at once when the system asks for reduced motion.

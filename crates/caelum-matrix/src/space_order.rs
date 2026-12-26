@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! The order of the rooms in a space: each has a text to sort by, `order`
 //! in its `m.space.child`, and those without one come last.
 

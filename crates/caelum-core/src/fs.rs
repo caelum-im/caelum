@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Files, as `std::fs` gives them on native platforms.
 //!
 //! The browser has no file system. There, files live in memory, and those

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Keep Android's EditText in sync with the focused GPUI field. The keyboard
 //! needs the text on both sides of the caret, including already committed words.
 

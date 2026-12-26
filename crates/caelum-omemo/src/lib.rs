@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! OMEMO end-to-end encryption for XMPP: the legacy form every OMEMO client
 //! speaks (XEP-0384 version 0.3, `eu.siacs.conversations.axolotl`, the
 //! Signal protocol version 3), and OMEMO 2 (XEP-0384 version 0.8 and

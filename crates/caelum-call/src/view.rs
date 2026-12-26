@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! The latest picture of someone in a call, on its way to the UI.
 
 #[cfg(not(target_family = "wasm"))]

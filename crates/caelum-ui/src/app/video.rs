@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Playing a video of the open conversation in the viewer, through the
 //! platform's player: its pictures as they come due, and under them the
 //! button to pause, the slider to seek with, the time and the sound.

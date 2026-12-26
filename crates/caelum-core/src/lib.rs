@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Protocol-agnostic core of the apps: the chat model, the merge rules for
 //! timelines and conversation lists, the UI/backend bridge and storage.
 //!

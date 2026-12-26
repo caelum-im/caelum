@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Notification settings kept in a room's bookmark (XEP-0492), where the
 //! user's other clients find them. The bookmarks have no place for those of
 //! one-to-one chats: see `contact_notify`.

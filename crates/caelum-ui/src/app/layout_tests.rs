@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Where things stand on whole screens of the demo: what ends a row is in
 //! its pane's column, what repeats is evenly far apart and a finger reaches
 //! all of it. Buttons are found by their ids, and a few other elements by

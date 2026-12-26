@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Bookmarks of older clients (XEP-0048): one list of rooms, kept in a PEP
 //! node or, before that, in private XML storage (XEP-0049). Many servers
 //! turn them into those Vireo keeps (XEP-0402); for the others Vireo reads

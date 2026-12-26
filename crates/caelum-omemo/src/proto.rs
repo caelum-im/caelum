@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! The protobuf messages of the Signal protocol version 3 wire format
 //! (libsignal's `WhisperTextProtocol.proto`), which legacy OMEMO uses, and
 //! of OMEMO 2 (XEP-0384 §12), encoded by hand: they are small, flat, and

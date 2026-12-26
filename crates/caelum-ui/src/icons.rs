@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Icons from the Lucide set, through gpui-icons.
 //!
 //! Text symbols such as "➤" depend on the platform's fonts, and Android's

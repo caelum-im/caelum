@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! X3DH session setup and the Double Ratchet, as libsignal version 3
 //! implements them (`RatchetingSession`, `SessionCipher`, `SessionRecord`),
 //! which is what legacy OMEMO clients speak, and as OMEMO 2 (XEP-0384 §4)

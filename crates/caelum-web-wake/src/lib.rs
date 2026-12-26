@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Waking for a push while no tab of the app is open in the browser.
 //!
 //! The service worker (`sw.js` of caelum-web) loads the module the app makes

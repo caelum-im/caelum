@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Windows toasts, one per conversation. GPUI's are always silent; these
 //! come with the system's sound for messages where the notification has one,
 //! and Windows leaves it out when the user does not want to be disturbed.

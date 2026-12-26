@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! The XML of OMEMO, legacy (XEP-0384 version 0.3,
 //! `eu.siacs.conversations.axolotl`) and OMEMO 2 (`urn:xmpp:omemo:2`):
 //! device lists, bundles and encrypted messages.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! What notifies the user: new messages from others, room invitations and
 //! contact requests, filtered by each conversation's notification level,
 //! which this device keeps per account. Those of rooms are in their

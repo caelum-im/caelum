@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Messages as they are kept for the next run (see `crate::messages`), and
 //! taking up those an earlier run kept. The UI only gets the latest of them
 //! at first, and the others as the user scrolls back.

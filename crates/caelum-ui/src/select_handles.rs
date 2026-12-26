@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! The handles at the ends of text selected by touch: the system's own
 //! where the platform hands them out, else the ones gpui-base draws.
 

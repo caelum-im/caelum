@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Voice and video calls: one task per account tells the rooms and the UI
 //! what the two sides of a call agree on, in order.
 

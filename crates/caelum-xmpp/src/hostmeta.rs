@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! A domain's XMPP services over WebSocket and BOSH, from its host-meta
 //! file (XEP-0156): `/.well-known/host-meta.json`, or the XRD document at
 //! `/.well-known/host-meta`. Only HTTPS is asked and only `wss://` and

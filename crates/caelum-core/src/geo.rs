@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Places on the map: as `geo:` addresses (RFC 5870), which both protocols
 //! send them as, and as people write them.
 

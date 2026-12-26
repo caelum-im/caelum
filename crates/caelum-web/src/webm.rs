@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Turns the WebM recordings of browsers into Ogg Opus (RFC 7845), the
 //! format of voice messages, which more clients play. The sound itself stays
 //! as the browser encoded it.

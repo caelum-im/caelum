@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! OMEMO for one session, in both versions: legacy OMEMO (XEP-0384
 //! version 0.3, as Conversations, Dino, Gajim and Monal speak it) and
 //! OMEMO 2 (`urn:xmpp:omemo:2`, with its content in a Stanza Content

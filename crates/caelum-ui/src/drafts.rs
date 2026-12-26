@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Text written in a conversation and not sent yet, kept for each
 //! conversation and thread so it waits there when the user comes back, also
 //! after a restart.

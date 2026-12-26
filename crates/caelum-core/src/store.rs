@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! In-memory collections the UI keeps per account, with the merge rules every
 //! backend relies on. Kept free of UI types so they can be unit tested.
 

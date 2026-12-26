@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Files between the page and the user: picking one to send through a file
 //! input, and handing one over as a download or in a new tab. Files on the
 //! Caelum side are those of `caelum_core::fs`, in the page's memory.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! The process that decodes with the graphics card. A driver may crash or
 //! hang on what a stranger put in a file, and so may what reads the file for
 //! it; there, neither takes Caelum along.

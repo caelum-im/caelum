@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! The UI's audio and file opening through `im.caelum.app.Audio` and
 //! `im.caelum.app.MediaProvider`, which use Android's media player and
 //! recorder, and the apps that open files.

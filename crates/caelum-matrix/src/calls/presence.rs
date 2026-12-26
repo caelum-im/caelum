@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! What calls through media servers need of homeservers: who says they are in
 //! the call of a room, saying so for this device for as long as it is there,
 //! tokens for media servers, and telling other devices keys.

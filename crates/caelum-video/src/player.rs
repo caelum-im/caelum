@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Plays a video: a thread decodes a few pictures ahead, and the window
 //! asks for the one to show now.
 

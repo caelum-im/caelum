@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Calls whose fingerprints OMEMO protects, so that the servers cannot put
 //! others in their place and listen in. As Conversations and Dino do it:
 //! whoever takes a call names their OMEMO device, and from then on each side

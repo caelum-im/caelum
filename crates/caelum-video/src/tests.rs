@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Plays the videos in `tests/videos`. What their pictures decode to was
 //! written down by FFmpeg, in the `.crc` files (`-f framecrc`; for the
 //! 10-bit ones from the upper 8 bits).

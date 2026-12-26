@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! The screens and windows of macOS, through ScreenCaptureKit. Its picker,
 //! which asks the user, came with macOS 14. It needs no permission besides.
 

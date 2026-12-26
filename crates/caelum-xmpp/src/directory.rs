@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Browsing a group chat service's public rooms (XEP-0045 §6.3): the
 //! service's `disco#items`, a page at a time (Result Set Management,
 //! XEP-0059), and each room's `disco#info` for its name, description and

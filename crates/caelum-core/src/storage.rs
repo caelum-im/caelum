@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! On-disk account list and secret storage.
 //!
 //! Non-secret account metadata lives in `accounts.json` under the data

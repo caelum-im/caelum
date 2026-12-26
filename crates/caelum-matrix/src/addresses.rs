@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! The email addresses and phone numbers linked to the account (third-party
 //! identifiers, `/account/3pid`): listing, adding and removing them. The
 //! server sends a message to a new one, which the user confirms by opening

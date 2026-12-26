@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Video playback for Caelum on Linux, macOS and Windows. Android and the
 //! browser play videos through their own players instead.
 //!

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! A conversation's details: who it is, who is in it, how it notifies,
 //! how it is encrypted, what the user may change and how to leave it. A
 //! panel beside the timeline on wide windows, a screen of its own on phones.

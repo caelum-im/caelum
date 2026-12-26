@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Whether a certificate was revoked, by the lists its issuer publishes
 //! (RFC 5280), whose addresses are in the certificates themselves.
 //!

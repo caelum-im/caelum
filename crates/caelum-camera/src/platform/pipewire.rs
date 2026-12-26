@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Cameras and screens through PipeWire. Its library is loaded while Caelum runs, so that
 //! building Caelum does not need it, nor running Caelum where there is none.
 //! What is declared here is the library's stable interface

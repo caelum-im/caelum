@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Android hardware keyboards send Enter as a character, skipping GPUI's
 //! key bindings. Dispatch it as a key press so single-line inputs submit.
 

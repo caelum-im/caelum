@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! An account's settings. On Matrix: the name others see, the user's
 //! availability, whether read receipts are private, the account's
 //! sessions, and the people it ignores. On XMPP: the people it blocks.

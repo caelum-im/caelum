@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! What Caelum uses of LiveKit's signalling protocol
 //! (`livekit_rtc.proto` and `livekit_models.proto`). Fields it does not
 //! know are skipped, as protobuf does.

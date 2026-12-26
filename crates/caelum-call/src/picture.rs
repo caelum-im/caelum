@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! The pictures of a call: the camera's and the screen's go out as VP8, as
 //! large and as many as the network and the processor allow, and those that
 //! arrive are decoded to show.

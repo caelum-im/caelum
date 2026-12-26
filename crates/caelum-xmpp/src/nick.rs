@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Names people choose for themselves (User Nickname, XEP-0172): the
 //! user's, for their contacts through PEP and with a request to add
 //! someone, and those of others. A name the user gave a contact in the

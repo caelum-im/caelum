@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! From what cameras send to BGRA. The sizes come from drivers, so every
 //! buffer is checked against them.
 // Each system sends only some of them.

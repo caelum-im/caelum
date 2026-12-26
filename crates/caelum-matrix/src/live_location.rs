@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! The user's live location (MSC3489, MSC3672): a state event says that they
 //! share where they are and for how long, and messages say where that is as
 //! they move.

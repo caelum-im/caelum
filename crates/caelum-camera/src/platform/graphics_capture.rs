@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! The screens and windows of Windows, through Windows Graphics Capture and
 //! its own picker, which asks the user (since Windows 10 version 1903).
 

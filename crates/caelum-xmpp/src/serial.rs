@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! How types of other crates are written in the files kept of a
 //! conversation (see `messages`), for serde's `with`.
 

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Turning received `<message/>` stanzas into Vireo messages.
 //!
 //! Handles Message Carbons (XEP-0280) and MAM results (XEP-0313) by

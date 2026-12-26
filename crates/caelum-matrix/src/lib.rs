@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Matrix backend for Anemo, built on matrix-sdk and matrix-sdk-ui.
 //!
 //! One account is one [`run`] task. It logs in or restores a session, starts

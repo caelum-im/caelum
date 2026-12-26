@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Calls through media servers (MatrixRTC with LiveKit): what to do as people
 //! come and go. Everyone in a call says so in the room's state (MSC3401 and
 //! MSC4143) or with a sticky event (MSC4354), sends to their own homeserver's media server and receives from

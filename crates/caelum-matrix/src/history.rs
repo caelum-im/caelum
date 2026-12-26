@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Loading the whole history of the rooms in the background to search it,
 //! if the user wants that: after the last months (see `search`), one room
 //! after the other, the ones active last first, to its start. The messages

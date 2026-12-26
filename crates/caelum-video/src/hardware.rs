@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Has the graphics card decode a video, through a [`helper`] process.
 //!
 //! It is not trusted at first: the decoder on the processor goes on until

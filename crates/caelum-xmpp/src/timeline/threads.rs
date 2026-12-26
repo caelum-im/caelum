@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Threads (XEP-0201): messages that name the same thread.
 //!
 //! A thread has no first message of its own that all clients agree on, only

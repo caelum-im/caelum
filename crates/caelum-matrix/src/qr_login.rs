@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! MSC4108 sign-in with a QR code. Either device may show it: the new one,
 //! for the one that is signed in to scan, or the other way round.
 use std::{path::Path, pin::pin};

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Signing in with the browser (OAuth 2.0, MSC3861) against a homeserver
 //! that delegates sign-in to the Matrix Authentication Service.
 //!

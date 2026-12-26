@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Spaces: the groups of rooms the user joined, which the room list can
 //! show one at a time, and the rooms a space lists, joined or not. Also
 //! finding a room to join it: looking at it first, and through which servers.

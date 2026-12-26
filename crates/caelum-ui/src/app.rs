@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! The root view: account rail, conversation list, timeline and composer,
 //! laid out in three panes on wide windows and as a stack on phones.
 

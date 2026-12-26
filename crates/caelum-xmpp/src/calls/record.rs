@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! The calls a conversation keeps: each shows as a message, by what the
 //! messages about it (XEP-0353) say, which the archive has too, and by what
 //! this device saw of it.

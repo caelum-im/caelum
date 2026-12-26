@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Creating an account on a homeserver (`/register` with user-interactive
 //! authentication), and signing in through the older single sign-on
 //! (`m.login.sso`) on servers without OAuth 2.0.

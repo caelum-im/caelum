@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Push notifications through UnifiedPush. The pusher has the homeserver
 //! send what notifies to a Matrix push gateway, which passes it on to this
 //! device's UnifiedPush endpoint; the push then wakes the app, which fetches

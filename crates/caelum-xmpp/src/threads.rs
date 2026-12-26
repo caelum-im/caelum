@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Threads of replies (XEP-0201): the one the user reads, the list of a
 //! conversation's, and what a message sent in one carries.
 //!

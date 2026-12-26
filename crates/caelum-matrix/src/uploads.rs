@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Additional permission under AGPLv3 section 7: see LICENSE-EXCEPTION.md.
+
 //! Large files whose messages go out before they are uploaded (MSC2246), so
 //! that neither the message nor what the user writes next waits for them.
 //! The server holds whoever opens the file until it is there.
